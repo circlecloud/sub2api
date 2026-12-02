@@ -384,6 +384,10 @@ func (s *defaultOpenAIAccountScheduler) Select(
 	ctx context.Context,
 	req OpenAIAccountScheduleRequest,
 ) (selection *AccountSelectionResult, decision OpenAIAccountScheduleDecision, err error) {
+	ctx = withOpenAIModelListRequestSnapshot(ctx)
+	if _, ok := openAIForwardModelFromContext(ctx); !ok {
+		ctx = WithOpenAIForwardModel(ctx, req.RequestedModel, req.RequireCompact)
+	}
 	if s != nil && s.service != nil && s.service.openAIGroupRequiresPrivacySet(ctx, req.GroupID) {
 		req.RequirePrivacySet = true
 	}
@@ -398,6 +402,17 @@ func (s *defaultOpenAIAccountScheduler) Select(
 	previousResponseID := strings.TrimSpace(req.PreviousResponseID)
 	if previousResponseID != "" && NormalizeOpenAICompatiblePlatform(req.Platform) == PlatformOpenAI &&
 		(!req.StickyWeighted || !req.PreviousResponseCanMove) {
+		var previousAccountID int64
+		if !req.PreviousResponseCanMove {
+			if store := s.service.getOpenAIWSStateStore(); store != nil {
+				previousAccountID, _ = store.GetResponseAccount(ctx, derefGroupID(req.GroupID), previousResponseID)
+			}
+			if previousAccountID > 0 {
+				if s.service.settingService.openAIModelListSupportForRequest(ctx, previous, req.RequestedModel, req.RequireCompact) == openAIModelListUnsupported {
+					decision.Layer = openAIAccountScheduleLayerPreviousResponse
+				}
+			}
+		}
 		selection, err := s.service.selectAccountByPreviousResponseIDForCapability(
 			ctx,
 			req.GroupID,

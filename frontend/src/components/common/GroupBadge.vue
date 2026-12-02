@@ -54,6 +54,8 @@ interface Props {
    * 只关心费率、不关心有效期的场景）。
    */
   alwaysShowRate?: boolean
+  /** Explicit unavailable styling; callers retain ownership of availability rules. */
+  unavailable?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -63,7 +65,8 @@ const props = withDefaults(defineProps<Props>(), {
   daysRemaining: null,
   userRateMultiplier: null,
   peakRateEnabled: false,
-  alwaysShowRate: false
+  alwaysShowRate: false,
+  unavailable: false
 })
 
 const { t } = useI18n()
@@ -130,7 +133,10 @@ const labelText = computed(() => {
 
 // Label style based on type and days remaining
 const labelClass = computed(() => {
-  const base = 'px-1.5 py-0.5 rounded text-[10px] font-semibold'
+  const base = 'shrink-0 whitespace-nowrap px-1.5 py-0.5 rounded text-[10px] font-semibold'
+  if (props.unavailable) {
+    return `${base} bg-red-200/80 text-red-900 dark:bg-red-800/50 dark:text-red-200`
+  }
 
   if (!isSubscription.value) {
     // Standard: subtle background (不再为专属倍率使用不同的背景色)
@@ -184,11 +190,17 @@ const labelClass = computed(() => {
 })
 
 const peakRateClass = computed(() => {
-  return 'px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300'
+  const base = 'px-1.5 py-0.5 rounded text-[10px] font-semibold'
+  return props.unavailable
+    ? `${base} bg-red-200/80 text-red-900 dark:bg-red-800/50 dark:text-red-200`
+    : `${base} bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300`
 })
 
 // Badge color based on platform and subscription type
 const badgeClass = computed(() => {
+  if (props.unavailable) {
+    return 'bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-300'
+  }
   if (props.platform === 'anthropic') {
     // Claude: orange theme
     return isSubscription.value

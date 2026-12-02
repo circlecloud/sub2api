@@ -1,12 +1,15 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -31,6 +34,181 @@ func ordinaryPinnedModelIDs(t *testing.T, recorder *httptest.ResponseRecorder) [
 	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
 	require.NotNil(t, response.Data, "an empty catalog must be an array, not null")
 	return modelIDsForTest(response.Data)
+}
+
+type unavailableDiscoverySchedulerRepo struct {
+	codexModelsFailoverAccountRepo
+	err error
+}
+
+func (r unavailableDiscoverySchedulerRepo) ListSchedulableByPlatform(context.Context, string) ([]service.Account, error) {
+	return nil, r.err
+}
+
+func TestModelsDiscoveryPreservesPinnedErrorsWhenSchedulerEmpty(t *testing.T) {
+	for _, codex := range []bool{false, true} {
+		for _, status := range []int{401, 403, 504} {
+			account := newPinnedCodexAccount(2, service.StatusActive, true, false)
+			repo := unavailableDiscoverySchedulerRepo{codexModelsFailoverAccountRepo: codexModelsFailoverAccountRepo{accounts: []service.Account{account}}}
+			upstream := &codexModelsPinnedHTTPUpstream{statuses: map[int64]int{2: status}}
+			svc := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil, upstream, nil, nil, nil, nil, nil, nil, nil, nil)
+			h := &OpenAIGatewayHandler{gatewayService: svc}
+			group := &service.Group{ID: 84001, Platform: service.PlatformOpenAI, CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{2}, FallbackToScheduler: true}}
+			var rec *httptest.ResponseRecorder
+			if codex {
+				rec = performCodexModelsRequestForGroup(t, h, group, "")
+			} else {
+				rec = performOrdinaryPinnedModelsRequest(t, h, group, "/models", "")
+			}
+			require.GreaterOrEqual(t, rec.Code, 400, "codex=%v status=%d body=%s", codex, status, rec.Body.String())
+			require.Contains(t, rec.Body.String(), "upstream error")
+		}
+	}
+}
+
+func TestModelsDiscoveryPreservesSchedulerStorageErrors(t *testing.T) {
+	repo := unavailableDiscoverySchedulerRepo{err: errors.New("discovery repository unavailable")}
+	svc := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil, &codexModelsPinnedHTTPUpstream{}, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := &OpenAIGatewayHandler{gatewayService: svc}
+	group := &service.Group{ID: 84002, Platform: service.PlatformOpenAI, CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{99}, FallbackToScheduler: true}}
+	for _, codex := range []bool{false, true} {
+		var rec *httptest.ResponseRecorder
+		if codex {
+			rec = performCodexModelsRequestForGroup(t, h, group, "")
+		} else {
+			rec = performOrdinaryPinnedModelsRequest(t, h, group, "/models", "")
+		}
+		require.Equal(t, http.StatusInternalServerError, rec.Code)
+		require.Contains(t, rec.Body.String(), `"error"`)
+	}
+}
+
+func TestModelsDiscoveryAggregatesPinnedGroups(t *testing.T) {
+	for _, codex := range []bool{false, true} {
+		t.Run(map[bool]string{false: "ordinary", true: "codex"}[codex], func(t *testing.T) {
+			upstream := &codexModelsPinnedHTTPUpstream{bodies: map[int64]string{
+				1: `{"data":[{"id":"shared","display_name":"first"},{"id":"first-only"},{"id":"hidden"}]}`,
+				2: `{"data":[{"id":"shared","display_name":"second"},{"id":"second-only"}]}`,
+			}}
+			if codex {
+				upstream.bodies = map[int64]string{
+					1: `{"models":[{"slug":"shared","display_name":"first"},{"slug":"first-only"},{"slug":"hidden"}]}`,
+					2: `{"models":[{"slug":"shared","display_name":"second"},{"slug":"second-only"}]}`,
+				}
+			}
+			live := newPinnedCodexTestHandler([]service.Account{newPinnedCodexAccount(1, service.StatusActive, true, false), newPinnedCodexAccount(2, service.StatusActive, true, false)}, upstream, 3)
+			h := &GatewayHandler{openAIGatewayService: live.gatewayService}
+			first := &service.Group{ID: 85001, Platform: service.PlatformOpenAI, ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"shared", "first-only"}}, CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{1}}}
+			second := &service.Group{ID: 85002, Platform: service.PlatformOpenAI, CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{2}}}
+			candidates := []*service.APIKeyGroupSelection{{Group: first}, {Group: second}, {Group: first}}
+			request := func(etag string) *httptest.ResponseRecorder {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodGet, "/models?client_version=0.147.0", nil)
+				c.Request.Header.Set("If-None-Match", etag)
+				c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: first, GroupID: &first.ID})
+				c.Set(string(middleware2.ContextKeyBillingGroupCandidates), candidates)
+				if codex {
+					h.CodexModels(c)
+				} else {
+					h.Models(c)
+				}
+				return rec
+			}
+			result := request("")
+			require.Equal(t, http.StatusOK, result.Code, result.Body.String())
+			var ids []string
+			if codex {
+				ids = codexHandlerManifestSlugs(t, result)
+			} else {
+				ids = ordinaryPinnedModelIDs(t, result)
+			}
+			require.Equal(t, []string{"shared", "first-only", "second-only"}, ids)
+			require.Contains(t, result.Body.String(), `"display_name":"first"`)
+			require.NotContains(t, result.Body.String(), `"display_name":"second"`)
+			again := request(result.Header().Get("ETag"))
+			require.Equal(t, http.StatusNotModified, again.Code)
+			require.Empty(t, again.Body.String())
+
+			candidates = []*service.APIKeyGroupSelection{{Group: first}}
+			firstOnly := request("")
+			require.Equal(t, http.StatusOK, firstOnly.Code)
+			require.NotEmpty(t, firstOnly.Header().Get("ETag"))
+			candidates = []*service.APIKeyGroupSelection{{Group: first}, {Group: second}}
+			withFirstETag := request(firstOnly.Header().Get("ETag"))
+			require.Equal(t, http.StatusOK, withFirstETag.Code, "a single-group ETag must not validate the union")
+			require.JSONEq(t, result.Body.String(), withFirstETag.Body.String())
+			require.Equal(t, result.Header().Get("ETag"), withFirstETag.Header().Get("ETag"))
+
+			second.ModelAllowlist = service.GroupModelAllowlist{Enabled: true, Models: []string{"shared"}}
+			changedSecond := request(result.Header().Get("ETag"))
+			require.Equal(t, http.StatusOK, changedSecond.Code, "a change to the second group's visible models must invalidate the union")
+			require.NotEqual(t, result.Header().Get("ETag"), changedSecond.Header().Get("ETag"))
+			if codex {
+				require.Equal(t, []string{"shared", "first-only"}, codexHandlerManifestSlugs(t, changedSecond))
+			} else {
+				require.Equal(t, []string{"shared", "first-only"}, ordinaryPinnedModelIDs(t, changedSecond))
+			}
+
+			// Generated provider metadata must be the same alone and next to a live OpenAI group.
+			h.gatewayService = newGatewayHandlerModelsTestService(openAIHandlerAccountRepoStub{})
+			second.Platform = service.PlatformKiro
+			second.CodexModelsManifestConfig.Enabled = false
+			second.ModelAllowlist = service.GroupModelAllowlist{Enabled: true, Models: []string{"claude-sonnet-4.6"}}
+			candidates = []*service.APIKeyGroupSelection{{Group: second}}
+			generatedOnly := request("")
+			require.Equal(t, http.StatusOK, generatedOnly.Code, generatedOnly.Body.String())
+			candidates = []*service.APIKeyGroupSelection{{Group: first}, {Group: second}}
+			mixed := request(changedSecond.Header().Get("ETag"))
+			require.Equal(t, http.StatusOK, mixed.Code, mixed.Body.String())
+			decodeEntries := func(rec *httptest.ResponseRecorder) []map[string]any {
+				var envelope struct {
+					Data   []map[string]any `json:"data"`
+					Models []map[string]any `json:"models"`
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &envelope))
+				if codex {
+					return envelope.Models
+				}
+				return envelope.Data
+			}
+			generatedEntries, mixedEntries := decodeEntries(generatedOnly), decodeEntries(mixed)
+			require.Len(t, generatedEntries, 1)
+			require.Len(t, mixedEntries, 3)
+			require.Equal(t, generatedEntries[0], mixedEntries[2])
+			require.Equal(t, "first", mixedEntries[0]["display_name"])
+		})
+	}
+}
+
+func TestMergeModelDiscoveryResponsesPreservesGroupMetadata(t *testing.T) {
+	bodies := [][]byte{
+		[]byte(`{"models":[{"slug":"shared","display_name":"first","input_modalities":["text"]},{"slug":"one"}],"version":"v1"}`),
+		[]byte(`{"models":[{"slug":"shared","display_name":"second","input_modalities":["text","image"]},{"slug":"two","display_name":"second-only"}]}`),
+	}
+	response, err := mergeModelDiscoveryResponses(bodies, true, "")
+	require.NoError(t, err)
+	var body struct {
+		Models []struct {
+			Slug        string   `json:"slug"`
+			DisplayName string   `json:"display_name"`
+			Modalities  []string `json:"input_modalities"`
+		} `json:"models"`
+		Version string `json:"version"`
+	}
+	require.NoError(t, json.Unmarshal(response.Body, &body))
+	require.Equal(t, "v1", body.Version)
+	require.Len(t, body.Models, 3)
+	require.Equal(t, "shared", body.Models[0].Slug)
+	require.Equal(t, "first", body.Models[0].DisplayName)
+	require.Equal(t, []string{"text"}, body.Models[0].Modalities)
+	require.Equal(t, "one", body.Models[1].Slug)
+	require.Equal(t, "two", body.Models[2].Slug)
+	require.Equal(t, "second-only", body.Models[2].DisplayName)
+	again, err := mergeModelDiscoveryResponses(bodies, true, response.ETag)
+	require.NoError(t, err)
+	require.True(t, again.NotModified)
+	require.Equal(t, response.Body, again.Body)
 }
 
 func TestOrdinaryPinnedModelsUsesSelectedAccountsAndFinalETag(t *testing.T) {
@@ -86,8 +264,8 @@ func TestOrdinaryPinnedModelsFailureAndEmptyPolicies(t *testing.T) {
 	}{
 		{name: "partial failure", accountIDs: []int64{2, 3}, bodies: map[int64]string{2: `{"data":[{"id":"ok"}]}`}, statuses: map[int64]int{3: 503}, wantStatus: 200, wantIDs: []string{"ok"}},
 		{name: "all failed", accountIDs: []int64{2, 3}, statuses: map[int64]int{2: 429, 3: 504}, wantStatus: 502},
-		{name: "missing members", accountIDs: []int64{99}, wantStatus: 503},
-		{name: "empty config", wantStatus: 503},
+		{name: "missing members", accountIDs: []int64{99}, wantStatus: 200, wantIDs: defaultModelIDsForPlatform(service.PlatformOpenAI)},
+		{name: "empty config", wantStatus: 200, wantIDs: defaultModelIDsForPlatform(service.PlatformOpenAI)},
 		{name: "fallback from missing members", accountIDs: []int64{99}, fallback: true, wantStatus: 200, wantIDs: []string{"from-scheduler"}},
 		{name: "fallback from failure", accountIDs: []int64{2}, statuses: map[int64]int{2: 503}, fallback: true, wantStatus: 200, wantIDs: []string{"from-scheduler"}},
 		{name: "valid empty", accountIDs: []int64{2}, bodies: map[int64]string{2: `{"data":[]}`}, fallback: true, wantStatus: 200},

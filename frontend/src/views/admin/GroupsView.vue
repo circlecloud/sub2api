@@ -43,6 +43,16 @@
               class="w-44"
               @change="loadGroups"
             />
+            <Select
+              v-model="filters.virtual_group_id"
+              :options="virtualGroupFilterOptions"
+              :placeholder="t('admin.groups.virtual.filterPlaceholder')"
+              :disabled="virtualGroupsLoading"
+              :searchable="false"
+              :dropdown-match-trigger="true"
+              class="w-40 sm:w-44"
+              @change="handleVirtualGroupFilterChange"
+            />
           </div>
 
           <!-- Right: actions -->
@@ -94,6 +104,15 @@
               </div>
             </div>
             <button
+              @click="openBulkEditModal"
+              :disabled="selectedGroupIds.length === 0"
+              class="btn btn-secondary disabled:cursor-not-allowed disabled:opacity-50"
+              :title="t('admin.groups.bulkEdit.title')"
+            >
+              <Icon name="edit" size="md" class="mr-2" />
+              {{ t("admin.groups.bulkEdit.button", { count: selectedGroupIds.length }) }}
+            </button>
+            <button
               v-if="!authStore.isSimpleMode"
               @click="openSortModal"
               class="btn btn-secondary"
@@ -102,6 +121,7 @@
               <Icon name="arrowsUpDown" size="md" class="mr-2" />
               {{ t("admin.groups.sortOrder") }}
             </button>
+            <VirtualGroupManager @updated="handleVirtualGroupsUpdated" />
             <button
               @click="openCreateModal"
               class="btn btn-primary"
@@ -111,6 +131,12 @@
               {{ t("admin.groups.createGroup") }}
             </button>
           </div>
+        </div>
+        <div
+          v-if="selectedVirtualGroup"
+          class="mt-3 rounded-lg border border-primary-200 bg-primary-50 px-3 py-2 text-sm text-primary-700 dark:border-primary-900/50 dark:bg-primary-900/20 dark:text-primary-300"
+        >
+          {{ t('admin.groups.virtual.filterActiveHint', { name: selectedVirtualGroup.name }) }}
         </div>
       </template>
 
@@ -124,6 +150,24 @@
           default-sort-order="asc"
           @sort="handleSort"
         >
+          <template #header-select>
+            <input
+              type="checkbox"
+              class="h-4 w-4 cursor-pointer rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+              :checked="allVisibleGroupsSelected"
+              @click.stop
+              @change="toggleSelectAllVisibleGroups($event)"
+            />
+          </template>
+          <template #cell-select="{ row }">
+            <input
+              type="checkbox"
+              class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+              :checked="isGroupSelected(row.id)"
+              @change="toggleGroupSelection(row.id)"
+            />
+          </template>
+
           <template #cell-name="{ value }">
             <span class="font-medium text-gray-900 dark:text-white">{{
               value
@@ -4212,6 +4256,16 @@
       </template>
     </BaseDialog>
 
+    <!-- Bulk Edit Group Modal -->
+    <BulkEditGroupModal
+      :show="showBulkEditModal"
+      :group-ids="selectedGroupIds"
+      :selected-groups="selectedGroupsForBulkEdit"
+      :all-groups="bulkEditAllGroups"
+      @close="showBulkEditModal = false"
+      @updated="handleBulkEditUpdated"
+    />
+
     <!-- Group Rate Multipliers Modal -->
     <GroupRateMultipliersModal
       :show="showRateMultipliersModal"
@@ -4248,6 +4302,7 @@ import type {
   GroupI18n,
   GroupPlatform,
   SubscriptionType,
+  VirtualGroup,
 } from "@/types";
 import {
   CONCRETE_PLATFORM_OPTIONS,
@@ -4270,6 +4325,8 @@ import Icon from "@/components/icons/Icon.vue";
 import GroupI18nField from "@/components/admin/group/GroupI18nField.vue";
 import GroupRateMultipliersModal from "@/components/admin/group/GroupRateMultipliersModal.vue";
 import GroupRPMOverridesModal from "@/components/admin/group/GroupRPMOverridesModal.vue";
+import BulkEditGroupModal from "@/components/admin/group/BulkEditGroupModal.vue";
+import VirtualGroupManager from "@/components/admin/group/VirtualGroupManager.vue";
 import GroupCapacityBadge from "@/components/common/GroupCapacityBadge.vue";
 import ReasoningEffortPolicyFields from "@/components/admin/group/ReasoningEffortPolicyFields.vue";
 import CodexManifestAccountsField from "@/components/admin/group/CodexManifestAccountsField.vue";
@@ -4291,6 +4348,8 @@ import { createStableObjectKeyResolver } from "@/utils/stableObjectKey";
 import { extractApiErrorMessage } from "@/utils/apiError";
 import { useKeyedDebouncedSearch } from "@/composables/useKeyedDebouncedSearch";
 import { getPersistedPageSize } from "@/composables/usePersistedPageSize";
+import { useTableSelection } from "@/composables/useTableSelection";
+import { filterGroupsByVirtualGroupMembers } from "@/utils/virtualGroupFilters";
 import {
   createDefaultMessagesDispatchFormState,
   messagesDispatchConfigToFormState,
@@ -4427,7 +4486,7 @@ const appStore = useAppStore();
 const authStore = useAuthStore();
 const onboardingStore = useOnboardingStore();
 
-const ALWAYS_VISIBLE_COLUMNS = new Set(["name", "actions"]);
+const ALWAYS_VISIBLE_COLUMNS = new Set(["select", "name", "actions"]);
 // Default hidden columns (hidden on first load / after schema bumps).
 const DEFAULT_HIDDEN_COLUMNS = ["id"];
 const HIDDEN_COLUMNS_KEY = "group-hidden-columns";
@@ -4440,6 +4499,7 @@ const VERSION_NEW_HIDDEN_COLUMNS: Record<number, string[]> = {
 
 const columnCatalog = computed(() => {
   const basic: Column[] = [
+    { key: "select", label: "", sortable: false },
     { key: "name", label: t("admin.groups.columns.name"), sortable: true },
     { key: "id", label: t("admin.groups.columns.id"), sortable: true },
     { key: "platform", label: t("admin.groups.columns.platform"), sortable: true },
@@ -4452,10 +4512,10 @@ const columnCatalog = computed(() => {
     { key: "billing_type", label: t("admin.groups.columns.billingType"), sortable: true },
     { key: "rate_multiplier", label: t("admin.groups.columns.rateMultiplier"), sortable: true },
     { key: "is_exclusive", label: t("admin.groups.columns.type"), sortable: true },
-    basic[3],
+    basic[4],
     { key: "capacity", label: t("admin.groups.columns.capacity"), sortable: false },
     { key: "usage", label: t("admin.groups.columns.usage"), sortable: false },
-    ...basic.slice(4),
+    ...basic.slice(5),
   ];
   return { basic, standard };
 });
@@ -4638,6 +4698,14 @@ const compositeRouteMatchOptions = computed(() => [
   { value: "prefix", label: t("admin.groups.compositeRoutes.match.prefix") },
 ]);
 
+const virtualGroupFilterOptions = computed(() => [
+  { value: "", label: t("admin.groups.virtual.allFilter") },
+  ...virtualGroups.value.map((group) => ({
+    value: group.id,
+    label: group.name,
+  })),
+]);
+
 const editStatusOptions = computed(() => [
   { value: "active", label: t("admin.accounts.status.active") },
   { value: "inactive", label: t("admin.accounts.status.inactive") },
@@ -4791,6 +4859,21 @@ const loadCompleteGroups = (refresh = false): Promise<AdminGroup[]> => {
   return completeGroupsRequest;
 };
 
+const virtualGroups = ref<VirtualGroup[]>([]);
+const virtualGroupsLoading = ref(false);
+const {
+  selectedIds: selectedGroupIds,
+  allVisibleSelected: allVisibleGroupsSelected,
+  isSelected: isGroupSelected,
+  toggle: toggleGroupSelection,
+  clear: clearGroupSelection,
+  toggleVisible: toggleVisibleGroups,
+  batchUpdate: batchUpdateGroupSelection,
+} = useTableSelection<AdminGroup>({ rows: groups, getId: (group) => group.id });
+const selectedGroupsForBulkEdit = computed(() => {
+  const selected = new Set(selectedGroupIds.value);
+  return groups.value.filter((group) => selected.has(group.id));
+});
 const loading = ref(false);
 type GroupUsageSummary = {
   today_cost: number;
@@ -4818,6 +4901,7 @@ const filters = reactive({
   platform: "",
   status: "",
   is_exclusive: "",
+  virtual_group_id: "",
 });
 const pagination = reactive({
   page: 1,
@@ -4829,11 +4913,21 @@ const sortState = reactive({
   sort_by: "sort_order",
   sort_order: "asc" as "asc" | "desc",
 });
+const VIRTUAL_GROUP_FILTER_PAGE_SIZE = 200;
+const selectedVirtualGroup = computed(() => {
+  if (!filters.virtual_group_id) return null;
+  return virtualGroups.value.find((group) => group.id === filters.virtual_group_id) || null;
+});
+const selectedVirtualGroupMemberIds = computed(() => {
+  if (!selectedVirtualGroup.value) return null;
+  return new Set(selectedVirtualGroup.value.group_ids);
+});
 
 let abortController: AbortController | null = null;
 
 const showCreateModal = ref(false);
 const showEditModal = ref(false);
+const showBulkEditModal = ref(false);
 const showDeleteDialog = ref(false);
 const pendingLiveForm = ref<"create" | "edit" | null>(null);
 const showUnsupportedLiveConfirm = computed(
@@ -5717,6 +5811,58 @@ const cancelUnsupportedLive = () => {
   pendingLiveForm.value = null;
 };
 
+const loadVirtualGroups = async () => {
+  virtualGroupsLoading.value = true;
+  try {
+    virtualGroups.value = await adminAPI.virtualGroups.list();
+  } catch (error) {
+    appStore.showError(t("admin.groups.virtual.failedToLoad"));
+    console.error("Error loading virtual groups:", error);
+  } finally {
+    virtualGroupsLoading.value = false;
+  }
+};
+
+const buildGroupListParams = () => ({
+  platform: (filters.platform as GroupPlatform) || undefined,
+  status: filters.status as any,
+  is_exclusive: !authStore.isSimpleMode && filters.is_exclusive
+    ? filters.is_exclusive === "true"
+    : undefined,
+  search: searchQuery.value.trim() || undefined,
+  sort_by: sortState.sort_by,
+  sort_order: sortState.sort_order,
+});
+
+const loadAllGroupsForVirtualFilter = async (
+  params: ReturnType<typeof buildGroupListParams>,
+  signal: AbortSignal,
+) => {
+  const allItems: AdminGroup[] = [];
+  let page = 1;
+  let totalPages = 1;
+
+  do {
+    const response = await adminAPI.groups.list(
+      page,
+      VIRTUAL_GROUP_FILTER_PAGE_SIZE,
+      params,
+      { signal },
+    );
+    if (signal.aborted) return { items: [], total: 0, pages: 1 };
+
+    allItems.push(...response.items);
+    totalPages = Math.max(response.pages || 1, 1);
+    page += 1;
+  } while (page <= totalPages);
+
+  return {
+    items: allItems,
+    total: allItems.length,
+    pages: 1,
+  };
+};
+
 const loadGroups = async () => {
   if (abortController) {
     abortController.abort();
@@ -5726,25 +5872,28 @@ const loadGroups = async () => {
   const { signal } = currentController;
   loading.value = true;
   try {
-    const response = await adminAPI.groups.list(
-      pagination.page,
-      pagination.page_size,
-      {
-        platform: (filters.platform as GroupPlatform) || undefined,
-        status: filters.status as any,
-        is_exclusive: !authStore.isSimpleMode && filters.is_exclusive
-          ? filters.is_exclusive === "true"
-          : undefined,
-        search: searchQuery.value.trim() || undefined,
-        sort_by: sortState.sort_by,
-        sort_order: sortState.sort_order,
-      },
-      { signal },
-    );
+    const params = buildGroupListParams();
+    const memberIds = selectedVirtualGroupMemberIds.value;
+    const response = memberIds
+      ? await loadAllGroupsForVirtualFilter(params, signal)
+      : await adminAPI.groups.list(
+        pagination.page,
+        pagination.page_size,
+        params,
+        { signal },
+      );
     if (signal.aborted) return;
-    groups.value = response.items;
-    pagination.total = response.total;
-    pagination.pages = response.pages;
+
+    const visibleGroups = filterGroupsByVirtualGroupMembers(response.items, memberIds);
+    groups.value = visibleGroups;
+    const visibleGroupIds = new Set(visibleGroups.map((group) => group.id));
+    batchUpdateGroupSelection((draft) => {
+      Array.from(draft).forEach((id) => {
+        if (!visibleGroupIds.has(id)) draft.delete(id);
+      });
+    });
+    pagination.total = memberIds ? visibleGroups.length : response.total;
+    pagination.pages = memberIds ? 1 : response.pages;
     if (hasVisibleUsageSummaryConsumer.value) {
       loadUsageSummary();
     } else {
@@ -5854,6 +6003,12 @@ const loadCapacitySummary = async () => {
 };
 
 let searchTimeout: ReturnType<typeof setTimeout>;
+const handleVirtualGroupFilterChange = () => {
+  pagination.page = 1;
+  clearGroupSelection();
+  loadGroups();
+};
+
 const handleSearch = () => {
   clearTimeout(searchTimeout);
   searchTimeout = setTimeout(() => {
@@ -5876,6 +6031,39 @@ const handlePageSizeChange = (pageSize: number) => {
 const handleSort = (key: string, order: 'asc' | 'desc') => {
   sortState.sort_by = key;
   sortState.sort_order = order;
+  pagination.page = 1;
+  loadGroups();
+};
+
+const toggleSelectAllVisibleGroups = (event: Event) => {
+  const target = event.target as HTMLInputElement;
+  toggleVisibleGroups(target.checked);
+};
+
+const openBulkEditModal = () => {
+  if (selectedGroupIds.value.length === 0) {
+    appStore.showError(t("admin.groups.bulkEdit.noSelection"));
+    return;
+  }
+  void loadCompleteGroups();
+  showBulkEditModal.value = true;
+};
+
+const handleBulkEditUpdated = () => {
+  showBulkEditModal.value = false;
+  clearGroupSelection();
+  loadGroups();
+};
+
+const handleVirtualGroupsUpdated = async () => {
+  await loadVirtualGroups();
+  if (
+    filters.virtual_group_id &&
+    !virtualGroups.value.some((group) => group.id === filters.virtual_group_id)
+  ) {
+    filters.virtual_group_id = "";
+    clearGroupSelection();
+  }
   pagination.page = 1;
   loadGroups();
 };
@@ -6920,6 +7108,7 @@ watch(
     }
     if (!supportsMessagesDispatchPlatform(newVal)) {
       resetMessagesDispatchFormState(editForm);
+      editForm.default_mapped_model = "";
     }
     if (!supportsLivePlatform(newVal)) {
       editForm.allow_live = false;
@@ -6974,20 +7163,11 @@ watch(
 );
 
 watch(
-  () => editForm.platform,
-  (newVal) => {
-    if (!['anthropic', 'antigravity'].includes(newVal)) {
-      editForm.fallback_group_id_on_invalid_request = null
-    }
-    if (!supportsMessagesDispatchPlatform(newVal)) {
-      editForm.allow_messages_dispatch = false
-      editForm.default_mapped_model = ''
-    }
-    if (!supportsLivePlatform(newVal)) {
-      editForm.allow_live = false
-    }
-  }
-)
+  () => filters.virtual_group_id,
+  () => {
+    clearGroupSelection();
+  },
+);
 
 // 点击外部关闭账号搜索下拉框
 const handleClickOutside = (event: MouseEvent) => {
@@ -7009,9 +7189,8 @@ const handleClickOutside = (event: MouseEvent) => {
 // 打开排序弹窗
 const openSortModal = async () => {
   try {
-    // 获取所有分组（不分页）
-    const allGroups = await adminAPI.groups.getAll();
-    // 按 sort_order 排序
+    // 获取所有分组（包含停用分组）用于全量排序；普通 getAll 仍保持 active-only。
+    const allGroups = await adminAPI.groups.getAll({ include_inactive: true });
     sortableGroups.value = [...allGroups].sort(
       (a, b) => a.sort_order - b.sort_order,
     );
@@ -7051,6 +7230,7 @@ const saveSortOrder = async () => {
 };
 
 onMounted(() => {
+  loadVirtualGroups();
   loadGroups();
   if (!authStore.isSimpleMode) {
     void loadLiveCapability();

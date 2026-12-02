@@ -1,0 +1,27 @@
+insufficient_balance: 账户余额不足，请充值后重试
+messages:
+  API_KEY_QUOTA_EXHAUSTED: API key 额度已用完
+  API_KEY_EXPIRED: API key 已过期
+  API_KEY_RATE_5H_EXCEEDED: API Key 5 小时限额已用完
+  API_KEY_RATE_1D_EXCEEDED: API Key 日限额已用完
+  API_KEY_RATE_7D_EXCEEDED: API Key 7 天限额已用完
+  GROUP_RPM_EXCEEDED: 请求频率已达上限，请稍后重试
+  USER_RPM_EXCEEDED: 请求频率已达上限，请稍后重试
+  BILLING_SERVICE_ERROR: 计费服务暂时不可用，请稍后重试
+  SUBSCRIPTION_INVALID: 订阅无效或已过期
+  SUBSCRIPTION_NOT_FOUND: 未找到有效订阅
+  GROUP_REQUIRED: 需要指定计费分组
+  NO_AVAILABLE_BILLING_GROUP: 没有可用的计费分组
+limit_templates:
+  daily: 分组「%s」今日用量已达上限
+  weekly: 分组「%s」本周用量已达上限
+  monthly: 分组「%s」本月用量已达上限
+  generic: 分组「%s」用量已达上限
+  dailyWithKey: API Key「%s」今日分组用量已达上限
+  weeklyWithKey: API Key「%s」本周分组用量已达上限
+  monthlyWithKey: API Key「%s」本月分组用量已达上限
+  genericWithKey: API Key「%s」分组用量已达上限
+  dailyWithoutName: 分组今日用量已达上限
+  weeklyWithoutName: 分组本周用量已达上限
+  monthlyWithoutName: 分组本月用量已达上限
+  genericWithoutName: 分组用量已达上限

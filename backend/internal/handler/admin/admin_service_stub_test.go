@@ -222,7 +222,7 @@ func (s *stubAdminService) BatchDisableUsers(ctx context.Context, userIDs []int6
 	return len(userIDs), nil
 }
 
-func (s *stubAdminService) GetUserAPIKeys(ctx context.Context, userID int64, page, pageSize int, sortBy, sortOrder string) ([]service.APIKey, int64, error) {
+func (s *stubAdminService) GetUserAPIKeys(ctx context.Context, userID int64, page, pageSize int, sortBy, sortOrder string, filters service.APIKeyListFilters) ([]service.APIKey, int64, error) {
 	return s.apiKeys, int64(len(s.apiKeys)), nil
 }
 
@@ -381,7 +381,7 @@ func (s *stubAdminService) PreviewCompositeRoute(ctx context.Context, groupID in
 
 func (s *stubAdminService) CreateGroup(ctx context.Context, input *service.CreateGroupInput) (*service.Group, error) {
 	s.createdGroups = append(s.createdGroups, input)
-	group := service.Group{ID: 200, Name: input.Name, Status: service.StatusActive}
+	group := service.Group{ID: 200, Name: input.Name, Platform: input.Platform, Status: service.StatusActive}
 	return &group, nil
 }
 
@@ -396,9 +396,26 @@ func (s *stubAdminService) RecoverDuplicateGroup(ctx context.Context, id int64, 
 }
 
 func (s *stubAdminService) UpdateGroup(ctx context.Context, id int64, input *service.UpdateGroupInput) (*service.Group, error) {
+	s.updatedGroupIDs = append(s.updatedGroupIDs, id)
 	s.updatedGroups = append(s.updatedGroups, input)
-	group := service.Group{ID: id, Name: input.Name, Status: service.StatusActive}
+	group := service.Group{ID: id, Name: input.Name, Platform: input.Platform, Status: service.StatusActive}
 	return &group, nil
+}
+
+func (s *stubAdminService) BulkUpdateGroups(ctx context.Context, input *service.BulkUpdateGroupsInput) (*service.BulkUpdateGroupsResult, error) {
+	s.lastBulkUpdateGroups = input
+	if s.bulkUpdateGroupsErr != nil {
+		return nil, s.bulkUpdateGroupsErr
+	}
+	result := &service.BulkUpdateGroupsResult{
+		Success:    len(input.GroupIDs),
+		SuccessIDs: append([]int64(nil), input.GroupIDs...),
+		Results:    make([]service.BulkUpdateGroupResult, 0, len(input.GroupIDs)),
+	}
+	for _, groupID := range input.GroupIDs {
+		result.Results = append(result.Results, service.BulkUpdateGroupResult{GroupID: groupID, Success: true})
+	}
+	return result, nil
 }
 
 func (s *stubAdminService) DeleteGroup(ctx context.Context, id int64) error {
@@ -769,6 +786,23 @@ func (s *stubAdminService) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID i
 				} else {
 					gid := *groupID
 					k.GroupID = &gid
+				}
+			}
+			if multiGroupRoutingEnabled != nil {
+				if *multiGroupRoutingEnabled {
+					ids := []int64{}
+					if billingGroupIDs != nil {
+						ids = append(ids, (*billingGroupIDs)...)
+					} else if groupID != nil && *groupID > 0 {
+						ids = append(ids, *groupID)
+					}
+					if len(ids) > 0 {
+						gid := ids[0]
+						k.GroupID = &gid
+						k.GroupRoute = &service.APIKeyGroupRoute{APIKeyID: k.ID, GroupIDs: ids}
+					}
+				} else {
+					k.GroupRoute = nil
 				}
 			}
 			return &service.AdminUpdateAPIKeyGroupIDResult{APIKey: &k}, nil

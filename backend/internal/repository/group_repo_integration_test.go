@@ -1211,6 +1211,87 @@ func (s *GroupRepoSuite) TestDeleteAccountGroupsByGroupID() {
 	s.Require().Equal(int64(0), count, "expected 0 account groups")
 }
 
+func (s *GroupRepoSuite) TestDeleteAccountGroupsByGroupID_UsesTxContext() {
+	baseClient := testEntClient(s.T())
+	repo := NewGroupRepository(baseClient, integrationDB).(*groupRepository)
+	ctx := context.Background()
+
+	tx, err := baseClient.Tx(ctx)
+	s.Require().NoError(err, "begin tx")
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	txCtx := dbent.NewTxContext(ctx, tx)
+	client := tx.Client()
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	g, err := client.Group.Create().
+		SetName("g-delete-tx-" + suffix).
+		SetPlatform(service.PlatformAnthropic).
+		SetStatus(service.StatusActive).
+		SetSubscriptionType(service.SubscriptionTypeStandard).
+		SetRateMultiplier(1).
+		Save(txCtx)
+	s.Require().NoError(err, "create group in tx")
+	a, err := client.Account.Create().
+		SetName("acc-delete-tx-" + suffix).
+		SetPlatform(service.PlatformAnthropic).
+		SetType(service.AccountTypeOAuth).
+		SetCredentials(map[string]any{}).
+		SetExtra(map[string]any{}).
+		SetConcurrency(1).
+		SetPriority(50).
+		SetStatus(service.StatusActive).
+		SetSchedulable(true).
+		Save(txCtx)
+	s.Require().NoError(err, "create account in tx")
+	_, err = client.AccountGroup.Create().SetAccountID(a.ID).SetGroupID(g.ID).Save(txCtx)
+	s.Require().NoError(err, "bind account in tx")
+
+	affected, err := repo.DeleteAccountGroupsByGroupID(txCtx, g.ID)
+	s.Require().NoError(err)
+	s.Require().Equal(int64(1), affected)
+
+	s.Require().NoError(tx.Rollback(), "rollback tx")
+	tx = nil
+
+	var count int
+	err = integrationDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM groups WHERE id = $1", g.ID).Scan(&count)
+	s.Require().NoError(err)
+	s.Require().Zero(count, "group created in rolled-back tx must not be visible")
+}
+
+func (s *GroupRepoSuite) TestBindAccountsToGroup_UsesTxContext() {
+	baseClient := testEntClient(s.T())
+	repo := NewGroupRepository(baseClient, integrationDB).(*groupRepository)
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+
+	g := mustCreateGroup(s.T(), baseClient, &service.Group{Name: "g-bind-tx-" + suffix, RateMultiplier: 1})
+	a := mustCreateAccount(s.T(), baseClient, &service.Account{Name: "acc-bind-tx-" + suffix})
+
+	tx, err := baseClient.Tx(ctx)
+	s.Require().NoError(err, "begin tx")
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	txCtx := dbent.NewTxContext(ctx, tx)
+
+	s.Require().NoError(repo.BindAccountsToGroup(txCtx, g.ID, []int64{a.ID}))
+
+	s.Require().NoError(tx.Rollback(), "rollback tx")
+	tx = nil
+
+	var count int
+	err = integrationDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM account_groups WHERE group_id = $1 AND account_id = $2", g.ID, a.ID).Scan(&count)
+	s.Require().NoError(err)
+	s.Require().Zero(count, "binding created in rolled-back tx must not persist")
+}
+
 func (s *GroupRepoSuite) TestDeleteAccountGroupsByGroupID_MultipleAccounts() {
 	g := &service.Group{
 		Name:             "g-multi",

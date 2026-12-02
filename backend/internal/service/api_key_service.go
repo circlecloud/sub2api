@@ -25,16 +25,24 @@ import (
 )
 
 var (
-	ErrAPIKeyNotFound       = infraerrors.NotFound("API_KEY_NOT_FOUND", "api key not found")
-	ErrGroupNotAllowed      = infraerrors.Forbidden("GROUP_NOT_ALLOWED", "user is not allowed to bind this group")
-	ErrAPIKeyExists         = infraerrors.Conflict("API_KEY_EXISTS", "api key already exists")
-	ErrAPIKeyTooShort       = infraerrors.BadRequest("API_KEY_TOO_SHORT", "api key must be at least 16 characters")
-	ErrAPIKeyInvalidChars   = infraerrors.BadRequest("API_KEY_INVALID_CHARS", "api key can only contain letters, numbers, underscores, and hyphens")
-	ErrAPIKeyRateLimited    = infraerrors.TooManyRequests("API_KEY_RATE_LIMITED", "too many failed attempts, please try again later")
-	ErrAPIKeyCreateLimited  = infraerrors.TooManyRequests("API_KEY_CREATE_RATE_LIMITED", "too many api keys created recently, please try again later")
-	ErrAPIKeyCountExceeded  = infraerrors.Forbidden("API_KEY_COUNT_EXCEEDED", "api key count limit reached, please delete unused keys first")
-	ErrAPIKeyAuthOverloaded = infraerrors.ServiceUnavailable("API_KEY_AUTH_OVERLOADED", "api key authentication is temporarily overloaded")
-	ErrInvalidIPPattern     = infraerrors.BadRequest("INVALID_IP_PATTERN", "invalid IP or CIDR pattern")
+	ErrAPIKeyNotFound                        = infraerrors.NotFound("API_KEY_NOT_FOUND", "api key not found")
+	ErrGroupNotAllowed                       = infraerrors.Forbidden("GROUP_NOT_ALLOWED", "user is not allowed to bind this group")
+	ErrAPIKeyExists                          = infraerrors.Conflict("API_KEY_EXISTS", "api key already exists")
+	ErrAPIKeyTooShort                        = infraerrors.BadRequest("API_KEY_TOO_SHORT", "api key must be at least 16 characters")
+	ErrAPIKeyInvalidChars                    = infraerrors.BadRequest("API_KEY_INVALID_CHARS", "api key can only contain letters, numbers, underscores, and hyphens")
+	ErrAPIKeyRateLimited                     = infraerrors.TooManyRequests("API_KEY_RATE_LIMITED", "too many failed attempts, please try again later")
+	ErrAPIKeyCreateLimited                   = infraerrors.TooManyRequests("API_KEY_CREATE_RATE_LIMITED", "too many api keys created recently, please try again later")
+	ErrAPIKeyCountExceeded                   = infraerrors.Forbidden("API_KEY_COUNT_EXCEEDED", "api key count limit reached, please delete unused keys first")
+	ErrAPIKeyAuthOverloaded                  = infraerrors.ServiceUnavailable("API_KEY_AUTH_OVERLOADED", "api key authentication is temporarily overloaded")
+	ErrInvalidIPPattern                      = infraerrors.BadRequest("INVALID_IP_PATTERN", "invalid IP or CIDR pattern")
+	ErrAPIKeyGroupRequired                   = infraerrors.BadRequest("API_KEY_GROUP_REQUIRED", "group_id is required when multi-group routing is disabled")
+	ErrAPIKeyBillingGroupsRequired           = infraerrors.BadRequest("API_KEY_BILLING_GROUPS_REQUIRED", "billing_group_ids is required when multi-group routing is enabled")
+	ErrAPIKeyMultiGroupRoutingEnableRequired = infraerrors.BadRequest("API_KEY_MULTI_GROUP_ROUTING_ENABLE_REQUIRED", "multi_group_routing_enabled must be explicitly enabled when setting billing_group_ids")
+	ErrAPIKeyGroupRouteNotFound              = infraerrors.NotFound("API_KEY_GROUP_ROUTE_NOT_FOUND", "api key group route not found")
+	ErrAPIKeyGroupRouteMixedTypes            = infraerrors.BadRequest("API_KEY_GROUP_ROUTE_MIXED_TYPES", "multi-group routing only supports groups with the same billing type")
+	// Deprecated: interface compatibility is evaluated per request during failover,
+	// not when persisting a multi-group route.
+	ErrAPIKeyGroupRouteIncompatibleInterfaces = infraerrors.BadRequest("API_KEY_GROUP_ROUTE_INCOMPATIBLE_INTERFACES", "multi-group routing only supports groups sharing a compatible request interface")
 	// ErrAPIKeyExpired        = infraerrors.Forbidden("API_KEY_EXPIRED", "api key has expired")
 	ErrAPIKeyExpired = infraerrors.Forbidden("API_KEY_EXPIRED", "api key 已过期")
 	// ErrAPIKeyQuotaExhausted = infraerrors.TooManyRequests("API_KEY_QUOTA_EXHAUSTED", "api key quota exhausted")
@@ -127,6 +135,21 @@ type APIKeyRepository interface {
 
 type apiKeyAllByUserIDLister interface {
 	ListAllByUserID(ctx context.Context, userID int64, filters APIKeyListFilters) ([]APIKey, error)
+}
+
+// apiKeyTransactionRunner is an optional repository capability kept outside
+// APIKeyRepository for compatibility with lightweight callers and test stubs.
+// Multi-record API key/group-route mutations require this capability and fail
+// closed instead of silently degrading to split, non-atomic writes. Operations
+// that do not change group routes continue to work with plain repositories.
+type apiKeyTransactionRunner interface {
+	WithTx(ctx context.Context, fn func(context.Context) error) error
+}
+
+// apiKeyAfterCommitRegistrar lets the persistence layer own transaction-specific
+// callback registration without coupling the service package to Ent.
+type apiKeyAfterCommitRegistrar interface {
+	AfterCommit(ctx context.Context, fn func(context.Context))
 }
 
 // APIKeyRateLimitData holds rate limit usage and window state for an API key.
@@ -294,6 +317,7 @@ type APIKeyService struct {
 	groupRepo                 GroupRepository
 	userSubRepo               UserSubscriptionRepository
 	userGroupRateRepo         UserGroupRateRepository
+	groupRouteRepo            APIKeyGroupRouteRepository
 	cache                     APIKeyCache
 	rateLimitCacheInvalid     RateLimitCacheInvalidator // optional: invalidate Redis rate limit cache
 	concurrencyService        *ConcurrencyService
@@ -336,6 +360,14 @@ func (s *APIKeyService) AuthLookupMetrics() APIKeyAuthLookupMetrics {
 	}
 }
 
+type APIKeyServiceOption func(*APIKeyService)
+
+func WithAPIKeyGroupRouteRepository(repo APIKeyGroupRouteRepository) APIKeyServiceOption {
+	return func(s *APIKeyService) {
+		s.groupRouteRepo = repo
+	}
+}
+
 // NewAPIKeyService 创建API Key服务实例
 func NewAPIKeyService(
 	apiKeyRepo APIKeyRepository,
@@ -345,6 +377,7 @@ func NewAPIKeyService(
 	userGroupRateRepo UserGroupRateRepository,
 	cache APIKeyCache,
 	cfg *config.Config,
+	opts ...APIKeyServiceOption,
 ) *APIKeyService {
 	svc := &APIKeyService{
 		apiKeyRepo:        apiKeyRepo,
@@ -354,6 +387,11 @@ func NewAPIKeyService(
 		userGroupRateRepo: userGroupRateRepo,
 		cache:             cache,
 		cfg:               cfg,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(svc)
+		}
 	}
 	svc.initAuthCache(cfg)
 	lookupConcurrency := defaultAuthLookupConcurrency
@@ -375,12 +413,180 @@ func (s *APIKeyService) SetConcurrencyService(concurrencyService *ConcurrencySer
 	s.concurrencyService = concurrencyService
 }
 
+func (s *APIKeyService) APIKeyGroupRouteRepository() APIKeyGroupRouteRepository {
+	if s == nil {
+		return nil
+	}
+	return s.groupRouteRepo
+}
+
+func (s *APIKeyService) ListAPIKeysByGroupRouteID(ctx context.Context, groupID int64) ([]string, error) {
+	if s == nil || s.groupRouteRepo == nil || s.apiKeyRepo == nil || groupID <= 0 {
+		return nil, nil
+	}
+	apiKeyIDs, err := s.groupRouteRepo.ListAPIKeyIDsByGroupID(ctx, groupID)
+	if err != nil {
+		return nil, fmt.Errorf("list api keys by group route: %w", err)
+	}
+	keys := make([]string, 0, len(apiKeyIDs))
+	for _, apiKeyID := range apiKeyIDs {
+		key, _, err := s.apiKeyRepo.GetKeyAndOwnerID(ctx, apiKeyID)
+		if err != nil {
+			return nil, fmt.Errorf("get api key for group route: %w", err)
+		}
+		if strings.TrimSpace(key) != "" {
+			keys = append(keys, key)
+		}
+	}
+	return keys, nil
+}
+
 func (s *APIKeyService) compileAPIKeyIPRules(apiKey *APIKey) {
 	if apiKey == nil {
 		return
 	}
 	apiKey.CompiledIPWhitelist = ip.CompileIPRules(apiKey.IPWhitelist)
 	apiKey.CompiledIPBlacklist = ip.CompileIPRules(apiKey.IPBlacklist)
+}
+
+func (s *APIKeyService) hydrateGroupRoute(ctx context.Context, apiKey *APIKey) error {
+	if apiKey == nil || s.groupRouteRepo == nil {
+		return nil
+	}
+	route, err := s.groupRouteRepo.GetByAPIKeyID(ctx, apiKey.ID)
+	if err != nil {
+		if infraerrors.Code(err) == 404 {
+			apiKey.GroupRoute = nil
+			return nil
+		}
+		return fmt.Errorf("get api key group route: %w", err)
+	}
+	apiKey.GroupRoute = route
+	return nil
+}
+
+func (s *APIKeyService) hydrateGroupRoutesBatch(ctx context.Context, keys []APIKey) error {
+	if len(keys) == 0 || s.groupRouteRepo == nil {
+		return nil
+	}
+	ids := make([]int64, 0, len(keys))
+	for i := range keys {
+		ids = append(ids, keys[i].ID)
+	}
+	routes, err := s.groupRouteRepo.GetByAPIKeyIDs(ctx, ids)
+	if err != nil {
+		return fmt.Errorf("get api key group routes: %w", err)
+	}
+	for i := range keys {
+		keys[i].GroupRoute = routes[keys[i].ID]
+	}
+	return nil
+}
+
+func (s *APIKeyService) runGroupRouteTransaction(ctx context.Context, fn func(context.Context) error) error {
+	runner, ok := s.apiKeyRepo.(apiKeyTransactionRunner)
+	if !ok {
+		return infraerrors.InternalServer("API_KEY_TRANSACTION_UNAVAILABLE", "api key repository does not support transactions")
+	}
+	return runner.WithTx(ctx, fn)
+}
+
+func (s *APIKeyService) afterAPIKeyCommit(ctx context.Context, fn func(context.Context)) {
+	if fn == nil {
+		return
+	}
+	if registrar, ok := s.apiKeyRepo.(apiKeyAfterCommitRegistrar); ok {
+		registrar.AfterCommit(ctx, fn)
+		return
+	}
+	fn(ctx)
+}
+
+// validateBindableGroups 校验用户是否可以绑定到指定分组（批量），并按输入顺序返回已加载分组。
+// loadedGroups 可预置 repository 已加载的关联，并缓存本次查询结果，避免同一分组被重复查询。
+func (s *APIKeyService) validateBindableGroups(
+	ctx context.Context,
+	user *User,
+	groupIDs []int64,
+	loadedGroups map[int64]*Group,
+) ([]*Group, error) {
+	groups := make([]*Group, 0, len(groupIDs))
+	for _, groupID := range groupIDs {
+		group := loadedGroups[groupID]
+		if group == nil {
+			var err error
+			group, err = s.groupRepo.GetByID(ctx, groupID)
+			if err != nil {
+				return nil, fmt.Errorf("get group: %w", err)
+			}
+			if loadedGroups != nil {
+				loadedGroups[groupID] = group
+			}
+		}
+		if !s.canUserBindGroup(ctx, user, group) {
+			return nil, ErrGroupNotAllowed
+		}
+		groups = append(groups, group)
+	}
+	return groups, nil
+}
+
+func validateAPIKeyGroupRouteSameType(groups []*Group) error {
+	if len(groups) <= 1 {
+		return nil
+	}
+	var expected string
+	for _, group := range groups {
+		if group == nil {
+			continue
+		}
+		groupType := group.SubscriptionType
+		if groupType == "" {
+			groupType = SubscriptionTypeStandard
+		}
+		if expected == "" {
+			expected = groupType
+			continue
+		}
+		if groupType != expected {
+			return ErrAPIKeyGroupRouteMixedTypes
+		}
+	}
+	return nil
+}
+
+func normalizeRouteGroupIDs(groupIDs []int64) []int64 {
+	seen := make(map[int64]struct{}, len(groupIDs))
+	normalized := make([]int64, 0, len(groupIDs))
+	for _, groupID := range groupIDs {
+		if _, ok := seen[groupID]; ok {
+			continue
+		}
+		seen[groupID] = struct{}{}
+		normalized = append(normalized, groupID)
+	}
+	return normalized
+}
+
+func reorderGroupIDsWithPrimary(primary int64, groupIDs []int64) []int64 {
+	if primary <= 0 {
+		return normalizeRouteGroupIDs(groupIDs)
+	}
+	ordered := make([]int64, 0, len(groupIDs)+1)
+	ordered = append(ordered, primary)
+	for _, groupID := range normalizeRouteGroupIDs(groupIDs) {
+		if groupID != primary {
+			ordered = append(ordered, groupID)
+		}
+	}
+	return ordered
+}
+
+func cloneGroups(groups []*Group) []*Group {
+	if len(groups) == 0 {
+		return nil
+	}
+	return append([]*Group(nil), groups...)
 }
 
 // GenerateKey 生成随机API Key
@@ -516,16 +722,31 @@ func (s *APIKeyService) Create(ctx context.Context, userID int64, req CreateAPIK
 		}
 	}
 
-	// 验证分组权限（如果指定了分组）
-	if req.GroupID != nil {
-		group, err := s.groupRepo.GetByID(ctx, *req.GroupID)
-		if err != nil {
-			return nil, fmt.Errorf("get group: %w", err)
+	groupID := req.GroupID
+	var routeGroupIDs []int64
+	var routeGroups []*Group
+	loadedGroups := make(map[int64]*Group)
+	if req.MultiGroupRoutingEnabled {
+		routeGroupIDs = normalizeRouteGroupIDs(req.BillingGroupIDs)
+		if len(routeGroupIDs) == 0 {
+			return nil, ErrAPIKeyBillingGroupsRequired
 		}
-
-		// 检查用户是否可以绑定该分组
-		if !s.canUserBindGroup(ctx, user, group) {
-			return nil, ErrGroupNotAllowed
+		if s.groupRouteRepo == nil {
+			return nil, infraerrors.InternalServer("API_KEY_GROUP_ROUTE_REPOSITORY_UNAVAILABLE", "api key group route repository is not configured")
+		}
+		routeGroups, err = s.validateBindableGroups(ctx, user, routeGroupIDs, loadedGroups)
+		if err != nil {
+			return nil, err
+		}
+		fallbackGroupID := routeGroupIDs[0]
+		groupID = &fallbackGroupID
+	} else {
+		if groupID == nil || *groupID <= 0 {
+			return nil, ErrAPIKeyGroupRequired
+		}
+		routeGroups, err = s.validateBindableGroups(ctx, user, []int64{*groupID}, loadedGroups)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -590,11 +811,33 @@ func (s *APIKeyService) Create(ctx context.Context, userID int64, req CreateAPIK
 		apiKey.ExpiresAt = &expiresAt
 	}
 
-	if err := s.apiKeyRepo.Create(ctx, apiKey); err != nil {
-		return nil, fmt.Errorf("create api key: %w", err)
+	persist := func(writeCtx context.Context) error {
+		if err := s.apiKeyRepo.Create(writeCtx, apiKey); err != nil {
+			return fmt.Errorf("create api key: %w", err)
+		}
+		if req.MultiGroupRoutingEnabled {
+			if err := s.groupRouteRepo.EnableByAPIKeyID(writeCtx, apiKey.ID, routeGroupIDs); err != nil {
+				return fmt.Errorf("enable api key group route: %w", err)
+			}
+		}
+		return nil
+	}
+	if req.MultiGroupRoutingEnabled {
+		if err := s.runGroupRouteTransaction(ctx, persist); err != nil {
+			return nil, err
+		}
+		apiKey.GroupRoute = &APIKeyGroupRoute{
+			APIKeyID: apiKey.ID,
+			GroupIDs: cloneInt64Slice(routeGroupIDs),
+			Groups:   cloneGroups(routeGroups),
+		}
+	} else if err := persist(ctx); err != nil {
+		return nil, err
 	}
 
-	s.InvalidateAuthCacheByKey(ctx, apiKey.Key)
+	s.afterAPIKeyCommit(ctx, func(cacheCtx context.Context) {
+		s.InvalidateAuthCacheByKey(cacheCtx, apiKey.Key)
+	})
 	s.compileAPIKeyIPRules(apiKey)
 
 	return apiKey, nil
@@ -611,6 +854,9 @@ func (s *APIKeyService) List(ctx context.Context, userID int64, params paginatio
 		return nil, nil, fmt.Errorf("list api keys: %w", err)
 	}
 	s.fillCurrentConcurrency(ctx, keys)
+	if err := s.hydrateGroupRoutesBatch(ctx, keys); err != nil {
+		return nil, nil, err
+	}
 	return keys, pagination, nil
 }
 
@@ -626,7 +872,11 @@ func (s *APIKeyService) listByCurrentConcurrency(ctx context.Context, userID int
 	}
 	s.fillCurrentConcurrency(ctx, keys)
 	sortAPIKeysByCurrentConcurrency(keys, params.NormalizedSortOrder(pagination.SortOrderDesc))
-	return paginateAPIKeys(keys, params), apiKeyPaginationResult(int64(len(keys)), params), nil
+	pageKeys := paginateAPIKeys(keys, params)
+	if err := s.hydrateGroupRoutesBatch(ctx, pageKeys); err != nil {
+		return nil, nil, err
+	}
+	return pageKeys, apiKeyPaginationResult(int64(len(keys)), params), nil
 }
 
 func normalizedAPIKeySortBy(sortBy string) string {
@@ -727,6 +977,9 @@ func (s *APIKeyService) GetByID(ctx context.Context, id int64) (*APIKey, error) 
 	if err != nil {
 		return nil, fmt.Errorf("get api key: %w", err)
 	}
+	if err := s.hydrateGroupRoute(ctx, apiKey); err != nil {
+		return nil, err
+	}
 	s.compileAPIKeyIPRules(apiKey)
 	if apiKey != nil {
 		apiKey.CurrentConcurrency = s.currentConcurrencyForAPIKey(ctx, apiKey.ID)
@@ -787,6 +1040,9 @@ func (s *APIKeyService) GetByKey(ctx context.Context, key string) (*APIKey, erro
 		return nil, fmt.Errorf("get api key: %w", err)
 	}
 	apiKey.Key = key
+	if err := s.hydrateGroupRoute(ctx, apiKey); err != nil {
+		return nil, err
+	}
 	s.compileAPIKeyIPRules(apiKey)
 	return apiKey, nil
 }
@@ -827,6 +1083,22 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 	// 所以用原始值比对来决定是否写 status，而不是只看 req.Status。
 	originalStatus := apiKey.Status
 
+	loadedGroups := make(map[int64]*Group)
+	if apiKey.Group != nil {
+		loadedGroups[apiKey.Group.ID] = apiKey.Group
+	}
+	var validationUser *User
+	validateGroups := func(groupIDs []int64) ([]*Group, error) {
+		if validationUser == nil {
+			var err error
+			validationUser, err = s.userRepo.GetByID(ctx, userID)
+			if err != nil {
+				return nil, fmt.Errorf("get user: %w", err)
+			}
+		}
+		return s.validateBindableGroups(ctx, validationUser, groupIDs, loadedGroups)
+	}
+
 	// 更新字段
 	if req.Name != nil {
 		apiKey.Name = html.EscapeString(*req.Name)
@@ -834,22 +1106,16 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 	}
 
 	if req.GroupID != nil {
-		// 验证分组权限
-		user, err := s.userRepo.GetByID(ctx, userID)
+		if *req.GroupID <= 0 {
+			return nil, ErrAPIKeyGroupRequired
+		}
+		groups, err := validateGroups([]int64{*req.GroupID})
 		if err != nil {
-			return nil, fmt.Errorf("get user: %w", err)
+			return nil, err
 		}
-
-		group, err := s.groupRepo.GetByID(ctx, *req.GroupID)
-		if err != nil {
-			return nil, fmt.Errorf("get group: %w", err)
-		}
-
-		if !s.canUserBindGroup(ctx, user, group) {
-			return nil, ErrGroupNotAllowed
-		}
-
-		apiKey.GroupID = req.GroupID
+		groupID := *req.GroupID
+		apiKey.GroupID = &groupID
+		apiKey.Group = groups[0]
 		fields.GroupID = true
 	}
 
@@ -930,17 +1196,157 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 		fields.Status = true
 	}
 
-	if err := s.apiKeyRepo.Update(ctx, apiKey, fields); err != nil {
-		return nil, fmt.Errorf("update api key: %w", err)
+	var routeAfterUpdate *APIKeyGroupRoute
+	routeShouldEnable := false
+	routeShouldDisable := false
+	if req.MultiGroupRoutingEnabled != nil || req.BillingGroupIDs != nil || (req.GroupID != nil && s.groupRouteRepo != nil) {
+		if s.groupRouteRepo == nil {
+			return nil, infraerrors.InternalServer("API_KEY_GROUP_ROUTE_REPOSITORY_UNAVAILABLE", "api key group route repository is not configured")
+		}
+		currentRoute, err := s.groupRouteRepo.GetByAPIKeyID(ctx, apiKey.ID)
+		if err != nil && infraerrors.Code(err) != 404 {
+			return nil, fmt.Errorf("get api key group route: %w", err)
+		}
+		if currentRoute != nil {
+			for _, group := range currentRoute.Groups {
+				if group != nil {
+					loadedGroups[group.ID] = group
+				}
+			}
+		}
+		if req.MultiGroupRoutingEnabled != nil && *req.MultiGroupRoutingEnabled {
+			var routeGroupIDs []int64
+			if req.BillingGroupIDs != nil {
+				routeGroupIDs = normalizeRouteGroupIDs(*req.BillingGroupIDs)
+			} else if currentRoute != nil && len(currentRoute.GroupIDs) > 0 {
+				routeGroupIDs = normalizeRouteGroupIDs(currentRoute.GroupIDs)
+			} else if apiKey.GroupID != nil {
+				routeGroupIDs = []int64{*apiKey.GroupID}
+			}
+			if len(routeGroupIDs) == 0 {
+				return nil, ErrAPIKeyBillingGroupsRequired
+			}
+			routeGroups, err := validateGroups(routeGroupIDs)
+			if err != nil {
+				return nil, err
+			}
+			fallbackGroupID := routeGroupIDs[0]
+			apiKey.GroupID = &fallbackGroupID
+			apiKey.Group = routeGroups[0]
+			routeAfterUpdate = &APIKeyGroupRoute{
+				APIKeyID: apiKey.ID,
+				GroupIDs: cloneInt64Slice(routeGroupIDs),
+				Groups:   cloneGroups(routeGroups),
+			}
+			routeShouldEnable = true
+		} else if req.MultiGroupRoutingEnabled != nil && !*req.MultiGroupRoutingEnabled {
+			fallbackGroupID := int64(0)
+			if req.GroupID != nil {
+				if *req.GroupID <= 0 {
+					return nil, ErrAPIKeyGroupRequired
+				}
+				fallbackGroupID = *req.GroupID
+			} else {
+				if currentRoute != nil {
+					normalizedCurrentGroupIDs := normalizeRouteGroupIDs(currentRoute.GroupIDs)
+					if len(normalizedCurrentGroupIDs) > 0 {
+						fallbackGroupID = normalizedCurrentGroupIDs[0]
+					}
+				}
+				if fallbackGroupID == 0 && apiKey.GroupID != nil {
+					fallbackGroupID = *apiKey.GroupID
+				}
+			}
+			if fallbackGroupID <= 0 {
+				return nil, ErrAPIKeyGroupRequired
+			}
+			groups, err := validateGroups([]int64{fallbackGroupID})
+			if err != nil {
+				return nil, err
+			}
+			apiKey.GroupID = &fallbackGroupID
+			apiKey.Group = groups[0]
+			routeAfterUpdate = nil
+			routeShouldDisable = true
+		} else if req.BillingGroupIDs != nil {
+			if currentRoute == nil || len(normalizeRouteGroupIDs(currentRoute.GroupIDs)) == 0 {
+				return nil, ErrAPIKeyMultiGroupRoutingEnableRequired
+			}
+			routeGroupIDs := normalizeRouteGroupIDs(*req.BillingGroupIDs)
+			if len(routeGroupIDs) == 0 {
+				return nil, ErrAPIKeyBillingGroupsRequired
+			}
+			routeGroups, err := validateGroups(routeGroupIDs)
+			if err != nil {
+				return nil, err
+			}
+			fallbackGroupID := routeGroupIDs[0]
+			apiKey.GroupID = &fallbackGroupID
+			apiKey.Group = routeGroups[0]
+			routeAfterUpdate = &APIKeyGroupRoute{
+				APIKeyID: apiKey.ID,
+				GroupIDs: cloneInt64Slice(routeGroupIDs),
+				Groups:   cloneGroups(routeGroups),
+			}
+			routeShouldEnable = true
+		} else if req.GroupID != nil && currentRoute != nil && len(currentRoute.GroupIDs) > 0 {
+			routeGroupIDs := reorderGroupIDsWithPrimary(*req.GroupID, currentRoute.GroupIDs)
+			routeGroups, err := validateGroups(routeGroupIDs)
+			if err != nil {
+				return nil, err
+			}
+			apiKey.Group = routeGroups[0]
+			routeAfterUpdate = &APIKeyGroupRoute{
+				APIKeyID: apiKey.ID,
+				GroupIDs: cloneInt64Slice(routeGroupIDs),
+				Groups:   cloneGroups(routeGroups),
+			}
+			routeShouldEnable = true
+		}
 	}
 
-	s.InvalidateAuthCacheByKey(ctx, apiKey.Key)
+	if routeShouldEnable || routeShouldDisable {
+		fields.GroupID = true
+	}
+
+	persist := func(writeCtx context.Context) error {
+		if err := s.apiKeyRepo.Update(writeCtx, apiKey, fields); err != nil {
+			return fmt.Errorf("update api key: %w", err)
+		}
+		if routeShouldEnable {
+			if err := s.groupRouteRepo.EnableByAPIKeyID(writeCtx, apiKey.ID, routeAfterUpdate.GroupIDs); err != nil {
+				return fmt.Errorf("enable api key group route: %w", err)
+			}
+		} else if routeShouldDisable {
+			if err := s.groupRouteRepo.DisableByAPIKeyID(writeCtx, apiKey.ID, *apiKey.GroupID); err != nil {
+				return fmt.Errorf("disable api key group route: %w", err)
+			}
+		}
+		return nil
+	}
+
+	if routeShouldEnable || routeShouldDisable {
+		if err := s.runGroupRouteTransaction(ctx, persist); err != nil {
+			return nil, err
+		}
+		apiKey.GroupRoute = routeAfterUpdate
+	} else if err := persist(ctx); err != nil {
+		return nil, err
+	}
+
+	s.afterAPIKeyCommit(ctx, func(cacheCtx context.Context) {
+		s.InvalidateAuthCacheByKey(cacheCtx, apiKey.Key)
+		if resetRateLimit && s.rateLimitCacheInvalid != nil {
+			_ = s.rateLimitCacheInvalid.InvalidateAPIKeyRateLimit(cacheCtx, apiKey.ID)
+		}
+	})
+
+	if !routeShouldEnable && !routeShouldDisable {
+		if err := s.hydrateGroupRoute(ctx, apiKey); err != nil {
+			return nil, err
+		}
+	}
 	s.compileAPIKeyIPRules(apiKey)
-
-	// Invalidate Redis rate limit cache so reset takes effect immediately
-	if resetRateLimit && s.rateLimitCacheInvalid != nil {
-		_ = s.rateLimitCacheInvalid.InvalidateAPIKeyRateLimit(ctx, apiKey.ID)
-	}
 
 	return apiKey, nil
 }

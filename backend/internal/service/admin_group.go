@@ -1359,101 +1359,233 @@ func (s *adminServiceImpl) UpdateGroupSortOrders(ctx context.Context, updates []
 
 // AdminUpdateAPIKeyGroupID 管理员修改 API Key 分组绑定
 // groupID: nil=不修改, 指向0=解绑, 指向正整数=绑定到目标分组
-func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID int64, groupID *int64) (*AdminUpdateAPIKeyGroupIDResult, error) {
+func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID int64, groupID *int64, multiGroupRoutingEnabled *bool, billingGroupIDs *[]int64) (*AdminUpdateAPIKeyGroupIDResult, error) {
 	apiKey, err := s.apiKeyRepo.GetByID(ctx, keyID)
 	if err != nil {
 		return nil, err
 	}
 
-	if groupID == nil {
+	if groupID == nil && multiGroupRoutingEnabled == nil && billingGroupIDs == nil {
 		// nil 表示不修改，直接返回
 		return &AdminUpdateAPIKeyGroupIDResult{APIKey: apiKey}, nil
 	}
 
-	if *groupID < 0 {
+	if groupID != nil && *groupID < 0 {
 		return nil, infraerrors.BadRequest("INVALID_GROUP_ID", "group_id must be non-negative")
 	}
 
 	result := &AdminUpdateAPIKeyGroupIDResult{}
+	originalAPIKey := *apiKey
+	var routeAfterUpdate *APIKeyGroupRoute
+	var currentRoute *APIKeyGroupRoute
+	var pendingGrants []adminAPIKeyGroupGrant
+	groupRouteRepo := s.apiKeyGroupRouteRepository()
+	routeShouldEnable := false
+	routeShouldDisable := false
+	routeShouldUnbind := false
+	routeDisableFallback := int64(0)
 
-	if *groupID == 0 {
-		// 0 表示解绑分组（不修改 user_allowed_groups，避免影响用户其他 Key）
-		apiKey.GroupID = nil
-		apiKey.Group = nil
-	} else {
-		// 验证目标分组存在且状态为 active
-		group, err := s.groupRepo.GetByID(ctx, *groupID)
-		if err != nil {
-			return nil, err
+	if multiGroupRoutingEnabled != nil || billingGroupIDs != nil {
+		if groupRouteRepo == nil {
+			return nil, infraerrors.InternalServer("API_KEY_GROUP_ROUTE_REPOSITORY_UNAVAILABLE", "api key group route repository is not configured")
 		}
-		if group.Status != StatusActive {
-			return nil, infraerrors.BadRequest("GROUP_NOT_ACTIVE", "target group is not active")
+	}
+	if groupRouteRepo != nil && (groupID != nil || multiGroupRoutingEnabled != nil || billingGroupIDs != nil) {
+		currentRoute, err = groupRouteRepo.GetByAPIKeyID(ctx, apiKey.ID)
+		if err != nil && infraerrors.Code(err) != http.StatusNotFound {
+			return nil, fmt.Errorf("get api key group route: %w", err)
 		}
-		// 订阅类型分组：用户须持有该分组的有效订阅才可绑定
-		if group.IsSubscriptionType() {
-			if s.userSubRepo == nil {
-				return nil, infraerrors.InternalServer("SUBSCRIPTION_REPOSITORY_UNAVAILABLE", "subscription repository is not configured")
-			}
-			if _, err := s.userSubRepo.GetActiveByUserIDAndGroupID(ctx, apiKey.UserID, *groupID); err != nil {
-				if errors.Is(err, ErrSubscriptionNotFound) {
-					return nil, infraerrors.BadRequest("SUBSCRIPTION_REQUIRED", "user does not have an active subscription for this group")
+	}
+
+	if multiGroupRoutingEnabled != nil || billingGroupIDs != nil {
+		if s.groupRepo == nil {
+			return nil, infraerrors.InternalServer("GROUP_REPOSITORY_UNAVAILABLE", "group repository is not configured")
+		}
+		if multiGroupRoutingEnabled != nil && *multiGroupRoutingEnabled {
+			var routeGroupIDs []int64
+			if billingGroupIDs != nil {
+				if len(*billingGroupIDs) == 0 {
+					return nil, ErrAPIKeyBillingGroupsRequired
 				}
+				routeGroupIDs = cloneInt64Slice(*billingGroupIDs)
+			} else if currentRoute != nil && len(currentRoute.GroupIDs) > 0 {
+				routeGroupIDs = cloneInt64Slice(currentRoute.GroupIDs)
+			} else if groupID != nil && *groupID > 0 {
+				routeGroupIDs = []int64{*groupID}
+			} else if apiKey.GroupID != nil {
+				routeGroupIDs = []int64{*apiKey.GroupID}
+			} else {
+				return nil, ErrAPIKeyBillingGroupsRequired
+			}
+			var err error
+			routeGroupIDs, err = normalizeAdminAPIKeyRouteGroupIDs(routeGroupIDs)
+			if err != nil {
 				return nil, err
 			}
+			groups, grants, err := s.loadAndValidateAdminRouteGroups(ctx, apiKey, routeGroupIDs)
+			if err != nil {
+				return nil, err
+			}
+			pendingGrants = grants
+			fallbackGroupID := routeGroupIDs[0]
+			apiKey.GroupID = &fallbackGroupID
+			apiKey.Group = groups[0]
+			routeAfterUpdate = &APIKeyGroupRoute{APIKeyID: apiKey.ID, GroupIDs: cloneInt64Slice(routeGroupIDs)}
+			routeShouldEnable = true
+		} else if multiGroupRoutingEnabled != nil && !*multiGroupRoutingEnabled {
+			fallbackGroupID := int64(0)
+			if groupID != nil {
+				if *groupID <= 0 {
+					return nil, ErrAPIKeyGroupRequired
+				}
+				fallbackGroupID = *groupID
+			} else if currentRoute != nil && len(currentRoute.GroupIDs) > 0 {
+				fallbackGroupID = currentRoute.GroupIDs[0]
+			} else if apiKey.GroupID != nil {
+				fallbackGroupID = *apiKey.GroupID
+			} else {
+				return nil, ErrAPIKeyGroupRequired
+			}
+			}
+			pendingGrants = grants
+			apiKey.GroupID = &fallbackGroupID
+			routeAfterUpdate = nil
+			routeShouldDisable = true
+		} else if billingGroupIDs != nil {
+			if len(*billingGroupIDs) == 0 {
+				return nil, ErrAPIKeyBillingGroupsRequired
+			}
+			if err != nil {
+				return nil, err
+			}
+			groups, grants, err := s.loadAndValidateAdminRouteGroups(ctx, apiKey, routeGroupIDs)
+			if err != nil {
+				return nil, err
+			}
+			pendingGrants = grants
+			fallbackGroupID := routeGroupIDs[0]
+			apiKey.GroupID = &fallbackGroupID
+			apiKey.Group = groups[0]
+			routeAfterUpdate = &APIKeyGroupRoute{APIKeyID: apiKey.ID, GroupIDs: routeGroupIDs}
+			routeShouldEnable = true
 		}
 
-		gid := *groupID
-		apiKey.GroupID = &gid
-		apiKey.Group = group
-
-		// 专属标准分组：使用事务保证「添加分组权限」与「更新 API Key」的原子性
-		if group.IsExclusive && !group.IsSubscriptionType() {
-			opCtx := ctx
-			var tx *dbent.Tx
-			if s.entClient == nil {
-				logger.LegacyPrintf("service.admin", "Warning: entClient is nil, skipping transaction protection for exclusive group binding")
-			} else {
-				var txErr error
-				tx, txErr = s.entClient.Tx(ctx)
-				if txErr != nil {
-					return nil, fmt.Errorf("begin transaction: %w", txErr)
-				}
-				defer func() { _ = tx.Rollback() }()
-				opCtx = dbent.NewTxContext(ctx, tx)
+	if groupID != nil && multiGroupRoutingEnabled == nil && billingGroupIDs == nil && currentRoute != nil {
+		if *groupID == 0 {
+			apiKey.GroupID = nil
+			apiKey.Group = nil
+			routeShouldUnbind = true
+		} else {
+			if s.groupRepo == nil {
+				return nil, infraerrors.InternalServer("GROUP_REPOSITORY_UNAVAILABLE", "group repository is not configured")
 			}
-
-			if addErr := s.userRepo.AddGroupToAllowedGroups(opCtx, apiKey.UserID, gid); addErr != nil {
-				return nil, fmt.Errorf("add group to user allowed groups: %w", addErr)
-			}
-			if err := s.apiKeyRepo.Update(opCtx, apiKey, APIKeyUpdateFields{GroupID: true}); err != nil {
-				return nil, fmt.Errorf("update api key: %w", err)
-			}
-			if tx != nil {
-				if err := tx.Commit(); err != nil {
-					return nil, fmt.Errorf("commit transaction: %w", err)
+			routeGroupIDs := make([]int64, 0, len(currentRoute.GroupIDs)+1)
+			routeGroupIDs = append(routeGroupIDs, *groupID)
+			for _, existingGroupID := range currentRoute.GroupIDs {
+				if existingGroupID != *groupID {
+					routeGroupIDs = append(routeGroupIDs, existingGroupID)
 				}
 			}
+			var err error
+			routeGroupIDs, err = normalizeAdminAPIKeyRouteGroupIDs(routeGroupIDs)
+			if err != nil {
+				return nil, err
+			}
+			groups, grants, err := s.loadAndValidateAdminRouteGroups(ctx, apiKey, routeGroupIDs)
+			if err != nil {
+				return nil, err
+			}
+			pendingGrants = grants
+			primaryGroupID := routeGroupIDs[0]
+			apiKey.GroupID = &primaryGroupID
+			apiKey.Group = groups[0]
+			routeAfterUpdate = &APIKeyGroupRoute{APIKeyID: apiKey.ID, GroupIDs: routeGroupIDs}
+			routeShouldEnable = true
+		}
+	}
 
-			result.AutoGrantedGroupAccess = true
-			result.GrantedGroupID = &gid
-			result.GrantedGroupName = group.Name
+	if groupID != nil && !routeShouldEnable && !routeShouldDisable && !routeShouldUnbind {
+		if *groupID == 0 {
+			// 0 表示解绑分组（不修改 user_allowed_groups，避免影响用户其他 Key）
+			apiKey.GroupID = nil
+			apiKey.Group = nil
+		} else {
+			groups, grants, err := s.loadAndValidateAdminRouteGroups(ctx, apiKey, []int64{*groupID})
+			if err != nil {
+				return nil, err
+			}
+
+			gid := *groupID
+			apiKey.GroupID = &gid
+			apiKey.Group = groups[0]
+			pendingGrants = grants
+		}
+	}
 
 			// 失效认证缓存（在事务提交后执行）
 			if s.authCacheInvalidator != nil {
 				s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, apiKey.Key)
 			}
 
-			result.APIKey = apiKey
-			return result, nil
+	opCtx := ctx
+	transactional := dbent.TxFromContext(ctx) != nil
+	var tx *dbent.Tx
+	if len(pendingGrants) > 0 && !transactional && s.entClient != nil {
+		tx, err = s.entClient.Tx(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("begin transaction: %w", err)
 		}
+		defer func() { _ = tx.Rollback() }()
+		opCtx = dbent.NewTxContext(ctx, tx)
+		transactional = true
 	}
 
-	// 非专属分组 / 解绑：无需事务，单步更新即可
-	if err := s.apiKeyRepo.Update(ctx, apiKey, APIKeyUpdateFields{GroupID: true}); err != nil {
+	routeMutation := routeShouldEnable || routeShouldDisable || routeShouldUnbind
+	if routeShouldEnable {
+		if err := groupRouteRepo.EnableByAPIKeyID(opCtx, apiKey.ID, routeAfterUpdate.GroupIDs); err != nil {
+			return nil, fmt.Errorf("enable api key group route: %w", err)
+		}
+	} else if routeShouldDisable {
+		if err := groupRouteRepo.DisableByAPIKeyID(opCtx, apiKey.ID, routeDisableFallback); err != nil {
+			return nil, fmt.Errorf("disable api key group route: %w", err)
+		}
+	} else if routeShouldUnbind {
+		if err := groupRouteRepo.UnbindByAPIKeyID(opCtx, apiKey.ID); err != nil {
+			return nil, fmt.Errorf("unbind api key group route: %w", err)
+		}
+	} else if err := s.apiKeyRepo.Update(opCtx, apiKey, APIKeyUpdateFields{GroupID: true}); err != nil {
 		return nil, fmt.Errorf("update api key: %w", err)
 	}
 
-	// 失效认证缓存
+	granted := make([]adminAPIKeyGroupGrant, 0, len(pendingGrants))
+	for _, grant := range pendingGrants {
+		if err := s.userRepo.AddGroupToAllowedGroups(opCtx, apiKey.UserID, grant.GroupID); err != nil {
+			operationErr := fmt.Errorf("add group to user allowed groups: %w", err)
+			if !transactional {
+				compensationErr := s.compensateAdminAPIKeyGroupMutation(ctx, groupRouteRepo, &originalAPIKey, currentRoute, routeMutation, granted)
+				if compensationErr != nil {
+					operationErr = errors.Join(operationErr, fmt.Errorf("compensate api key group mutation: %w", compensationErr))
+				}
+			}
+			return nil, operationErr
+		}
+		granted = append(granted, grant)
+	}
+
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("commit transaction: %w", err)
+		}
+	}
+
+	if len(pendingGrants) > 0 {
+		firstGrant := pendingGrants[0]
+		result.AutoGrantedGroupAccess = true
+		result.GrantedGroupID = &firstGrant.GroupID
+		result.GrantedGroupName = firstGrant.GroupName
+	}
+
+	// 只在所有数据库写入提交后失效认证缓存。
 	if s.authCacheInvalidator != nil {
 		s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, apiKey.Key)
 	}

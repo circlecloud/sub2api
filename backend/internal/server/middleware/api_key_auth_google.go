@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/i18n"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/googleapi"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -119,26 +121,50 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 		// 请求头覆写变量（{{user_id}} 等）的取值来源，与 APIKeyAuth 保持一致。
 		c.Request = c.Request.WithContext(service.WithHeaderOverrideRequestScope(
 			c.Request.Context(), apiKey.User.ID, apiKey.ID, apiKey.GroupID))
-		if code, message, ok := validateAPIKeyGroupAvailable(apiKey); !ok {
-			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonAPIKeyGroupUnavailable)
-			if code == "GROUP_DELETED" {
-				MarkIngressRejected(c, IngressRejectGroupDeleted)
-			} else {
-				MarkIngressRejected(c, IngressRejectGroupDisabled)
+		hasGroupRoute := apiKeyHasConfiguredGroupRoute(apiKey)
+		if !hasGroupRoute {
+			if code, message, ok := validateAPIKeyGroupAvailable(apiKey); !ok {
+				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonAPIKeyGroupUnavailable)
+				if code == "GROUP_DELETED" {
+					MarkIngressRejected(c, IngressRejectGroupDeleted)
+				} else {
+					MarkIngressRejected(c, IngressRejectGroupDisabled)
+				}
+				abortWithGoogleError(c, 403, message)
+				return
 			}
-			abortWithGoogleError(c, 403, message)
-			return
-		}
-		// 专属分组授权校验：用户对该专属分组的授权被撤销后应拒绝（与主中间件一致，防止越权）。
-		if !validateAPIKeyGroupAllowed(apiKey) {
-			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonAPIKeyGroupUnavailable)
-			MarkIngressRejected(c, IngressRejectGroupNotAllowed)
-			abortWithGoogleError(c, 403, "API Key 所属专属分组不再允许当前用户使用")
-			return
+			// 专属分组授权校验：用户对该专属分组的授权被撤销后应拒绝（与主中间件一致，防止越权）。
+			if !validateAPIKeyGroupAllowed(apiKey) {
+				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonAPIKeyGroupUnavailable)
+				MarkIngressRejected(c, IngressRejectGroupNotAllowed)
+				abortWithGoogleError(c, 403, "API Key 所属专属分组不再允许当前用户使用")
+				return
+			}
 		}
 
 		// 简易模式：跳过余额和订阅检查
 		if cfg.RunMode == config.RunModeSimple {
+			if hasGroupRoute {
+				candidates, routeState, selectErr := service.SelectAPIKeyAvailableGroupCandidatesDetailed(c.Request.Context(), apiKey, apiKey.User)
+				setBillingGroupRouteState(c, routeState)
+				if selectErr != nil {
+					if abortWithGoogleMultiGroupRouteState(c, routeState) {
+						return
+					}
+					abortWithGoogleBillingSelectionError(c, selectErr)
+					return
+				}
+				selection := candidates[0]
+				selectedCopy := *apiKey
+				selectedUser := *apiKey.User
+				selectedCopy.User = &selectedUser
+				selectedCopy.Group = selection.Group
+				selectedCopy.GroupID = &selection.Group.ID
+				service.SetAPIKeyUserGroupRPMOverride(&selectedCopy, selection.Group.ID)
+				apiKey = &selectedCopy
+				c.Set(string(ContextKeyBillingGroupCandidates), candidates)
+				c.Set(string(ContextKeyBillingGroupSelection), selection)
+			}
 			c.Set(string(ContextKeyAPIKey), apiKey)
 			c.Set(string(ContextKeyUser), AuthSubject{
 				UserID:      apiKey.User.ID,
@@ -171,55 +197,67 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 			return
 		}
 
-		isSubscriptionType := apiKey.Group != nil && apiKey.Group.IsSubscriptionType()
-		if isSubscriptionType && subscriptionService != nil {
-			subscription, err := subscriptionService.GetActiveSubscription(
-				c.Request.Context(),
-				apiKey.User.ID,
-				apiKey.Group.ID,
-			)
+		skipBilling := shouldSkipAPIKeyBilling(c)
+		selectedAPIKey := apiKey
+		var subscription *service.UserSubscription
+		if !skipBilling {
+			candidates, routeState, err := service.SelectAPIKeyGroupCandidatesDetailed(c.Request.Context(), apiKey, apiKey.User, subscriptionService, false)
+			setBillingGroupRouteState(c, routeState)
 			if err != nil {
-				abortWithGoogleError(c, 403, "No active subscription found for this group")
-				return
-			}
-
-			needsMaintenance, err := subscriptionService.ValidateAndCheckLimits(subscription, apiKey.Group)
-			if needsMaintenance {
-				refreshed, maintenanceErr := subscriptionService.EnsureWindowMaintenance(c.Request.Context(), subscription)
-				if maintenanceErr != nil {
-					abortWithGoogleError(c, 500, "Failed to maintain subscription usage windows")
+				if abortWithGoogleMultiGroupRouteState(c, routeState) {
 					return
 				}
-				subscription = refreshed
-				_, err = subscriptionService.ValidateAndCheckLimits(subscription, apiKey.Group)
-			}
-			if err != nil {
-				status := 403
-				if errors.Is(err, service.ErrDailyLimitExceeded) ||
-					errors.Is(err, service.ErrWeeklyLimitExceeded) ||
-					errors.Is(err, service.ErrMonthlyLimitExceeded) {
-					status = 429
-				}
-				abortWithGoogleError(c, status, err.Error())
+				abortWithGoogleBillingSelectionError(c, err)
 				return
 			}
-
-			c.Set(string(ContextKeySubscription), subscription)
+			selection := candidates[0]
+			selectedCopy := *apiKey
+			selectedUser := *apiKey.User
+			selectedCopy.User = &selectedUser
+			selectedCopy.Group = selection.Group
+			selectedCopy.GroupID = &selection.Group.ID
+			selectedCopy.BillingSubscriptionCandidates = selection.SubscriptionCandidates
+			service.SetAPIKeyUserGroupRPMOverride(&selectedCopy, selection.Group.ID)
+			selectedAPIKey = &selectedCopy
+			subscription = selection.Subscription
+			c.Set(string(ContextKeyBillingGroupCandidates), candidates)
+			c.Set(string(ContextKeyBillingGroupSelection), selection)
 		} else {
-			if apiKeyBalanceBelowAuthThreshold(apiKey.User.Balance, cfg) {
-				abortWithGoogleError(c, 403, "Insufficient account balance")
-				return
+			candidates, routeState, err := service.SelectAPIKeyGroupCandidatesDetailed(c.Request.Context(), apiKey, apiKey.User, subscriptionService, true)
+			setBillingGroupRouteState(c, routeState)
+			if err == nil {
+				selection := candidates[0]
+				selectedCopy := *apiKey
+				selectedUser := *apiKey.User
+				selectedCopy.User = &selectedUser
+				selectedCopy.Group = selection.Group
+				selectedCopy.GroupID = &selection.Group.ID
+				selectedCopy.BillingSubscriptionCandidates = selection.SubscriptionCandidates
+				service.SetAPIKeyUserGroupRPMOverride(&selectedCopy, selection.Group.ID)
+				selectedAPIKey = &selectedCopy
+				subscription = selection.Subscription
+				c.Set(string(ContextKeyBillingGroupCandidates), candidates)
+				c.Set(string(ContextKeyBillingGroupSelection), selection)
+			} else {
+				c.Set(string(ContextKeyCurrentGroupUnavailableReason), err.Error())
+				if errors.Is(err, service.ErrInsufficientBalance) && apiKeyBalanceBelowAuthThreshold(apiKey.User.Balance, cfg) {
+					abortWithGoogleError(c, 403, "Insufficient account balance")
+					return
+				}
 			}
 		}
+		if subscription != nil {
+			c.Set(string(ContextKeySubscription), subscription)
+		}
 
-		c.Set(string(ContextKeyAPIKey), apiKey)
+		c.Set(string(ContextKeyAPIKey), selectedAPIKey)
 		c.Set(string(ContextKeyUser), AuthSubject{
 			UserID:      apiKey.User.ID,
 			Concurrency: apiKey.User.Concurrency,
 		})
 		c.Set(string(ContextKeyUserRole), apiKey.User.Role)
-		setGroupContext(c, apiKey.Group)
-		_ = apiKeyService.TouchLastUsed(c.Request.Context(), apiKey.ID)
+		setGroupContext(c, selectedAPIKey.Group)
+		_ = apiKeyService.TouchLastUsed(c.Request.Context(), selectedAPIKey.ID)
 		c.Next()
 	}
 }
@@ -261,6 +299,47 @@ func extractAPIKeyForGoogle(c *gin.Context) string {
 
 func allowGoogleQueryKey(path string) bool {
 	return strings.HasPrefix(path, "/v1beta") || strings.HasPrefix(path, "/antigravity/v1beta")
+}
+
+func abortWithGoogleMultiGroupRouteState(c *gin.Context, state *service.APIKeyGroupRouteState) bool {
+	if c == nil || state == nil || !state.Complete() {
+		return false
+	}
+	if _, done := CaptureBillingGroupRequestModels(c); !done {
+		return true
+	}
+	model, _ := GetBillingGroupRequestModel(c)
+	status := state.HTTPStatus()
+	if errorType, code := state.ErrorClassification(); errorType != "api_error" {
+		service.SetOpsLocalErrorType(c, errorType, code)
+	}
+	c.JSON(status, gin.H{"error": gin.H{
+		"code":     status,
+		"message":  state.SummaryForModel(model),
+		"status":   googleapi.HTTPStatusToGoogleStatus(status),
+		"reason":   "multi_group_route_unavailable",
+		"metadata": gin.H{"group_failures": state.PublicFailures()},
+	}})
+	c.Abort()
+	return true
+}
+
+func abortWithGoogleBillingSelectionError(c *gin.Context, err error) {
+	status := 403
+	message := err.Error()
+	if appErr := infraerrors.FromError(err); appErr != nil {
+		message = appErr.Message
+	}
+	if errors.Is(err, service.ErrInsufficientBalance) {
+		message = "Insufficient account balance"
+		if appErr := infraerrors.FromError(err); appErr != nil && appErr.Metadata["funding_message"] != "" {
+			message = i18n.LocalizeBillingMessage(c.Request, "INSUFFICIENT_BALANCE", appErr.Reason, appErr.Metadata, message)
+		}
+	}
+	if service.IsSubscriptionLimitError(err) {
+		status = 429
+	}
+	abortWithGoogleError(c, status, message)
 }
 
 func abortWithGoogleError(c *gin.Context, status int, message string) {

@@ -110,6 +110,31 @@ func APIKeyFromService(k *service.APIKey) *APIKey {
 		User:               UserFromServiceShallow(k.User),
 		Group:              GroupFromServiceShallow(k.Group),
 	}
+	if k.GroupRoute != nil {
+		route := &APIKeyGroupRoute{
+			APIKeyID:              k.GroupRoute.APIKeyID,
+			GroupIDs:              append([]int64(nil), k.GroupRoute.GroupIDs...),
+			UserGroupRPMOverrides: k.GroupRoute.UserGroupRPMOverrides,
+		}
+		if len(k.GroupRoute.Groups) > 0 {
+			route.Groups = make([]*Group, 0, len(k.GroupRoute.Groups))
+			for _, group := range k.GroupRoute.Groups {
+				if mapped := GroupFromServiceShallow(group); mapped != nil {
+					route.Groups = append(route.Groups, mapped)
+				}
+			}
+		}
+		if !k.GroupRoute.CreatedAt.IsZero() {
+			createdAt := k.GroupRoute.CreatedAt
+			route.CreatedAt = &createdAt
+		}
+		if !k.GroupRoute.UpdatedAt.IsZero() {
+			updatedAt := k.GroupRoute.UpdatedAt
+			route.UpdatedAt = &updatedAt
+		}
+		out.MultiGroupRoutingEnabled = len(route.GroupIDs) > 0 || len(route.Groups) > 0
+		out.GroupRoute = route
+	}
 	if k.Window5hStart != nil && !service.IsWindowExpired(k.Window5hStart, service.RateLimitWindow5h) {
 		t := k.Window5hStart.Add(service.RateLimitWindow5h)
 		out.Reset5hAt = &t

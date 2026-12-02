@@ -55,6 +55,9 @@ export async function getById(id: number): Promise<ApiKey> {
  * @param quota - Optional quota limit in USD (0 = unlimited)
  * @param expiresInDays - Optional days until expiry (undefined = never expires)
  * @param rateLimitData - Optional rate limit fields
+ * @param routingData - Optional multi-group routing fields
+ * @param modelAllowlist - Optional exact model ID restriction
+ * @param requestLimits - Optional per-Key concurrency and RPM limits (0 = no additional limit)
  * @returns Created API key
  */
 export async function create(
@@ -65,7 +68,10 @@ export async function create(
   ipBlacklist?: string[],
   quota?: number,
   expiresInDays?: number,
-  rateLimitData?: { rate_limit_5h?: number; rate_limit_1d?: number; rate_limit_7d?: number }
+  rateLimitData?: { rate_limit_5h?: number; rate_limit_1d?: number; rate_limit_7d?: number },
+  routingData?: Pick<CreateApiKeyRequest, 'multi_group_routing_enabled' | 'billing_group_ids'>,
+  modelAllowlist?: ModelAllowlist,
+  requestLimits?: Pick<CreateApiKeyRequest, 'concurrency_limit' | 'rpm_limit'>
 ): Promise<ApiKey> {
   const payload: CreateApiKeyRequest = { name }
   if (groupId !== undefined) {
@@ -80,7 +86,7 @@ export async function create(
   if (ipBlacklist && ipBlacklist.length > 0) {
     payload.ip_blacklist = ipBlacklist
   }
-  if (quota !== undefined && quota > 0) {
+  if (quota !== undefined && quota >= 0) {
     payload.quota = quota
   }
   if (expiresInDays !== undefined && expiresInDays > 0) {
@@ -94,6 +100,12 @@ export async function create(
   }
   if (rateLimitData?.rate_limit_7d && rateLimitData.rate_limit_7d > 0) {
     payload.rate_limit_7d = rateLimitData.rate_limit_7d
+  }
+  if (routingData?.multi_group_routing_enabled !== undefined) {
+    payload.multi_group_routing_enabled = routingData.multi_group_routing_enabled
+  }
+  if (routingData?.billing_group_ids !== undefined) {
+    payload.billing_group_ids = routingData.billing_group_ids
   }
 
   const { data } = await apiClient.post<ApiKey>('/keys', payload)

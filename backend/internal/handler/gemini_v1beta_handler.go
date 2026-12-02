@@ -48,16 +48,109 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 		return
 	}
 
-	// 分组级模型白名单开启时过滤 models[].name（名字形如 models/xxx）。
-	filterGeminiModels := func(models []gemini.Model) []gemini.Model {
-		if apiKey.Group == nil || !apiKey.Group.ModelAllowlistEnabled() {
-			return models
+	groups := geminiModelsAuthorizedGroups(c, apiKey)
+	if groups != nil && len(groups) == 0 {
+		googleError(c, http.StatusForbidden, "No available Gemini groups")
+		return
+	}
+	if groups == nil {
+		groups = []*service.Group{apiKey.Group}
+	}
+	var result *service.UpstreamHTTPResult
+	for _, group := range groups {
+		groupKey := apiKey
+		if group != apiKey.Group {
+			groupKey = cloneAPIKeyForBillingGroup(apiKey, group)
 		}
+		var legacyModelIDs, antigravityModelIDs []string
+		res := h.geminiGroupModels(c, groupKey, forcePlatform, &legacyModelIDs, &antigravityModelIDs)
+		if res == nil {
+			return
+		}
+		// A partial catalogue would hide a candidate's models. Preserve the
+		// existing error response instead of silently returning other groups.
+		if res.StatusCode != http.StatusOK {
+			writeUpstreamResponse(c, res)
+			return
+		}
+		if !hasForcePlatform && group != nil && group.Platform == service.PlatformComposite && !filterCompositeGeminiModels(c, groupKey, res, legacyModelIDs, antigravityModelIDs) {
+			return
+		}
+		if result == nil {
+			result = res
+			continue
+		}
+		merged, err := mergeUpstreamGeminiModelLists(result.Body, res.Body)
+		if err != nil {
+			googleError(c, http.StatusBadGateway, err.Error())
+			return
+		}
+		result.Body = merged
+		// Entity validators describe one upstream body, not the union.
+		clearGeminiModelEntityHeaders(result.Headers)
+	}
+	if apiKeyModelRestricted(apiKey) {
+		filtered, err := filterAPIKeyModelCatalog(result.Body, apiKey, "models", "name")
+		if err != nil {
+			googleError(c, http.StatusBadGateway, "Invalid model catalogue")
+			return
+		}
+		if !bytes.Equal(result.Body, filtered) {
+			clearGeminiModelEntityHeaders(result.Headers)
+		}
+		result.Body = filtered
+	}
+	writeUpstreamResponse(c, result)
+}
+
+// geminiModelsAuthorizedGroups uses only the billing-eligible authentication
+// preview. A route without that preview must not expose its configured members.
+// Forced routes keep their existing selected-group behavior.
+func geminiModelsAuthorizedGroups(c *gin.Context, apiKey *service.APIKey) []*service.Group {
+	if candidates, ok := middleware.GetBillingGroupCandidatesFromContext(c); ok {
+		groups := make([]*service.Group, 0, len(candidates))
+		seen := make(map[int64]bool, len(candidates))
+		_, hasForced := middleware.GetForcePlatformFromContext(c)
+		for _, candidate := range candidates {
+			if candidate == nil || candidate.Group == nil || candidate.Group.ID <= 0 || !candidate.Group.IsActive() || seen[candidate.Group.ID] {
+				continue
+			}
+			group := candidate.Group
+			if hasForced {
+				if apiKey.Group != nil && group.ID == apiKey.Group.ID {
+					return []*service.Group{group}
+				}
+				continue
+			}
+			if group.Platform != service.PlatformGemini && group.Platform != service.PlatformComposite {
+				continue
+			}
+			groups = append(groups, group)
+			seen[group.ID] = true
+		}
+		return groups
+	}
+	if apiKey.GroupRoute != nil {
+		return []*service.Group{}
+	}
+	return nil
+}
+
+// geminiGroupModels keeps each group's inventory and allowlist independent.
+// Only errors are written here; successful results are merged by the caller.
+func (h *GatewayHandler) geminiGroupModels(c *gin.Context, apiKey *service.APIKey, forcePlatform string, legacyModelIDs, antigravityModelIDs *[]string) *service.UpstreamHTTPResult {
+	// Composite aliases need the original target metadata before permission
+	// checks on their public names; their group filter runs after projection.
+	filterGroup := apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() &&
+		(apiKey.Group.Platform != service.PlatformComposite || forcePlatform != "")
+	filterGeminiModels := func(models []gemini.Model) []gemini.Model {
 		filtered := make([]gemini.Model, 0, len(models))
 		for _, model := range models {
-			if apiKey.Group.ModelAllowlist.Allows(model.Name) {
-				filtered = append(filtered, model)
+			if filterGroup && !listingAllowlist.Allows(model.Name) {
+				continue
 			}
+			model.Name = "models/" + strings.TrimPrefix(model.Name, "models/")
+			filtered = append(filtered, model)
 		}
 		return filtered
 	}
@@ -65,15 +158,14 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 	agModelIDs, err := h.geminiCompatService.AntigravityGeminiModelIDs(c.Request.Context(), apiKey.GroupID, forcePlatform != service.PlatformAntigravity)
 	if err != nil {
 		googleError(c, http.StatusServiceUnavailable, "Unable to list Antigravity models")
-		return
+		return nil
 	}
 	agModels := make([]gemini.Model, 0, len(agModelIDs))
 	for _, id := range agModelIDs {
 		agModels = append(agModels, gemini.FallbackModel(id))
 	}
 	if forcePlatform == service.PlatformAntigravity {
-		c.JSON(http.StatusOK, gemini.ModelsListResponse{Models: filterGeminiModels(agModels)})
-		return
+		return geminiModelsListResult(filterGeminiModels(agModels))
 	}
 
 	// 分组内 Gemini 账号都声明了 model_mapping 时，列表与 /v1/models 同源（含白名单口径），不透传单个账号的上游列表。
@@ -84,51 +176,294 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 				ids = append(ids, id)
 			}
 		}
-		if apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
-			ids = apiKey.Group.ModelAllowlist.FilterForListing(ids)
+		if filterGroup {
+			ids = service.FilterDiscoveryGroupModelIDs(apiKey.Group.ModelAllowlist, ids, declared, agModelIDs)
 		}
 		declaredModels := make([]gemini.Model, 0, len(ids))
 		for _, id := range ids {
 			declaredModels = append(declaredModels, gemini.FallbackModel(id))
 		}
-		c.JSON(http.StatusOK, gemini.ModelsListResponse{Models: declaredModels})
-		return
+		return geminiModelsListResult(filterGeminiModels(declaredModels))
 	}
 
 	account, err := h.geminiCompatService.SelectAccountForModelsEndpoints(c.Request.Context(), apiKey.GroupID)
 	if err != nil {
-		if len(agModels) > 0 {
-			c.JSON(http.StatusOK, gemini.ModelsListResponse{Models: filterGeminiModels(agModels)})
-			return
+		if agModelIDs != nil {
+			return geminiModelsListResult(filterGeminiModels(agModels))
 		}
 		markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 		googleError(c, http.StatusServiceUnavailable, "No available Gemini accounts: "+err.Error())
-		return
+		return nil
 	}
 
 	res, err := h.geminiCompatService.ForwardListModels(c.Request.Context(), account)
 	if err != nil {
 		googleError(c, http.StatusBadGateway, err.Error())
-		return
+		return nil
 	}
 	if shouldFallbackGeminiModels(res) {
-		c.JSON(http.StatusOK, gemini.ModelsListResponse{Models: filterGeminiModels(mergeGeminiModelLists(gemini.DefaultModels(), agModels))})
-		return
+		for _, model := range gemini.DefaultModels() {
+			*legacyModelIDs = append(*legacyModelIDs, strings.TrimPrefix(model.Name, "models/"))
+		}
+		return geminiModelsListResult(filterGeminiModels(mergeGeminiModelLists(gemini.DefaultModels(), agModels)))
 	}
+	originalBody := res.Body
 	if res.StatusCode == http.StatusOK && len(agModels) > 0 {
 		if merged, ok := appendUpstreamGeminiModels(res.Body, agModels); ok {
 			res.Body = merged
 		}
 	}
 
-	if apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
-		if filtered, dropped, ok := filterUpstreamGeminiModelsBody(res.Body, apiKey.Group.ModelAllowlist); ok && dropped {
+	if filterGroup {
+		if filtered, dropped, ok := filterUpstreamGeminiModelsBody(res.Body, listingAllowlist); ok && dropped {
 			// 只在确有条目被过滤时替换响应体；全命中或解析失败时保持原始响应，
-			// 统一经 writeUpstreamResponse 写出（保留全部上游响应头）。
+			// 统一经 writeUpstreamResponse 写出；响应体变化时清理实体头。
 			res.Body = filtered
 		}
 	}
-	writeUpstreamResponse(c, res)
+	if !bytes.Equal(originalBody, res.Body) {
+		clearGeminiModelEntityHeaders(res.Headers)
+	}
+	return res
+}
+
+func geminiModelsCompositeResolver(c *gin.Context) *service.CompositeRouteResolver {
+	value, _ := c.Get(middleware.BillingGroupCompositeResolverKey)
+	if resolver, ok := value.(*service.CompositeRouteResolver); ok && resolver != nil {
+		return resolver
+	}
+	return service.NewCompositeRouteResolver(nil)
+}
+
+func geminiModelDecisionCompatible(decision service.CompositeRouteDecision) bool {
+	return CompositePlatformDecisionCompatible(service.CompositeRouteEndpointGemini, decision)
+}
+
+func resolveGeminiModelDecision(ctx context.Context, resolver *service.CompositeRouteResolver, groupID int64, model string) (service.CompositeRouteDecision, error) {
+	candidates, err := resolver.ResolveCandidates(ctx, groupID, model, service.CompositeRouteEndpointGemini)
+	if err != nil {
+		return service.CompositeRouteDecision{}, err
+	}
+	for _, decision := range candidates {
+		if geminiModelDecisionCompatible(decision) {
+			return decision, nil
+		}
+	}
+	if len(candidates) > 0 {
+		return candidates[0], nil
+	}
+	return service.CompositeRouteDecision{}, nil
+}
+
+// filterCompositeGeminiModels resolves each group's public IDs against the
+// native endpoint, including finite exact aliases absent from account mappings.
+func filterCompositeGeminiModels(c *gin.Context, apiKey *service.APIKey, res *service.UpstreamHTTPResult, legacySources, antigravitySources []string) bool {
+	resolver := geminiModelsCompositeResolver(c)
+	ctx := service.ClearCompositeRouteContext(c.Request.Context())
+	routeIDs, err := resolver.ListExactPublicModels(ctx, apiKey.Group.ID, service.CompositeRouteEndpointGemini, false)
+	if err != nil {
+		googleError(c, http.StatusInternalServerError, "Failed to resolve composite model route")
+		return false
+	}
+	var envelope map[string]json.RawMessage
+	var models []json.RawMessage
+	if json.Unmarshal(res.Body, &envelope) != nil || envelope == nil || json.Unmarshal(envelope["models"], &models) != nil {
+		googleError(c, http.StatusBadGateway, "Invalid model catalogue")
+		return false
+	}
+	byID := make(map[string]json.RawMessage, len(models))
+	for _, raw := range models {
+		var entry struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(raw, &entry) != nil || strings.TrimSpace(entry.Name) == "" {
+			googleError(c, http.StatusBadGateway, "Invalid model catalogue")
+			return false
+		}
+		id := strings.TrimPrefix(entry.Name, "models/")
+		if _, exists := byID[id]; !exists {
+			byID[id] = raw
+		}
+	}
+	for _, id := range routeIDs {
+		if _, exists := byID[id]; exists {
+			continue
+		}
+		decision, err := resolveGeminiModelDecision(ctx, resolver, apiKey.Group.ID, id)
+		if err != nil {
+			googleError(c, http.StatusInternalServerError, "Failed to resolve composite model route")
+			return false
+		}
+		if !geminiModelDecisionCompatible(decision) {
+			continue
+		}
+		// Reuse upstream capabilities when an alias targets a listed model.
+		var entry map[string]json.RawMessage
+		if raw, exists := byID[strings.TrimSpace(decision.UpstreamModel)]; exists {
+			_ = json.Unmarshal(raw, &entry)
+		} else {
+			model := gemini.FallbackModel(id)
+			raw, _ := json.Marshal(model)
+			_ = json.Unmarshal(raw, &entry)
+		}
+		entry["name"], _ = json.Marshal("models/" + id)
+		raw, _ := json.Marshal(entry)
+		models = append(models, raw)
+		byID[id] = raw
+	}
+	sourceIDs := make([]string, 0, len(models))
+	for _, raw := range models {
+		var entry struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(raw, &entry)
+		sourceIDs = append(sourceIDs, strings.TrimPrefix(entry.Name, "models/"))
+	}
+	listingIDs := sourceIDs
+	if apiKey.Group.ModelAllowlistEnabled() {
+		listingIDs = service.FilterDiscoveryGroupModelIDs(apiKey.Group.ModelAllowlist, sourceIDs, mergeModelIDs(legacySources, routeIDs), antigravitySources)
+	}
+	kept := make([]json.RawMessage, 0, len(listingIDs))
+	seen := make(map[string]bool, len(listingIDs))
+	for _, id := range listingIDs {
+		raw, exists := byID[id]
+		if !exists {
+			// Group listing permissions can materialize a concrete ID from a
+			// source pattern. Keep that source's original capability metadata.
+			permission := service.GroupModelAllowlist{Enabled: true, Models: []string{id}}
+			for _, sourceID := range sourceIDs {
+				if len(permission.FilterForListing([]string{sourceID})) > 0 {
+					raw = byID[sourceID]
+					break
+				}
+			}
+		}
+		var entry map[string]json.RawMessage
+		if json.Unmarshal(raw, &entry) != nil || entry == nil {
+			googleError(c, http.StatusBadGateway, "Invalid model catalogue")
+			return false
+		}
+		var sourceName string
+		_ = json.Unmarshal(entry["name"], &sourceName)
+		sourceID := strings.TrimPrefix(sourceName, "models/")
+		// Resolve concrete key projections rather than a source wildcard;
+		// exact composite routes can override only part of that declaration.
+		for _, publicID := range apiKeyListingIDs(apiKey, id) {
+			if seen[publicID] || (apiKey.Group.ModelAllowlistEnabled() && !apiKey.Group.ModelAllowlist.Allows(publicID)) {
+				continue
+			}
+			decision, err := resolveGeminiModelDecision(ctx, resolver, apiKey.Group.ID, publicID)
+			if err != nil {
+				googleError(c, http.StatusInternalServerError, "Failed to resolve composite model route")
+				return false
+			}
+			if !geminiModelDecisionCompatible(decision) {
+				continue
+			}
+			seen[publicID] = true
+			upstreamModel := strings.TrimSpace(decision.UpstreamModel)
+			if upstreamModel == "" {
+				upstreamModel = publicID
+			}
+			// Capabilities belong to the first compatible route, not a union of
+			// the same public ID across platforms.
+			if decision.TargetPlatform == service.PlatformAntigravity {
+				metadata, _ := json.Marshal(antigravity.FallbackGeminiModel(upstreamModel))
+				entry = nil
+				_ = json.Unmarshal(metadata, &entry)
+			} else if metadata, exists := byID[upstreamModel]; exists {
+				entry = nil
+				_ = json.Unmarshal(metadata, &entry)
+			} else if upstreamModel != sourceID {
+				metadata, _ := json.Marshal(gemini.FallbackModel(upstreamModel))
+				entry = nil
+				_ = json.Unmarshal(metadata, &entry)
+			}
+			entry["name"], _ = json.Marshal("models/" + publicID)
+			projected, _ := json.Marshal(entry)
+			kept = append(kept, projected)
+		}
+	}
+	envelope["models"], _ = json.Marshal(kept)
+	body, _ := json.Marshal(envelope)
+	if !bytes.Equal(body, res.Body) {
+		clearGeminiModelEntityHeaders(res.Headers)
+		res.Body = body
+	}
+	return true
+}
+
+func clearGeminiModelEntityHeaders(headers http.Header) {
+	for name := range headers {
+		switch strings.ToLower(name) {
+		case "etag", "last-modified", "content-length", "content-encoding", "content-range", "content-md5", "digest", "content-digest", "repr-digest":
+			delete(headers, name)
+		}
+	}
+}
+
+func geminiModelsListResult(models []gemini.Model) *service.UpstreamHTTPResult {
+	return geminiModelResult(gemini.ModelsListResponse{Models: models})
+}
+
+// mergeUpstreamGeminiModelLists keeps the first candidate's model metadata and
+// non-pagination envelope fields. IDs exclude the native resource prefix.
+func mergeUpstreamGeminiModelLists(first, next []byte) ([]byte, error) {
+	invalidCatalogue := errors.New("Invalid model catalogue")
+	var envelope map[string]json.RawMessage
+	if json.Unmarshal(first, &envelope) != nil || envelope == nil {
+		return nil, invalidCatalogue
+	}
+	var other map[string]json.RawMessage
+	if json.Unmarshal(next, &other) != nil || other == nil {
+		return nil, invalidCatalogue
+	}
+	var merged []json.RawMessage
+	seen := make(map[string]bool)
+	for _, source := range []map[string]json.RawMessage{envelope, other} {
+		// A group's page token cannot resume the union, and the existing
+		// service does not forward pagination parameters. Do not present a
+		// partial page as a complete multi-group catalogue.
+		if raw, exists := source["nextPageToken"]; exists {
+			var token string
+			if json.Unmarshal(raw, &token) != nil {
+				return nil, invalidCatalogue
+			}
+			if token != "" {
+				return nil, errors.New("Paginated Gemini model catalogues cannot be merged")
+			}
+		}
+		var models []json.RawMessage
+		if json.Unmarshal(source["models"], &models) != nil {
+			return nil, invalidCatalogue
+		}
+		for _, raw := range models {
+			var entry map[string]json.RawMessage
+			if json.Unmarshal(raw, &entry) != nil || entry == nil {
+				return nil, invalidCatalogue
+			}
+			var name string
+			if json.Unmarshal(entry["name"], &name) != nil || strings.TrimSpace(name) == "" {
+				return nil, invalidCatalogue
+			}
+			id := strings.TrimPrefix(name, "models/")
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			if name != "models/"+id {
+				entry["name"], _ = json.Marshal("models/" + id)
+				raw, _ = json.Marshal(entry)
+			}
+			merged = append(merged, raw)
+		}
+	}
+	if merged == nil {
+		merged = []json.RawMessage{}
+	}
+	envelope["models"], _ = json.Marshal(merged)
+	delete(envelope, "nextPageToken")
+	return json.Marshal(envelope)
 }
 
 // mergeGeminiModelLists keeps native metadata when both sources advertise a model.
@@ -264,56 +599,168 @@ func (h *GatewayHandler) GeminiV1BetaGetModel(c *gin.Context) {
 		googleError(c, http.StatusBadRequest, "Invalid model in URL")
 		return
 	}
+	if !middleware.EnforceAPIKeyModelAllowlist(c, clientRequestedModel(c, modelName)) {
+		return
+	}
+	groups := geminiModelsAuthorizedGroups(c, apiKey)
+	if groups != nil {
+		if len(groups) == 0 {
+			googleError(c, http.StatusForbidden, "No available Gemini groups")
+			return
+		}
+		if len(groups) > 1 || groups[0] != apiKey.Group || groups[0].Platform == service.PlatformComposite {
+			h.geminiRouteGroupsModel(c, apiKey, groups, modelName, forcePlatform)
+			return
+		}
+	}
 	if resolvedModel, ok := service.ResolvedUpstreamModelFromContext(c.Request.Context()); ok && strings.TrimSpace(resolvedModel) != "" {
 		modelName = strings.TrimSpace(resolvedModel)
 	}
-	if !hasForcePlatform && servesCompositeAntigravityGemini(apiKey, effectivePlatform) && !isAntigravityGeminiModel(modelName) {
-		googleError(c, http.StatusBadRequest, "API key group platform is not gemini")
+	res, found := h.geminiGroupModel(c.Request.Context(), c, apiKey, modelName, forcePlatform, effectivePlatform)
+	if !found {
+		googleError(c, http.StatusNotFound, "models/"+modelName+" is not found")
+	} else if res != nil {
+		if shouldFallbackGeminiModel(modelName, res) {
+			res = geminiModelResult(gemini.FallbackModel(modelName))
+		}
+		writeUpstreamResponse(c, res)
+	}
+}
+
+// geminiRouteGroupsModel searches the same authorized groups as the catalogue.
+// Only an absent model advances to another group; other upstream errors retain
+// the single-group contract instead of being hidden by a later success.
+func (h *GatewayHandler) geminiRouteGroupsModel(c *gin.Context, apiKey *service.APIKey, groups []*service.Group, publicModel, forcePlatform string) {
+	resolver := geminiModelsCompositeResolver(c)
+	var notFound, fallback *service.UpstreamHTTPResult
+	for _, group := range groups {
+		if group.ModelAllowlistEnabled() && !group.ModelAllowlist.Allows(publicModel) {
+			continue
+		}
+		ctx := service.ClearCompositeRouteContext(c.Request.Context())
+		platform, modelName := group.Platform, publicModel
+		if group.Platform == service.PlatformComposite && forcePlatform == "" {
+			decision, err := resolveGeminiModelDecision(ctx, resolver, group.ID, publicModel)
+			if err != nil {
+				googleError(c, http.StatusInternalServerError, "Failed to resolve composite model route")
+				return
+			}
+			if !geminiModelDecisionCompatible(decision) {
+				if len(groups) == 1 && decision.Matched && decision.TargetPlatform == service.PlatformAntigravity {
+					googleError(c, http.StatusBadRequest, "API key group platform is not gemini")
+					return
+				}
+				continue
+			}
+			platform = decision.TargetPlatform
+			if upstream := strings.TrimSpace(decision.UpstreamModel); upstream != "" {
+				modelName = upstream
+			}
+			ctx = service.WithCompositeRouteDecision(ctx, decision)
+		}
+		res, found := h.geminiGroupModel(ctx, c, cloneAPIKeyForBillingGroup(apiKey, group), modelName, forcePlatform, platform)
+		if !found {
+			continue
+		}
+		if res == nil {
+			return
+		}
+		if res.StatusCode == http.StatusNotFound {
+			notFound = res
+			if fallback == nil && shouldFallbackGeminiModel(modelName, res) {
+				model := gemini.FallbackModel(modelName)
+				model.Name = "models/" + publicModel
+				fallback = geminiModelResult(model)
+			}
+			continue
+		}
+		if group.Platform == service.PlatformComposite && modelName != publicModel && !projectGeminiModelResource(c, res, publicModel) {
+			return
+		}
+		writeUpstreamResponse(c, res)
 		return
+	}
+	if fallback != nil {
+		writeUpstreamResponse(c, fallback)
+		return
+	}
+	if notFound != nil {
+		writeUpstreamResponse(c, notFound)
+		return
+	}
+	googleError(c, http.StatusNotFound, "models/"+publicModel+" is not found")
+}
+
+func (h *GatewayHandler) geminiGroupModel(ctx context.Context, c *gin.Context, apiKey *service.APIKey, modelName, forcePlatform, effectivePlatform string) (*service.UpstreamHTTPResult, bool) {
+	if forcePlatform == "" && servesCompositeAntigravityGemini(apiKey, effectivePlatform) && !isAntigravityGeminiModel(modelName) {
+		googleError(c, http.StatusBadRequest, "API key group platform is not gemini")
+		return nil, true
 	}
 
 	// 强制 antigravity 模式或 composite 路由到 antigravity：返回 antigravity 模型信息
 	if forcePlatform == service.PlatformAntigravity || effectivePlatform == service.PlatformAntigravity {
-		c.JSON(http.StatusOK, antigravity.FallbackGeminiModel(modelName))
-		return
+		return geminiModelResult(antigravity.FallbackGeminiModel(modelName)), true
 	}
 
 	// 分组内 Gemini 账号都声明了 model_mapping 时，按列表接口的同一来源判断模型是否存在。
-	if declared, err := h.geminiCompatService.DeclaredModelIDs(c.Request.Context(), apiKey.GroupID); err == nil && len(declared) > 0 {
-		if agModelIDs, agErr := h.geminiCompatService.AntigravityGeminiModelIDs(c.Request.Context(), apiKey.GroupID, true); agErr == nil {
+	if declared, err := h.geminiCompatService.DeclaredModelIDs(ctx, apiKey.GroupID); err == nil && len(declared) > 0 {
+		if agModelIDs, agErr := h.geminiCompatService.AntigravityGeminiModelIDs(ctx, apiKey.GroupID, true); agErr == nil {
 			if service.DeclaredModelsCover(declared, modelName) || service.DeclaredModelsCover(agModelIDs, modelName) {
-				c.JSON(http.StatusOK, gemini.FallbackModel(modelName))
-				return
+				return geminiModelResult(gemini.FallbackModel(modelName)), true
 			}
-			googleError(c, http.StatusNotFound, "models/"+modelName+" is not found")
-			return
+			return nil, false
 		}
 	}
 
-	account, err := h.geminiCompatService.SelectAccountForModelsEndpoints(c.Request.Context(), apiKey.GroupID)
+	account, err := h.geminiCompatService.SelectAccountForModelsEndpoints(ctx, apiKey.GroupID)
 	if err != nil {
 		// 没有 gemini 账户，检查是否有 antigravity 账户可用
-		hasAntigravity, _ := h.geminiCompatService.HasAntigravityAccounts(c.Request.Context(), apiKey.GroupID)
+		hasAntigravity, _ := h.geminiCompatService.HasAntigravityAccounts(ctx, apiKey.GroupID)
 		if hasAntigravity {
 			// antigravity 账户使用静态模型信息
-			c.JSON(http.StatusOK, gemini.FallbackModel(modelName))
-			return
+			return geminiModelResult(gemini.FallbackModel(modelName)), true
 		}
 		markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 		googleError(c, http.StatusServiceUnavailable, "No available Gemini accounts: "+err.Error())
-		return
+		return nil, true
 	}
 
-	res, err := h.geminiCompatService.ForwardGetModel(c.Request.Context(), account, modelName)
+	res, err := h.geminiCompatService.ForwardGetModel(ctx, account, modelName)
 	if err != nil {
 		googleError(c, http.StatusBadGateway, err.Error())
-		return
+		return nil, true
 	}
-	if shouldFallbackGeminiModel(modelName, res) {
-		c.JSON(http.StatusOK, gemini.FallbackModel(modelName))
-		return
+	if shouldFallbackGeminiModels(res) {
+		return geminiModelResult(gemini.FallbackModel(modelName)), true
 	}
-	writeUpstreamResponse(c, res)
+	return res, true
+}
+
+func projectGeminiModelResource(c *gin.Context, res *service.UpstreamHTTPResult, publicModel string) bool {
+	if res.StatusCode != http.StatusOK {
+		return true
+	}
+	var model map[string]json.RawMessage
+	if json.Unmarshal(res.Body, &model) != nil || model == nil {
+		googleError(c, http.StatusBadGateway, "Invalid model response")
+		return false
+	}
+	var name string
+	if json.Unmarshal(model["name"], &name) != nil {
+		googleError(c, http.StatusBadGateway, "Invalid model response")
+		return false
+	}
+	if name != "models/"+publicModel {
+		model["name"], _ = json.Marshal("models/" + publicModel)
+		res.Body, _ = json.Marshal(model)
+		clearGeminiModelEntityHeaders(res.Headers)
+	}
+	return true
+}
+
+func geminiModelResult(model any) *service.UpstreamHTTPResult {
+	body, _ := json.Marshal(model)
+	return &service.UpstreamHTTPResult{StatusCode: http.StatusOK, Body: body, Headers: http.Header{"Content-Type": {"application/json; charset=utf-8"}}}
 }
 
 // GeminiV1BetaModels proxies Gemini native REST endpoints like:
@@ -439,12 +886,30 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	// 2) billing eligibility check (after wait)
 	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, service.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
 		reqLog.Info("gemini.billing_eligibility_check_failed", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
+		if cachedContentBinding == nil && tryAdvanceAPIKeyToNextBillingGroupAfterValidationFailure(c, &apiKey, &subscription, err, streamStarted, false, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
+			reqModel, _ = rebindBillingGroupRequestModel(c, nextKey, urlModel, nil)
+			return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), nextKey.User, nextKey, nextKey.Group, nextSub, service.QuotaPlatform(c.Request.Context(), nextKey))
+		}) {
+			if compositePlatformYieldPending(c) {
+				return
+			}
+			modelName = reqModel
+			channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
+			if channelMapping.Mapped {
+				modelName = channelMapping.MappedModel
+			}
+		} else {
+			if h.handleGeminiMultiGroupRouteUnavailable(c, streamStarted) {
+				return
+			}
+			status, code, message, reason, metadata, retryAfter := billingErrorDetailsWithMetadata(c.Request, err)
+			if retryAfter > 0 {
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+			}
+			service.SetOpsLocalErrorType(c, code, "")
+			googleErrorWithMetadata(c, status, message, reason, metadata)
+			return
 		}
-		googleErrorWithType(c, status, code, "", message)
-		return
 	}
 
 	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
@@ -574,6 +1039,27 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		}
 	}
 	fs := NewFailoverState(maxAccountSwitches, hasBoundSession)
+	advanceGeminiBillingGroup := func(groupErr error) bool {
+		if cachedContentBinding != nil {
+			return false
+		}
+		recordCurrentBillingGroupAccountFailure(c, groupErr, streamStarted, false)
+		if !tryAdvanceAPIKeyToNextBillingGroupValidated(c, &apiKey, &subscription, groupErr, streamStarted, false, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
+			reqModel, _ = rebindBillingGroupRequestModel(c, nextKey, urlModel, nil)
+			return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), nextKey.User, nextKey, nextKey.Group, nextSub, service.QuotaPlatform(c.Request.Context(), nextKey))
+		}) {
+			return false
+		}
+		modelName = reqModel
+		channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
+		if channelMapping.Mapped {
+			modelName = channelMapping.MappedModel
+		}
+		fs = NewFailoverState(h.maxAccountSwitchesGemini, false)
+		sessionBoundAccountID = 0
+		hasBoundSession = false
+		return true
+	}
 
 	// 单账号分组首次 503 就不设模型限流标记，避免设 29s 限流导致后续请求连续快速失败；
 	// 是否单账号分组在 antigravity 账号遇到 503 或模型限流预检查时才判定。
@@ -615,11 +1101,12 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				if !cls.ModelNotFound {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 				}
-				message := cls.Message
-				if !cls.ModelNotFound {
-					message = "No available Gemini accounts: " + err.Error()
+				markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
+				if clientMessage := accountSelectionClientMessage(err); clientMessage != "No available accounts" {
+					googleError(c, http.StatusServiceUnavailable, clientMessage)
+					return
 				}
-				googleError(c, cls.Status, message)
+				googleError(c, http.StatusServiceUnavailable, "No available Gemini accounts: "+err.Error())
 				return
 			}
 			action := fs.HandleSelectionExhausted(c.Request.Context())
@@ -632,6 +1119,12 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				failoverClientGone(c)
 				return
 			default: // FailoverExhausted
+				if advanceGeminiBillingGroup(terminalErr) {
+					continue
+				}
+				if h.handleGeminiMultiGroupRouteUnavailable(c, streamStarted) {
+					return
+				}
 				h.handleGeminiFailoverExhausted(c, fs.LastFailoverErr)
 				return
 			}
@@ -671,6 +1164,9 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		if !selection.Acquired {
 			if selection.WaitPlan == nil {
 				markOpsRoutingCapacityLimited(c)
+				if h.handleGeminiMultiGroupRouteUnavailable(c, streamStarted) {
+					return
+				}
 				googleError(c, http.StatusServiceUnavailable, "No available Gemini accounts")
 				return
 			}
@@ -781,6 +1277,9 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				case FailoverExhausted:
 					if cachedContentBinding != nil {
 						h.handleGeminiCachedContentFailoverExhausted(c, fs.LastFailoverErr)
+						return
+					}
+					if h.handleGeminiMultiGroupRouteUnavailable(c, streamStarted) {
 						return
 					}
 					h.handleGeminiFailoverExhausted(c, fs.LastFailoverErr)
@@ -983,6 +1482,27 @@ func googleClientErrorType(status int) string {
 	default:
 		return ""
 	}
+}
+
+func googleErrorWithReason(c *gin.Context, status int, message, reason string) {
+	googleErrorWithMetadata(c, status, message, reason, nil)
+}
+
+func googleErrorWithMetadata(c *gin.Context, status int, message, reason string, metadata gin.H) {
+	errorPayload := gin.H{
+		"code":    status,
+		"message": message,
+		"status":  googleapi.HTTPStatusToGoogleStatus(status),
+	}
+	if reason = strings.TrimSpace(reason); reason != "" {
+		errorPayload["reason"] = reason
+	}
+	if len(metadata) > 0 {
+		errorPayload["metadata"] = metadata
+	}
+	c.JSON(status, gin.H{
+		"error": errorPayload,
+	})
 }
 
 // googleConcurrencyError 以 Google 错误格式回写并发槽获取失败，状态码与文案

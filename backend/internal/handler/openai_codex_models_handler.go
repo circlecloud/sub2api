@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -11,153 +10,159 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
-// CodexModels serves the Codex models manifest for Codex clients.
-//
-// Codex CLI and the Codex desktop app refresh their model picker from
-// GET {base_url}/models?client_version=... (custom provider mode) or
-// GET /backend-api/codex/models (chatgpt_base_url mode). Both routes land
-// here. Pinned discovery takes precedence over local account model mappings;
-// when disabled, groups with explicit mappings are generated locally;
-// otherwise ChatGPT manifests are proxied verbatim and custom API key manifests
-// receive provider-compatibility normalization plus short-lived caching.
+// CodexModels serves group-specific upstream metadata with local discovery when
+// no discovery account is available. Real upstream errors remain errors.
 func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 	if c.Request.Context().Err() != nil {
 		return
 	}
 	apiKey, ok := middleware2.GetAPIKeyFromContext(c)
-	if !ok || apiKey.Group == nil {
+	if !ok || apiKey == nil || apiKey.Group == nil {
 		h.errorResponse(c, http.StatusUnauthorized, "invalid_request_error", "API key group is required")
 		return
 	}
-	if apiKey.Group.Platform != service.PlatformOpenAI && apiKey.Group.Platform != service.PlatformComposite {
-		h.errorResponse(c, http.StatusNotFound, "not_found_error", "Codex models manifest is only available for OpenAI and Composite groups")
-		return
+	groups := modelRouteGroupsFromContext(c, apiKey)
+	if groups == nil {
+		groups = []*service.Group{apiKey.Group}
 	}
-
-	ifNoneMatch := c.GetHeader("If-None-Match")
-	// 固定账号分支：开启后只用选定账号拉取 manifest，不经过调度器；
-	// 全部不可用/全部失败时按 FallbackToScheduler 决定回退调度器或返回错误。
-	if apiKey.Group.Platform == service.PlatformOpenAI &&
-		apiKey.Group.CodexModelsManifestConfig.Enabled {
-		pinnedManifest, pinnedAccount, pinnedErr := h.gatewayService.FetchPinnedCodexModelsManifest(
-			c.Request.Context(),
-			apiKey.Group,
-			c.Query("client_version"),
-		)
-		if pinnedErr != nil {
-			if c.Request.Context().Err() != nil {
-				return
-			}
-			if !apiKey.Group.CodexModelsManifestConfig.FallbackToScheduler {
-				if errors.Is(pinnedErr, service.ErrNoPinnedCodexModelsAccounts) {
-					h.errorResponse(c, http.StatusServiceUnavailable, "upstream_error", "No available pinned OpenAI accounts")
-					return
-				}
-				h.errorResponse(c, infraerrors.Code(pinnedErr), "upstream_error", infraerrors.Message(pinnedErr))
-				return
-			}
-			// 回退开启：跌入下方调度器循环。
-		} else {
-			// 让 ops 错误日志携带实际拉取成功的首个固定账号。
-			setOpsSelectedAccount(c, pinnedAccount.ID, pinnedAccount.Platform)
-			if err := h.gatewayService.MergeGroupConfiguredCodexModels(c.Request.Context(), apiKey.Group, pinnedManifest, ifNoneMatch); err != nil {
-				h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to build Codex models manifest")
-				return
-			}
-			if c.Request.Context().Err() != nil {
-				return
-			}
-			h.writeCodexModelsResponse(c, apiKey.Group, pinnedManifest)
-			return
-		}
-	}
-
-	if !apiKey.Group.CodexModelsManifestConfig.Enabled {
-		configuredManifest, configured, err := h.gatewayService.BuildGroupConfiguredCodexModelsManifest(
-			c.Request.Context(),
-			apiKey.Group,
-			ifNoneMatch,
-		)
-		if err != nil {
-			if c.Request.Context().Err() != nil {
-				return
-			}
-			h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to build Codex models manifest")
-			return
-		}
-		if configured {
-			h.writeCodexModelsResponse(c, apiKey.Group, configuredManifest)
-			return
-		}
-	}
-
-	maxAccountSwitches := h.maxAccountSwitches
-	if maxAccountSwitches <= 0 {
-		maxAccountSwitches = 3
-	}
-	failedAccountIDs := make(map[int64]struct{})
-	switchCount := 0
-	var lastUpstreamErr error
-
-	for {
-		account, err := h.gatewayService.SelectAccountForModelWithExclusions(c.Request.Context(), apiKey.GroupID, "", "", failedAccountIDs)
-		if err != nil {
-			if c.Request.Context().Err() != nil {
-				return
-			}
-			if lastUpstreamErr != nil {
-				h.errorResponse(c, infraerrors.Code(lastUpstreamErr), "upstream_error", infraerrors.Message(lastUpstreamErr))
-				return
-			}
-			h.errorResponse(c, http.StatusServiceUnavailable, "upstream_error", "No available OpenAI accounts")
-			return
-		}
-		// 让 ops 错误日志携带实际选中的上游账号，便于定位失效账号（#4544）。
-		setOpsSelectedAccount(c, account.ID, account.Platform)
-
-		// The client ETag represents the final group-specific body, so fetch the
-		// source manifest before applying local filtering and alias metadata.
-		manifest, err := h.gatewayService.FetchCodexModelsManifest(c.Request.Context(), account, c.Query("client_version"), "")
-		if err != nil {
-			if c.Request.Context().Err() != nil {
-				return
-			}
-			if service.IsRetryableCodexModelsManifestError(err) && switchCount < maxAccountSwitches {
-				failedAccountIDs[account.ID] = struct{}{}
-				switchCount++
-				lastUpstreamErr = err
-				continue
-			}
-			h.errorResponse(c, infraerrors.Code(err), "upstream_error", infraerrors.Message(err))
-			return
-		}
-		if err := h.gatewayService.CompleteAPIKeyCodexModelsManifestForClient(manifest, account); err != nil {
-			h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to complete Codex models manifest")
-			return
-		}
-		if err := service.ApplyPinnedCodexModelsMapping(manifest, account, apiKey.Group); err != nil {
-			h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to apply model mappings")
-			return
-		}
-		if err := h.gatewayService.MergeGroupConfiguredCodexModels(c.Request.Context(), apiKey.Group, manifest, ifNoneMatch); err != nil {
-			h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to build Codex models manifest")
-			return
-		}
+	manifests := make([]*service.OpenAIModelsResponse, 0, len(groups))
+	for _, group := range groups {
+		manifest, err := h.codexModelsForGroup(c, group)
 		if c.Request.Context().Err() != nil {
 			return
 		}
-
-		h.writeCodexModelsResponse(c, apiKey.Group, manifest)
+		if err != nil {
+			h.errorResponse(c, infraerrors.Code(err), "upstream_error", infraerrors.Message(err))
+			return
+		}
+		manifests = append(manifests, manifest)
+	}
+	response, err := mergeCodexModelsResponses(manifests, c.GetHeader("If-None-Match"))
+	if c.Request.Context().Err() != nil {
 		return
+	}
+	if err != nil {
+		h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to build Codex models manifest")
+		return
+	}
+	if c.Param("model") == "" {
+		for i, group := range groups {
+			h.recordCodexModelsResponseETag(group, manifests[i], response.ETag)
+		}
+	}
+	writeOpenAIModelsResponse(c, response)
+}
+
+func (h *OpenAIGatewayHandler) codexModelsForGroup(c *gin.Context, group *service.Group) (*service.OpenAIModelsResponse, error) {
+	if group.Platform != service.PlatformOpenAI && group.Platform != service.PlatformComposite {
+		return nil, infraerrors.New(http.StatusNotFound, "not_found_error", "Codex models manifest is only available for OpenAI and Composite groups")
+	}
+	ctx := c.Request.Context()
+	var lastUpstreamErr error
+	if group.Platform == service.PlatformOpenAI && group.CodexModelsManifestConfig.Enabled {
+		manifest, account, err := h.gatewayService.FetchPinnedCodexModelsManifest(ctx, group, c.Query("client_version"))
+		if err == nil {
+			if account != nil {
+				setOpsSelectedAccount(c, account.ID, account.Platform)
+			}
+			if err := h.gatewayService.MergeGroupConfiguredCodexModels(ctx, group, manifest, ""); err != nil {
+				return nil, err
+			}
+			return manifest, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !group.CodexModelsManifestConfig.FallbackToScheduler {
+			if noModelDiscoveryAccounts(err) {
+				return h.gatewayService.BuildLocalCodexModelsManifest(ctx, group, "")
+			}
+			return nil, err
+		}
+		if !noModelDiscoveryAccounts(err) {
+			lastUpstreamErr = err
+		}
+	}
+	if !group.CodexModelsManifestConfig.Enabled {
+		manifest, configured, err := h.gatewayService.BuildGroupConfiguredCodexModelsManifest(ctx, group, "")
+		if err != nil {
+			return nil, err
+		}
+		if configured {
+			return manifest, nil
+		}
+	}
+	maxSwitches := h.maxAccountSwitches
+	if maxSwitches <= 0 {
+		maxSwitches = 3
+	}
+	failed := make(map[int64]struct{})
+	for switches := 0; ; switches++ {
+		account, err := h.gatewayService.SelectAccountForModelWithExclusions(ctx, &group.ID, "", "", failed)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if lastUpstreamErr != nil {
+				return nil, lastUpstreamErr
+			}
+			if noModelDiscoveryAccounts(err) {
+				return h.gatewayService.BuildLocalCodexModelsManifest(ctx, group, "")
+			}
+			return nil, err
+		}
+		setOpsSelectedAccount(c, account.ID, account.Platform)
+		if account.IsOpenAISiwc() {
+			return h.gatewayService.FetchSIWCClientModelsManifest(ctx, account, group)
+		}
+		// Fetch the source manifest before applying the group's model policy and client ETag.
+		manifest, err := h.gatewayService.FetchCodexModelsManifest(ctx, account, c.Query("client_version"), "")
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if service.IsRetryableCodexModelsManifestError(err) && switches < maxSwitches {
+				failed[account.ID] = struct{}{}
+				lastUpstreamErr = err
+				continue
+			}
+			return nil, err
+		}
+		if err := h.gatewayService.CompleteAPIKeyCodexModelsManifestForClient(manifest, account); err != nil {
+			return nil, err
+		}
+		if err := service.ApplyPinnedCodexModelsMapping(manifest, account, group); err != nil {
+			return nil, err
+		}
+		if err := h.gatewayService.MergeGroupConfiguredCodexModels(ctx, group, manifest, ""); err != nil {
+			return nil, err
+		}
+		return manifest, nil
 	}
 }
 
-// writeCodexModelsResponse records the ETag the group's manifest is served with,
-// so codex.response.metadata events can be translated to it, and writes the
-// manifest response.
-func (h *OpenAIGatewayHandler) writeCodexModelsResponse(c *gin.Context, group *service.Group, manifest *service.OpenAIModelsResponse) {
-	if group != nil && h.gatewayService != nil {
-		h.gatewayService.RecordCodexModelsManifestETag(group.ID, manifest)
+func mergeCodexModelsResponses(manifests []*service.OpenAIModelsResponse, ifNoneMatch string) (*service.OpenAIModelsResponse, error) {
+	if len(manifests) == 1 {
+		response := *manifests[0]
+		if response.ETag == "" {
+			response.ETag = service.CodexModelsManifestETag(response.Body)
+		}
+		response.NotModified = service.CodexModelsManifestETagMatches(ifNoneMatch, response.ETag)
+		return &response, nil
 	}
-	writeOpenAIModelsResponse(c, manifest)
+	bodies := make([][]byte, 0, len(manifests))
+	for _, manifest := range manifests {
+		bodies = append(bodies, manifest.Body)
+	}
+	return mergeModelDiscoveryResponses(bodies, true, ifNoneMatch)
+}
+
+// Keep the group's upstream ETag sources and record the ETag actually served.
+func (h *OpenAIGatewayHandler) recordCodexModelsResponseETag(group *service.Group, manifest *service.OpenAIModelsResponse, servedETag string) {
+	if group == nil || manifest == nil || h.gatewayService == nil {
+		return
+	}
+	registered := *manifest
+	registered.ETag = servedETag
+	h.gatewayService.RecordCodexModelsManifestETag(group.ID, &registered)
 }

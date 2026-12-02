@@ -414,7 +414,7 @@ func TestScopedAdminRegisteredRoutesExcludeForkOnlyEndpoints(t *testing.T) {
 	for _, path := range []string{"GET /api/v1/admin/model-catalog", "GET /api/v1/admin/proxies/options", "GET /api/v1/admin/groups/:id/models-list-candidates"} {
 		require.False(t, paths[path], path)
 	}
-	for _, path := range []string{"GET /api/v1/admin/proxies", "GET /api/v1/admin/proxies/all", "GET /api/v1/admin/groups/:id/model-allowlist-candidates", "POST /api/v1/admin/accounts/import/codex-session"} {
+	for _, path := range []string{"GET /api/v1/admin/proxies", "GET /api/v1/admin/proxies/all", "GET /api/v1/admin/groups/:id/model-allowlist-candidates", "POST /api/v1/admin/accounts/import/codex-session", "POST /api/v1/admin/users", "POST /api/v1/admin/users/:id/api-keys", "GET /api/v1/admin/users/:id/api-keys", "POST /api/v1/admin/redeem-codes/create-and-redeem"} {
 		require.True(t, paths[path], path)
 	}
 }

@@ -332,6 +332,92 @@ func TestSimpleModeBypassesQuotaCheck(t *testing.T) {
 		require.Equal(t, http.StatusTooManyRequests, w.Code)
 		require.Contains(t, w.Body.String(), "USAGE_LIMIT_EXCEEDED")
 	})
+
+	t.Run("standard_mode_enforces_quota_check_uses_english_when_requested", func(t *testing.T) {
+		cfg := &config.Config{RunMode: config.RunModeStandard}
+		apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+
+		now := time.Now()
+		sub := &service.UserSubscription{
+		}
+		subscriptionRepo := &stubUserSubscriptionRepo{
+			getActive: func(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error) {
+				if userID != sub.UserID || groupID != sub.GroupID {
+					return nil, service.ErrSubscriptionNotFound
+				}
+				clone := *sub
+				return &clone, nil
+			},
+			updateStatus:   func(ctx context.Context, subscriptionID int64, status string) error { return nil },
+			activateWindow: func(ctx context.Context, id int64, dailyStart, periodicStart time.Time) error { return nil },
+			resetDaily:     func(ctx context.Context, id int64, start time.Time) error { return nil },
+			resetWeekly:    func(ctx context.Context, id int64, start time.Time) error { return nil },
+			resetMonthly:   func(ctx context.Context, id int64, start time.Time) error { return nil },
+		}
+		subscriptionService := service.NewSubscriptionService(nil, subscriptionRepo, nil, nil, cfg)
+		router := newAuthTestRouter(apiKeyService, subscriptionService, cfg)
+
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/t", nil)
+		req.Header.Set("x-api-key", apiKey.Key)
+		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+		router.ServeHTTP(w, req)
+
+		require.Contains(t, w.Body.String(), "sub")
+	})
+}
+
+
+func TestAPIKeyAuthLocalizesBillingStatusErrors(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	user := &service.User{ID: 7, Role: service.RoleUser, Status: service.StatusActive, Balance: 10, Concurrency: 3}
+
+	tests := []struct {
+		name       string
+		status     string
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "api key quota exhausted uses localized message",
+			status:     service.StatusAPIKeyQuotaExhausted,
+			wantStatus: http.StatusTooManyRequests,
+			wantCode:   "API_KEY_QUOTA_EXHAUSTED",
+		},
+		{
+			name:       "api key expired uses localized message",
+			status:     service.StatusAPIKeyExpired,
+			wantStatus: http.StatusForbidden,
+			wantCode:   "API_KEY_EXPIRED",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			apiKey := &service.APIKey{ID: 100, UserID: user.ID, Key: "test-key", Status: tt.status, User: user}
+			apiKeyRepo := &stubApiKeyRepo{getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+				if key != apiKey.Key {
+					return nil, service.ErrAPIKeyNotFound
+				}
+				clone := *apiKey
+				return &clone, nil
+			}}
+			cfg := &config.Config{RunMode: config.RunModeStandard}
+			apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+			router := newAuthTestRouter(apiKeyService, nil, cfg)
+
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/t", nil)
+			req.Header.Set("x-api-key", apiKey.Key)
+			req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+			router.ServeHTTP(w, req)
+
+			require.Equal(t, tt.wantStatus, w.Code)
+			require.Contains(t, w.Body.String(), tt.wantCode)
+			require.NotEmpty(t, w.Body.String())
+		})
+	}
 }
 
 func TestAPIKeyAuthSetsGroupContext(t *testing.T) {
@@ -761,6 +847,211 @@ func TestAPIKeyAuthMarksOnlyExpectedIngressRejections(t *testing.T) {
 			require.Contains(t, w.Body.String(), tt.wantCode)
 			require.Equal(t, tt.wantReason != "", rejected)
 			require.Equal(t, tt.wantReason, reason)
+		})
+	}
+}
+
+func TestAPIKeyAuthMultiGroupRouteSkipsDisabledPrimary(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	primary := &service.Group{ID: 1, Name: "primary", Status: service.StatusDisabled, Hydrated: true, Platform: service.PlatformAnthropic, SubscriptionType: service.SubscriptionTypeStandard}
+	backup := &service.Group{ID: 2, Name: "backup", Status: service.StatusActive, Hydrated: true, Platform: service.PlatformAnthropic, SubscriptionType: service.SubscriptionTypeStandard}
+	user := &service.User{ID: 7, Role: service.RoleUser, Status: service.StatusActive, Balance: 10, Concurrency: 3}
+	apiKey := &service.APIKey{
+		ID:      100,
+		UserID:  user.ID,
+		Key:     "route-disabled-primary-key",
+		Status:  service.StatusActive,
+		User:    user,
+		Group:   primary,
+		GroupID: &primary.ID,
+		GroupRoute: &service.APIKeyGroupRoute{
+			Groups: []*service.Group{primary, backup},
+		},
+	}
+	apiKeyRepo := &stubApiKeyRepo{getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+		if key != apiKey.Key {
+			return nil, service.ErrAPIKeyNotFound
+		}
+		return apiKey, nil
+	}}
+
+	cfg := &config.Config{RunMode: config.RunModeStandard}
+	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	router := gin.New()
+	router.Use(gin.HandlerFunc(NewAPIKeyAuthMiddleware(apiKeyService, nil, cfg)))
+	router.GET("/t", func(c *gin.Context) {
+		selected, ok := GetAPIKeyFromContext(c)
+		require.True(t, ok)
+		require.NotSame(t, apiKey, selected)
+		require.Equal(t, backup.ID, selected.Group.ID)
+		require.Equal(t, backup.ID, *selected.GroupID)
+		selection, ok := GetBillingGroupSelectionFromContext(c)
+		require.True(t, ok)
+		require.Equal(t, backup.ID, selection.Group.ID)
+		require.Equal(t, 1, selection.SortOrder)
+		ctxGroup, ok := c.Request.Context().Value(ctxkey.Group).(*service.Group)
+		require.True(t, ok)
+		require.Equal(t, backup.ID, ctxGroup.ID)
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/t", nil)
+	req.Header.Set("x-api-key", apiKey.Key)
+	router.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+}
+
+func TestAPIKeyAuthMultiGroupRouteSkipsDisabledBackup(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	first := &service.Group{ID: 1, Name: "first", Status: service.StatusActive, Hydrated: true, Platform: service.PlatformAnthropic, SubscriptionType: service.SubscriptionTypeStandard}
+	disabled := &service.Group{ID: 2, Name: "disabled", Status: service.StatusDisabled, Hydrated: true, Platform: service.PlatformAnthropic, SubscriptionType: service.SubscriptionTypeStandard}
+	third := &service.Group{ID: 3, Name: "third", Status: service.StatusActive, Hydrated: true, Platform: service.PlatformAnthropic, SubscriptionType: service.SubscriptionTypeStandard}
+	user := &service.User{ID: 7, Role: service.RoleUser, Status: service.StatusActive, Balance: 10, Concurrency: 3}
+	apiKey := &service.APIKey{ID: 100, UserID: user.ID, Key: "route-disabled-backup-key", Status: service.StatusActive, User: user, Group: first, GroupID: &first.ID, GroupRoute: &service.APIKeyGroupRoute{Groups: []*service.Group{first, disabled, third}}}
+	apiKeyRepo := &stubApiKeyRepo{getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+		if key != apiKey.Key {
+			return nil, service.ErrAPIKeyNotFound
+		}
+		return apiKey, nil
+	}}
+
+	cfg := &config.Config{RunMode: config.RunModeStandard}
+	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	router := gin.New()
+	router.Use(gin.HandlerFunc(NewAPIKeyAuthMiddleware(apiKeyService, nil, cfg)))
+	router.GET("/t", func(c *gin.Context) {
+		candidates, ok := GetBillingGroupCandidatesFromContext(c)
+		require.True(t, ok)
+		require.Len(t, candidates, 2)
+		require.Equal(t, first.ID, candidates[0].Group.ID)
+		require.Equal(t, 0, candidates[0].SortOrder)
+		require.Equal(t, third.ID, candidates[1].Group.ID)
+		require.Equal(t, 2, candidates[1].SortOrder)
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/t", nil)
+	req.Header.Set("x-api-key", apiKey.Key)
+	router.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+}
+
+func TestAPIKeyAuthMultiGroupRouteAllGroupsDisabledReturnsNoAvailableBillingGroup(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	first := &service.Group{ID: 1, Name: "first", Status: service.StatusDisabled, Hydrated: true, Platform: service.PlatformAnthropic, SubscriptionType: service.SubscriptionTypeStandard}
+	second := &service.Group{ID: 2, Name: "second", Status: service.StatusDisabled, Hydrated: true, Platform: service.PlatformAnthropic, SubscriptionType: service.SubscriptionTypeStandard}
+	user := &service.User{ID: 7, Role: service.RoleUser, Status: service.StatusActive, Balance: 10, Concurrency: 3}
+	apiKey := &service.APIKey{ID: 100, UserID: user.ID, Key: "route-all-disabled-key", Status: service.StatusActive, User: user, Group: first, GroupID: &first.ID, GroupRoute: &service.APIKeyGroupRoute{Groups: []*service.Group{first, second}}}
+	apiKeyRepo := &stubApiKeyRepo{getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+		if key != apiKey.Key {
+			return nil, service.ErrAPIKeyNotFound
+		}
+		return apiKey, nil
+	}}
+
+	cfg := &config.Config{RunMode: config.RunModeStandard}
+	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	router := newAuthTestRouter(apiKeyService, nil, cfg)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/t", nil)
+	req.Header.Set("x-api-key", apiKey.Key)
+	router.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusForbidden, w.Code)
+	require.Contains(t, w.Body.String(), "NO_AVAILABLE_BILLING_GROUP")
+}
+
+func TestAPIKeyAuthMultiGroupRouteOpenAIEndpointsUseOpenAIEnvelopeOnEarlyAbort(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	first := &service.Group{ID: 1, Name: "first", Status: service.StatusDisabled, Hydrated: true, Platform: service.PlatformOpenAI, SubscriptionType: service.SubscriptionTypeStandard}
+	second := &service.Group{ID: 2, Name: "second", Status: service.StatusDisabled, Hydrated: true, Platform: service.PlatformOpenAI, SubscriptionType: service.SubscriptionTypeStandard}
+	user := &service.User{ID: 7, Role: service.RoleUser, Status: service.StatusActive, Balance: 10, Concurrency: 3}
+	apiKey := &service.APIKey{
+		ID:      100,
+		UserID:  user.ID,
+		Key:     "route-openai-envelope-key",
+		Status:  service.StatusActive,
+		User:    user,
+		Group:   first,
+		GroupID: &first.ID,
+		GroupRoute: &service.APIKeyGroupRoute{
+			Groups: []*service.Group{first, second},
+		},
+	}
+	apiKeyRepo := &stubApiKeyRepo{getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+		if key != apiKey.Key {
+			return nil, service.ErrAPIKeyNotFound
+		}
+		return apiKey, nil
+	}}
+	cfg := &config.Config{RunMode: config.RunModeStandard}
+	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+
+	for _, endpoint := range []struct {
+		method string
+		path   string
+	}{
+		{method: http.MethodPost, path: "/v1/embeddings"},
+		{method: http.MethodPost, path: "/embeddings"},
+		{method: http.MethodPost, path: "/v1/files"},
+		{method: http.MethodPost, path: "/v1/images/generations"},
+		{method: http.MethodPost, path: "/images/generations"},
+		{method: http.MethodPost, path: "/v1/images/edits"},
+		{method: http.MethodPost, path: "/images/edits"},
+		{method: http.MethodPost, path: "/v1/images/generations/async"},
+		{method: http.MethodPost, path: "/images/generations/async"},
+		{method: http.MethodPost, path: "/v1/images/edits/async"},
+		{method: http.MethodPost, path: "/images/edits/async"},
+		{method: http.MethodPost, path: "/v1/images/preuploads"},
+		{method: http.MethodPost, path: "/images/preuploads"},
+		{method: http.MethodPost, path: "/v1/images/batches"},
+		{method: http.MethodPost, path: "/v1/alpha/search"},
+		{method: http.MethodPost, path: "/alpha/search"},
+		{method: http.MethodPost, path: "/backend-api/codex/alpha/search"},
+	} {
+		t.Run(endpoint.method+" "+endpoint.path, func(t *testing.T) {
+			router := gin.New()
+			router.Use(gin.HandlerFunc(NewAPIKeyAuthMiddleware(apiKeyService, nil, cfg)))
+			handlerCalled := false
+			router.Handle(endpoint.method, endpoint.path, func(c *gin.Context) {
+				handlerCalled = true
+				c.Status(http.StatusNoContent)
+			})
+
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(endpoint.method, endpoint.path, nil)
+			req.Header.Set("x-api-key", apiKey.Key)
+			router.ServeHTTP(w, req)
+
+			require.Equal(t, http.StatusForbidden, w.Code)
+			require.False(t, handlerCalled, "middleware should abort before the endpoint handler")
+
+			var payload struct {
+				Error struct {
+					Type     string `json:"type"`
+					Message  string `json:"message"`
+					Reason   string `json:"reason"`
+					Metadata struct {
+						GroupFailures []service.APIKeyGroupFailure `json:"group_failures"`
+					} `json:"metadata"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &payload))
+			require.Equal(t, "api_error", payload.Error.Type)
+			require.Equal(t, "当前请求无可用分组", payload.Error.Message)
+			require.Equal(t, "multi_group_route_unavailable", payload.Error.Reason)
+			require.Empty(t, payload.Error.Metadata.GroupFailures)
+			require.NotContains(t, w.Body.String(), "first")
+			require.NotContains(t, w.Body.String(), "second")
 		})
 	}
 }
@@ -1254,6 +1545,60 @@ func TestAPIKeyAuthTouchLastUsedFailureDoesNotBlock(t *testing.T) {
 	require.Equal(t, 1, touchCalls)
 }
 
+func TestAPIKeyAuthRouteSelectionRebindsRPMOverride(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	primaryOverride := 10
+	selectedOverride := 20
+	legacyGroup := &service.Group{ID: 1, Name: "legacy", Status: service.StatusActive, Hydrated: true, Platform: service.PlatformAnthropic, SubscriptionType: service.SubscriptionTypeStandard}
+	routeGroup := &service.Group{ID: 2, Name: "route", Status: service.StatusActive, Hydrated: true, Platform: service.PlatformAnthropic, SubscriptionType: service.SubscriptionTypeStandard}
+	user := &service.User{ID: 7, Role: service.RoleUser, Status: service.StatusActive, Balance: 10, Concurrency: 3, UserGroupRPMOverride: &primaryOverride}
+	apiKey := &service.APIKey{
+		ID:     100,
+		UserID: user.ID,
+		Key:    "route-rpm-key",
+		Status: service.StatusActive,
+		User:   user,
+		Group:  legacyGroup,
+		GroupRoute: &service.APIKeyGroupRoute{
+			GroupIDs: []int64{routeGroup.ID},
+			Groups:   []*service.Group{routeGroup},
+			UserGroupRPMOverrides: map[int64]*int{
+				legacyGroup.ID: &primaryOverride,
+				routeGroup.ID:  &selectedOverride,
+			},
+		},
+	}
+	apiKey.GroupID = &legacyGroup.ID
+
+	apiKeyRepo := &stubApiKeyRepo{getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+		if key != apiKey.Key {
+			return nil, service.ErrAPIKeyNotFound
+		}
+		return apiKey, nil
+	}}
+	routeRepo := &stubGroupRouteRepo{route: apiKey.GroupRoute}
+	rpmRepo := &stubRPMOverrideRepo{overrides: apiKey.GroupRoute.UserGroupRPMOverrides}
+	cfg := &config.Config{RunMode: config.RunModeStandard}
+	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, rpmRepo, nil, cfg, service.WithAPIKeyGroupRouteRepository(routeRepo))
+	router := gin.New()
+	router.Use(gin.HandlerFunc(NewAPIKeyAuthMiddleware(apiKeyService, nil, cfg)))
+	router.GET("/t", func(c *gin.Context) {
+		selected, ok := GetAPIKeyFromContext(c)
+		require.True(t, ok)
+		require.NotNil(t, selected.User.UserGroupRPMOverride)
+		require.Equal(t, selectedOverride, *selected.User.UserGroupRPMOverride)
+		require.Equal(t, primaryOverride, *apiKey.User.UserGroupRPMOverride, "cached API key user override must not be mutated")
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/t", nil)
+	req.Header.Set("x-api-key", apiKey.Key)
+	router.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+}
 func TestAPIKeyAuthTouchesLastUsedInStandardMode(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -1433,12 +1778,15 @@ func TestAPIKeyAuthAllowsBalanceBelowMinimumReserve(t *testing.T) {
 		Balance:     0.005,
 		Concurrency: 3,
 	}
+	group := &service.Group{ID: 1, Name: "standard", Status: service.StatusActive, Hydrated: true, SubscriptionType: service.SubscriptionTypeStandard}
 	apiKey := &service.APIKey{
-		ID:     103,
-		UserID: user.ID,
-		Key:    "held-balance-low",
-		Status: service.StatusActive,
-		User:   user,
+		ID:      103,
+		UserID:  user.ID,
+		Key:     "held-balance-low",
+		Status:  service.StatusActive,
+		User:    user,
+		GroupID: &group.ID,
+		Group:   group,
 	}
 	apiKeyRepo := &stubApiKeyRepo{
 		getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
@@ -1477,12 +1825,15 @@ func TestAPIKeyAuthRejectsExhaustedBalance(t *testing.T) {
 		Balance:     0,
 		Concurrency: 3,
 	}
+	group := &service.Group{ID: 1, Name: "standard", Status: service.StatusActive, Hydrated: true, SubscriptionType: service.SubscriptionTypeStandard}
 	apiKey := &service.APIKey{
-		ID:     104,
-		UserID: user.ID,
-		Key:    "held-balance-zero",
-		Status: service.StatusActive,
-		User:   user,
+		ID:      104,
+		UserID:  user.ID,
+		Key:     "held-balance-zero",
+		Status:  service.StatusActive,
+		User:    user,
+		GroupID: &group.ID,
+		Group:   group,
 	}
 	apiKeyRepo := &stubApiKeyRepo{
 		getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
@@ -1506,7 +1857,49 @@ func TestAPIKeyAuthRejectsExhaustedBalance(t *testing.T) {
 	router.ServeHTTP(w, req)
 
 	require.Equal(t, http.StatusForbidden, w.Code)
-	requireAPIKeyAuthError(t, w, "INSUFFICIENT_BALANCE", "Insufficient account balance")
+	requireAPIKeyAuthError(t, w, "INSUFFICIENT_BALANCE", "余额不足，请充值或等待订阅额度重置 账户余额不足")
+}
+
+func TestAPIKeyAuthRouteSelectionShallowCopiesAPIKey(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	legacyGroup := &service.Group{ID: 1, Name: "legacy", Status: service.StatusActive, Hydrated: true, Platform: service.PlatformAnthropic, SubscriptionType: service.SubscriptionTypeStandard}
+	routeGroup := &service.Group{ID: 2, Name: "route", Status: service.StatusActive, Hydrated: true, Platform: service.PlatformAnthropic, SubscriptionType: service.SubscriptionTypeStandard}
+	user := &service.User{ID: 7, Role: service.RoleUser, Status: service.StatusActive, Balance: 10, Concurrency: 3}
+	apiKey := &service.APIKey{ID: 100, UserID: user.ID, Key: "route-key", Status: service.StatusActive, User: user, Group: legacyGroup, GroupRoute: &service.APIKeyGroupRoute{Groups: []*service.Group{routeGroup}}}
+	apiKey.GroupID = &legacyGroup.ID
+
+	apiKeyRepo := &stubApiKeyRepo{getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+		if key != apiKey.Key {
+			return nil, service.ErrAPIKeyNotFound
+		}
+		return apiKey, nil
+	}}
+
+	cfg := &config.Config{RunMode: config.RunModeStandard}
+	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	router := gin.New()
+	router.Use(gin.HandlerFunc(NewAPIKeyAuthMiddleware(apiKeyService, nil, cfg)))
+	router.GET("/t", func(c *gin.Context) {
+		selected, ok := GetAPIKeyFromContext(c)
+		require.True(t, ok)
+		require.NotSame(t, apiKey, selected)
+		require.Equal(t, routeGroup.ID, selected.Group.ID)
+		require.Equal(t, routeGroup.ID, *selected.GroupID)
+		require.Equal(t, legacyGroup.ID, apiKey.Group.ID, "cached API key must not be mutated")
+		require.Equal(t, legacyGroup.ID, *apiKey.GroupID, "cached API key group id must not be mutated")
+		groupFromCtx, ok := c.Request.Context().Value(ctxkey.Group).(*service.Group)
+		require.True(t, ok)
+		require.Equal(t, routeGroup.ID, groupFromCtx.ID)
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/t", nil)
+	req.Header.Set("x-api-key", apiKey.Key)
+	router.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
 }
 
 func TestAPIKeyAuthOpenAIQuotaErrorFormat(t *testing.T) {
@@ -1602,6 +1995,42 @@ func requireAPIKeyAuthError(t *testing.T, w *httptest.ResponseRecorder, code, me
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	require.Equal(t, code, resp.Code)
 	require.Equal(t, message, resp.Message)
+}
+
+type stubRPMOverrideRepo struct {
+	service.UserGroupRateRepository
+	overrides map[int64]*int
+}
+
+func (r *stubRPMOverrideRepo) GetRPMOverrideByUserAndGroup(_ context.Context, _ int64, groupID int64) (*int, error) {
+	return r.overrides[groupID], nil
+}
+
+type stubGroupRouteRepo struct {
+	route *service.APIKeyGroupRoute
+}
+
+func (r *stubGroupRouteRepo) EnableByAPIKeyID(context.Context, int64, []int64) error {
+	return errors.New("not implemented")
+}
+func (r *stubGroupRouteRepo) DisableByAPIKeyID(context.Context, int64, int64) error {
+	return errors.New("not implemented")
+}
+func (r *stubGroupRouteRepo) GetByAPIKeyID(context.Context, int64) (*service.APIKeyGroupRoute, error) {
+	if r.route == nil {
+		return nil, service.ErrAPIKeyGroupRouteNotFound
+	}
+	clone := *r.route
+	clone.GroupIDs = append([]int64(nil), r.route.GroupIDs...)
+	clone.Groups = append([]*service.Group(nil), r.route.Groups...)
+	clone.UserGroupRPMOverrides = r.route.UserGroupRPMOverrides
+	return &clone, nil
+}
+func (r *stubGroupRouteRepo) GetByAPIKeyIDs(context.Context, []int64) (map[int64]*service.APIKeyGroupRoute, error) {
+	return nil, errors.New("not implemented")
+}
+func (r *stubGroupRouteRepo) ListAPIKeyIDsByGroupID(context.Context, int64) ([]int64, error) {
+	return nil, errors.New("not implemented")
 }
 
 type stubApiKeyRepo struct {
@@ -1871,6 +2300,9 @@ func (r *stubUserSubscriptionRepo) IncrementUsage(ctx context.Context, id int64,
 	return errors.New("not implemented")
 }
 
-func (r *stubUserSubscriptionRepo) BatchUpdateExpiredStatus(ctx context.Context) (int64, error) {
-	return 0, errors.New("not implemented")
+func (r *stubUserSubscriptionRepo) ListActiveUserIDsByGroupID(ctx context.Context, groupID int64) ([]int64, error) {
+	return nil, errors.New("not implemented")
+}
+func (r *stubUserSubscriptionRepo) BatchUpdateExpiredStatus(ctx context.Context) ([]service.ExpiredSubscriptionRef, error) {
+	return nil, errors.New("not implemented")
 }

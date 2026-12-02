@@ -181,6 +181,12 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 		if slotResult == openAISlotAcquireProfitVetoed {
 			// 利润终检否决：排除该账号重新选号；否决次数达上限则按无可用账号终止。
 			if !recordOpenAIProfitVeto(failedAccountIDs, account.ID, &profitVetoCount) {
+				if advanceAlphaSearchBillingGroup(errors.New("account profit admission rejected")) {
+					continue
+				}
+				if h.handleOpenAIMultiGroupRouteUnavailable(c, streamStarted) {
+					return
+				}
 				h.handleOpenAIProfitVetoExhausted(c, streamStarted, reqLog, profitVetoCount)
 				return
 			}
@@ -261,11 +267,23 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 		failedAccountIDs[account.ID] = struct{}{}
 		lastFailoverErr = failoverErr
 		if switchCount >= h.maxAccountSwitches {
+			if advanceAlphaSearchBillingGroup(failoverErr) {
+				continue
+			}
+			if h.handleOpenAIMultiGroupRouteUnavailable(c, streamStarted) {
+				return
+			}
 			h.handleFailoverExhausted(c, failoverErr, false)
 			return
 		}
 		switchCount++
 		if h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
+			if advanceAlphaSearchBillingGroup(failoverErr) {
+				continue
+			}
+			if h.handleOpenAIMultiGroupRouteUnavailable(c, streamStarted) {
+				return
+			}
 			h.handleFailoverExhausted(c, failoverErr, false)
 			return
 		}

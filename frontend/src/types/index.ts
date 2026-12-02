@@ -684,6 +684,7 @@ export interface AdminGroup extends Group {
 
   // 分组排序
   sort_order: number
+
 }
 
 export interface ModelAllowlist {
@@ -757,6 +758,30 @@ export interface CompositeRouteDecision {
   reason?: string
 }
 
+export interface VirtualGroup {
+  id: string
+  name: string
+  description: string
+  group_ids: number[]
+  sort_order: number
+}
+
+export interface VirtualGroupPayload {
+  name: string
+  description: string
+  group_ids: number[]
+  sort_order: number
+}
+
+export interface ApiKeyGroupRoute {
+  api_key_id?: number
+  group_ids: number[]
+  groups?: Group[]
+  user_group_rpm_overrides?: Record<number, number | null>
+  created_at?: string
+  updated_at?: string
+}
+
 export interface ApiKey {
   id: number
   user_id: number
@@ -775,6 +800,8 @@ export interface ApiKey {
   updated_at: string
   current_concurrency: number
   group?: Group
+  multi_group_routing_enabled?: boolean
+  group_route?: ApiKeyGroupRoute | null
   rate_limit_5h: number
   rate_limit_1d: number
   rate_limit_7d: number
@@ -800,6 +827,8 @@ export interface CreateApiKeyRequest {
   rate_limit_5h?: number
   rate_limit_1d?: number
   rate_limit_7d?: number
+  multi_group_routing_enabled?: boolean
+  billing_group_ids?: number[]
 }
 
 export interface UpdateApiKeyRequest {
@@ -815,6 +844,8 @@ export interface UpdateApiKeyRequest {
   rate_limit_1d?: number
   rate_limit_7d?: number
   reset_rate_limit_usage?: boolean
+  multi_group_routing_enabled?: boolean
+  billing_group_ids?: number[]
 }
 
 export interface CreateGroupRequest {
@@ -2147,6 +2178,12 @@ export interface UsageLog {
   // 计费模式
   billing_mode?: string | null
 
+  // 多分组路由记录（/v1/usage 与使用记录接口兼容返回）
+  multi_group_routing_enabled?: boolean
+  current_group?: Group | null
+  group_ids?: number[]
+  current_group_unavailable_reason?: string | null
+
   created_at: string
 
   user?: User
@@ -2158,6 +2195,73 @@ export interface UsageLog {
 export interface UsageLogAccountSummary {
   id: number
   name: string
+}
+
+export interface PublicKeyDailyUsagePoint {
+  date: string
+  requests: number
+  input_tokens: number
+  output_tokens: number
+  cache_read_tokens: number
+  cache_write_tokens: number
+  total_tokens: number
+  cost: number
+  actual_cost?: number
+}
+
+export interface PublicKeyUsageResponse {
+  mode?: string
+  isValid?: boolean
+  status?: string
+  planName?: string
+  billing_mode?: string | null
+  multi_group_routing_enabled?: boolean
+  current_group?: Group | null
+  group_ids?: number[]
+  current_group_unavailable_reason?: string | null
+  remaining?: number | null
+  balance?: number | null
+  expires_at?: string | null
+  days_until_expiry?: number | null
+  quota?: {
+    used: number
+    limit: number
+    remaining: number
+  } | null
+  rate_limits?: Array<{
+    window: string
+    used: number
+    limit: number
+    reset_at?: string | null
+  }>
+  subscription?: {
+    daily_usage_usd: number
+    weekly_usage_usd: number
+    monthly_usage_usd: number
+    daily_limit_usd: number | null
+    weekly_limit_usd: number | null
+    monthly_limit_usd: number | null
+    expires_at?: string | null
+  } | null
+  usage?: {
+    today?: Record<string, number | null | undefined>
+    total?: Record<string, number | null | undefined>
+    rpm?: number
+    tpm?: number
+    average_duration_ms?: number
+  }
+  daily_usage?: PublicKeyDailyUsagePoint[]
+  model_stats?: Array<Partial<ModelStat> & {
+    model?: string
+    requests?: number
+    input_tokens?: number
+    output_tokens?: number
+    cache_creation_tokens?: number
+    cache_read_tokens?: number
+    total_tokens?: number
+    cost?: number
+    actual_cost?: number
+  }>
 }
 
 export interface AdminUsageLog extends UsageLog {

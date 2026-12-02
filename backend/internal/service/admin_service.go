@@ -52,6 +52,7 @@ type AdminService interface {
 	// It never creates a group.
 	RecoverDuplicateGroup(ctx context.Context, id int64, actorScope, operationKey string) (*Group, error)
 	UpdateGroup(ctx context.Context, id int64, input *UpdateGroupInput) (*Group, error)
+	BulkUpdateGroups(ctx context.Context, input *BulkUpdateGroupsInput) (*BulkUpdateGroupsResult, error)
 	DeleteGroup(ctx context.Context, id int64) error
 	DeleteGroupIfEmpty(ctx context.Context, id int64) error
 	ListCompositeRoutes(ctx context.Context, groupID int64) ([]CompositeModelRoute, error)
@@ -68,7 +69,7 @@ type AdminService interface {
 	UpdateGroupSortOrders(ctx context.Context, updates []GroupSortOrderUpdate) error
 
 	// API Key management (admin)
-	AdminUpdateAPIKeyGroupID(ctx context.Context, keyID int64, groupID *int64) (*AdminUpdateAPIKeyGroupIDResult, error)
+	AdminUpdateAPIKeyGroupID(ctx context.Context, keyID int64, groupID *int64, multiGroupRoutingEnabled *bool, billingGroupIDs *[]int64) (*AdminUpdateAPIKeyGroupIDResult, error)
 	AdminResetAPIKeyRateLimitUsage(ctx context.Context, keyID int64) (*APIKey, error)
 
 	// ReplaceUserGroup 替换用户的专属分组：授予新分组权限、迁移 Key、移除旧分组权限
@@ -751,6 +752,7 @@ type adminServiceImpl struct {
 	apiKeyRepo           APIKeyRepository
 	redeemCodeRepo       RedeemCodeRepository
 	userGroupRateRepo    UserGroupRateRepository
+	groupRouteRepo       APIKeyGroupRouteRepository
 	userRPMCache         UserRPMCache
 	billingCacheService  *BillingCacheService
 	proxyProber          ProxyExitInfoProber
@@ -798,6 +800,7 @@ func NewAdminService(
 	apiKeyRepo APIKeyRepository,
 	redeemCodeRepo RedeemCodeRepository,
 	userGroupRateRepo UserGroupRateRepository,
+	groupRouteRepo APIKeyGroupRouteRepository,
 	userRPMCache UserRPMCache,
 	billingCacheService *BillingCacheService,
 	proxyProber ProxyExitInfoProber,
@@ -830,6 +833,7 @@ func NewAdminService(
 		apiKeyRepo:           apiKeyRepo,
 		redeemCodeRepo:       redeemCodeRepo,
 		userGroupRateRepo:    userGroupRateRepo,
+		groupRouteRepo:       groupRouteRepo,
 		userRPMCache:         userRPMCache,
 		billingCacheService:  billingCacheService,
 		proxyProber:          proxyProber,
@@ -860,6 +864,7 @@ func ProvideAdminService(
 	proxyRepo ProxyRepository,
 	proxyPoolMemberRepo ProxyPoolMemberRepository,
 	apiKeyRepo APIKeyRepository,
+	groupRouteRepo APIKeyGroupRouteRepository,
 	redeemCodeRepo RedeemCodeRepository,
 	userGroupRateRepo UserGroupRateRepository,
 	userRPMCache UserRPMCache,
@@ -889,6 +894,7 @@ func ProvideAdminService(
 		apiKeyRepo,
 		redeemCodeRepo,
 		userGroupRateRepo,
+		groupRouteRepo,
 		userRPMCache,
 		billingCacheService,
 		proxyProber,

@@ -6,6 +6,23 @@
     @close="emit('close')"
   >
     <div class="space-y-4">
+      <div class="rounded-lg border border-gray-200 bg-gray-50 p-4 dark:border-dark-700 dark:bg-dark-800/60">
+        <div class="grid gap-3 text-sm sm:grid-cols-2">
+          <div>
+            <span class="text-gray-500 dark:text-gray-400">{{ t('keys.multiGroupRouting') }}</span>
+            <div class="mt-1 font-medium text-gray-900 dark:text-white">
+              {{ multiGroupRoutingEnabled ? t('common.enabled') : t('common.disabled') }}
+            </div>
+          </div>
+          <div>
+            <span class="text-gray-500 dark:text-gray-400">{{ t('keys.groupRouteOrder') }}</span>
+            <div class="mt-1 font-mono text-xs text-gray-900 dark:text-white">
+              {{ groupIdsDisplay }}
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- No Group Assigned Warning -->
       <div v-if="!platform" class="flex items-start gap-3 p-4 rounded-lg bg-yellow-50 dark:bg-yellow-900/20 border border-yellow-200 dark:border-yellow-800">
         <svg class="w-5 h-5 text-yellow-500 flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.5">
@@ -290,6 +307,8 @@ interface Props {
   platform: GroupPlatform | null
   claudeCodeOnly?: boolean
   allowMessagesDispatch?: boolean
+  multiGroupRoutingEnabled?: boolean
+  groupIds?: number[]
 }
 
 interface Emits {
@@ -354,6 +373,8 @@ const codexManifestContext = computed(() => {
   if (!showCodexModelCatalog.value) return ''
   return `${props.platform}|${props.baseUrl}|${props.apiKey}`
 })
+
+const groupIdsDisplay = computed(() => props.groupIds?.length ? props.groupIds.join(' → ') : '-')
 
 // Reset tabs when platform changes
 const defaultClientTab = computed(() => {

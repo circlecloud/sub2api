@@ -354,6 +354,13 @@ type CompositeRoutePreviewRequest struct {
 	Endpoint string `json:"endpoint" binding:"omitempty,oneof=any messages count_tokens responses chat_completions embeddings images gemini"`
 }
 
+// BulkUpdateGroupsRequest represents field-mask based bulk group updates.
+type BulkUpdateGroupsRequest struct {
+	GroupIDs  []int64                      `json:"group_ids"`
+	FieldMask []string                     `json:"field_mask"`
+	Patch     service.BulkUpdateGroupPatch `json:"patch"`
+}
+
 // List handles listing all groups with pagination
 // GET /api/v1/admin/groups
 func (h *GroupHandler) List(c *gin.Context) {
@@ -894,6 +901,39 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		return
 	}
 	response.Success(c, dto.GroupFromServiceAdmin(group))
+}
+
+// BulkUpdateGroups handles updating selected fields for multiple groups.
+// POST /api/v1/admin/groups/bulk-update
+func (h *GroupHandler) BulkUpdateGroups(c *gin.Context) {
+	if h.rejectUnsupportedSimpleModeOperation(c, "advanced") {
+		return
+	}
+	var req BulkUpdateGroupsRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+	if len(req.GroupIDs) == 0 {
+		response.BadRequest(c, "group_ids is required")
+		return
+	}
+	if len(req.FieldMask) == 0 {
+		response.BadRequest(c, "field_mask is required")
+		return
+	}
+
+	result, err := h.adminService.BulkUpdateGroups(c.Request.Context(), &service.BulkUpdateGroupsInput{
+		GroupIDs:  req.GroupIDs,
+		FieldMask: req.FieldMask,
+		Patch:     req.Patch,
+	})
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	response.Success(c, result)
 }
 
 // Delete handles deleting a group

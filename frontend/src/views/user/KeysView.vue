@@ -89,7 +89,7 @@
               </button>
             </div>
           </div>
-          <button @click="showCreateModal = true" class="btn btn-primary" data-tour="keys-create-btn">
+          <button @click="openCreateKey" :disabled="editKeyLoading" class="btn btn-primary" data-tour="keys-create-btn">
             <Icon name="plus" size="md" class="mr-2" />
             {{ t('keys.createKey') }}
           </button>
@@ -157,8 +157,9 @@
           <template #cell-group="{ row }">
             <div class="group/dropdown relative">
               <button
-                :ref="(el) => setGroupButtonRef(row.id, el)"
-                @click="openGroupSelector(row)"
+                @click="openGroupRouting(row)"
+                :data-testid="`key-group-trigger-${row.id}`"
+                :disabled="submitting || editKeyLoading || groupRoutingPending"
                 class="-mx-2 -my-1 flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1 transition-all duration-200 hover:bg-gray-100 dark:hover:bg-dark-700"
                 :title="t('keys.clickToChangeGroup')"
               >
@@ -458,7 +459,7 @@
               :title="t('keys.noKeysYet')"
               :description="t('keys.createFirstKey')"
               :action-text="t('keys.createKey')"
-              @action="showCreateModal = true"
+              @action="openCreateKey"
             />
           </template>
         </DataTable>
@@ -481,9 +482,12 @@
       :show="showCreateModal || showEditModal"
       :title="showEditModal ? t('keys.editKey') : t('keys.createKey')"
       width="normal"
+      :close-on-escape="!submitting"
+      :show-close-button="!submitting"
       @close="closeModals"
     >
-      <form id="key-form" @submit.prevent="handleSubmit" class="space-y-5">
+      <form id="key-form" @submit.prevent="handleSubmit">
+        <fieldset :disabled="submitting || editKeyLoading" class="space-y-5">
         <div>
           <label class="input-label">{{ t('keys.nameLabel') }}</label>
           <input
@@ -496,100 +500,25 @@
           />
         </div>
 
-        <fieldset v-if="!showEditModal" data-tour="key-form-provider">
-          <legend class="input-label">{{ t('keys.providerLabel') }}</legend>
-          <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
-            <label
-              v-for="provider in createProviderOptions"
-              :key="provider.value"
-              class="relative min-w-0"
-              :class="provider.count === 0 ? 'cursor-not-allowed' : 'cursor-pointer'"
-            >
-              <input
-                type="radio"
-                name="key-provider"
-                :value="provider.value"
-                :checked="createProvider === provider.value"
-                :disabled="provider.count === 0"
-                class="peer sr-only"
-                @change="selectCreateProvider(provider.value)"
-              />
-              <span
-                class="flex h-full flex-col items-center gap-2 rounded-xl border border-gray-200 bg-white px-2 py-3 text-center transition-colors peer-checked:border-primary-500 peer-checked:bg-primary-50/60 peer-checked:ring-1 peer-checked:ring-primary-500 peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-primary-500 peer-disabled:opacity-40 dark:border-dark-600 dark:bg-dark-800 dark:peer-checked:border-primary-500 dark:peer-checked:bg-primary-500/10"
-                :class="provider.count > 0 && 'hover:border-primary-300 dark:hover:border-primary-700'"
-              >
-                <span class="flex h-8 items-center justify-center gap-1.5" aria-hidden="true">
-                  <span
-                    v-for="platform in KEY_GROUP_PROVIDER_ICONS[provider.value]"
-                    :key="platform"
-                    class="flex h-8 w-8 items-center justify-center rounded-lg"
-                    :class="platformBadgeLightClass(platform)"
-                  >
-                    <PlatformIcon :platform="platform" size="lg" />
-                  </span>
-                </span>
-                <span class="text-sm font-semibold text-gray-800 dark:text-gray-100">{{ provider.label }}</span>
-              </span>
-              <span
-                v-if="createProvider === provider.value"
-                class="absolute right-1.5 top-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-primary-500 text-white"
-                aria-hidden="true"
-              >
-                <Icon name="check" size="xs" :stroke-width="3" />
-              </span>
-            </label>
-          </div>
-          <p class="mt-2 text-xs leading-5 text-gray-500 dark:text-gray-400" aria-live="polite">
-            {{ groups.length === 0 ? t('common.noGroupsAvailable') : t(`keys.providerHints.${createProvider}`) }}
-          </p>
-        </fieldset>
+        <KeyGroupProviderFilter
+          v-model="formProvider"
+          :groups="availableGroups"
+          :disabled="submitting"
+          data-tour="key-form-provider"
+        />
 
-        <div>
-          <label class="input-label" for="key-form-group">{{ t('keys.groupLabel') }}</label>
-          <Select
-            :key="showEditModal ? 'edit' : createProvider"
-            id="key-form-group"
-            :aria-label="t('keys.groupLabel')"
-            v-model="formData.group_id"
-            :options="formGroupOptions"
-            :placeholder="t('keys.selectGroup')"
-            :empty-text="t('common.noGroupsAvailable')"
-            :searchable="true"
-            :search-placeholder="t('keys.searchGroup')"
-            data-tour="key-form-group"
-          >
-            <template #selected="{ option }">
-              <GroupBadge
-                v-if="option"
-                :name="(option as unknown as GroupOption).label"
-                :platform="(option as unknown as GroupOption).platform"
-                :subscription-type="(option as unknown as GroupOption).subscriptionType"
-                :rate-multiplier="(option as unknown as GroupOption).rate"
-                :user-rate-multiplier="(option as unknown as GroupOption).userRate"
-                :peak-rate-enabled="(option as unknown as GroupOption).peakRateEnabled"
-                :peak-start="(option as unknown as GroupOption).peakStart"
-                :peak-end="(option as unknown as GroupOption).peakEnd"
-                :peak-rate-multiplier="(option as unknown as GroupOption).peakRateMultiplier"
-              />
-              <span v-else class="text-gray-400">{{ t('keys.selectGroup') }}</span>
-            </template>
-            <template #option="{ option, selected }">
-              <GroupOptionItem
-                :name="(option as unknown as GroupOption).label"
-                :platform="(option as unknown as GroupOption).platform"
-                :subscription-type="(option as unknown as GroupOption).subscriptionType"
-                :rate-multiplier="(option as unknown as GroupOption).rate"
-                :user-rate-multiplier="(option as unknown as GroupOption).userRate"
-                :peak-rate-enabled="(option as unknown as GroupOption).peakRateEnabled"
-                :peak-start="(option as unknown as GroupOption).peakStart"
-                :peak-end="(option as unknown as GroupOption).peakEnd"
-                :peak-rate-multiplier="(option as unknown as GroupOption).peakRateMultiplier"
-                :description="(option as unknown as GroupOption).description"
-                :selected="selected"
-              />
-            </template>
-          </Select>
-        </div>
+        <OrderedKeyGroupPicker
+          v-model="formRouteSelection"
+          v-model:model-allowlist="formData.model_allowlist"
+          :groups="availableGroups"
+          :known-groups="formKnownGroups"
+          :provider="formProvider"
+          :preview-enabled="showCreateModal || showEditModal"
+          :preview-context="groupPickerSession"
+          :user-group-rates="userGroupRates"
+          :disabled="submitting"
+          data-testid="key-form-group-picker"
+        />
 
         <!-- Custom Key Section (only for create) -->
         <div v-if="!showEditModal" class="space-y-3">
@@ -628,6 +557,7 @@
           <label class="input-label">{{ t('keys.statusLabel') }}</label>
           <Select
             v-model="formData.status"
+            :disabled="submitting"
             :options="statusOptions"
             :placeholder="t('keys.selectStatus')"
           />
@@ -991,16 +921,17 @@
             </div>
           </div>
         </div>
+        </fieldset>
       </form>
       <template #footer>
         <div class="flex justify-end gap-3">
-          <button @click="closeModals" type="button" class="btn btn-secondary">
+          <button @click="closeModals" type="button" class="btn btn-secondary" :disabled="submitting">
             {{ t('common.cancel') }}
           </button>
           <button
             form="key-form"
             type="submit"
-            :disabled="submitting"
+            :disabled="submitting || editKeyLoading || !formHasGroup || modelAllowlistInvalid || requestLimitsInvalid || quotaLimitsInvalid"
             class="btn btn-primary"
             data-tour="key-form-submit"
           >
@@ -1085,9 +1016,11 @@
       :show="showUseKeyModal"
       :api-key="selectedKey?.key || ''"
       :base-url="publicSettings?.api_base_url || ''"
-      :platform="selectedKey?.group?.platform || null"
+      :platform="selectedKey?.group?.platform || selectedKey?.group_route?.groups?.[0]?.platform || null"
       :claude-code-only="selectedKey?.group?.claude_code_only || false"
-      :allow-messages-dispatch="selectedKey?.group?.allow_messages_dispatch || false"
+      :allow-messages-dispatch="selectedKey?.group?.allow_messages_dispatch || selectedKey?.group_route?.groups?.[0]?.allow_messages_dispatch || false"
+      :multi-group-routing-enabled="selectedKey?.multi_group_routing_enabled || false"
+      :group-ids="selectedKeyRouteGroupIds"
       @close="closeUseKeyModal"
     />
 
@@ -1138,79 +1071,46 @@
       </template>
     </BaseDialog>
 
-    <!-- Group Selector Dropdown (Teleported to body to avoid overflow clipping) -->
-    <Teleport to="body">
-      <div
-        v-if="groupSelectorKeyId !== null && dropdownPosition"
-        ref="dropdownRef"
-        class="animate-in fade-in slide-in-from-top-2 fixed z-[100000020] w-max max-w-[calc(100vw-16px)] overflow-hidden rounded-xl bg-white shadow-lg ring-1 ring-black/5 duration-200 sm:min-w-[380px] dark:bg-dark-800 dark:ring-white/10"
-        style="pointer-events: auto !important;"
-        :style="{
-          top: dropdownPosition.top !== undefined ? dropdownPosition.top + 'px' : undefined,
-          bottom: dropdownPosition.bottom !== undefined ? dropdownPosition.bottom + 'px' : undefined,
-          left: dropdownPosition.left + 'px'
-        }"
-      >
-        <!-- Search box -->
-        <div class="border-b border-gray-100 p-2 dark:border-dark-700">
-          <div class="relative">
-            <svg class="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-            </svg>
-            <input
-              v-model="groupSearchQuery"
-              type="text"
-              class="w-full rounded-lg border border-gray-200 bg-gray-50 py-1.5 pl-8 pr-3 text-sm text-gray-900 placeholder-gray-400 outline-none focus:border-primary-300 focus:ring-1 focus:ring-primary-300 dark:border-dark-600 dark:bg-dark-700 dark:text-white dark:placeholder-gray-500 dark:focus:border-primary-600 dark:focus:ring-primary-600"
-              :placeholder="t('keys.searchGroup')"
-              @click.stop
-            />
-          </div>
-        </div>
-        <!-- Group list -->
-        <div class="max-h-80 overflow-y-auto p-1.5">
-          <button
-            v-for="option in filteredGroupOptions"
-            :key="option.value ?? 'null'"
-            @click="changeGroup(selectedKeyForGroup!, option.value)"
-            :class="[
-              'flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-sm transition-colors',
-              'border-b border-gray-100 last:border-0 dark:border-dark-700',
-              selectedKeyForGroup?.group_id === option.value ||
-              (!selectedKeyForGroup?.group_id && option.value === null)
-                ? 'bg-primary-50 dark:bg-primary-900/20'
-                : 'hover:bg-gray-100 dark:hover:bg-dark-700'
-            ]"
-            :title="option.description || undefined"
-          >
-            <GroupOptionItem
-              :name="option.label"
-              :platform="option.platform"
-              :subscription-type="option.subscriptionType"
-              :rate-multiplier="option.rate"
-              :user-rate-multiplier="option.userRate"
-              :peak-rate-enabled="option.peakRateEnabled"
-              :peak-start="option.peakStart"
-              :peak-end="option.peakEnd"
-              :peak-rate-multiplier="option.peakRateMultiplier"
-              :description="option.description"
-              :selected="
-                selectedKeyForGroup?.group_id === option.value ||
-                (!selectedKeyForGroup?.group_id && option.value === null)
-              "
-            />
-          </button>
-          <!-- Empty state when search has no results -->
-          <div v-if="filteredGroupOptions.length === 0" class="py-4 text-center text-sm text-gray-400 dark:text-gray-500">
-            {{ t('keys.noGroupFound') }}
-          </div>
-        </div>
+    <BaseDialog
+      :show="groupRoutingKey !== null"
+      :title="t('keys.selectGroup')"
+      width="normal"
+      :close-on-escape="!groupRoutingPending"
+      :show-close-button="!groupRoutingPending"
+      @close="closeGroupRouting"
+    >
+      <div v-if="groupRoutingKey" class="space-y-4" data-testid="key-quick-group-dialog">
+        <KeyGroupProviderFilter
+          v-model="quickProvider"
+          :groups="availableGroups"
+          :disabled="groupRoutingPending"
+          name="quick-key-provider"
+        />
+        <OrderedKeyGroupPicker
+          v-model="quickGroupIds"
+          v-model:model-allowlist="quickModelAllowlist"
+          :groups="availableGroups"
+          :known-groups="quickKnownGroups"
+          :provider="quickProvider"
+          :preview-enabled="!!groupRoutingKey"
+          :preview-context="groupPickerSession"
+          :user-group-rates="userGroupRates"
+          :disabled="groupRoutingPending"
+        />
+        <p v-if="groupRoutingError" class="text-sm text-red-600 dark:text-red-400" role="alert">{{ groupRoutingError }}</p>
       </div>
-    </Teleport>
+      <template #footer>
+        <div class="flex justify-end gap-3">
+          <button type="button" class="btn btn-secondary" :disabled="groupRoutingPending" @click="closeGroupRouting">{{ t('common.cancel') }}</button>
+          <button type="button" class="btn btn-primary" :disabled="groupRoutingPending || quickGroupIds.length === 0 || quickModelAllowlistInvalid" data-testid="key-quick-group-save" @click="saveGroupRouting">{{ groupRoutingPending ? t('keys.saving') : t('common.save') }}</button>
+        </div>
+      </template>
+    </BaseDialog>
   </AppLayout>
 </template>
 
 <script setup lang="ts">
-	import { ref, reactive, computed, watch, onMounted, onUnmounted, type ComponentPublicInstance } from 'vue'
+	import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
 	import { useI18n } from 'vue-i18n'
 	import { useAppStore } from '@/stores/app'
 	import { useOnboardingStore } from '@/stores/onboarding'
@@ -1222,6 +1122,8 @@ import { keysAPI, authAPI, usageAPI, userGroupsAPI } from '@/api'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 import BulkEditKeysModal from '@/components/keys/BulkEditKeysModal.vue'
+import KeyGroupProviderFilter from '@/components/keys/KeyGroupProviderFilter.vue'
+import OrderedKeyGroupPicker from '@/components/keys/OrderedKeyGroupPicker.vue'
 	import DataTable from '@/components/common/DataTable.vue'
 	import Pagination from '@/components/common/Pagination.vue'
 	import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -1233,15 +1135,18 @@ import BulkEditKeysModal from '@/components/keys/BulkEditKeysModal.vue'
 	import UseKeyModal from '@/components/keys/UseKeyModal.vue'
 	import EndpointPopover from '@/components/keys/EndpointPopover.vue'
 	import GroupBadge from '@/components/common/GroupBadge.vue'
-	import GroupOptionItem from '@/components/common/GroupOptionItem.vue'
-	import type { ApiKey, Group, PublicSettings, SubscriptionType, GroupPlatform, UpdateApiKeyRequest } from '@/types'
+	import type { ApiKey, ModelAllowlist, Group, PublicSettings, UpdateApiKeyRequest } from '@/types'
 import type { Column } from '@/components/common/types'
 import type { BatchApiKeyUsageStats } from '@/api/usage'
 import { formatDateTime } from '@/utils/format'
+import {
+  buildKeyRoutingPayload,
+  filterCompatibleRouteIds,
+  getKeyRouteGroupIds,
+  mergeKeyRouteGroups
+} from './keysViewRouting'
 import { maskApiKey } from '@/utils/maskApiKey'
-import PlatformIcon from '@/components/common/PlatformIcon.vue'
-import { platformBadgeLightClass } from '@/utils/platformColors'
-import { KEY_GROUP_PROVIDERS, KEY_GROUP_PROVIDER_ICONS, getKeyGroupProvider, type KeyGroupProvider } from '@/utils/keyGroupProviders'
+import { isKeyGroupSelectable, type KeyGroupProvider } from '@/utils/keyGroupProviders'
 import {
   CC_SWITCH_USAGE_SCRIPT,
   buildCcSwitchImportDeeplink,
@@ -1253,20 +1158,6 @@ const formatDateTimeLocal = (isoDate: string): string => {
   const date = new Date(isoDate)
   const pad = (n: number) => n.toString().padStart(2, '0')
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
-}
-
-interface GroupOption {
-  value: number
-  label: string
-  description: string | null
-  rate: number
-  userRate: number | null
-  peakRateEnabled: boolean
-  peakStart: string
-  peakEnd: string
-  peakRateMultiplier: number
-  subscriptionType: SubscriptionType
-  platform: GroupPlatform
 }
 
 const appStore = useAppStore()
@@ -1419,27 +1310,19 @@ const showColumnDropdown = ref(false)
 const pendingCcsRow = ref<ApiKey | null>(null)
 const selectedKey = ref<ApiKey | null>(null)
 const copiedKeyId = ref<number | null>(null)
-const groupSelectorKeyId = ref<number | null>(null)
+const groupRoutingKey = ref<ApiKey | null>(null)
+const groupRoutingPending = ref(false)
+const groupRoutingError = ref('')
+const quickGroupIds = ref<number[]>([])
+const quickModelAllowlist = ref<ModelAllowlist>({ enabled: false, models: [] })
+const editKeyLoading = ref(false)
+let editKeyLoadActive = true
+let editKeyLoadVersion = 0
+const quickProvider = ref<KeyGroupProvider | null>(null)
+const groupPickerSession = ref(0)
 const publicSettings = ref<PublicSettings | null>(null)
-const dropdownRef = ref<HTMLElement | null>(null)
 const columnDropdownRef = ref<HTMLElement | null>(null)
-const dropdownPosition = ref<{ top?: number; bottom?: number; left: number } | null>(null)
-const groupButtonRefs = ref<Map<number, HTMLElement>>(new Map())
 let abortController: AbortController | null = null
-
-// Get the currently selected key for group change
-const selectedKeyForGroup = computed(() => {
-  if (groupSelectorKeyId.value === null) return null
-  return apiKeys.value.find((k) => k.id === groupSelectorKeyId.value) || null
-})
-
-const setGroupButtonRef = (keyId: number, el: Element | ComponentPublicInstance | null) => {
-  if (el instanceof HTMLElement) {
-    groupButtonRefs.value.set(keyId, el)
-  } else {
-    groupButtonRefs.value.delete(keyId)
-  }
-}
 
 const formData = ref({
   name: '',
@@ -1522,33 +1405,24 @@ const onStatusFilterChange = (value: string | number | boolean | null) => {
   onFilterChange()
 }
 
-// Convert groups to Select options format with rate multiplier and subscription type
-const groupOptions = computed(() =>
-  groups.value.map((group) => ({
-    value: group.id,
-    label: group.name,
-    description: group.description,
-    rate: group.rate_multiplier,
-    userRate: userGroupRates.value[group.id] ?? null,
-    peakRateEnabled: group.peak_rate_enabled,
-    peakStart: group.peak_start,
-    peakEnd: group.peak_end,
-    peakRateMultiplier: group.peak_rate_multiplier,
-    subscriptionType: group.subscription_type,
-    platform: group.platform
-  }))
+const availableGroups = computed(() => groups.value.filter(isKeyGroupSelectable))
+const formProvider = ref<KeyGroupProvider | null>(null)
+const formKnownGroups = computed(() => mergeKeyRouteGroups(showEditModal.value ? selectedKey.value : null, groups.value))
+const quickKnownGroups = computed(() => mergeKeyRouteGroups(groupRoutingKey.value, groups.value))
+const formHasGroup = computed(() => formData.value.billing_group_ids.length > 0)
+const isModelAllowlistInvalid = (allowlist: ModelAllowlist) => allowlist.enabled && (
+  allowlist.models.length === 0 || allowlist.models.some((model) => !model.trim() || model.includes('*'))
 )
-
-const createProvider = ref<KeyGroupProvider>('anthropic')
-const createProviderOptions = computed(() => KEY_GROUP_PROVIDERS.map((value) => ({
-  value,
-  label: t(`keys.providers.${value}`),
-  count: groups.value.filter((group) => getKeyGroupProvider(group.platform) === value).length
-})))
-
-const formGroupOptions = computed(() => showEditModal.value
-  ? groupOptions.value
-  : groupOptions.value.filter((group) => getKeyGroupProvider(group.platform) === createProvider.value)
+const modelAllowlistInvalid = computed(() => isModelAllowlistInvalid(formData.value.model_allowlist))
+const quickModelAllowlistInvalid = computed(() => isModelAllowlistInvalid(quickModelAllowlist.value))
+const MAX_REQUEST_LIMIT = 2147483647
+const isValidRequestLimit = (value: unknown): value is number => typeof value === 'number'
+  && Number.isSafeInteger(value) && value >= 0 && value <= MAX_REQUEST_LIMIT
+const requestLimitsInvalid = computed(() => formData.value.enable_request_limits && (
+  !isValidRequestLimit(formData.value.concurrency_limit) || !isValidRequestLimit(formData.value.rpm_limit)
+))
+const isValidQuotaAmount = (value: unknown) => value === null || value === '' || (
+  typeof value === 'number' && Number.isFinite(value) && value >= 0
 )
 
 const selectCreateProvider = (provider: KeyGroupProvider) => {
@@ -1557,27 +1431,14 @@ const selectCreateProvider = (provider: KeyGroupProvider) => {
   formData.value.group_id = null
 }
 
-// Also handles groups arriving after the create dialog has already opened.
-watch([showCreateModal, createProviderOptions], ([isOpen, providers], [wasOpen]) => {
-  if (!isOpen) return
-  if (!wasOpen || !providers.some((provider) => provider.value === createProvider.value && provider.count > 0)) {
-    selectCreateProvider(providers.find((provider) => provider.count > 0)?.value ?? 'anthropic')
-  }
-  if (!formGroupOptions.value.some((group) => group.value === formData.value.group_id)) {
-    formData.value.group_id = null
+const formRouteSelection = computed({
+  get: () => formData.value.billing_group_ids,
+  set: (ids: number[]) => {
+    if (submitting.value) return
+    formData.value.billing_group_ids = filterCompatibleRouteIds(ids)
   }
 })
-
-// Group dropdown search
-const groupSearchQuery = ref('')
-const filteredGroupOptions = computed(() => {
-  const query = groupSearchQuery.value.trim().toLowerCase()
-  if (!query) return groupOptions.value
-  return groupOptions.value.filter((opt) => {
-    return opt.label.toLowerCase().includes(query) ||
-      (opt.description && opt.description.toLowerCase().includes(query))
-  })
-})
+const selectedKeyRouteGroupIds = computed(() => selectedKey.value ? getKeyRouteGroupIds(selectedKey.value) : [])
 
 const copyToClipboard = async (text: string, keyId: number) => {
   const success = await clipboardCopy(text, t('keys.copied'))
@@ -1719,6 +1580,9 @@ const editKey = (key: ApiKey) => {
   selectedKey.value = key
   const hasIPRestriction = (key.ip_whitelist?.length > 0) || (key.ip_blacklist?.length > 0)
   const hasExpiration = !!key.expires_at
+  const routeGroupIds = getKeyRouteGroupIds(key)
+  groupPickerSession.value += 1
+  formProvider.value = null
   formData.value = {
     name: key.name,
     group_id: key.group_id,
@@ -1754,62 +1618,51 @@ const toggleKeyStatus = async (key: ApiKey) => {
   }
 }
 
-const openGroupSelector = (key: ApiKey) => {
-  if (groupSelectorKeyId.value === key.id) {
-    groupSelectorKeyId.value = null
-    dropdownPosition.value = null
-  } else {
-    const buttonEl = groupButtonRefs.value.get(key.id)
-    if (buttonEl) {
-      const rect = buttonEl.getBoundingClientRect()
-      const dropdownEstHeight = 400 // estimated max dropdown height
-      const dropdownEstWidth = Math.min(380, window.innerWidth - 16)
-      const spaceBelow = window.innerHeight - rect.bottom
-      const spaceAbove = rect.top
-      // 夹取 left，避免窄屏下浮层超出视口右缘
-      const left = Math.max(8, Math.min(rect.left, window.innerWidth - dropdownEstWidth - 8))
-
-      if (spaceBelow < dropdownEstHeight && spaceAbove > spaceBelow) {
-        // Not enough space below, pop upward
-        dropdownPosition.value = {
-          bottom: window.innerHeight - rect.top + 4,
-          left
-        }
-      } else {
-        // Default: pop downward
-        dropdownPosition.value = {
-          top: rect.bottom + 4,
-          left
-        }
-      }
-    }
-    groupSelectorKeyId.value = key.id
-    groupSearchQuery.value = ''
-  }
+const openGroupRouting = (key: ApiKey) => {
+  if (groupRoutingPending.value || editKeyLoading.value || submitting.value || showCreateModal.value || showEditModal.value) return
+  groupPickerSession.value += 1
+  groupRoutingKey.value = key
+  quickGroupIds.value = getKeyRouteGroupIds(key)
+  quickModelAllowlist.value = { enabled: key.model_allowlist?.enabled ?? false, models: [...(key.model_allowlist?.models ?? [])] }
+  quickProvider.value = null
+  groupRoutingError.value = ''
 }
 
-const changeGroup = async (key: ApiKey, newGroupId: number | null) => {
-  groupSelectorKeyId.value = null
-  dropdownPosition.value = null
-  if (key.group_id === newGroupId) return
+const closeGroupRouting = () => {
+  if (groupRoutingPending.value) return
+  groupRoutingKey.value = null
+  quickGroupIds.value = []
+  quickModelAllowlist.value = { enabled: false, models: [] }
+  groupRoutingError.value = ''
+}
 
+const saveGroupRouting = async () => {
+  if (groupRoutingPending.value || !groupRoutingKey.value) return
+  if (quickGroupIds.value.length === 0) {
+    groupRoutingError.value = t('keys.groupRequired')
+    return
+  }
+  const keyId = groupRoutingKey.value.id
+  const routingData = buildKeyRoutingPayload(true, quickGroupIds.value)
+  groupRoutingPending.value = true
+  groupRoutingError.value = ''
   try {
     await keysAPI.update(key.id, { group_id: newGroupId })
     appStore.showSuccess(t('keys.groupChangedSuccess'))
+    groupRoutingKey.value = null
+    quickGroupIds.value = []
+    quickModelAllowlist.value = { enabled: false, models: [] }
     loadApiKeys()
-  } catch (error) {
-    appStore.showError(t('keys.failedToChangeGroup'))
+  } catch (error: any) {
+    groupRoutingError.value = error?.response?.data?.detail || error?.message || t('keys.failedToChangeGroup')
+    appStore.showError(groupRoutingError.value)
+  } finally {
+    groupRoutingPending.value = false
   }
 }
 
-const closeGroupSelector = (event: MouseEvent) => {
-  const target = event.target as HTMLElement
-  // Check if click is inside the dropdown or the trigger button
-  if (!target.closest('.group\\/dropdown') && !dropdownRef.value?.contains(target)) {
-    groupSelectorKeyId.value = null
-    dropdownPosition.value = null
-  }
-  if (columnDropdownRef.value && !columnDropdownRef.value.contains(target)) {
+const closeColumnDropdown = (event: MouseEvent) => {
+  if (columnDropdownRef.value && !columnDropdownRef.value.contains(event.target as Node)) {
     showColumnDropdown.value = false
   }
 }
@@ -1820,8 +1673,9 @@ const confirmDelete = (key: ApiKey) => {
 }
 
 const handleSubmit = async () => {
-  // Validate group_id is required
-  if (formData.value.group_id === null) {
+  if (submitting.value || editKeyLoading.value || groupRoutingPending.value) return
+  const routingData = buildKeyRoutingPayload(true, formData.value.billing_group_ids)
+  if (routingData.group_id === null) {
     appStore.showError(t('keys.groupRequired'))
     return
   }
@@ -1878,7 +1732,11 @@ const handleSubmit = async () => {
     if (showEditModal.value && selectedKey.value) {
       const updates: UpdateApiKeyRequest = {
         name: formData.value.name,
-        group_id: formData.value.group_id,
+        group_id: routingData.group_id,
+        multi_group_routing_enabled: routingData.multi_group_routing_enabled,
+        billing_group_ids: routingData.billing_group_ids,
+        model_allowlist: { ...formData.value.model_allowlist, models: [...formData.value.model_allowlist.models] },
+        ...requestLimits,
         ip_whitelist: ipWhitelist,
         ip_blacklist: ipBlacklist,
         quota: quota,
@@ -1896,13 +1754,19 @@ const handleSubmit = async () => {
       const customKey = formData.value.use_custom_key ? formData.value.custom_key : undefined
       await keysAPI.create(
         formData.value.name,
-        formData.value.group_id,
+        routingData.group_id,
         customKey,
         ipWhitelist,
         ipBlacklist,
         quota,
         expiresInDays,
-        rateLimitData
+        rateLimitData,
+        {
+          multi_group_routing_enabled: routingData.multi_group_routing_enabled,
+          billing_group_ids: routingData.billing_group_ids
+        },
+        { ...formData.value.model_allowlist, models: [...formData.value.model_allowlist.models] },
+        requestLimits
       )
       appStore.showSuccess(t('keys.keyCreatedSuccess'))
       // Only advance tour if active, on submit step, and creation succeeded
@@ -1910,6 +1774,7 @@ const handleSubmit = async () => {
         onboardingStore.nextStep(500)
       }
     }
+    submitting.value = false
     closeModals()
     loadApiKeys()
   } catch (error: any) {
@@ -1942,6 +1807,7 @@ const handleDelete = async () => {
 }
 
 const closeModals = () => {
+  if (submitting.value) return
   showCreateModal.value = false
   showEditModal.value = false
   selectedKey.value = null
@@ -2106,12 +1972,13 @@ onMounted(() => {
   loadGroups()
   loadUserGroupRates()
   loadPublicSettings()
-  document.addEventListener('click', closeGroupSelector)
+  document.addEventListener('click', closeColumnDropdown)
   resetTimer = setInterval(() => { now.value = new Date() }, 60000)
 })
 
 onUnmounted(() => {
-  document.removeEventListener('click', closeGroupSelector)
+  editKeyLoadActive = false
+  document.removeEventListener('click', closeColumnDropdown)
   if (resetTimer) clearInterval(resetTimer)
 })
 </script>

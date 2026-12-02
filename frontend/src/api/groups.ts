@@ -27,9 +27,21 @@ export async function getUserGroupRates(): Promise<Record<number, number>> {
   return data || {}
 }
 
+export interface GroupModels {
+  group_id: number
+  models: string[]
+}
+
+/** List a permitted group's local model inventory without an API key. */
+export async function getModels(groupId: number, options?: { signal?: AbortSignal }): Promise<GroupModels> {
+  const { data } = await apiClient.get<GroupModels>(`/groups/${groupId}/models`, options)
+  return data
+}
+
 export const userGroupsAPI = {
   getAvailable,
-  getUserGroupRates
+  getUserGroupRates,
+  getModels
 }
 
 export default userGroupsAPI

@@ -53,6 +53,73 @@ func (r *ingressRejectOpsRepo) BatchInsertErrorLogs(_ context.Context, entries [
 	return 0, nil
 }
 
+func TestSetOpsRequestContextCapturesBillingGroupDisplayModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), service.CompositeRouteDecision{
+		Matched: true, PublicModel: "public-alias", UpstreamModel: "internal-model", TargetPlatform: service.PlatformOpenAI,
+	}))
+	setOpsRequestContext(c, "internal-model", true)
+	require.Equal(t, "public-alias", c.GetString(billingGroupDisplayModelKey))
+	require.Equal(t, "internal-model", c.GetString(opsModelKey))
+	require.True(t, c.GetBool(opsStreamKey))
+	require.Equal(t, "internal-model", c.Request.Context().Value(ctxkey.Model))
+
+	c.Request = c.Request.WithContext(service.ClearCompositeRouteContext(c.Request.Context()))
+	setOpsRequestContext(c, "next-internal-model", false)
+	require.Equal(t, "public-alias", c.GetString(billingGroupDisplayModelKey))
+	require.Equal(t, "next-internal-model", c.GetString(opsModelKey))
+	require.False(t, c.GetBool(opsStreamKey))
+
+	// An empty initialization clears display state, including a stale public alias.
+	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), ctxkey.RequestedPublicModel, "stale-public-alias"))
+	setOpsRequestContext(c, " \t ", false)
+	_, exists := c.Get(billingGroupDisplayModelKey)
+	require.False(t, exists)
+	c.Request = c.Request.WithContext(service.ClearCompositeRouteContext(c.Request.Context()))
+	setOpsRequestContext(c, "new-request-model", false)
+	require.Equal(t, "new-request-model", c.GetString(billingGroupDisplayModelKey))
+
+	setOpsRequestContext(nil, "model", false)
+	withoutRequest, _ := gin.CreateTestContext(httptest.NewRecorder())
+	setOpsRequestContext(withoutRequest, "fallback-model", false)
+	require.Equal(t, "fallback-model", withoutRequest.GetString(billingGroupDisplayModelKey))
+}
+
+func TestOpsErrorLoggerMiddleware_MultiGroupModelMessage(t *testing.T) {
+	setupOpsErrorLogTestQueue(t, 2)
+	gin.SetMode(gin.TestMode)
+	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.Use(OpsErrorLoggerMiddleware(ops))
+	var wantMessage string
+	router.POST("/v1/responses", func(c *gin.Context) {
+		groups := []*service.Group{{ID: 1, Name: "first"}, {ID: 2, Name: "second"}}
+		state := service.NewAPIKeyGroupRouteState(groups)
+		for i := range groups {
+			state.RecordFailure(i, service.GroupFailurePhaseHandler, service.GroupFailureCodeNoAvailableAccounts, "", service.ErrNoAvailableAccounts)
+		}
+		c.Set(string(middleware2.ContextKeyBillingGroupRouteState), state)
+		setOpsRequestContext(c, "public-model", false)
+		_, wantMessage, _, _ = multiGroupRouteUnavailableDetails(c)
+		require.True(t, (&OpenAIGatewayHandler{}).handleOpenAIMultiGroupRouteUnavailable(c, false))
+	})
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/responses", nil))
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	require.Equal(t, int64(1), OpsErrorLogQueueLength())
+	job := <-opsErrorLogQueue
+	require.Equal(t, http.StatusServiceUnavailable, job.entry.StatusCode)
+	require.Equal(t, wantMessage, job.entry.ErrorMessage)
+	require.Contains(t, job.entry.ErrorMessage, `模型 public-model 无可用分组`)
+	parsed := parseOpsErrorResponse([]byte(job.entry.ErrorBody))
+	require.Equal(t, wantMessage, parsed.Message)
+	require.Equal(t, "multi_group_route_unavailable", parsed.Reason)
+	require.Len(t, parsed.Metadata["group_failures"], 2)
+}
+
 func TestOpsErrorLogQueueByteBudget(t *testing.T) {
 	previousBytes := opsErrorLogQueueBytes.Load()
 	previousLen := opsErrorLogQueueLen.Load()

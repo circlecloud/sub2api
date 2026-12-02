@@ -1,11 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { post } = vi.hoisted(() => ({
+const { get, post } = vi.hoisted(() => ({
+  get: vi.fn(),
   post: vi.fn(),
 }))
 
 vi.mock('@/api/client', () => ({
   apiClient: {
+    get,
     post,
   },
 }))
@@ -13,6 +15,10 @@ vi.mock('@/api/client', () => ({
 import {
   batchUpdateLimits,
   bindUserAuthIdentity,
+  getUserApiKeys,
+  getAvailableGroups,
+  getGroupModels,
+  usersAPI,
   type AdminBindAuthIdentityRequest,
   type AdminBoundAuthIdentity,
   type BatchUpdateUserLimitsRequest,
@@ -148,3 +154,42 @@ describe('admin users api auth identity binding', () => {
     expect(batchResponseContractExact).toBe(true)
   })
 })
+
+describe('admin users API key group context', () => {
+  beforeEach(() => { get.mockReset() })
+
+  it('returns the target user’s keys and forwards cancellation', async () => {
+    const response = { items: [{ id: 10 }], total: 1, page: 1, page_size: 20, pages: 1 }
+    const controller = new AbortController()
+    get.mockResolvedValue({ data: response })
+    await expect(getUserApiKeys(7, { signal: controller.signal })).resolves.toBe(response)
+    expect(get).toHaveBeenCalledWith('/admin/users/7/api-keys', { signal: controller.signal })
+  })
+
+  it('unwraps the target user’s available groups as an array through the admin export', async () => {
+    const groups = [{ id: 2, name: 'Permitted target group' }]
+    const controller = new AbortController()
+    get.mockResolvedValue({ data: groups })
+    await expect(usersAPI.getAvailableGroups(7, { signal: controller.signal })).resolves.toBe(groups)
+    expect(get).toHaveBeenCalledWith('/admin/users/7/groups/available', { signal: controller.signal })
+    expect(usersAPI.getAvailableGroups).toBe(getAvailableGroups)
+  })
+
+  it('reads the group model inventory within the target user’s admin scope', async () => {
+    const inventory = { group_id: 2, models: ['target-model'] }
+    const controller = new AbortController()
+    get.mockResolvedValue({ data: inventory })
+    await expect(usersAPI.getGroupModels(7, 2, { signal: controller.signal })).resolves.toBe(inventory)
+    expect(get).toHaveBeenCalledWith('/admin/users/7/groups/2/models', { signal: controller.signal })
+    expect(usersAPI.getGroupModels).toBe(getGroupModels)
+  })
+
+  it('propagates unavailable groups without substituting administrator inventories', async () => {
+    const error = { response: { status: 404 } }
+    get.mockRejectedValue(error)
+    await expect(getGroupModels(8, 99)).rejects.toBe(error)
+    expect(get).toHaveBeenCalledWith('/admin/users/8/groups/99/models', undefined)
+    expect(get).toHaveBeenCalledOnce()
+  })
+})
+

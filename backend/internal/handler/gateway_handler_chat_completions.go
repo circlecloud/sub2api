@@ -138,7 +138,8 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 
-	userReleaseFunc, err := h.concurrencyHelper.AcquireUserSlotWithWait(c, subject.UserID, subject.Concurrency, reqStream, &streamStarted)
+	// 1. Acquire user concurrency slot; only queued requests increment the wait counter.
+	userReleaseFunc, err := h.concurrencyHelper.AcquireGenerationUserSlotWithQueue(c, subject.UserID, subject.Concurrency, reqStream, &streamStarted)
 	if err != nil {
 		reqLog.Warn("gateway.cc.user_slot_acquire_failed", zap.Error(err))
 		h.handleConcurrencyError(c, err, "user", streamStarted)
@@ -152,12 +153,28 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 	// 2. Re-check billing
 	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, service.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
 		reqLog.Info("gateway.cc.billing_check_failed", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
+		if tryAdvanceAPIKeyToNextBillingGroupAfterValidationFailure(c, &apiKey, &subscription, err, streamStarted, false, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
+			reqModel, body = rebindBillingGroupRequestModel(c, nextKey, clientRequestModel, body)
+			if nextKey.Group != nil && nextKey.Group.ClaudeCodeOnly {
+				return service.ErrGroupEndpointNotSupported
+			}
+			return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), nextKey.User, nextKey, nextKey.Group, nextSub, service.QuotaPlatform(c.Request.Context(), nextKey))
+		}) {
+			if compositePlatformYieldPending(c) {
+				return
+			}
+			channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
+		} else {
+			if h.handleCCMultiGroupRouteUnavailable(c, streamStarted) {
+				return
+			}
+			status, code, message, reason, metadata, retryAfter := billingErrorDetailsWithMetadata(c.Request, err)
+			if retryAfter > 0 {
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+			}
+			h.chatCompletionsErrorResponseWithMetadata(c, status, code, message, reason, metadata)
+			return
 		}
-		h.chatCompletionsErrorResponse(c, status, code, message)
-		return
 	}
 
 	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
@@ -198,6 +215,32 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		fs = NewFailoverState(h.maxAccountSwitchesGemini, false)
 	}
 	defer func() { fs.discardPendingOpenAIImageCooldown() }()
+	resetFailoverAfterBillingGroupAdvance := func() {
+		fs = NewFailoverState(h.maxAccountSwitches, false)
+		if groupPlatform == service.PlatformGemini {
+			fs = NewFailoverState(h.maxAccountSwitchesGemini, false)
+		}
+	}
+	refreshBillingGroupRouteContext := func() {
+		channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
+		groupPlatform = ""
+		if apiKey.Group != nil {
+			groupPlatform = apiKey.Group.Platform
+		}
+		selectionSessionHash = sessionHash
+		if groupPlatform == service.PlatformGemini && selectionSessionHash != "" {
+			selectionSessionHash = "gemini:" + selectionSessionHash
+		}
+		resetFailoverAfterBillingGroupAdvance()
+	}
+	advanceToNextEligibleBillingGroup := func(failure error) bool {
+		return tryAdvanceAPIKeyToNextBillingGroupValidated(c, &apiKey, &subscription, failure, streamStarted, false, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
+			reqModel, body = rebindBillingGroupRequestModel(c, nextKey, clientRequestModel, body)
+			if nextKey.Group != nil && nextKey.Group.ClaudeCodeOnly {
+			}
+			return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), nextKey.User, nextKey, nextKey.Group, nextSub, service.QuotaPlatform(c.Request.Context(), nextKey))
+		})
+	}
 
 	for {
 		if failoverClientGone(c) {
@@ -209,17 +252,35 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 				reqLog.Info("gateway.cc.account_select_aborted_client_disconnected", zap.Error(err))
 				return
 			}
-			if len(fs.FailedAccountIDs) == 0 {
+			fs.finalizePendingOpenAIImageCooldownBeforeUpstreamAttempt(c.Request.Context())
+			markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
+			if len(fs.FailedAccountIDs) == 0 || !isBillingGroupAccountExhaustion(err) {
+				if tryYieldCompositePlatform(c, billingGroupSelectionFailoverCause(err, fs.LastFailoverErr), streamStarted, false, false) {
+					return
+				}
+				recordCurrentBillingGroupAccountFailure(c, err, streamStarted, false)
+				if advanceToNextEligibleBillingGroup(billingGroupSelectionFailoverCause(err, fs.LastFailoverErr)) {
+					if compositePlatformYieldPending(c) {
+						return
+					}
+					refreshBillingGroupRouteContext()
+					continue
+				}
+				if h.handleCCMultiGroupRouteUnavailable(c, streamStarted) {
+					return
+				}
 				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, reqModel, reqModel, groupPlatform)
 				cls = classifySelectionFailureError(err, cls)
-				if !cls.ModelNotFound {
-					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
+				if cls.ModelNotFound {
+					h.chatCompletionsErrorResponse(c, cls.Status, cls.ErrType, cls.Message)
+					return
 				}
-				message := cls.Message
-				if !cls.ModelNotFound {
-					message = "No available accounts: " + err.Error()
+				markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
+				if clientMessage := accountSelectionClientMessage(err); clientMessage != "No available accounts" {
+					h.chatCompletionsErrorResponse(c, http.StatusServiceUnavailable, "api_error", clientMessage)
+					return
 				}
-				h.chatCompletionsErrorResponse(c, cls.Status, cls.ErrType, message)
+				h.chatCompletionsNoAvailableAccountsResponse(c, http.StatusServiceUnavailable, apiKey.GroupID, apiKey.Group, reqModel, service.OpenAIAccountScheduleDecision{}, err, len(fs.FailedAccountIDs))
 				return
 			}
 			action := fs.HandleSelectionExhausted(c.Request.Context())
@@ -230,10 +291,13 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 				failoverClientGone(c)
 				return
 			default:
+				if h.handleCCMultiGroupRouteUnavailable(c, streamStarted) {
+					return
+				}
 				if fs.LastFailoverErr != nil {
 					h.handleCCFailoverExhausted(c, fs.LastFailoverErr, streamStarted)
 				} else {
-					h.chatCompletionsErrorResponse(c, http.StatusBadGateway, "server_error", "All available accounts exhausted")
+					h.chatCompletionsErrorResponseWithMetadata(c, http.StatusBadGateway, "server_error", "All available accounts exhausted", errorReasonFailoverExhausted, nil)
 				}
 				return
 			}
@@ -250,7 +314,21 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 			if selection.WaitPlan == nil {
 				fs.finalizePendingOpenAIImageCooldownBeforeUpstreamAttempt(c.Request.Context())
 				markOpsRoutingCapacityLimited(c)
-				h.chatCompletionsErrorResponse(c, http.StatusServiceUnavailable, "api_error", "No available accounts")
+				if tryYieldCompositePlatform(c, service.ErrNoAvailableAccounts, streamStarted, false, false) {
+					return
+				}
+				recordCurrentBillingGroupAccountFailure(c, service.ErrNoAvailableAccounts, streamStarted, false)
+				if advanceToNextEligibleBillingGroup(accountSlotUnavailableFailoverCause(c, apiKey, streamStarted, false)) {
+					if compositePlatformYieldPending(c) {
+						return
+					}
+					refreshBillingGroupRouteContext()
+					continue
+				}
+				if h.handleCCMultiGroupRouteUnavailable(c, streamStarted) {
+					return
+				}
+				h.chatCompletionsNoAvailableAccountsResponse(c, http.StatusServiceUnavailable, apiKey.GroupID, apiKey.Group, reqModel, service.OpenAIAccountScheduleDecision{}, service.ErrNoAvailableAccounts, len(fs.FailedAccountIDs))
 				return
 			}
 			waitScope := accountWaitPlanSlotType(selection.WaitPlan)
@@ -400,11 +478,19 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 					h.handleCCFailoverExhausted(c, failoverErr, streamStarted || c.Writer.Size() != writerSizeBeforeForward)
 					return
 				}
-				action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
+				action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account, account.ID, account.Platform, service.SameAccountFailoverRetryLimit(account), failoverErr)
 				switch action {
 				case FailoverContinue:
 					continue
 				case FailoverExhausted:
+					if advanceToNextEligibleBillingGroup(billingGroupSelectionFailoverCause(err, fs.LastFailoverErr)) {
+						refreshBillingGroupRouteContext()
+						reqLog.Warn("gateway.cc.upstream_failover_billing_group_switching",
+							zap.Int64("account_id", account.ID),
+							zap.Int("upstream_status", failoverErr.StatusCode),
+						)
+						continue
+					}
 					h.handleCCFailoverExhausted(c, fs.LastFailoverErr, streamStarted)
 					return
 				case FailoverCanceled:
@@ -438,11 +524,12 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 
 // chatCompletionsErrorResponse writes an error in OpenAI Chat Completions format.
 func (h *GatewayHandler) chatCompletionsErrorResponse(c *gin.Context, status int, errType, message string) {
+	h.chatCompletionsErrorResponseWithReason(c, status, errType, message, "")
+}
+
+func (h *GatewayHandler) chatCompletionsErrorResponseWithMetadata(c *gin.Context, status int, errType, message, reason string, metadata gin.H) {
 	c.JSON(status, gin.H{
-		"error": gin.H{
-			"type":    errType,
-			"message": message,
-		},
+		"error": structuredErrorPayload(errType, message, reason, metadata),
 	})
 }
 

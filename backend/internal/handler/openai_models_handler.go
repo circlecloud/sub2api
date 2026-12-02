@@ -1,12 +1,14 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -37,8 +39,64 @@ func (h *GatewayHandler) pinnedOpenAIModels(c *gin.Context, group *service.Group
 		writeOpenAIModelsError(c, infraerrors.Code(err), "upstream_error", infraerrors.Message(err))
 		return
 	}
-	setOpsSelectedAccount(c, account.ID, account.Platform)
+	if c.Param("model") != "" {
+		response.NotModified = false
+	}
 	writeOpenAIModelsResponse(c, response)
+}
+
+// Each entry keeps the metadata of its first authorized group. This makes
+// duplicates stable without borrowing capabilities from unrelated groups.
+func mergeModelDiscoveryResponses(bodies [][]byte, codex bool, ifNoneMatch string) (*service.OpenAIModelsResponse, error) {
+	if len(bodies) == 1 {
+		etag := service.CodexModelsManifestETag(bodies[0])
+		return &service.OpenAIModelsResponse{Body: bodies[0], ETag: etag, NotModified: service.CodexModelsManifestETagMatches(ifNoneMatch, etag)}, nil
+	}
+	field, idField := "data", "id"
+	if codex {
+		field, idField = "models", "slug"
+	}
+	entries := make([]json.RawMessage, 0)
+	seen := make(map[string]bool)
+	envelope := make(map[string]json.RawMessage)
+	for i, body := range bodies {
+		var source map[string]json.RawMessage
+		if err := json.Unmarshal(body, &source); err != nil {
+			return nil, err
+		}
+		if i == 0 {
+			envelope = source
+		}
+		var models []json.RawMessage
+		if err := json.Unmarshal(source[field], &models); err != nil {
+			return nil, err
+		}
+		for _, raw := range models {
+			var entry map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &entry); err != nil {
+				return nil, err
+			}
+			var id string
+			if err := json.Unmarshal(entry[idField], &id); err != nil {
+				return nil, err
+			}
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			entries = append(entries, raw)
+		}
+	}
+	if !codex {
+		envelope["object"] = json.RawMessage(`"list"`)
+	}
+	envelope[field], _ = json.Marshal(entries)
+	body, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, err
+	}
+	etag := service.CodexModelsManifestETag(body)
+	return &service.OpenAIModelsResponse{Body: body, ETag: etag, NotModified: service.CodexModelsManifestETagMatches(ifNoneMatch, etag)}, nil
 }
 
 func writeOpenAIModelsError(c *gin.Context, status int, errorType, message string) {

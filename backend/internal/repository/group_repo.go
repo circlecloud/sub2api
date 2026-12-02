@@ -851,15 +851,113 @@ func (r *groupRepository) GetAccountCount(ctx context.Context, groupID int64) (t
 }
 
 func (r *groupRepository) DeleteAccountGroupsByGroupID(ctx context.Context, groupID int64) (int64, error) {
-	res, err := r.sql.ExecContext(ctx, "DELETE FROM account_groups WHERE group_id = $1", groupID)
+	exec := sqlExecutor(r.sql)
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		exec = tx.Client()
+	}
+	res, err := exec.ExecContext(ctx, "DELETE FROM account_groups WHERE group_id = $1", groupID)
 	if err != nil {
 		return 0, err
 	}
 	affected, _ := res.RowsAffected()
-	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventGroupChanged, nil, &groupID, nil); err != nil {
+	if err := enqueueSchedulerOutbox(ctx, exec, service.SchedulerOutboxEventGroupChanged, nil, &groupID, nil); err != nil {
 		logger.LegacyPrintf("repository.group", "[SchedulerOutbox] enqueue group account clear failed: group=%d err=%v", groupID, err)
 	}
 	return affected, nil
+}
+
+type apiKeyGroupRouteCleanupRow struct {
+	APIKeyID           int64
+	RemainingGroupIDs  []int64
+	HasRemainingGroups bool
+}
+
+func removeGroupIDFromAPIKeyGroupRoutes(ctx context.Context, exec sqlExecutor, groupID int64) error {
+	payload, err := json.Marshal([]int64{groupID})
+	if err != nil {
+		return err
+	}
+	rows, err := exec.QueryContext(ctx, `
+		SELECT api_key_id, group_ids
+		FROM api_key_group_routes
+		WHERE group_ids @> $1::jsonb
+		ORDER BY api_key_id
+	`, string(payload))
+	if err != nil {
+		return err
+	}
+
+	updates := make([]apiKeyGroupRouteCleanupRow, 0)
+	for rows.Next() {
+		var apiKeyID int64
+		var rawGroupIDs []byte
+		if err := rows.Scan(&apiKeyID, &rawGroupIDs); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		var groupIDs []int64
+		if err := json.Unmarshal(rawGroupIDs, &groupIDs); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("decode api key group route group_ids: %w", err)
+		}
+		remaining := make([]int64, 0, len(groupIDs))
+		for _, id := range groupIDs {
+			if id == groupID {
+				continue
+			}
+			remaining = append(remaining, id)
+		}
+		updates = append(updates, apiKeyGroupRouteCleanupRow{
+			APIKeyID:           apiKeyID,
+			RemainingGroupIDs:  remaining,
+			HasRemainingGroups: len(remaining) > 0,
+		})
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for _, update := range updates {
+		if !update.HasRemainingGroups {
+			if _, err := exec.ExecContext(ctx, `
+				DELETE FROM api_key_group_routes
+				WHERE api_key_id = $1
+			`, update.APIKeyID); err != nil {
+				return err
+			}
+			if _, err := exec.ExecContext(ctx, `
+				UPDATE api_keys
+				SET group_id = NULL, updated_at = NOW()
+				WHERE id = $1 AND deleted_at IS NULL
+			`, update.APIKeyID); err != nil {
+				return err
+			}
+			continue
+		}
+
+		rawRemaining, err := json.Marshal(update.RemainingGroupIDs)
+		if err != nil {
+			return err
+		}
+		if _, err := exec.ExecContext(ctx, `
+			UPDATE api_key_group_routes
+			SET group_ids = $2::jsonb, updated_at = NOW()
+			WHERE api_key_id = $1
+		`, update.APIKeyID, string(rawRemaining)); err != nil {
+			return err
+		}
+		if _, err := exec.ExecContext(ctx, `
+			UPDATE api_keys
+			SET group_id = $2, updated_at = NOW()
+			WHERE id = $1 AND deleted_at IS NULL
+		`, update.APIKeyID, update.RemainingGroupIDs[0]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *groupRepository) DeleteCascade(ctx context.Context, id int64) ([]int64, error) {
@@ -951,7 +1049,16 @@ func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEm
 		}
 	}
 
-	// 2. Remove the group id from user_allowed_groups join table.
+	// 2. Remove the group from API key multi-group routes before the group row is deleted.
+	// If the deleted group was the primary route group, the API key falls back to the
+	// first remaining route group. Routes that become empty are disabled and their
+	// legacy group_id is cleared. API keys without multi-group routes keep their
+	// legacy group_id so auth can reject keys bound to a deleted group.
+	if err := removeGroupIDFromAPIKeyGroupRoutes(ctx, exec, id); err != nil {
+		return nil, err
+	}
+
+	// 3. Remove the group id from user_allowed_groups join table.
 	// Legacy users.allowed_groups 列已弃用，不再同步。
 	if _, err := exec.ExecContext(ctx, "DELETE FROM user_allowed_groups WHERE group_id = $1", id); err != nil {
 		return nil, err
@@ -1115,21 +1222,27 @@ func (r *groupRepository) BindAccountsToGroup(ctx context.Context, groupID int64
 		return nil
 	}
 
-	tx, err := r.client.Tx(ctx)
-	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
-		return err
-	}
 	exec := sqlExecutor(r.client)
-	if tx != nil {
-		defer func() { _ = tx.Rollback() }()
+	var ownedTx *dbent.Tx
+	if tx := dbent.TxFromContext(ctx); tx != nil {
 		exec = tx.Client()
+	} else {
+		tx, err := r.client.Tx(ctx)
+		if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+			return err
+		}
+		if tx != nil {
+			ownedTx = tx
+			defer func() { _ = tx.Rollback() }()
+			exec = tx.Client()
+		}
 	}
 	if err := lockLiveGroups(ctx, exec, []int64{groupID}); err != nil {
 		return err
 	}
 
 	// 使用 INSERT ... ON CONFLICT DO NOTHING 忽略已存在的绑定
-	_, err = exec.ExecContext(
+	_, err := exec.ExecContext(
 		ctx,
 		`INSERT INTO account_groups (account_id, group_id, priority, created_at)
 		 SELECT unnest($1::bigint[]), $2, 50, NOW()
@@ -1140,15 +1253,14 @@ func (r *groupRepository) BindAccountsToGroup(ctx context.Context, groupID int64
 	if err != nil {
 		return err
 	}
-	if tx != nil {
-		if err := tx.Commit(); err != nil {
+	// 在事务仍然有效时发送调度器事件；外部事务由调用方提交。
+	if err := enqueueSchedulerOutbox(ctx, exec, service.SchedulerOutboxEventGroupChanged, nil, &groupID, nil); err != nil {
+		logger.LegacyPrintf("repository.group", "[SchedulerOutbox] enqueue bind accounts to group failed: group=%d err=%v", groupID, err)
+	}
+	if ownedTx != nil {
+		if err := ownedTx.Commit(); err != nil {
 			return err
 		}
-	}
-
-	// 发送调度器事件
-	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventGroupChanged, nil, &groupID, nil); err != nil {
-		logger.LegacyPrintf("repository.group", "[SchedulerOutbox] enqueue bind accounts to group failed: group=%d err=%v", groupID, err)
 	}
 
 	return nil

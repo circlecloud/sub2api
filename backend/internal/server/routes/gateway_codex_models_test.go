@@ -27,6 +27,23 @@ func TestGatewayRoutesCodexModelsManifestPathIsRegistered(t *testing.T) {
 	require.Equal(t, registered["/v1/models"], registered["/models"], "root alias should use the same platform-aware handler")
 }
 
+func TestDispatchCodexModelsGatewayUsesGroupAggregation(t *testing.T) {
+	for _, candidates := range []bool{false, true} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodGet, "/models?client_version=0.147.0", nil)
+		key := &service.APIKey{Group: &service.Group{ID: 1, Platform: service.PlatformOpenAI}}
+		if candidates {
+			c.Set(string(middleware.ContextKeyBillingGroupCandidates), []*service.APIKeyGroupSelection{})
+		} else {
+			key.GroupRoute = &service.APIKeyGroupRoute{}
+		}
+		c.Set(string(middleware.ContextKeyAPIKey), key)
+		called := ""
+		dispatchCodexModelsGateway(c, func(*gin.Context) { called = "openai" }, func(*gin.Context) { called = "aggregate" })
+		require.Equal(t, "aggregate", called)
+	}
+}
+
 func TestDispatchCodexModelsGatewayKeepsOnlyOpenAIOnLiveManifestHandler(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	tests := []struct {

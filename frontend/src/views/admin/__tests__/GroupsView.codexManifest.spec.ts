@@ -35,6 +35,9 @@ vi.mock("@/api/admin", () => ({
       duplicate: vi.fn(),
       updateSortOrder: vi.fn(),
     },
+    virtualGroups: {
+      list: vi.fn().mockResolvedValue([]),
+    },
     accounts: {
       list: vi.fn(),
       getById: vi.fn(),
@@ -221,6 +224,8 @@ const mountView = () =>
         GroupCapacityBadge: true,
         GroupRateMultipliersModal: true,
         GroupRPMOverridesModal: true,
+        BulkEditGroupModal: true,
+        VirtualGroupManager: true,
         ReasoningEffortPolicyFields: true,
         CodexManifestAccountsField: CodexManifestAccountsFieldStub,
         PricingEntryCard: true,

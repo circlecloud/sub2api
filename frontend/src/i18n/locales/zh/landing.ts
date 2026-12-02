@@ -148,6 +148,13 @@ export default {
     // Status
     quotaMode: 'Key 限额模式',
     walletBalance: '钱包余额',
+    multiGroupRouting: '多分组路由',
+    currentGroup: '当前命中分组',
+    billingMode: '计费模式',
+    subscriptionBilling: '订阅计费',
+    balanceBilling: '余额计费',
+    groupRouteOrder: '分组顺序',
+    unavailableReason: '不可用原因',
     // Ring card titles
     totalQuota: '总额度',
     limit5h: '5 小时限额',

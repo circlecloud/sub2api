@@ -171,7 +171,35 @@ func TestAdminService_CreateUser_SnapshotsDefaultPlatformQuotas(t *testing.T) {
 		SettingKeyAuthSourceDefaultEmailGrantOnSignup: "true",
 		SettingKeyAuthSourcePlatformQuotas("email"):   `{"openai":{"daily":3}}`,
 	}}, &config.Config{})
-	svc := NewAdminService(nil, users, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, settings, nil, nil, nil, nil, nil, nil, nil, nil, quotas)
+	svc := NewAdminService(
+		nil,      // cfg
+		users,    // userRepo
+		nil,      // groupRepo
+		nil,      // accountRepo
+		nil,      // proxyRepo
+		nil,      // proxyPoolMemberRepo
+		nil,      // apiKeyRepo
+		nil,      // redeemCodeRepo
+		nil,      // userGroupRateRepo
+		nil,      // groupRouteRepo
+		nil,      // userRPMCache
+		nil,      // billingCacheService
+		nil,      // proxyProber
+		nil,      // proxyLatencyCache
+		nil,      // authCacheInvalidator
+		nil,      // entClient
+		settings, // settingService
+		nil,      // defaultSubAssigner
+		nil,      // userSubRepo
+		nil,      // privacyClientFactory
+		nil,      // proxyResolver
+		nil,      // runtimeBlocker
+		nil,      // affiliateService
+		nil,      // compositeRouteRepo
+		nil,      // compositeResolver
+		nil,      // channelCacheInvalidator
+		quotas,   // userPlatformQuotaRepo
+	)
 
 	user, err := svc.CreateUser(context.Background(), &CreateUserInput{
 		Email:    "quota-defaults@example.test",

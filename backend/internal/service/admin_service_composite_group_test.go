@@ -25,7 +25,7 @@ func TestAdminService_CreateCompositeGroupCopiesAccountsFromConcreteGroups(t *te
 	var boundAccountIDs []int64
 	groupRepo := &groupRepoStubForAdmin{
 		createID: 99,
-		getByIDByID: map[int64]*Group{
+		getByIDMap: map[int64]*Group{
 			10: {ID: 10, Platform: PlatformOpenAI},
 			20: {ID: 20, Platform: PlatformGemini},
 		},
@@ -71,7 +71,7 @@ func TestAdminService_UpdateCompositeGroupCopiesAccountsFromConcreteGroups(t *te
 	var boundGroupID int64
 	var boundAccountIDs []int64
 	groupRepo := &groupRepoStubForAdmin{
-		getByIDByID: map[int64]*Group{
+		getByIDMap: map[int64]*Group{
 			10: {ID: 10, Platform: PlatformOpenAI},
 			20: {ID: 20, Platform: PlatformGrok},
 			99: {ID: 99, Platform: PlatformComposite, RateMultiplier: 1, SubscriptionType: SubscriptionTypeStandard},
@@ -116,7 +116,7 @@ func TestAdminService_UpdateCompositeGroupCopiesAccountsFromConcreteGroups(t *te
 func TestAdminService_CreateAccountAllowsCompositeGroupAssignment(t *testing.T) {
 	accountRepo := &accountRepoStubForBulkUpdate{createID: 7}
 	groupRepo := &groupRepoStubForAdmin{
-		getByIDByID: map[int64]*Group{
+		getByIDMap: map[int64]*Group{
 			99: {ID: 99, Platform: PlatformComposite},
 		},
 	}
@@ -145,7 +145,7 @@ func TestAdminService_UpdateAccountAllowsCompositeGroupAssignment(t *testing.T) 
 		},
 	}
 	groupRepo := &groupRepoStubForAdmin{
-		getByIDByID: map[int64]*Group{
+		getByIDMap: map[int64]*Group{
 			99: {ID: 99, Platform: PlatformComposite},
 		},
 	}
@@ -190,7 +190,7 @@ func TestAdminService_CompositeModelsListCandidatesIncludeConcreteAccountMapping
 		},
 	}
 	groupRepo := &groupRepoStubForAdmin{
-		getByIDByID: map[int64]*Group{
+		getByIDMap: map[int64]*Group{
 			99: {ID: 99, Platform: PlatformComposite},
 		},
 	}

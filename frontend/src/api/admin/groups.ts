@@ -21,6 +21,23 @@ export interface LiveCapability {
   reason?: string
 }
 
+export type GroupListFilters = {
+  platform?: GroupPlatform
+  status?: 'active' | 'inactive'
+  is_exclusive?: boolean
+  search?: string
+  sort_by?: string
+  sort_order?: 'asc' | 'desc'
+}
+
+export type GetAllGroupsOptions = {
+  platform?: GroupPlatform
+  include_inactive?: boolean
+  signal?: AbortSignal
+}
+
+const GROUP_LIST_ALL_PAGE_SIZE = 200
+
 /**
  * List all groups with pagination
  * @param page - Page number (default: 1)
@@ -31,14 +48,7 @@ export interface LiveCapability {
 export async function list(
   page: number = 1,
   pageSize: number = 20,
-  filters?: {
-    platform?: GroupPlatform
-    status?: 'active' | 'inactive'
-    is_exclusive?: boolean
-    search?: string
-    sort_by?: string
-    sort_order?: 'asc' | 'desc'
-  },
+  filters?: GroupListFilters,
   options?: {
     signal?: AbortSignal
   }
@@ -54,14 +64,47 @@ export async function list(
   return data
 }
 
+const listAllThroughPaginatedEndpoint = async (filters?: GroupListFilters, signal?: AbortSignal): Promise<AdminGroup[]> => {
+  const loadedGroups: AdminGroup[] = []
+  let page = 1
+  let totalPages = 1
+
+  do {
+    const response = await list(page, GROUP_LIST_ALL_PAGE_SIZE, filters, { signal })
+    loadedGroups.push(...(response.items || []))
+    totalPages = Math.max(response.pages || 1, 1)
+    page += 1
+  } while (page <= totalPages)
+
+  return loadedGroups
+}
+
+const normalizeGetAllOptions = (options?: GroupPlatform | GetAllGroupsOptions): GetAllGroupsOptions => {
+  if (typeof options === 'string') return { platform: options }
+  return options ?? {}
+}
+
 /**
- * Get all active groups (without pagination)
- * @param platform - Optional platform filter
- * @returns List of all active groups
+ * Get all active groups (without pagination).
+ * Pass include_inactive only for full admin inventory flows that must keep inactive groups.
+ * @param options - Optional platform filter or explicit inactive opt-in
+ * @returns List of groups
  */
-export async function getAll(platform?: GroupPlatform): Promise<AdminGroup[]> {
+export async function getAll(options?: GroupPlatform | GetAllGroupsOptions): Promise<AdminGroup[]> {
+  const normalizedOptions = normalizeGetAllOptions(options)
+
+  if (normalizedOptions.include_inactive) {
+    return listAllThroughPaginatedEndpoint({
+      platform: normalizedOptions.platform,
+      sort_by: 'sort_order',
+      sort_order: 'asc'
+    }, normalizedOptions.signal)
+  }
+
+  const params = normalizedOptions.platform ? { platform: normalizedOptions.platform } : undefined
   const { data } = await apiClient.get<AdminGroup[]>('/admin/groups/all', {
-    params: platform ? { platform } : undefined
+    params,
+    ...(normalizedOptions.signal ? { signal: normalizedOptions.signal } : {})
   })
   return data
 }
@@ -83,7 +126,7 @@ export async function getAllIncludingInactive(): Promise<AdminGroup[]> {
  * @returns List of groups for the specified platform
  */
 export async function getByPlatform(platform: GroupPlatform): Promise<AdminGroup[]> {
-  return getAll(platform)
+  return getAll({ platform })
 }
 
 /** 获取当前 Sub2API 服务端的 Live 运行环境能力。 */
@@ -217,6 +260,30 @@ export async function duplicate(id: number): Promise<AdminGroup> {
  */
 export async function update(id: number, updates: UpdateGroupRequest): Promise<AdminGroup> {
   const { data } = await apiClient.put<AdminGroup>(`/admin/groups/${id}`, updates)
+  return data
+}
+
+export interface BulkUpdateGroupsResponse {
+  success: number
+  failed: number
+  success_ids?: number[]
+  failed_ids?: number[]
+  results: Array<{ group_id: number; success: boolean; error?: string }>
+}
+
+/**
+ * Bulk update selected fields for multiple groups.
+ */
+export async function bulkUpdate(
+  groupIds: number[],
+  fieldMask: string[],
+  patch: BulkUpdateGroupPatch
+): Promise<BulkUpdateGroupsResponse> {
+  const { data } = await apiClient.post<BulkUpdateGroupsResponse>('/admin/groups/bulk-update', {
+    group_ids: groupIds,
+    field_mask: fieldMask,
+    patch
+  })
   return data
 }
 
@@ -481,6 +548,7 @@ export const groupsAPI = {
   create,
   duplicate,
   update,
+  bulkUpdate,
   delete: deleteGroup,
   toggleStatus,
   getStats,

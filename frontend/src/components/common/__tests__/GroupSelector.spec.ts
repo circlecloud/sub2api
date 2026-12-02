@@ -1,6 +1,8 @@
 import { mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import GroupSelector from '../GroupSelector.vue'
+import en from '@/i18n/locales/en'
+import zh from '@/i18n/locales/zh'
 
 const authState = { isSimpleMode: false }
 

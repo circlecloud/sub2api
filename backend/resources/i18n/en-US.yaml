@@ -1,0 +1,27 @@
+insufficient_balance: Insufficient account balance. Please top up and try again.
+messages:
+  API_KEY_QUOTA_EXHAUSTED: API key quota exhausted
+  API_KEY_EXPIRED: API key has expired
+  API_KEY_RATE_5H_EXCEEDED: API key 5-hour rate limit exhausted
+  API_KEY_RATE_1D_EXCEEDED: API key daily rate limit exhausted
+  API_KEY_RATE_7D_EXCEEDED: API key 7-day rate limit exhausted
+  GROUP_RPM_EXCEEDED: Rate limit exceeded. Please retry later.
+  USER_RPM_EXCEEDED: Rate limit exceeded. Please retry later.
+  BILLING_SERVICE_ERROR: Billing service temporarily unavailable. Please retry later.
+  SUBSCRIPTION_INVALID: Subscription is invalid or expired
+  SUBSCRIPTION_NOT_FOUND: Active subscription not found
+  GROUP_REQUIRED: Billing group is required
+  NO_AVAILABLE_BILLING_GROUP: No available billing group
+limit_templates:
+  daily: 'Group "%s" has reached today''s usage limit'
+  weekly: 'Group "%s" has reached this week''s usage limit'
+  monthly: 'Group "%s" has reached this month''s usage limit'
+  generic: 'Group "%s" has reached its usage limit'
+  dailyWithKey: 'API Key "%s" has reached today''s group usage limit'
+  weeklyWithKey: 'API Key "%s" has reached this week''s group usage limit'
+  monthlyWithKey: 'API Key "%s" has reached this month''s group usage limit'
+  genericWithKey: 'API Key "%s" has reached its group usage limit'
+  dailyWithoutName: The group has reached today's usage limit
+  weeklyWithoutName: The group has reached this week's usage limit
+  monthlyWithoutName: The group has reached this month's usage limit
+  genericWithoutName: The group has reached its usage limit

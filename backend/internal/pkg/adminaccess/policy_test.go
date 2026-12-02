@@ -142,3 +142,36 @@ func TestScopedAdminGroupModelsAreExplicitAndScoped(t *testing.T) {
 	require.False(t, RouteAllowed(p, "DELETE", "/api/v1/admin/groups/:id"))
 	require.Error(t, ValidatePolicy(Policy{GlobalPermissions: []string{"groups.models.write"}}))
 }
+
+func TestScopedAdminPlatformPermissions(t *testing.T) {
+	global := Policy{GlobalPermissions: []string{"users.create", "redeem.read", "redeem.balance.write"}}
+	require.NoError(t, ValidatePolicy(global))
+	for _, route := range []struct{ method, path string }{
+		{"POST", "/api/v1/admin/users"},
+		{"GET", "/api/v1/admin/redeem-codes"},
+		{"GET", "/api/v1/admin/redeem-codes/:id"},
+		{"POST", "/api/v1/admin/redeem-codes/create-and-redeem"},
+	} {
+		require.True(t, RouteAllowed(global, route.method, route.path), route.path)
+		require.False(t, RouteAllowed(Policy{}, route.method, route.path), route.path)
+	}
+	for _, route := range []struct{ method, path string }{
+		{"POST", "/api/v1/admin/users/:id/api-keys"}, {"GET", "/api/v1/admin/users/:id/api-keys"},
+		{"POST", "/api/v1/admin/redeem-codes/generate"}, {"DELETE", "/api/v1/admin/redeem-codes/:id"},
+		{"PUT", "/api/v1/admin/users/:id"},
+	} {
+		require.False(t, RouteAllowed(global, route.method, route.path), route.path)
+	}
+
+	keys := Policy{Rules: []Rule{{Permissions: []string{"users.api_keys.create"}, GroupIDs: []int64{3}}}}
+	require.NoError(t, ValidatePolicy(keys))
+	require.True(t, RouteAllowed(keys, "POST", "/api/v1/admin/users/:id/api-keys"))
+	require.True(t, RouteAllowed(keys, "GET", "/api/v1/admin/users/:id/api-keys"))
+	require.False(t, RouteAllowed(keys, "POST", "/api/v1/admin/users"))
+	require.True(t, keys.AllowsGroupConfig("users.api_keys.create", 3, "openai"))
+	require.False(t, keys.AllowsGroupConfig("users.api_keys.create", 4, "openai"))
+
+	require.Error(t, ValidatePolicy(Policy{GlobalPermissions: []string{"users.api_keys.create"}}))
+	require.Error(t, ValidatePolicy(Policy{Rules: []Rule{{Permissions: []string{"users.create"}}}}))
+	require.Error(t, ValidatePolicy(Policy{Rules: []Rule{{Permissions: []string{"redeem.balance.write"}}}}))
+}

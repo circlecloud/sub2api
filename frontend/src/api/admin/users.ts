@@ -5,7 +5,8 @@
 
 import { apiClient } from '../client'
 import { listPlatformIds } from '@/constants/platformCatalog'
-import type { AccountPlatform, AdminUser, UpdateUserRequest, PaginatedResponse, ApiKey } from '@/types'
+import type { AccountPlatform, AdminUser, UpdateUserRequest, PaginatedResponse, ApiKey, Group } from '@/types'
+import type { GroupModels } from '../groups'
 
 export interface AdminBindAuthIdentityChannelRequest {
   channel: string
@@ -248,8 +249,20 @@ export async function toggleStatus(id: number, status: 'active' | 'disabled'): P
  * @param id - User ID
  * @returns List of user's API keys
  */
-export async function getUserApiKeys(id: number): Promise<PaginatedResponse<ApiKey>> {
-  const { data } = await apiClient.get<PaginatedResponse<ApiKey>>(`/admin/users/${id}/api-keys`)
+export async function getUserApiKeys(id: number, options?: { signal?: AbortSignal }): Promise<PaginatedResponse<ApiKey>> {
+  const { data } = await apiClient.get<PaginatedResponse<ApiKey>>(`/admin/users/${id}/api-keys`, options)
+  return data
+}
+
+/** List groups available to the target user, including subscription scope. */
+export async function getAvailableGroups(id: number, options?: { signal?: AbortSignal }): Promise<Group[]> {
+  const { data } = await apiClient.get<Group[]>(`/admin/users/${id}/groups/available`, options)
+  return data
+}
+
+/** Read a permitted group's local models in the target user's context. */
+export async function getGroupModels(id: number, groupId: number, options?: { signal?: AbortSignal }): Promise<GroupModels> {
+  const { data } = await apiClient.get<GroupModels>(`/admin/users/${id}/groups/${groupId}/models`, options)
   return data
 }
 
@@ -443,6 +456,8 @@ export const usersAPI = {
   batchDisable,
   toggleStatus,
   getUserApiKeys,
+  getAvailableGroups,
+  getGroupModels,
   getUserUsageStats,
   getUserBalanceHistory,
   replaceGroup,

@@ -42,6 +42,58 @@ func (r *apiKeyRepository) activeQuery() *dbent.APIKeyQuery {
 	return r.client.APIKey.Query().Where(apikey.DeletedAtIsNil())
 }
 
+// WithTx executes fn in an Ent transaction and reuses an existing transaction
+// attached to ctx. It is intentionally exposed as an optional repository
+// capability so APIKeyRepository remains backward compatible.
+func (r *apiKeyRepository) WithTx(ctx context.Context, fn func(context.Context) error) error {
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		return fn(ctx)
+	}
+	if tx, ok := r.sql.(*dbent.Tx); ok {
+		return fn(dbent.NewTxContext(ctx, tx))
+	}
+
+	tx, err := r.client.Tx(ctx)
+	if err != nil {
+		return fmt.Errorf("begin api key transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	txCtx := dbent.NewTxContext(ctx, tx)
+	if err := fn(txCtx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit api key transaction: %w", err)
+	}
+	return nil
+}
+
+// AfterCommit registers fn on an existing Ent transaction, or invokes it
+// immediately when ctx is not transactional.
+func (r *apiKeyRepository) AfterCommit(ctx context.Context, fn func(context.Context)) {
+	if fn == nil {
+		return
+	}
+	tx := dbent.TxFromContext(ctx)
+	if tx == nil {
+		tx, _ = r.sql.(*dbent.Tx)
+	}
+	if tx != nil {
+		tx.OnCommit(func(next dbent.Committer) dbent.Committer {
+			return dbent.CommitFunc(func(commitCtx context.Context, committedTx *dbent.Tx) error {
+				if err := next.Commit(commitCtx, committedTx); err != nil {
+					return err
+				}
+				fn(dbent.WithoutTx(commitCtx))
+				return nil
+			})
+		})
+		return
+	}
+	fn(ctx)
+}
+
 func (r *apiKeyRepository) Create(ctx context.Context, key *service.APIKey) error {
 	builder := r.client.APIKey.Create().
 		SetUserID(key.UserID).
@@ -458,6 +510,12 @@ func (r *apiKeyRepository) apiKeyListByUserIDQuery(userID int64, filters service
 		} else {
 			q = q.Where(apikey.GroupIDEQ(*filters.GroupID))
 		}
+	}
+	if filters.Name != "" {
+		q = q.Where(apikey.NameContainsFold(filters.Name))
+	}
+	if filters.GroupIDs != nil {
+		q = q.Where(apikey.GroupIDIn(filters.GroupIDs...))
 	}
 
 	return q

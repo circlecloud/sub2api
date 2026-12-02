@@ -1104,12 +1104,22 @@ func ProvideAPIKeyService(
 	groupRepo GroupRepository,
 	userSubRepo UserSubscriptionRepository,
 	userGroupRateRepo UserGroupRateRepository,
+	groupRouteRepo APIKeyGroupRouteRepository,
 	cache APIKeyCache,
 	cfg *config.Config,
 	billingCacheService *BillingCacheService,
 	concurrencyService *ConcurrencyService,
 ) *APIKeyService {
-	svc := NewAPIKeyService(apiKeyRepo, userRepo, groupRepo, userSubRepo, userGroupRateRepo, cache, cfg)
+	svc := NewAPIKeyService(
+		apiKeyRepo,
+		userRepo,
+		groupRepo,
+		userSubRepo,
+		userGroupRateRepo,
+		cache,
+		cfg,
+		WithAPIKeyGroupRouteRepository(groupRouteRepo),
+	)
 	svc.SetRateLimitCacheInvalidator(billingCacheService)
 	svc.SetConcurrencyService(concurrencyService)
 	return svc
@@ -1127,6 +1137,7 @@ var ProviderSet = wire.NewSet(
 	ProvideAuthCacheInvalidationWorker,
 	NewGroupService,
 	NewCompositeRouteResolver,
+	NewVirtualGroupService,
 	NewAccountService,
 	NewProxyService,
 	ProvideProxyResolver,

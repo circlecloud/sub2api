@@ -215,7 +215,7 @@ func TestAPIContracts(t *testing.T) {
 			name:   "POST /api/v1/keys",
 			method: http.MethodPost,
 			path:   "/api/v1/keys",
-			body:   `{"name":"Key One","custom_key":"sk_custom_1234567890"}`,
+			body:   `{"name":"Key One","multi_group_routing_enabled":true,"billing_group_ids":[10,11],"custom_key":"sk_custom_1234567890"}`,
 			headers: map[string]string{
 				"Content-Type": "application/json",
 			},
@@ -279,7 +279,14 @@ func TestAPIContracts(t *testing.T) {
 							"user_id": 1,
 							"key": "sk_custom_1234567890",
 							"name": "Key One",
-							"group_id": null,
+							"group_id": 10,
+							"multi_group_routing_enabled": true,
+							"group_route": {
+								"api_key_id": 100,
+								"group_ids": [10, 11],
+								"created_at": "2025-01-02T03:04:05Z",
+								"updated_at": "2025-01-02T03:04:05Z"
+							},
 							"status": "active",
 							"ip_whitelist": null,
 							"ip_blacklist": null,
@@ -1493,7 +1500,16 @@ func newContractDeps(t *testing.T) *contractDeps {
 	}
 
 	userService := service.NewUserService(userRepo, nil, nil, nil)
-	apiKeyService := service.NewAPIKeyService(apiKeyRepo, userRepo, groupRepo, userSubRepo, nil, apiKeyCache, cfg)
+	apiKeyService := service.NewAPIKeyService(
+		apiKeyRepo,
+		userRepo,
+		groupRepo,
+		userSubRepo,
+		nil,
+		apiKeyCache,
+		cfg,
+		service.WithAPIKeyGroupRouteRepository(apiKeyRepo),
+	)
 
 	usageRepo := newStubUsageLogRepo()
 	usageService := service.NewUsageService(usageRepo, userRepo, nil, nil)
@@ -1800,12 +1816,18 @@ func (stubGroupRepo) Create(ctx context.Context, group *service.Group) error {
 	return errors.New("not implemented")
 }
 
-func (stubGroupRepo) GetByID(ctx context.Context, id int64) (*service.Group, error) {
+func (r *stubGroupRepo) GetByID(ctx context.Context, id int64) (*service.Group, error) {
+	for i := range r.active {
+		if r.active[i].ID == id {
+			clone := r.active[i]
+			return &clone, nil
+		}
+	}
 	return nil, service.ErrGroupNotFound
 }
 
-func (stubGroupRepo) GetByIDLite(ctx context.Context, id int64) (*service.Group, error) {
-	return nil, service.ErrGroupNotFound
+func (r *stubGroupRepo) GetByIDLite(ctx context.Context, id int64) (*service.Group, error) {
+	return r.GetByID(ctx, id)
 }
 
 func (stubGroupRepo) Update(ctx context.Context, group *service.Group) error {
@@ -2340,6 +2362,20 @@ type stubApiKeyRepo struct {
 	nextID int64
 	byID   map[int64]*service.APIKey
 	byKey  map[string]*service.APIKey
+	routes map[int64]*service.APIKeyGroupRoute
+}
+
+type stubApiKeyRepoTxContextKey struct{}
+
+type stubApiKeyRepoTx struct {
+	afterCommit []func(context.Context)
+}
+
+type stubApiKeyRepoSnapshot struct {
+	nextID int64
+	byID   map[int64]*service.APIKey
+	byKey  map[string]*service.APIKey
+	routes map[int64]*service.APIKeyGroupRoute
 }
 
 func newStubApiKeyRepo(now time.Time) *stubApiKeyRepo {
@@ -2348,7 +2384,180 @@ func newStubApiKeyRepo(now time.Time) *stubApiKeyRepo {
 		nextID: 100,
 		byID:   make(map[int64]*service.APIKey),
 		byKey:  make(map[string]*service.APIKey),
+		routes: make(map[int64]*service.APIKeyGroupRoute),
 	}
+}
+
+func cloneAPIKeyGroupRoute(route *service.APIKeyGroupRoute) *service.APIKeyGroupRoute {
+	if route == nil {
+		return nil
+	}
+	clone := *route
+	clone.GroupIDs = append([]int64(nil), route.GroupIDs...)
+	clone.Groups = append([]*service.Group(nil), route.Groups...)
+	return &clone
+}
+
+func cloneStubAPIKey(key *service.APIKey) *service.APIKey {
+	if key == nil {
+		return nil
+	}
+	clone := *key
+	if key.GroupID != nil {
+		groupID := *key.GroupID
+		clone.GroupID = &groupID
+	}
+	clone.IPWhitelist = append([]string(nil), key.IPWhitelist...)
+	clone.IPBlacklist = append([]string(nil), key.IPBlacklist...)
+	if key.LastUsedAt != nil {
+		lastUsedAt := *key.LastUsedAt
+		clone.LastUsedAt = &lastUsedAt
+	}
+	if key.LastUsedIP != nil {
+		lastUsedIP := *key.LastUsedIP
+		clone.LastUsedIP = &lastUsedIP
+	}
+	if key.ExpiresAt != nil {
+		expiresAt := *key.ExpiresAt
+		clone.ExpiresAt = &expiresAt
+	}
+	if key.Window5hStart != nil {
+		windowStart := *key.Window5hStart
+		clone.Window5hStart = &windowStart
+	}
+	if key.Window1dStart != nil {
+		windowStart := *key.Window1dStart
+		clone.Window1dStart = &windowStart
+	}
+	if key.Window7dStart != nil {
+		windowStart := *key.Window7dStart
+		clone.Window7dStart = &windowStart
+	}
+	clone.GroupRoute = cloneAPIKeyGroupRoute(key.GroupRoute)
+	return &clone
+}
+
+func (r *stubApiKeyRepo) cloneKey(key *service.APIKey) *service.APIKey {
+	clone := cloneStubAPIKey(key)
+	if clone != nil {
+		clone.GroupRoute = cloneAPIKeyGroupRoute(r.routes[key.ID])
+	}
+	return clone
+}
+
+func (r *stubApiKeyRepo) snapshot() stubApiKeyRepoSnapshot {
+	snapshot := stubApiKeyRepoSnapshot{
+		nextID: r.nextID,
+		byID:   make(map[int64]*service.APIKey, len(r.byID)),
+		byKey:  make(map[string]*service.APIKey, len(r.byKey)),
+		routes: make(map[int64]*service.APIKeyGroupRoute, len(r.routes)),
+	}
+	for id, key := range r.byID {
+		snapshot.byID[id] = cloneStubAPIKey(key)
+	}
+	for value, key := range r.byKey {
+		if clone := snapshot.byID[key.ID]; clone != nil {
+			snapshot.byKey[value] = clone
+		} else {
+			snapshot.byKey[value] = cloneStubAPIKey(key)
+		}
+	}
+	for apiKeyID, route := range r.routes {
+		snapshot.routes[apiKeyID] = cloneAPIKeyGroupRoute(route)
+	}
+	return snapshot
+}
+
+func (r *stubApiKeyRepo) restore(snapshot stubApiKeyRepoSnapshot) {
+	r.nextID = snapshot.nextID
+	r.byID = snapshot.byID
+	r.byKey = snapshot.byKey
+	r.routes = snapshot.routes
+}
+
+func (r *stubApiKeyRepo) WithTx(ctx context.Context, fn func(context.Context) error) error {
+	if _, ok := ctx.Value(stubApiKeyRepoTxContextKey{}).(*stubApiKeyRepoTx); ok {
+		return fn(ctx)
+	}
+
+	snapshot := r.snapshot()
+	committed := false
+	defer func() {
+		if !committed {
+			r.restore(snapshot)
+		}
+	}()
+
+	tx := &stubApiKeyRepoTx{}
+	if err := fn(context.WithValue(ctx, stubApiKeyRepoTxContextKey{}, tx)); err != nil {
+		return err
+	}
+	committed = true
+	for _, callback := range tx.afterCommit {
+		callback(ctx)
+	}
+	return nil
+}
+
+func (r *stubApiKeyRepo) AfterCommit(ctx context.Context, fn func(context.Context)) {
+	if fn == nil {
+		return
+	}
+	if tx, ok := ctx.Value(stubApiKeyRepoTxContextKey{}).(*stubApiKeyRepoTx); ok {
+		tx.afterCommit = append(tx.afterCommit, fn)
+		return
+	}
+	fn(ctx)
+}
+
+func TestStubAPIKeyRepo_WithTxRollbackAndAfterCommit(t *testing.T) {
+	now := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	repo := newStubApiKeyRepo(now)
+	originalGroupID := int64(10)
+	repo.MustSeed(&service.APIKey{
+		ID:        99,
+		UserID:    1,
+		Key:       "sk_original",
+		Name:      "original",
+		GroupID:   &originalGroupID,
+		Status:    service.StatusActive,
+		CreatedAt: now,
+		UpdatedAt: now,
+		GroupRoute: &service.APIKeyGroupRoute{
+			APIKeyID: 99,
+			GroupIDs: []int64{10, 11},
+		},
+	})
+
+	rollbackErr := errors.New("rollback")
+	afterCommitCalled := false
+	err := repo.WithTx(context.Background(), func(txCtx context.Context) error {
+		key, getErr := repo.GetByID(txCtx, 99)
+		require.NoError(t, getErr)
+		key.Name = "updated"
+		require.NoError(t, repo.Update(txCtx, key, service.APIKeyUpdateFields{Name: true}))
+		require.NoError(t, repo.EnableByAPIKeyID(txCtx, 99, []int64{12, 13}))
+		require.NoError(t, repo.Create(txCtx, &service.APIKey{UserID: 1, Key: "sk_created"}))
+		repo.AfterCommit(txCtx, func(context.Context) { afterCommitCalled = true })
+		return rollbackErr
+	})
+
+	require.ErrorIs(t, err, rollbackErr)
+	require.False(t, afterCommitCalled)
+	require.Equal(t, int64(100), repo.nextID)
+	_, err = repo.GetByKey(context.Background(), "sk_created")
+	require.ErrorIs(t, err, service.ErrAPIKeyNotFound)
+	key, err := repo.GetByID(context.Background(), 99)
+	require.NoError(t, err)
+	require.Equal(t, "original", key.Name)
+	require.Equal(t, int64(10), *key.GroupID)
+	require.Equal(t, []int64{10, 11}, key.GroupRoute.GroupIDs)
+
+	require.NoError(t, repo.WithTx(context.Background(), func(txCtx context.Context) error {
+		repo.AfterCommit(txCtx, func(context.Context) { afterCommitCalled = true })
+		return nil
+	}))
+	require.True(t, afterCommitCalled)
 }
 
 func (r *stubApiKeyRepo) MustSeed(key *service.APIKey) {
@@ -2356,6 +2565,10 @@ func (r *stubApiKeyRepo) MustSeed(key *service.APIKey) {
 		return
 	}
 	clone := *key
+	if clone.GroupRoute != nil {
+		r.routes[clone.ID] = cloneAPIKeyGroupRoute(clone.GroupRoute)
+	}
+	clone.GroupRoute = nil
 	r.byID[clone.ID] = &clone
 	r.byKey[clone.Key] = &clone
 }
@@ -2385,8 +2598,7 @@ func (r *stubApiKeyRepo) GetByID(ctx context.Context, id int64) (*service.APIKey
 	if !ok {
 		return nil, service.ErrAPIKeyNotFound
 	}
-	clone := *key
-	return &clone, nil
+	return r.cloneKey(key), nil
 }
 
 func (r *stubApiKeyRepo) GetKeyAndOwnerID(ctx context.Context, id int64) (string, int64, error) {
@@ -2402,8 +2614,7 @@ func (r *stubApiKeyRepo) GetByKey(ctx context.Context, key string) (*service.API
 	if !ok {
 		return nil, service.ErrAPIKeyNotFound
 	}
-	clone := *found
-	return &clone, nil
+	return r.cloneKey(found), nil
 }
 
 func (r *stubApiKeyRepo) GetByKeyForAuth(ctx context.Context, key string) (*service.APIKey, error) {
@@ -2433,6 +2644,7 @@ func (r *stubApiKeyRepo) Delete(ctx context.Context, id int64) error {
 	}
 	delete(r.byID, id)
 	delete(r.byKey, key.Key)
+	delete(r.routes, id)
 	return nil
 }
 
@@ -2460,8 +2672,7 @@ func (r *stubApiKeyRepo) ListByUserID(ctx context.Context, userID int64, params 
 
 	out := make([]service.APIKey, 0, end-start)
 	for _, id := range ids[start:end] {
-		clone := *r.byID[id]
-		out = append(out, clone)
+		out = append(out, *r.cloneKey(r.byID[id]))
 	}
 
 	total := int64(len(ids))
@@ -2578,6 +2789,79 @@ func (r *stubApiKeyRepo) ResetRateLimitWindows(ctx context.Context, id int64) er
 }
 func (r *stubApiKeyRepo) GetRateLimitData(ctx context.Context, id int64) (*service.APIKeyRateLimitData, error) {
 	return nil, nil
+}
+
+func (r *stubApiKeyRepo) EnableByAPIKeyID(ctx context.Context, apiKeyID int64, groupIDs []int64) error {
+	key, ok := r.byID[apiKeyID]
+	if !ok {
+		return service.ErrAPIKeyNotFound
+	}
+	seen := make(map[int64]struct{}, len(groupIDs))
+	normalized := make([]int64, 0, len(groupIDs))
+	for _, groupID := range groupIDs {
+		if groupID <= 0 {
+			return errors.New("group IDs must be positive")
+		}
+		if _, ok := seen[groupID]; ok {
+			continue
+		}
+		seen[groupID] = struct{}{}
+		normalized = append(normalized, groupID)
+	}
+	if len(normalized) == 0 {
+		return errors.New("group IDs are required")
+	}
+	gid := normalized[0]
+	key.GroupID = &gid
+	r.routes[apiKeyID] = &service.APIKeyGroupRoute{
+		APIKeyID:  apiKeyID,
+		GroupIDs:  append([]int64(nil), normalized...),
+		CreatedAt: r.now,
+		UpdatedAt: r.now,
+	}
+	return nil
+}
+
+func (r *stubApiKeyRepo) DisableByAPIKeyID(ctx context.Context, apiKeyID int64, fallbackGroupID int64) error {
+	key, ok := r.byID[apiKeyID]
+	if !ok {
+		return service.ErrAPIKeyNotFound
+	}
+	if fallbackGroupID <= 0 {
+		return errors.New("fallback group ID must be positive")
+	}
+	gid := fallbackGroupID
+	key.GroupID = &gid
+	delete(r.routes, apiKeyID)
+	return nil
+}
+
+func (r *stubApiKeyRepo) GetByAPIKeyID(ctx context.Context, apiKeyID int64) (*service.APIKeyGroupRoute, error) {
+	return cloneAPIKeyGroupRoute(r.routes[apiKeyID]), nil
+}
+
+func (r *stubApiKeyRepo) GetByAPIKeyIDs(ctx context.Context, apiKeyIDs []int64) (map[int64]*service.APIKeyGroupRoute, error) {
+	out := make(map[int64]*service.APIKeyGroupRoute)
+	for _, apiKeyID := range apiKeyIDs {
+		if route := cloneAPIKeyGroupRoute(r.routes[apiKeyID]); route != nil {
+			out[apiKeyID] = route
+		}
+	}
+	return out, nil
+}
+
+func (r *stubApiKeyRepo) ListAPIKeyIDsByGroupID(ctx context.Context, groupID int64) ([]int64, error) {
+	ids := make([]int64, 0)
+	for apiKeyID, route := range r.routes {
+		for _, routeGroupID := range route.GroupIDs {
+			if routeGroupID == groupID {
+				ids = append(ids, apiKeyID)
+				break
+			}
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids, nil
 }
 
 type stubUsageLogRepo struct {

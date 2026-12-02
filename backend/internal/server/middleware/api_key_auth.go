@@ -5,10 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/i18n"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/googleapi"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -33,9 +37,8 @@ func NewAPIKeyAuthMiddleware(apiKeyService *service.APIKeyService, subscriptionS
 //   - 鉴权（Authentication）：验证 Key 有效性、用户状态、IP 限制 —— 始终执行
 //   - 计费执行（Billing Enforcement）：过期/配额/订阅/余额检查 —— skipBilling 时整块跳过
 //
-// /v1/usage、/v1/sub2api/billing 端点与异步生图任务查询只需鉴权，不需要计费执行。
-// usage 允许过期/配额耗尽的 Key 查询自身用量，billing 用于读取当前 Key 的倍率配置，
-// 异步生图查询允许已耗尽额度的 Key 拉取自身任务结果。
+// 用量、模型元数据、/v1/sub2api/billing 与异步生图任务查询只需鉴权，不需要计费执行。
+// 这些端点允许过期或配额耗尽的 Key 查询自身数据；billing 只读取当前 Key 的倍率配置。
 func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscriptionService *service.SubscriptionService, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// ── 1. 提取 API Key ──────────────────────────────────────────
@@ -165,11 +168,14 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			AbortWithError(c, 401, "USER_INACTIVE", "User account is not active")
 			return
 		}
-		if abortIfAPIKeyGroupUnavailable(c, apiKey) {
-			return
-		}
-		if abortIfAPIKeyGroupNotAllowed(c, apiKey) {
-			return
+		hasGroupRoute := apiKeyHasConfiguredGroupRoute(apiKey)
+		if !hasGroupRoute {
+			if abortIfAPIKeyGroupUnavailable(c, apiKey) {
+				return
+			}
+			if abortIfAPIKeyGroupNotAllowed(c, apiKey) {
+				return
+			}
 		}
 		ctx := context.WithValue(c.Request.Context(), ctxkey.UserID, apiKey.User.ID)
 		// 请求头覆写变量（{{user_id}} 等）的取值来源：只在此处由已认证的 Key 建立。
@@ -184,6 +190,20 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		// ── 4. SimpleMode → early return ─────────────────────────────
 
 		if cfg.RunMode == config.RunModeSimple {
+			if hasGroupRoute {
+				candidates, routeState, selectErr := service.SelectAPIKeyAvailableGroupCandidatesDetailed(c.Request.Context(), apiKey, apiKey.User)
+				setBillingGroupRouteState(c, routeState)
+				if selectErr != nil {
+					if abortWithMultiGroupRouteState(c, routeState) {
+						return
+					}
+					abortWithBillingSelectionError(c, selectErr, apiKey)
+					return
+				}
+				selection := candidates[0]
+				c.Set(string(ContextKeyBillingGroupCandidates), candidates)
+				apiKey = ApplyAPIKeyBillingGroupSelection(c, apiKey, selection)
+			}
 			c.Set(string(ContextKeyAPIKey), apiKey)
 			c.Set(string(ContextKeyUser), AuthSubject{
 				UserID:      apiKey.User.ID,
@@ -198,45 +218,25 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			return
 		}
 
-		// ── 5. 按端点需要加载订阅 ───────────────────────────────────
+		// ── 5. 计费分组选择 / 订阅加载 ───────────────────────────────
 
+		selectedAPIKey := apiKey
 		var subscription *service.UserSubscription
-		isSubscriptionType := apiKey.Group != nil && apiKey.Group.IsSubscriptionType()
 
-		// 倍率自省不需要订阅数据；/v1/usage 仍保留原有订阅读取行为。
-		if isSubscriptionType && subscriptionService != nil && !billingInfoRequest {
-			sub, subErr := subscriptionService.GetActiveSubscription(
-				c.Request.Context(),
-				apiKey.User.ID,
-				apiKey.Group.ID,
-			)
-			if subErr != nil {
-				if !skipBilling {
-					AbortWithError(c, 403, "SUBSCRIPTION_NOT_FOUND", "No active subscription found for this group")
-					return
-				}
-				// skipBilling: 订阅不存在也放行，handler 会返回可用的数据
-			} else {
-				subscription = sub
-			}
-		}
-
-		// ── 6. 计费执行（skipBilling 时整块跳过） ────────────────────
-
-		if !skipBilling {
+		if !billingInfoRequest && !skipBilling {
 			// Key 状态检查
 			switch apiKey.Status {
 			case service.StatusAPIKeyQuotaExhausted:
 				abortWithAPIKeyQuotaError(c)
 				return
 			case service.StatusAPIKeyExpired:
-				AbortWithError(c, 403, "API_KEY_EXPIRED", "API key 已过期")
+				abortWithLocalizedBillingError(c, 403, "API_KEY_EXPIRED", "API key 已过期")
 				return
 			}
 
 			// 运行时过期/配额检查（即使状态是 active，也要检查时间和用量）
 			if apiKey.IsExpired() {
-				AbortWithError(c, 403, "API_KEY_EXPIRED", "API key 已过期")
+				abortWithLocalizedBillingError(c, 403, "API_KEY_EXPIRED", "API key 已过期")
 				return
 			}
 			if apiKey.IsQuotaExhausted() {
@@ -244,30 +244,27 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 				return
 			}
 
-			// 订阅模式：验证订阅限额
-			if subscription != nil {
-				needsMaintenance, validateErr := subscriptionService.ValidateAndCheckLimits(subscription, apiKey.Group)
-				if needsMaintenance {
-					refreshed, maintenanceErr := subscriptionService.EnsureWindowMaintenance(c.Request.Context(), subscription)
-					if maintenanceErr != nil {
-						AbortWithError(c, 500, "SUBSCRIPTION_MAINTENANCE_FAILED", "Failed to maintain subscription usage windows")
-						return
-					}
-					subscription = refreshed
-					_, validateErr = subscriptionService.ValidateAndCheckLimits(subscription, apiKey.Group)
-				}
-				if validateErr != nil {
-					code := "SUBSCRIPTION_INVALID"
-					status := 403
-					if errors.Is(validateErr, service.ErrDailyLimitExceeded) ||
-						errors.Is(validateErr, service.ErrWeeklyLimitExceeded) ||
-						errors.Is(validateErr, service.ErrMonthlyLimitExceeded) {
-						code = "USAGE_LIMIT_EXCEEDED"
-						status = 429
-					}
-					AbortWithError(c, status, code, validateErr.Error())
+			candidates, routeState, selectErr := service.SelectAPIKeyGroupCandidatesDetailed(c.Request.Context(), apiKey, apiKey.User, subscriptionService, false)
+			setBillingGroupRouteState(c, routeState)
+			if selectErr != nil {
+				if abortWithMultiGroupRouteState(c, routeState) {
 					return
 				}
+				abortWithBillingSelectionError(c, selectErr, apiKey)
+				return
+			}
+			selection := candidates[0]
+			c.Set(string(ContextKeyBillingGroupCandidates), candidates)
+			selectedAPIKey = ApplyAPIKeyBillingGroupSelection(c, apiKey, selection)
+			subscription = selection.Subscription
+		} else if !billingInfoRequest {
+			candidates, routeState, selectErr := service.SelectAPIKeyGroupCandidatesDetailed(c.Request.Context(), apiKey, apiKey.User, subscriptionService, true)
+			setBillingGroupRouteState(c, routeState)
+			if selectErr == nil {
+				selection := candidates[0]
+				c.Set(string(ContextKeyBillingGroupCandidates), candidates)
+				selectedAPIKey = ApplyAPIKeyBillingGroupSelection(c, apiKey, selection)
+				subscription = selection.Subscription
 			} else {
 				// 非订阅模式 或 订阅模式但 subscriptionService 未注入：回退到余额检查
 				if apiKeyBalanceBelowAuthThreshold(apiKey.User.Balance, cfg) {
@@ -277,20 +274,20 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			}
 		}
 
-		// ── 7. 设置上下文 → Next ─────────────────────────────────────
+		// ── 6. 设置上下文 → Next ─────────────────────────────────────
 
 		if subscription != nil {
 			c.Set(string(ContextKeySubscription), subscription)
 		}
-		c.Set(string(ContextKeyAPIKey), apiKey)
+		c.Set(string(ContextKeyAPIKey), selectedAPIKey)
 		c.Set(string(ContextKeyUser), AuthSubject{
 			UserID:      apiKey.User.ID,
 			Concurrency: apiKey.User.Concurrency,
 		})
 		c.Set(string(ContextKeyUserRole), apiKey.User.Role)
-		setGroupContext(c, apiKey.Group)
+		setGroupContext(c, selectedAPIKey.Group)
 		if !billingInfoRequest {
-			_ = apiKeyService.TouchLastUsed(c.Request.Context(), apiKey.ID)
+			_ = apiKeyService.TouchLastUsed(c.Request.Context(), selectedAPIKey.ID)
 		}
 
 		c.Next()
@@ -390,6 +387,264 @@ func GetSubscriptionFromContext(c *gin.Context) (*service.UserSubscription, bool
 	return subscription, ok
 }
 
+func GetBillingGroupSelectionFromContext(c *gin.Context) (*service.APIKeyGroupSelection, bool) {
+	value, exists := c.Get(string(ContextKeyBillingGroupSelection))
+	if !exists {
+		return nil, false
+	}
+	selection, ok := value.(*service.APIKeyGroupSelection)
+	return selection, ok
+}
+
+func GetBillingGroupCandidatesFromContext(c *gin.Context) ([]*service.APIKeyGroupSelection, bool) {
+	value, exists := c.Get(string(ContextKeyBillingGroupCandidates))
+	if !exists {
+		return nil, false
+	}
+	candidates, ok := value.([]*service.APIKeyGroupSelection)
+	return candidates, ok
+}
+
+func GetBillingGroupRouteStateFromContext(c *gin.Context) (*service.APIKeyGroupRouteState, bool) {
+	value, exists := c.Get(string(ContextKeyBillingGroupRouteState))
+	if !exists {
+		return nil, false
+	}
+	state, ok := value.(*service.APIKeyGroupRouteState)
+	return state, ok
+}
+
+func GetCurrentGroupUnavailableReasonFromContext(c *gin.Context) (string, bool) {
+	value, exists := c.Get(string(ContextKeyCurrentGroupUnavailableReason))
+	if !exists {
+		return "", false
+	}
+	reason, ok := value.(string)
+	return reason, ok
+}
+
+// ApplyAPIKeyBillingGroupSelection switches the authenticated API key to a
+// billing-eligible route candidate and keeps every group-dependent context in
+// sync for downstream route and handler decisions.
+func ApplyAPIKeyBillingGroupSelection(c *gin.Context, apiKey *service.APIKey, selection *service.APIKeyGroupSelection) *service.APIKey {
+	if c == nil || apiKey == nil || selection == nil || selection.Group == nil {
+		return apiKey
+	}
+	selectedCopy := *apiKey
+	if apiKey.User != nil {
+		selectedUser := *apiKey.User
+		selectedCopy.User = &selectedUser
+	}
+	selectedCopy.Group = selection.Group
+	selectedCopy.GroupID = &selection.Group.ID
+	selectedCopy.BillingSubscriptionCandidates = selection.SubscriptionCandidates
+	service.SetAPIKeyUserGroupRPMOverride(&selectedCopy, selection.Group.ID)
+	selectedAPIKey := &selectedCopy
+
+	c.Set(string(ContextKeyAPIKey), selectedAPIKey)
+	c.Set(string(ContextKeyBillingGroupSelection), selection)
+	if selection.Subscription != nil {
+		c.Set(string(ContextKeySubscription), selection.Subscription)
+	} else if c.Keys != nil {
+		delete(c.Keys, string(ContextKeySubscription))
+	}
+	setGroupContext(c, selection.Group)
+	return selectedAPIKey
+}
+
+func shouldSkipAPIKeyBilling(c *gin.Context) bool {
+	if c == nil || c.Request == nil || c.Request.URL == nil {
+		return false
+	}
+	path := c.Request.URL.Path
+	switch path {
+	case "/v1/usage", "/antigravity/v1/usage":
+		return true
+	}
+	if c.Request.Method != http.MethodGet {
+		return false
+	}
+	switch path {
+	case "/v1/models", "/antigravity/models", "/antigravity/v1/models", "/v1beta/models", "/antigravity/v1beta/models":
+		return true
+	}
+	return strings.HasPrefix(path, "/v1beta/models/") || strings.HasPrefix(path, "/antigravity/v1beta/models/")
+}
+
+func abortWithLocalizedBillingError(c *gin.Context, status int, code, fallback string) {
+	message := i18n.LocalizeBillingMessage(c.Request, code, "", nil, fallback)
+	AbortWithError(c, status, code, message)
+}
+
+func setBillingGroupRouteState(c *gin.Context, state *service.APIKeyGroupRouteState) {
+	if c != nil && state != nil {
+		c.Set(string(ContextKeyBillingGroupRouteState), state)
+	}
+}
+
+func abortWithMultiGroupRouteState(c *gin.Context, state *service.APIKeyGroupRouteState) bool {
+	if c == nil || state == nil || !state.Complete() {
+		return false
+	}
+	if _, done := CaptureBillingGroupRequestModels(c); !done {
+		return true
+	}
+	model, _ := GetBillingGroupRequestModel(c)
+	status := state.HTTPStatus()
+	message := state.SummaryForModel(model)
+	if errorType, code := state.ErrorClassification(); errorType != "api_error" {
+		service.SetOpsLocalErrorType(c, errorType, code)
+	}
+	metadata := gin.H{"group_failures": state.PublicFailures()}
+	errorPayload := gin.H{
+		"type":     "api_error",
+		"message":  message,
+		"reason":   "multi_group_route_unavailable",
+		"metadata": metadata,
+	}
+
+	path := ""
+	if c.Request != nil && c.Request.URL != nil {
+		path = strings.ToLower(strings.TrimSpace(c.Request.URL.Path))
+	}
+	switch multiGroupRouteProtocolForPath(path) {
+	case "google":
+		c.JSON(status, gin.H{"error": gin.H{
+			"code":     status,
+			"message":  message,
+			"status":   googleapi.HTTPStatusToGoogleStatus(status),
+			"reason":   "multi_group_route_unavailable",
+			"metadata": metadata,
+		}})
+	case "anthropic":
+		c.JSON(status, gin.H{"type": "error", "error": errorPayload})
+	case "responses":
+		errorPayload["code"] = "api_error"
+		c.JSON(status, gin.H{"error": errorPayload})
+	case "openai":
+		c.JSON(status, gin.H{"error": errorPayload})
+	default:
+		c.JSON(status, gin.H{
+			"code":     "NO_AVAILABLE_BILLING_GROUP",
+			"message":  message,
+			"reason":   "multi_group_route_unavailable",
+			"metadata": metadata,
+		})
+	}
+	c.Abort()
+	return true
+}
+
+func multiGroupRouteProtocolForPath(path string) string {
+	path = "/" + strings.Trim(strings.ToLower(strings.TrimSpace(path)), "/")
+	switch {
+	case strings.HasPrefix(path, "/v1beta/"), path == "/v1beta", strings.HasPrefix(path, "/antigravity/v1beta/"):
+		return "google"
+	case strings.HasSuffix(path, "/messages"), strings.Contains(path, "/messages/"):
+		return "anthropic"
+	case strings.HasSuffix(path, "/responses"), strings.Contains(path, "/responses/"):
+		return "responses"
+	case strings.HasSuffix(path, "/chat/completions"), strings.Contains(path, "/chat/completions/"):
+		return "openai"
+	case path == "/v1/embeddings", path == "/embeddings",
+		path == "/v1/files",
+		isOpenAIImagesProtocolPath(path),
+		path == "/v1/alpha/search", path == "/alpha/search", path == "/backend-api/codex/alpha/search":
+		return "openai"
+	default:
+		return ""
+	}
+}
+
+func isOpenAIImagesProtocolPath(path string) bool {
+	switch path {
+	case "/v1/images/generations", "/images/generations",
+		"/v1/images/edits", "/images/edits",
+		"/v1/images/generations/async", "/images/generations/async",
+		"/v1/images/edits/async", "/images/edits/async",
+		"/v1/images/preuploads", "/images/preuploads":
+		return true
+	}
+
+	segments := strings.Split(strings.Trim(path, "/"), "/")
+	if len(segments) == 4 && segments[0] == "v1" && segments[1] == "images" && segments[2] == "tasks" {
+		return segments[3] != ""
+	}
+	if len(segments) == 3 && segments[0] == "images" && segments[1] == "tasks" {
+		return segments[2] != ""
+	}
+	if len(segments) < 3 || segments[0] != "v1" || segments[1] != "images" || segments[2] != "batches" {
+		return false
+	}
+	switch len(segments) {
+	case 3:
+		return true
+	case 4:
+		return segments[3] != ""
+	case 5:
+		return segments[3] != "" && (segments[4] == "items" || segments[4] == "download" || segments[4] == "cancel" || segments[4] == "outputs")
+	case 7:
+		return segments[3] != "" && segments[4] == "items" && segments[5] != "" && segments[6] == "content"
+	default:
+		return false
+	}
+}
+
+func abortWithBillingSelectionError(c *gin.Context, err error, apiKey *service.APIKey) {
+	code := "SUBSCRIPTION_INVALID"
+	status := 403
+	message := err.Error()
+	reason := ""
+	metadata := map[string]string(nil)
+	var appErr *infraerrors.ApplicationError
+	if errors.As(err, &appErr) {
+		status = int(appErr.Code)
+		message = appErr.Message
+		reason = appErr.Reason
+		metadata = copyStringMap(appErr.Metadata)
+	}
+	switch {
+	case service.IsSubscriptionLimitError(err):
+		code = "USAGE_LIMIT_EXCEEDED"
+		status = 429
+	case errors.Is(err, service.ErrInsufficientBalance):
+		code = "INSUFFICIENT_BALANCE"
+		status = 403
+	case errors.Is(err, service.ErrSubscriptionExpired):
+		code = "SUBSCRIPTION_EXPIRED"
+		status = 403
+	case errors.Is(err, service.ErrSubscriptionInvalid):
+		code = "SUBSCRIPTION_INVALID"
+		status = 403
+	case errors.Is(err, service.ErrSubscriptionSuspended):
+		code = "SUBSCRIPTION_SUSPENDED"
+		status = 403
+	case errors.Is(err, service.ErrSubscriptionNotFound):
+		code = "SUBSCRIPTION_NOT_FOUND"
+		status = 403
+	case errors.Is(err, service.ErrGroupRequired):
+		code = "GROUP_REQUIRED"
+	case errors.Is(err, service.ErrNoAvailableBillingGroup):
+		code = "NO_AVAILABLE_BILLING_GROUP"
+		status = 403
+	}
+	metadata = withAPIKeyErrorMetadata(metadata, apiKey)
+	message = i18n.LocalizeBillingMessage(c.Request, code, reason, metadata, message)
+	AbortWithStructuredError(c, status, code, message, reason, metadata)
+}
+
+func copyStringMap(input map[string]string) map[string]string {
+	if len(input) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(input))
+	for k, v := range input {
+		out[k] = v
+	}
+	return out
+}
+
+
 func setGroupContext(c *gin.Context, group *service.Group) {
 	if !service.IsGroupContextValid(group) {
 		return
@@ -431,6 +686,10 @@ func abortIfAPIKeyGroupNotAllowed(c *gin.Context, apiKey *service.APIKey) bool {
 	MarkIngressRejected(c, IngressRejectGroupNotAllowed)
 	AbortWithError(c, 403, "GROUP_NOT_ALLOWED", "API Key 所属专属分组不再允许当前用户使用")
 	return true
+}
+
+func apiKeyHasConfiguredGroupRoute(apiKey *service.APIKey) bool {
+	return apiKey != nil && apiKey.GroupRoute != nil && len(apiKey.GroupRoute.Groups) > 0
 }
 
 func validateAPIKeyGroupAllowed(apiKey *service.APIKey) bool {

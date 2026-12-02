@@ -13,16 +13,29 @@ export interface UpdateApiKeyGroupResult {
   granted_group_name?: string
 }
 
+export interface UpdateApiKeyRoutingRequest {
+  group_id?: number | null
+  multi_group_routing_enabled?: boolean
+  billing_group_ids?: number[]
+  reset_rate_limit_usage?: boolean
+}
+
 /**
- * Update an API key's group binding
+ * Update an API key's routing configuration
  * @param id - API Key ID
- * @param groupId - Group ID (0 to unbind, positive to bind, null/undefined to skip)
+ * @param groupOrPayload - Group ID shorthand or full routing payload
  * @returns Updated API key with auto-grant info
  */
-export async function updateApiKeyGroup(id: number, groupId: number | null): Promise<UpdateApiKeyGroupResult> {
-  const { data } = await apiClient.put<UpdateApiKeyGroupResult>(`/admin/api-keys/${id}`, {
-    group_id: groupId === null ? 0 : groupId
-  })
+export async function updateApiKeyGroup(
+  id: number,
+  groupOrPayload: number | null | UpdateApiKeyRoutingRequest,
+  options?: { signal?: AbortSignal }
+): Promise<UpdateApiKeyGroupResult> {
+  const payload =
+    typeof groupOrPayload === 'object' && groupOrPayload !== null && !Array.isArray(groupOrPayload)
+      ? groupOrPayload
+      : { group_id: groupOrPayload === null ? 0 : groupOrPayload }
+  const { data } = await apiClient.put<UpdateApiKeyGroupResult>(`/admin/api-keys/${id}`, payload, options)
   return data
 }
 
