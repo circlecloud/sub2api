@@ -43,6 +43,54 @@ func (d *openAIWSTransportFailDialer) Dial(context.Context, string, http.Header,
 	return nil, 0, nil, d.err
 }
 
+func TestForwardOpenAIWSV2_TransportErrorUsesInternalStatusZeroAndClient502(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{}
+	pool := newOpenAIWSConnPool(cfg)
+	pool.setClientDialerForTest(&openAIWSTransportFailDialer{err: errors.New("dial tcp: connection refused")})
+	repo := &openAIWSSingleEffectAccountRepo{}
+	svc := &OpenAIGatewayService{cfg: cfg, accountRepo: repo, openaiWSPool: pool}
+	account := &Account{
+		ID:          9101,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "sk-test"},
+	}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	agentTaskRecoveryTried := false
+
+	_, err := svc.forwardOpenAIWSV2(
+		context.Background(),
+		c,
+		account,
+		map[string]any{"model": "gpt-5.4", "input": "hello"},
+		"",
+		"",
+		"sk-test",
+		"wss://example.com/v1/responses",
+		"",
+		OpenAIWSProtocolDecision{Transport: OpenAIUpstreamTransportResponsesWebsocketV2},
+		false,
+		false,
+		"gpt-5.4",
+		"gpt-5.4",
+		false,
+		time.Now(),
+		1,
+		"",
+		&agentTaskRecoveryTried,
+	)
+
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Equal(t, 0, failoverErr.StatusCode)
+	require.Equal(t, http.StatusBadGateway, failoverErr.ClientStatusCode)
+	require.Equal(t, "dial_failed", failoverErr.Phase)
+	require.Equal(t, 1, repo.tempUnschedCalls, "persistent non-pool WS transport failure must preserve legacy temp disable")
+}
+
 // TestIsOpenAIWSTokenEvent_TerminalEventsExcluded 覆盖 isOpenAIWSTokenEvent 的回归用例。
 // 重点验证终止事件（response.completed / response.done）不再被当作 token event，
 // 否则当上游没有可识别的 delta 时，firstTokenMs 会被填到终止时刻，

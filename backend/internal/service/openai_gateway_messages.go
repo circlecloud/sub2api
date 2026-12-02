@@ -450,7 +450,11 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 				return nil, fmt.Errorf("build grok retry request: %w", err)
 			}
 		}
-		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		upstreamStart = time.Now()
+		resp, err = s.doOpenAIHTTPUpstream(upstreamReq, proxyURL, account)
+		responseHeaderLatencyMs := time.Since(upstreamStart).Milliseconds()
+		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, responseHeaderLatencyMs)
+		SetOpsLatencyMs(c, OpsOpenAIResponseHeaderLatencyMsKey, responseHeaderLatencyMs)
 		if err != nil {
 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 		}
@@ -485,6 +489,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			zap.String("upstream_error_preview", truncateOpenAIWSLogValue(string(respBody), 240)),
 		)
 	}
+	firstByteTracker := trackResponseFirstByte(resp, upstreamStart)
 	defer func() { _ = resp.Body.Close() }()
 
 	// 8. Handle error response with failover
@@ -544,7 +549,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	var result *OpenAIForwardResult
 	var handleErr error
 	if clientStream {
-		result, handleErr = s.handleAnthropicStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime)
+		result, handleErr = s.handleAnthropicStreamingResponse(ctx, resp, c, account, originalModel, billingModel, upstreamModel, startTime)
 	} else {
 		// Client wants JSON: buffer the streaming response and assemble a JSON reply.
 		result, handleErr = s.handleAnthropicBufferedStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime)
@@ -589,6 +594,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	}
 
 	stampOpenAIResponsesUpstreamEndpoint(c, result)
+	if result != nil {
+		result.FirstByteMs = firstByteTracker.Value()
+	}
 	return result, handleErr
 }
 
@@ -1027,12 +1035,115 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	}
 }
 
+// anthropicStreamEventHasOutput recognizes content prepared for the client, not
+// stream metadata, empty block boundaries, signatures, or termination events.
+func anthropicStreamEventHasOutput(event apicompat.AnthropicStreamEvent) bool {
+	switch event.Type {
+	case "content_block_start":
+		if event.ContentBlock == nil {
+			return false
+		}
+		switch block := event.ContentBlock; block.Type {
+		case "text":
+			return block.Text != ""
+		case "thinking":
+			return block.Thinking != ""
+		case "tool_use", "server_tool_use":
+			return strings.TrimSpace(block.ID) != "" && strings.TrimSpace(block.Name) != ""
+		}
+	case "content_block_delta":
+		if event.Delta == nil {
+			return false
+		}
+		switch delta := event.Delta; delta.Type {
+		case "text_delta":
+			return delta.Text != ""
+		case "thinking_delta":
+			return delta.Thinking != ""
+		case "input_json_delta":
+			return delta.PartialJSON != ""
+		}
+	}
+	return false
+}
+
+// anthropicStreamDataHasOutput applies the same output predicate to native and
+// converted SSE payloads. The payload type takes precedence over the event field.
+func anthropicStreamDataHasOutput(eventType, data string) bool {
+	var event apicompat.AnthropicStreamEvent
+	if json.Unmarshal([]byte(data), &event) != nil {
+		return false
+	}
+	if event.Type == "" {
+		event.Type = strings.TrimSpace(eventType)
+	}
+	return anthropicStreamEventHasOutput(event)
+}
+
+// Bound the timing side channel independently of the passthrough scanner's
+// per-line limit. An oversized unfinished frame makes first-output timing unknown
+// for the rest of this stream without affecting forwarded bytes or usage.
+const maxAnthropicFirstOutputFrameBytes = 1 << 20
+
+type anthropicFirstOutputObserver struct {
+	parser     openAICompatSSEFrameParser
+	frameBytes int
+	stopped    bool
+}
+
+func (o *anthropicFirstOutputObserver) stop() {
+	o.parser = openAICompatSSEFrameParser{}
+	o.frameBytes = 0
+	o.stopped = true
+}
+
+func (o *anthropicFirstOutputObserver) AddLine(line string) bool {
+	if o.stopped {
+		return false
+	}
+	if len(line)+1 > maxAnthropicFirstOutputFrameBytes-o.frameBytes {
+		o.stop()
+		return false
+	}
+	o.frameBytes += len(line) + 1
+	frame, ok := o.parser.AddLine(line)
+	if line == "" {
+		o.frameBytes = 0
+	}
+	if ok && anthropicStreamDataHasOutput(frame.EventType, frame.Data) {
+		o.stop()
+		return true
+	}
+	return false
+}
+
+func (o *anthropicFirstOutputObserver) Finish() bool {
+	if o.stopped {
+		return false
+	}
+	frame, ok := o.parser.Finish()
+	o.stop()
+	return ok && anthropicStreamDataHasOutput(frame.EventType, frame.Data)
+}
+
+func anthropicSSEHasOutput(data []byte) bool {
+	var parser openAICompatSSEFrameParser
+	for _, line := range strings.Split(string(data), "\n") {
+		if frame, ok := parser.AddLine(strings.TrimSuffix(line, "\r")); ok && anthropicStreamDataHasOutput(frame.EventType, frame.Data) {
+			return true
+		}
+	}
+	frame, ok := parser.Finish()
+	return ok && anthropicStreamDataHasOutput(frame.EventType, frame.Data)
+}
+
 // handleAnthropicStreamingResponse reads Responses SSE events from upstream,
 // converts each to Anthropic SSE events, and writes them to the client.
 // When StreamKeepaliveInterval is configured, it uses a goroutine + channel
 // pattern to send Anthropic ping events during periods of upstream silence,
 // preventing proxy/client timeout disconnections.
 func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
+	ctx context.Context,
 	resp *http.Response,
 	c *gin.Context,
 	account *Account,
@@ -1050,7 +1161,6 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	var usage OpenAIUsage
 	responseID := ""
 	var firstTokenMs *int
-	firstChunk := true
 	clientDisconnected := false
 	clientOutputStarted := false
 	var streamFailoverErr error
@@ -1080,8 +1190,23 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		observer = beginUpstreamResponseModelObservation(c)
 	}
 
+	recordOutput := func(event apicompat.AnthropicStreamEvent) {
+		if firstTokenMs != nil || !anthropicStreamEventHasOutput(event) {
+			return
+		}
+		first, stream := firstByteTracker.RecordOutputAt(time.Now())
+		firstTokenMs = first
+		if first != nil {
+			SetOpsLatencyMs(c, OpsTimeToFirstTokenMsKey, int64(*first))
+		}
+		if stream != nil {
+			SetOpsLatencyMs(c, OpsStreamFirstEventLatencyMsKey, int64(*stream))
+		}
+	}
+
 	// resultWithUsage builds the final result snapshot.
 	resultWithUsage := func() *OpenAIForwardResult {
+		first, stream := firstByteTracker.OutputLatencies()
 		out := &OpenAIForwardResult{
 			RequestID:                     requestID,
 			UpstreamHeaders:               resp.Header,
@@ -1095,7 +1220,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
 			Stream:                        true,
 			Duration:                      time.Since(startTime),
-			FirstTokenMs:                  firstTokenMs,
+			FirstByteMs:                   firstByteTracker.Value(),
+			FirstTokenMs:                  first,
+			StreamFirstEventMs:            stream,
 			ClientDisconnect:              clientDisconnected,
 		}
 		if searchCount > 0 {
@@ -1248,6 +1375,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 					)
 					continue
 				}
+				recordOutput(evt)
 				if err := emit(sse, isTerminalEvent || evt.Type == "content_block_delta"); err != nil {
 					clientDisconnected = true
 					logger.L().Info("openai messages stream: client disconnected, continuing to drain upstream for billing",
@@ -1279,6 +1407,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				if err != nil {
 					continue
 				}
+				recordOutput(evt)
 				if err := emit(sse, true); err != nil {
 					clientDisconnected = true
 					logger.L().Info("openai messages stream: client disconnected during final flush",

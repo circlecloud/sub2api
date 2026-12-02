@@ -21,17 +21,128 @@ import (
 
 type openAIWSClientFrameConn struct {
 	conn                 *coderws.Conn
+	termination          *openAIWSPassthroughTermination
+	writer               func(context.Context, coderws.MessageType, []byte) error
 	controlCtx           context.Context
 	interTurnIdleTimeout time.Duration
 	interTurnStarted     chan struct{}
 	waitingForNextTurn   atomic.Bool
 	// The relay observes upstream payloads, while clients must keep seeing the
 	// model identifier they supplied for the current turn.
-	restoreResponseModel func([]byte) []byte
-	restoreToolNames     func([]byte) []byte
+	restoreResponseModel    func([]byte) []byte
+	restoreToolNames        func([]byte) []byte
+	restoreInstructionsEcho func([]byte) []byte
 	// Upstream reports its own catalog ETag; clients compare it with the ETag
 	// of the manifest the gateway served them.
 	rewriteModelsETag func([]byte) []byte
+}
+
+// openAIWSFirstByteTrackingFrameConn 仅保留 FrameConn 适配职责；每轮 tracker
+// 由 passthrough adapter 按 turn 起点登记并在首个非空上游帧到达时标记。
+type openAIWSFirstByteTrackingFrameConn struct {
+	inner        openaiwsv2.FrameConn
+	termination  *openAIWSPassthroughTermination
+	trackersMu   sync.Mutex
+	trackersByID map[int]firstByteTurnTracker
+}
+
+type firstByteTurnTracker struct {
+	turnIndex   int
+	turnStartAt time.Time
+	tracker     *FirstByteTracker
+}
+
+var _ openaiwsv2.FrameConn = (*openAIWSFirstByteTrackingFrameConn)(nil)
+
+func (c *openAIWSFirstByteTrackingFrameConn) ReadFrame(ctx context.Context) (coderws.MessageType, []byte, error) {
+	if c == nil || c.inner == nil {
+		return coderws.MessageText, nil, errOpenAIWSConnClosed
+	}
+	return c.inner.ReadFrame(ctx)
+}
+
+func (c *openAIWSFirstByteTrackingFrameConn) MessageFirstByteAt() time.Time {
+	if timed, ok := c.inner.(interface{ MessageFirstByteAt() time.Time }); ok {
+		return timed.MessageFirstByteAt()
+	}
+	return time.Time{}
+}
+
+func (c *openAIWSFirstByteTrackingFrameConn) WriteFrame(ctx context.Context, msgType coderws.MessageType, payload []byte) error {
+	if c == nil || c.inner == nil {
+		return errOpenAIWSConnClosed
+	}
+	if c.termination != nil {
+		c.termination.upstreamWrite.Lock()
+		defer c.termination.upstreamWrite.Unlock()
+		if c.termination.closing.Load() {
+			return errOpenAIWSConnClosed
+		}
+	}
+	return c.inner.WriteFrame(ctx, msgType, payload)
+}
+
+func (c *openAIWSFirstByteTrackingFrameConn) registerTurnTracker(turnIndex int, turnStartAt time.Time, tracker *FirstByteTracker) error {
+	if c == nil {
+		return errors.New("first-byte tracker is unavailable")
+	}
+	if turnIndex <= 0 {
+		return errors.New("first-byte tracker turn index is invalid")
+	}
+	if tracker == nil {
+		return errors.New("first-byte tracker is nil")
+	}
+	if turnStartAt.IsZero() {
+		return errors.New("first-byte tracker turn start is zero")
+	}
+	c.trackersMu.Lock()
+	defer c.trackersMu.Unlock()
+	if c.trackersByID == nil {
+		c.trackersByID = make(map[int]firstByteTurnTracker)
+	}
+	c.trackersByID[turnIndex] = firstByteTurnTracker{turnIndex: turnIndex, turnStartAt: turnStartAt, tracker: tracker}
+	return nil
+}
+
+func (c *openAIWSFirstByteTrackingFrameConn) snapshotForTurn(turnIndex int) openaiwsv2.FirstByteSnapshot {
+	if c == nil || turnIndex <= 0 {
+		return openaiwsv2.FirstByteSnapshot{}
+	}
+	c.trackersMu.Lock()
+	entry, ok := c.trackersByID[turnIndex]
+	c.trackersMu.Unlock()
+	if !ok || entry.tracker == nil {
+		return openaiwsv2.FirstByteSnapshot{}
+	}
+	return openaiwsv2.FirstByteSnapshot{At: entry.tracker.At(), Ms: entry.tracker.Value()}
+}
+
+func (c *openAIWSFirstByteTrackingFrameConn) trackerForTurn(turnIndex int) *FirstByteTracker {
+	if c == nil || turnIndex <= 0 {
+		return nil
+	}
+	c.trackersMu.Lock()
+	entry := c.trackersByID[turnIndex]
+	c.trackersMu.Unlock()
+	return entry.tracker
+}
+
+func (c *openAIWSFirstByteTrackingFrameConn) clearTurnTracker(turnIndex int, expectedStartAt time.Time) {
+	if c == nil || turnIndex <= 0 {
+		return
+	}
+	c.trackersMu.Lock()
+	if entry, ok := c.trackersByID[turnIndex]; ok && (expectedStartAt.IsZero() || entry.turnStartAt.Equal(expectedStartAt)) {
+		delete(c.trackersByID, turnIndex)
+	}
+	c.trackersMu.Unlock()
+}
+
+func (c *openAIWSFirstByteTrackingFrameConn) Close() error {
+	if c == nil || c.inner == nil {
+		return nil
+	}
+	return c.inner.Close()
 }
 
 // openAIWSPolicyEnforcingFrameConn wraps a client-side FrameConn and runs
@@ -307,9 +418,60 @@ type openAIWSPassthroughFirstOutputDeadlineState struct {
 	deadline   openAIWSPassthroughFirstOutputDeadline
 }
 
+// State checks never hold a mutex across hooks or reader joins. Separate write
+// locks let an in-progress write finish before final error -> close, without
+// serializing normal upstream and downstream traffic with each other.
+type openAIWSPassthroughTermination struct {
+	closing       atomic.Bool
+	clientWrite   sync.Mutex
+	upstreamWrite sync.Mutex
+}
+
+
+func (t *openAIWSPassthroughFailureTurn) record(c *gin.Context, payload []byte, headers http.Header, transportErr error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.recorded {
+		return
+	}
+	// Rule decisions can be made while examining this frame, after admission.
+	if c.GetInt(OpsStreamTurnKey) == t.ctx.GetInt(OpsStreamTurnKey) {
+		t.ctx.Set(OpsSkipPassthroughKey, currentOpsFailureSkipMonitoring(c))
+	}
+	if transportErr != nil {
+		if !RecordOpenAIWSFinalUpstreamError(t.ctx, transportErr) {
+			return
+		}
+	} else {
+		eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
+		markOpenAIWSFinalUpstreamFailure(t.ctx, eventType, payload, headers)
+	}
+	if failure, ok := GetOpsStreamError(t.ctx); ok && failure.Turn == t.ctx.GetInt(OpsStreamTurnKey) {
+		t.recorded = true
+		t.payload = append([]byte(nil), payload...)
+		if transportErr != nil {
+			failure.UpstreamDetail = openAIWSFailureDetail("read_upstream", nil, headers, transportErr)
+		}
+		appendOpsStreamFailureSnapshot(c, failure)
+	}
+}
+
+func (t *openAIWSPassthroughFailureTurn) markDelivered() {
+	t.mu.Lock()
+	t.delivered = true
+	t.mu.Unlock()
+}
+
+func (t *openAIWSPassthroughFailureTurn) output() ([]byte, bool, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]byte(nil), t.payload...), t.delivered, t.recorded
+}
+
 type openAIWSPassthroughTurnLifecycle struct {
-	mu       sync.Mutex
-	inFlight bool
+	mu          sync.Mutex
+	inFlight    bool
+	termination *openAIWSPassthroughTermination
 }
 
 func newOpenAIWSPassthroughTurnLifecycle(inFlight bool) *openAIWSPassthroughTurnLifecycle {
@@ -322,7 +484,7 @@ func (l *openAIWSPassthroughTurnLifecycle) beginResponseCreate(onAccepted func()
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.inFlight {
+	if l.inFlight || (l.termination != nil && l.termination.closing.Load()) {
 		return false
 	}
 	l.inFlight = true
@@ -429,6 +591,13 @@ type openAIWSPassthroughFirstOutputFrameConn struct {
 	mu              sync.Mutex
 	state           openAIWSPassthroughFirstOutputDeadlineState
 	deadlineChanged chan struct{}
+}
+
+func (c *openAIWSPassthroughFirstOutputFrameConn) MessageFirstByteAt() time.Time {
+	if timed, ok := c.inner.(interface{ MessageFirstByteAt() time.Time }); ok {
+		return timed.MessageFirstByteAt()
+	}
+	return time.Time{}
 }
 
 func (c *openAIWSPassthroughFirstOutputFrameConn) ReadFrame(ctx context.Context) (coderws.MessageType, []byte, error) {
@@ -701,6 +870,19 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
 	if c == nil || c.conn == nil {
 		return errOpenAIWSConnClosed
 	}
+	if c.termination != nil {
+		c.termination.clientWrite.Lock()
+		defer c.termination.clientWrite.Unlock()
+		if c.termination.closing.Load() {
+			return errOpenAIWSConnClosed
+		}
+	}
+	return c.writeFrame(ctx, msgType, payload)
+}
+
+// writeFrame is the same transformation/write path, used under clientWrite by
+// the finalizer. It deliberately does not re-enter terminal lifecycle hooks.
+func (c *openAIWSClientFrameConn) writeFrame(ctx context.Context, msgType coderws.MessageType, payload []byte) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -720,6 +902,15 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
 		if c.rewriteModelsETag != nil {
 			payload = c.rewriteModelsETag(payload)
 		}
+		eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+		if eventType == "error" || eventType == "response.failed" {
+			if sanitized, changed := sanitizeOpenAICapacityShedErrorCodeForClient(payload); changed {
+				payload = sanitized
+			}
+		}
+	}
+	if c.writer != nil {
+		return c.writer(ctx, msgType, payload)
 	}
 	return c.conn.Write(ctx, msgType, payload)
 }
@@ -742,7 +933,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	firstClientMessage []byte,
 	hooks *OpenAIWSIngressHooks,
 	wsDecision OpenAIWSProtocolDecision,
+	writeClientFrame func(context.Context, coderws.MessageType, []byte) error,
 ) error {
+	attemptStartedAt := time.Now()
 	// The same request context survives scheduler failover attempts. Clear any
 	// reverse mapping installed by the prior account before processing frames.
 	setCodexToolNameReverse(c, nil)
@@ -1031,8 +1224,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		_ = upstreamConn.Close()
 		return errors.New("openai ws passthrough upstream connection does not support frame relay")
 	}
+	trackedUpstreamFrameConn := &openAIWSFirstByteTrackingFrameConn{
+		inner:        upstreamFrameConn,
+		trackersByID: make(map[int]firstByteTurnTracker),
+	}
 	relayUpstreamFrameConn := &openAIWSPassthroughFirstOutputFrameConn{
-		inner:             upstreamFrameConn,
+		inner:             trackedUpstreamFrameConn,
 		activeReadTimeout: s.openAIWSPassthroughIdleTimeout(),
 		deadlineChanged:   make(chan struct{}, 1),
 		resolveDeadline: func(payload []byte) openAIWSPassthroughFirstOutputDeadline {
@@ -1061,11 +1258,19 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	}
 
 	completedTurns := atomic.Int32{}
+	termination := &openAIWSPassthroughTermination{}
+	trackedUpstreamFrameConn.termination = termination
 	turnLifecycle := newOpenAIWSPassthroughTurnLifecycle(true)
+	turnLifecycle.termination = termination
+	var failureTurn atomic.Pointer[openAIWSPassthroughFailureTurn]
+	var exitFailureTurn atomic.Pointer[openAIWSPassthroughFailureTurn]
+	terminationHandled := atomic.Bool{}
 	var acceptedTurnStartedAt atomic.Pointer[time.Time]
 	turnOutputState := newOpenAIWSPassthroughTurnOutputState(true)
 	clientFrameConn := &openAIWSClientFrameConn{
 		conn:                 clientConn,
+		termination:          termination,
+		writer:               writeClientFrame,
 		controlCtx:           ctx,
 		interTurnIdleTimeout: s.openAIWSIngressInterTurnIdleTimeout(),
 		interTurnStarted:     make(chan struct{}, 1),
@@ -1091,6 +1296,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		// capturedSessionModel 的读写都发生在该 goroutine 内，因此无需
 		// 加锁/原子化。
 		filter: func(msgType coderws.MessageType, payload []byte) (out []byte, blocked *OpenAIFastBlockedError, filterErr error) {
+			if termination.closing.Load() {
+				return nil, nil, errOpenAIWSConnClosed
+			}
 			if msgType != coderws.MessageText && msgType != coderws.MessageBinary {
 				return payload, nil, nil
 			}
@@ -1242,6 +1450,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					IsImageGenerationIntentForPlatform(openAIResponsesEndpoint, intentModel, out, account.Platform) ||
 						IsImageGenerationIntentForPlatform(openAIResponsesEndpoint, model, out, account.Platform),
 				)
+				termination.upstreamWrite.Lock()
+				if termination.closing.Load() {
+					termination.upstreamWrite.Unlock()
+					return nil, nil, errOpenAIWSConnClosed
+				}
+				termination.upstreamWrite.Unlock()
 				acceptedTurn = true
 			}
 			return out, blocked, policyErr
@@ -1256,16 +1470,39 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				return
 			}
 			writeCtx, cancel := context.WithTimeout(ctx, s.openAIWSWriteTimeout())
-			_ = clientConn.Write(writeCtx, coderws.MessageText, eventBytes)
+			_ = clientFrameConn.WriteFrame(writeCtx, coderws.MessageText, eventBytes)
 			cancel()
 		},
 	}
 	upstreamFirstMessageSent := false
 	firstTurnStartedAt := time.Time{}
+	var firstByteMu sync.Mutex
+	var activeTurnFirstByteTracker *FirstByteTracker
+	var activeTurnFirstByteStartAt time.Time
+	var activeTurnFirstByteIndex int
+	var activeTurnFirstByteMs *int
+	var relayFirstByteAt time.Time
+	var relayFirstByteMs *int
 	relayClientDisconnected := atomic.Bool{}
+	setActiveTurnFirstByteStart := func(turnIndex int, startAt time.Time) {
+		firstByteMu.Lock()
+		activeTurnFirstByteIndex = turnIndex
+		activeTurnFirstByteStartAt = startAt
+		activeTurnFirstByteTracker = nil
+		activeTurnFirstByteMs = nil
+		firstByteMu.Unlock()
+	}
 	// The first turn keeps the ingress acceptance timestamp for turn attribution,
 	// while its first-byte tracker starts immediately before the actual upstream
 	// response.create write.
+	firstTurnStartedAt = attemptStartedAt
+	firstTurnTrackerStartAt := firstTurnStartedAt
+	setActiveTurnFirstByteStart(1, firstTurnTrackerStartAt)
+	firstTurnTracker := NewFirstByteTracker(firstTurnTrackerStartAt)
+	if err := trackedUpstreamFrameConn.registerTurnTracker(1, firstTurnTrackerStartAt, firstTurnTracker); err != nil {
+		_ = upstreamConn.Close()
+		return wrapOpenAIWSIngressTurnError("write_upstream", err, false)
+	}
 	firstWriteCtx, cancelFirstWrite := context.WithTimeout(ctx, s.openAIWSWriteTimeout())
 	firstWriteErr := relayUpstreamFrameConn.WriteFrame(firstWriteCtx, coderws.MessageText, firstClientMessage)
 	cancelFirstWrite()
@@ -1288,13 +1525,71 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			if (msgType == coderws.MessageText || msgType == coderws.MessageBinary) && strings.TrimSpace(gjson.GetBytes(payload, "type").String()) == "response.create" {
 				return msgType, payload, nil
 			}
-			if writeErr := upstreamFrameConn.WriteFrame(readCtx, msgType, payload); writeErr != nil {
+			if writeErr := trackedUpstreamFrameConn.WriteFrame(readCtx, msgType, payload); writeErr != nil {
 				return msgType, payload, writeErr
 			}
 		}
 	}
 
 	failureAccountSideEffectsApplied := false
+	markUpstreamFirstByte := func(turnIndex int, at time.Time) {
+		firstByteMu.Lock()
+		defer firstByteMu.Unlock()
+		if turnIndex <= 0 || turnIndex != activeTurnFirstByteIndex || activeTurnFirstByteMs != nil {
+			return
+		}
+		tracker := trackedUpstreamFrameConn.trackerForTurn(turnIndex)
+		if tracker == nil {
+			return
+		}
+		tracker.MarkAt(at)
+		activeTurnFirstByteTracker = tracker
+		activeTurnFirstByteMs = tracker.Value()
+		if relayFirstByteMs == nil && activeTurnFirstByteMs != nil {
+			relayFirstByteAt = tracker.At()
+			value := *activeTurnFirstByteMs
+			relayFirstByteMs = &value
+		}
+	}
+	currentTurnFirstByteAt := func() time.Time {
+		firstByteMu.Lock()
+		tracker := activeTurnFirstByteTracker
+		firstByteMu.Unlock()
+		if tracker == nil {
+			return time.Time{}
+		}
+		return tracker.At()
+	}
+	relayFirstByteAtSnapshot := func() time.Time {
+		firstByteMu.Lock()
+		at := relayFirstByteAt
+		firstByteMu.Unlock()
+		return at
+	}
+	snapshotRelayFirstByteMs := func() *int {
+		firstByteMu.Lock()
+		defer firstByteMu.Unlock()
+		if relayFirstByteMs == nil {
+			return nil
+		}
+		value := *relayFirstByteMs
+		return &value
+	}
+	clearActiveTurnFirstByte := func(expectedTurnIndex int, expectedStartAt time.Time) {
+		if expectedTurnIndex <= 0 {
+			return
+		}
+		firstByteMu.Lock()
+		if activeTurnFirstByteIndex == expectedTurnIndex &&
+			(expectedStartAt.IsZero() || activeTurnFirstByteStartAt.Equal(expectedStartAt)) {
+			activeTurnFirstByteTracker = nil
+			activeTurnFirstByteMs = nil
+			activeTurnFirstByteStartAt = time.Time{}
+			activeTurnFirstByteIndex = 0
+		}
+		firstByteMu.Unlock()
+		trackedUpstreamFrameConn.clearTurnTracker(expectedTurnIndex, expectedStartAt)
+	}
 
 	relayResult, relayExit := openaiwsv2.RunEntry(openaiwsv2.EntryInput{
 		Ctx:                ctx,
@@ -1323,12 +1618,34 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			ShouldDrainClientReadError: func(err error) bool {
 				return isOpenAIWSClientPayloadValidationError(err) && turnLifecycle.hasInFlightTurn()
 			},
+			OnTurnStart: func(turnIndex int, startAt time.Time) error {
+				setActiveTurnFirstByteStart(turnIndex, startAt)
+				tracker := NewFirstByteTracker(startAt)
+				return trackedUpstreamFrameConn.registerTurnTracker(turnIndex, startAt, tracker)
+			},
+			OnFirstByte: markUpstreamFirstByte,
 			OnUsageParseFailure: func(eventType string, usageRaw string) {
 				logOpenAIWSV2Passthrough(
 					"usage_parse_failed event_type=%s usage_raw=%s",
 					truncateOpenAIWSLogValue(eventType, openAIWSLogValueMaxLen),
 					truncateOpenAIWSLogValue(usageRaw, openAIWSLogValueMaxLen),
 				)
+			},
+			RelayFirstByteAt:       relayFirstByteAtSnapshot,
+			CurrentTurnFirstByteAt: currentTurnFirstByteAt,
+			FirstByteSnapshotForTurn: func(turnIndex int) openaiwsv2.FirstByteSnapshot {
+				snapshot := trackedUpstreamFrameConn.snapshotForTurn(turnIndex)
+				if snapshot.Ms == nil {
+					firstByteMu.Lock()
+					if turnIndex == activeTurnFirstByteIndex && activeTurnFirstByteTracker != nil {
+						snapshot = openaiwsv2.FirstByteSnapshot{
+							At: activeTurnFirstByteTracker.At(),
+							Ms: activeTurnFirstByteTracker.Value(),
+						}
+					}
+					firstByteMu.Unlock()
+				}
+				return snapshot
 			},
 			OnTurnComplete: func(turn openaiwsv2.RelayTurnResult) {
 				turnNo := int(completedTurns.Add(1))
@@ -1365,6 +1682,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					StreamFirstEventMs:            turn.StreamFirstEventMs,
 					ClientDisconnect:              relayClientDisconnected.Load(),
 				}
+				clearActiveTurnFirstByte(turn.TurnIndex, turn.StartedAt)
 				logOpenAIWSV2Passthrough(
 					"relay_turn_completed account_id=%d turn=%d request_id=%s terminal_event=%s turn_requested_model=%s turn_upstream_model=%s duration_ms=%d first_token_ms=%d input_tokens=%d output_tokens=%d cache_read_tokens=%d",
 					account.ID,
@@ -1397,7 +1715,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}
 				if msgType == coderws.MessageText && writeErr == nil {
 					eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
-					markOpenAIWSClientVisibleFailure(c, eventType, payload)
+					if eventType == "error" || eventType == "response.failed" {
+						turn := failureTurn.Load()
+						markOpenAIWSClientVisibleFailure(turn.ctx, eventType, payload)
+						turn.markDelivered()
+					}
 				}
 				if msgType == coderws.MessageText && openAIWSPassthroughIsTerminalOutput(payload) {
 					if writeErr == nil {
@@ -1406,17 +1728,51 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					turnLifecycle.finishTerminalWrite(writeErr == nil, clientFrameConn.markTurnCompleted)
 				}
 			},
+			OnUpstreamReadExit: func(exit openaiwsv2.RelayExit) {
+				if context.Cause(ctx) != nil || relayClientDisconnected.Load() || exit.Graceful {
+					return
+				}
+				if _, _, final := openAIWSPassthroughRelayClientClose(exit, int(completedTurns.Load())); !final {
+					return // First-output timeout still has a hidden failover path.
+				}
+				termination.closing.Store(true)
+				termination.upstreamWrite.Lock()
+				turn := failureTurn.Load()
+				exitFailureTurn.Store(turn)
+				termination.upstreamWrite.Unlock()
+				turn.record(c, nil, handshakeHeaders, wrapOpenAIWSIngressTurnError(exit.Stage, exit.Err, exit.WroteDownstream))
+			},
 			BeforeRelayCancel: func(exit openaiwsv2.RelayExit) {
 				if context.Cause(ctx) != nil {
+					termination.closing.Store(true)
 					return
 				}
 				status, reason, ok := openAIWSPassthroughRelayClientClose(exit, int(completedTurns.Load()))
 				if !ok {
 					return
 				}
-				// Match the handler close path and stay within the WebSocket control
-				// frame limit; an oversized reason makes coder/websocket skip the
-				// close frame, leaving the client with EOF instead of the status code.
+				termination.closing.Store(true)
+				termination.clientWrite.Lock()
+				defer termination.clientWrite.Unlock()
+				// Only the upstream-reader exit is a safe pre-cancel write window.
+				// Never enter lifecycle hooks here: terminal writes already use them.
+				if !relayClientDisconnected.Load() && (exit.Stage == "read_upstream" || exit.Stage == "upstream_message") {
+					if turn := exitFailureTurn.Load(); turn != nil {
+						payload, delivered, recorded := turn.output()
+						if recorded && !delivered {
+							if len(payload) == 0 {
+								payload = []byte(`{"type":"response.failed","response":{"status":"failed","error":{"type":"upstream_error","code":"upstream_websocket_error","message":"upstream websocket request failed"}}}`)
+							}
+							writeCtx, cancel := context.WithTimeout(context.Background(), s.openAIWSWriteTimeout())
+							writeErr := clientFrameConn.writeFrame(writeCtx, coderws.MessageText, payload)
+							cancel()
+							if writeErr == nil {
+								turn.markDelivered()
+							}
+						}
+					}
+				}
+				terminationHandled.Store(true)
 				reason = truncateString(reason, 120)
 				_ = clientConn.Close(status, reason)
 				_ = clientConn.CloseNow()
@@ -1426,6 +1782,23 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					return nil
 				}
 				eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
+				turn := failureTurn.Load()
+				defer func() {
+					if eventType != "error" && eventType != "response.failed" {
+						return
+					}
+					var retry *UpstreamFailoverError
+					if errors.As(frameErr, &retry) {
+						return // Hidden attempt, not a final failure.
+					}
+					if frameErr != nil {
+						termination.closing.Store(true)
+						exitFailureTurn.Store(turn)
+					}
+					// This callback precedes Relay's drop-downstream check, so a
+					// client-first exit still retains a real error observed in drain.
+					turn.record(c, payload, handshakeHeaders, nil)
+				}()
 				if eventType == "response.created" {
 					failureAccountSideEffectsApplied = false
 				}
@@ -1661,6 +2034,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			hooks.TurnStarted(turnCount+1, time.Now().Add(-result.Duration))
 		}
 		hooks.AfterTurn(turnCount+1, nil, turnErr)
+	}
+	if terminationHandled.Load() {
+		return &openAIWSTerminationHandledError{turnErr}
 	}
 	return turnErr
 }

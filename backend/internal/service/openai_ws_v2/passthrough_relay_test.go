@@ -259,6 +259,7 @@ func TestRelay_BasicRelayAndUsage(t *testing.T) {
 	require.Equal(t, 3, result.Usage.OutputTokens)
 	require.Equal(t, 2, result.Usage.CacheReadInputTokens)
 	require.Nil(t, result.FirstTokenMs)
+	require.Nil(t, result.StreamFirstEventMs)
 	require.Equal(t, int64(1), result.ClientToUpstreamFrames)
 	require.Equal(t, int64(1), result.UpstreamToClientFrames)
 	require.Equal(t, int64(0), result.DroppedDownstreamFrames)
@@ -1404,8 +1405,10 @@ func TestRelay_NoSemanticOutputTerminalSequence_FirstTokenMsNil(t *testing.T) {
 			require.Nil(t, relayExit)
 			require.Equal(t, terminalEvent, turn.TerminalEventType)
 			require.Nil(t, turn.FirstTokenMs)
+			require.Nil(t, turn.StreamFirstEventMs)
 			require.Equal(t, terminalEvent, result.TerminalEventType)
 			require.Nil(t, result.FirstTokenMs)
+			require.Nil(t, result.StreamFirstEventMs)
 			require.Equal(t, int64(5), result.UpstreamToClientFrames)
 		})
 	}

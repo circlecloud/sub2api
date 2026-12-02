@@ -29,6 +29,36 @@ func coalesceRequestedReasoningEffort(requested, forwarded *string) *string {
 	return nil
 }
 
+func optionalUpstreamUsageQuantity(metric *UpstreamUsageMetric) *float64 {
+	if metric == nil {
+		return nil
+	}
+	value := metric.Quantity
+	return &value
+}
+
+func optionalUpstreamUsageUnit(metric *UpstreamUsageMetric) *string {
+	if metric == nil {
+		return nil
+	}
+	return optionalTrimmedStringPtr(metric.Unit)
+}
+
+func optionalUpstreamUsageUSDPerUnit(metric *UpstreamUsageMetric) *float64 {
+	if metric == nil {
+		return nil
+	}
+	value := metric.USDPerUnit
+	return &value
+}
+
+func optionalUpstreamUsageSource(metric *UpstreamUsageMetric) *string {
+	if metric == nil {
+		return nil
+	}
+	return optionalTrimmedStringPtr(metric.Source)
+}
+
 func forwardResultBillingModel(requestedModel, upstreamModel string) string {
 	if trimmed := strings.TrimSpace(requestedModel); trimmed != "" {
 		return trimmed

@@ -19,7 +19,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
-const usageLogSelectColumns = "id, user_id, api_key_id, account_id, request_id, model, requested_model, upstream_model, upstream_response_model, upstream_model_mismatch, group_id, subscription_id, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, image_output_tokens, image_output_cost, image_input_tokens, image_input_cost, input_cost, output_cost, cache_creation_cost, cache_read_cost, total_cost, actual_cost, rate_multiplier, account_rate_multiplier, billing_type, request_type, stream, openai_ws_mode, duration_ms, first_token_ms, user_agent, ip_address, image_count, image_size, image_input_size, image_output_size, image_size_source, image_size_breakdown, video_count, video_resolution, video_duration_seconds, service_tier, reasoning_effort, requested_reasoning_effort, inbound_endpoint, upstream_endpoint, cache_ttl_overridden, long_context_billing_applied, channel_id, model_mapping_chain, billing_tier, billing_mode, account_stats_cost, upstream_request_id, session_id, native_compaction_v2, cache_creation_30m_tokens, cache_creation_12h_tokens, created_at"
+const usageLogSelectColumns = "id, user_id, api_key_id, account_id, request_id, model, requested_model, upstream_model, upstream_response_model, upstream_model_mismatch, group_id, subscription_id, input_tokens, output_tokens, thinking_tokens, cache_creation_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, CASE WHEN text_input_tokens IS NULL THEN 0 ELSE text_input_tokens END, CASE WHEN image_input_tokens IS NULL THEN 0 ELSE image_input_tokens END, CASE WHEN text_output_tokens IS NULL THEN 0 ELSE text_output_tokens END, image_output_tokens, image_output_cost, image_input_cost, input_cost, output_cost, cache_creation_cost, cache_read_cost, total_cost, actual_cost, rate_multiplier, account_rate_multiplier, billing_type, request_type, stream, openai_ws_mode, duration_ms, first_token_ms, first_byte_ms, user_agent, ip_address, image_count, image_input_count, file_input_count, image_size, image_input_size, image_output_size, image_size_source, image_size_breakdown, video_count, video_resolution, video_duration_seconds, service_tier, reasoning_effort, requested_reasoning_effort, inbound_endpoint, upstream_endpoint, cache_ttl_overridden, long_context_billing_applied, channel_id, model_mapping_chain, billing_tier, billing_mode, account_stats_cost, upstream_usage_quantity, upstream_usage_unit, upstream_usage_usd_per_unit, upstream_usage_source, auth_latency_ms, routing_latency_ms, gateway_prepare_latency_ms, upstream_latency_ms, stream_first_event_ms, upstream_request_id, context_usage_percentage, session_id, native_compaction_v2, cache_creation_30m_tokens, cache_creation_12h_tokens, created_at"
 
 func (r *usageLogRepository) GetByID(ctx context.Context, id int64) (log *service.UsageLog, err error) {
 	query := "SELECT " + usageLogSelectColumns + " FROM usage_logs WHERE id = $1"
@@ -461,13 +461,16 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		subscriptionID            sql.NullInt64
 		inputTokens               int
 		outputTokens              int
+		thinkingTokens            int
 		cacheCreationTokens       int
 		cacheReadTokens           int
 		cacheCreation5m           int
 		cacheCreation1h           int
+		textInputTokens           int
+		imageInputTokens          int
+		textOutputTokens          int
 		imageOutputTokens         int
 		imageOutputCost           float64
-		imageInputTokens          int
 		imageInputCost            float64
 		inputCost                 float64
 		outputCost                float64
@@ -483,9 +486,12 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		openaiWSMode              bool
 		durationMs                sql.NullInt64
 		firstTokenMs              sql.NullInt64
+		firstByteMs               sql.NullInt64
 		userAgent                 sql.NullString
 		ipAddress                 sql.NullString
 		imageCount                int
+		imageInputCount           int
+		fileInputCount            int
 		imageSize                 sql.NullString
 		imageInputSize            sql.NullString
 		imageOutputSize           sql.NullString
@@ -506,6 +512,15 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		billingTier               sql.NullString
 		billingMode               sql.NullString
 		accountStatsCost          sql.NullFloat64
+		upstreamUsageQuantity     sql.NullFloat64
+		upstreamUsageUnit         sql.NullString
+		upstreamUsageUSDPerUnit   sql.NullFloat64
+		upstreamUsageSource       sql.NullString
+		authLatencyMs             sql.NullInt64
+		routingLatencyMs          sql.NullInt64
+		gatewayPrepareLatencyMs   sql.NullInt64
+		upstreamLatencyMs         sql.NullInt64
+		streamFirstEventMs        sql.NullInt64
 		upstreamRequestID         sql.NullString
 		sessionID                 sql.NullString
 		nativeCompactionV2        bool
@@ -529,13 +544,16 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		&subscriptionID,
 		&inputTokens,
 		&outputTokens,
+		&thinkingTokens,
 		&cacheCreationTokens,
 		&cacheReadTokens,
 		&cacheCreation5m,
 		&cacheCreation1h,
+		&textInputTokens,
+		&imageInputTokens,
+		&textOutputTokens,
 		&imageOutputTokens,
 		&imageOutputCost,
-		&imageInputTokens,
 		&imageInputCost,
 		&inputCost,
 		&outputCost,
@@ -551,9 +569,12 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		&openaiWSMode,
 		&durationMs,
 		&firstTokenMs,
+		&firstByteMs,
 		&userAgent,
 		&ipAddress,
 		&imageCount,
+		&imageInputCount,
+		&fileInputCount,
 		&imageSize,
 		&imageInputSize,
 		&imageOutputSize,
@@ -574,6 +595,15 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		&billingTier,
 		&billingMode,
 		&accountStatsCost,
+		&upstreamUsageQuantity,
+		&upstreamUsageUnit,
+		&upstreamUsageUSDPerUnit,
+		&upstreamUsageSource,
+		&authLatencyMs,
+		&routingLatencyMs,
+		&gatewayPrepareLatencyMs,
+		&upstreamLatencyMs,
+		&streamFirstEventMs,
 		&upstreamRequestID,
 		&sessionID,
 		&nativeCompactionV2,
@@ -593,13 +623,16 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		RequestedModel:            coalesceTrimmedString(requestedModel, model),
 		InputTokens:               inputTokens,
 		OutputTokens:              outputTokens,
+		ThinkingTokens:            thinkingTokens,
 		CacheCreationTokens:       cacheCreationTokens,
 		CacheReadTokens:           cacheReadTokens,
 		CacheCreation5mTokens:     cacheCreation5m,
 		CacheCreation1hTokens:     cacheCreation1h,
+		TextInputTokens:           textInputTokens,
+		ImageInputTokens:          imageInputTokens,
+		TextOutputTokens:          textOutputTokens,
 		ImageOutputTokens:         imageOutputTokens,
 		ImageOutputCost:           imageOutputCost,
-		ImageInputTokens:          imageInputTokens,
 		ImageInputCost:            imageInputCost,
 		InputCost:                 inputCost,
 		OutputCost:                outputCost,
@@ -615,6 +648,8 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		CacheCreation30mTokens:    cacheCreation30m,
 		CacheCreation12hTokens:    cacheCreation12h,
 		ImageCount:                imageCount,
+		ImageInputCount:           imageInputCount,
+		FileInputCount:            fileInputCount,
 		VideoCount:                videoCount,
 		CacheTTLOverridden:        cacheTTLOverridden,
 		LongContextBillingApplied: longContextBillingApplied,
@@ -644,6 +679,30 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 	if firstTokenMs.Valid {
 		value := int(firstTokenMs.Int64)
 		log.FirstTokenMs = &value
+	}
+	if firstByteMs.Valid {
+		value := int(firstByteMs.Int64)
+		log.FirstByteMs = &value
+	}
+	if authLatencyMs.Valid {
+		value := int(authLatencyMs.Int64)
+		log.AuthLatencyMs = &value
+	}
+	if routingLatencyMs.Valid {
+		value := int(routingLatencyMs.Int64)
+		log.RoutingLatencyMs = &value
+	}
+	if gatewayPrepareLatencyMs.Valid {
+		value := int(gatewayPrepareLatencyMs.Int64)
+		log.GatewayPrepareLatencyMs = &value
+	}
+	if upstreamLatencyMs.Valid {
+		value := int(upstreamLatencyMs.Int64)
+		log.UpstreamLatencyMs = &value
+	}
+	if streamFirstEventMs.Valid {
+		value := int(streamFirstEventMs.Int64)
+		log.StreamFirstEventMs = &value
 	}
 	if userAgent.Valid {
 		log.UserAgent = &userAgent.String
@@ -712,11 +771,26 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 	if accountStatsCost.Valid {
 		log.AccountStatsCost = &accountStatsCost.Float64
 	}
-	if sessionID.Valid {
-		log.SessionID = &sessionID.String
+	if upstreamUsageQuantity.Valid {
+		log.UpstreamUsageQuantity = &upstreamUsageQuantity.Float64
+	}
+	if upstreamUsageUnit.Valid {
+		log.UpstreamUsageUnit = &upstreamUsageUnit.String
+	}
+	if upstreamUsageUSDPerUnit.Valid {
+		log.UpstreamUsageUSDPerUnit = &upstreamUsageUSDPerUnit.Float64
+	}
+	if upstreamUsageSource.Valid {
+		log.UpstreamUsageSource = &upstreamUsageSource.String
 	}
 	if upstreamRequestID.Valid {
 		log.UpstreamRequestID = &upstreamRequestID.String
+	}
+	if contextUsagePercentage.Valid {
+		log.ContextUsagePercentage = &contextUsagePercentage.Float64
+	}
+	if sessionID.Valid {
+		log.SessionID = &sessionID.String
 	}
 
 	return log, nil

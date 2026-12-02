@@ -249,8 +249,10 @@ import type {
   ApiKey,
   EndpointStat,
   Group,
+  GroupPlatform,
   GroupStat,
   ModelStat,
+  SubscriptionType,
   TrendDataPoint,
   UsageLog,
   UsageQueryParams,
@@ -265,6 +267,12 @@ const appStore = useAppStore()
 
 type DistributionMetric = 'tokens' | 'actual_cost'
 type EndpointSource = 'inbound' | 'upstream' | 'path'
+type UsageRouteLog = UsageLog & {
+  current_group?: Group | null
+  group_ids?: number[] | null
+  multi_group_routing_enabled?: boolean | null
+  current_group_unavailable_reason?: string | null
+}
 
 const usageStats = ref<UsageStatsResponse | null>(null)
 const usageLogs = ref<UsageLog[]>([])
@@ -615,6 +623,28 @@ const handleIpGeoBatchFailed = () => {
   appStore.showError(t('usage.ipGeo.batchFailed'))
 }
 
+const translateWithFallback = (key: string, fallback: string): string => {
+  const translated = t(key)
+  return translated === key ? fallback : translated
+}
+
+const formatUpstreamUsageQuantity = (row: UsageLog | null): string => {
+  const value = row?.upstream_usage_quantity
+  return value == null ? '-' : value.toFixed(6)
+}
+
+const formatUpstreamUsageUnit = (row: UsageLog | null): string => {
+  const unit = row?.upstream_usage_unit
+  if (!unit) return '-'
+  return translateWithFallback(`usage.upstreamUsageUnits.${unit}`, unit)
+}
+
+const formatUpstreamUsageSource = (row: UsageLog | null): string => {
+  const source = row?.upstream_usage_source
+  if (!source) return '-'
+  return translateWithFallback(`usage.upstreamUsageSources.${source}`, source)
+}
+
 const getRequestTypeExportText = (log: UsageLog): string => {
   const requestType = resolveUsageRequestType(log)
   if (requestType === 'cyber') return 'Cyber'
@@ -628,6 +658,47 @@ const getRequestTypeExportText = (log: UsageLog): string => {
 const getDisplayBillingMode = (
   row: Pick<UsageLog, 'billing_mode' | 'image_count'> | null | undefined
 ): string | null | undefined => resolveDisplayBillingMode(row)
+
+type UsageRouteGroupItem = {
+  id: number | null
+  name: string
+  platform?: GroupPlatform
+  subscription_type?: SubscriptionType
+  rate_multiplier?: number
+}
+
+const normalizeUsageRouteGroup = (group: Group | null | undefined, fallbackId?: number | null): UsageRouteGroupItem | null => {
+  if (group) {
+    return {
+      id: group.id,
+      name: group.name,
+      platform: group.platform,
+      subscription_type: group.subscription_type,
+      rate_multiplier: group.rate_multiplier,
+    }
+  }
+  if (fallbackId != null) return { id: fallbackId, name: `#${fallbackId}` }
+  return null
+}
+
+const getUsageGroupById = (log: UsageRouteLog, groupId: number): UsageRouteGroupItem => {
+  if (log.current_group?.id === groupId) return normalizeUsageRouteGroup(log.current_group, groupId)!
+  if (log.group?.id === groupId) return normalizeUsageRouteGroup(log.group, groupId)!
+  return { id: groupId, name: `#${groupId}` }
+}
+
+const getUsageGroupRouteItems = (log: UsageRouteLog): UsageRouteGroupItem[] => {
+  if (log.group_ids?.length) {
+    return log.group_ids.map((groupId) => getUsageGroupById(log, groupId))
+  }
+
+  const currentGroup = normalizeUsageRouteGroup(log.current_group || log.group, log.group_id)
+  return currentGroup ? [currentGroup] : []
+}
+
+const formatUsageGroupRouteExport = (log: UsageRouteLog): string => {
+  return getUsageGroupRouteItems(log).map((group) => group.name).join(' > ')
+}
 
 const escapeCSVValue = (value: unknown): string => {
   if (value == null) return ''
@@ -680,23 +751,34 @@ const exportToCSV = async () => {
       return
     }
     const headers = [
-      'Time',
-      'API Key Name',
-      'Model',
-      'Reasoning Effort',
-      'Inbound Endpoint',
+      t('usage.exportColumns.time'),
+      t('usage.exportColumns.apiKeyName'),
+      t('usage.exportColumns.model'),
+      t('usage.exportColumns.reasoningEffort'),
+      t('usage.exportColumns.inboundEndpoint'),
       'IP Address',
-      'Type',
-      'Billing Mode',
-      'Input Tokens',
-      'Output Tokens',
-      'Cache Read Tokens',
-      'Cache Creation Tokens',
-      'Rate Multiplier',
-      'Billed Cost',
-      'Original Cost',
-      'First Token (ms)',
-      'Duration (ms)',
+      t('usage.exportColumns.type'),
+      t('usage.exportColumns.billingMode'),
+      t('usage.groupRoute'),
+      t('usage.exportColumns.multiGroupRouting'),
+      t('usage.exportColumns.unavailableReason'),
+      t('usage.exportColumns.inputTokens'),
+      t('usage.exportColumns.outputTokens'),
+      t('usage.exportColumns.thinkingTokens'),
+      t('usage.exportColumns.cacheReadTokens'),
+      t('usage.exportColumns.cacheCreationTokens'),
+      t('usage.outputImageCount'),
+      t('usage.inputImageCount'),
+      t('usage.inputFileCount'),
+      t('usage.exportColumns.rateMultiplier'),
+      t('usage.exportColumns.upstreamUsageQuantity'),
+      t('usage.exportColumns.upstreamUsageUnit'),
+      t('usage.exportColumns.upstreamUsageUSDPerUnit'),
+      t('usage.exportColumns.upstreamUsageSource'),
+      t('usage.exportColumns.billedCost'),
+      t('usage.exportColumns.originalCost'),
+      t('usage.exportColumns.firstTokenMs'),
+      t('usage.exportColumns.durationMs'),
     ]
     const rows = allLogs.map((log) => [
       log.created_at,
@@ -707,13 +789,24 @@ const exportToCSV = async () => {
       log.ip_address || '',
       getRequestTypeExportText(log),
       getBillingModeLabel(getDisplayBillingMode(log), t),
+      formatUsageGroupRouteExport(log),
+      log.multi_group_routing_enabled ? 'Y' : 'N',
+      log.current_group_unavailable_reason || '',
       log.input_tokens,
       log.output_tokens,
+      log.thinking_tokens || 0,
       log.cache_read_tokens,
       log.cache_creation_tokens,
+      log.image_count,
+      log.image_input_count,
+      log.file_input_count,
       log.rate_multiplier,
-      log.actual_cost.toFixed(8),
-      log.total_cost.toFixed(8),
+      log.upstream_usage_quantity == null ? '' : formatUpstreamUsageQuantity(log),
+      log.upstream_usage_unit ? formatUpstreamUsageUnit(log) : '',
+      log.upstream_usage_usd_per_unit ?? '',
+      log.upstream_usage_source ? formatUpstreamUsageSource(log) : '',
+      (log.actual_cost ?? 0).toFixed(8),
+      (log.total_cost ?? 0).toFixed(8),
       log.first_token_ms ?? '',
       log.duration_ms ?? '',
     ].map(escapeCSVValue))

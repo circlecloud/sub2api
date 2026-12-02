@@ -200,6 +200,109 @@ func TestOpenAIWSConnReaderLoop_DeliversMessagesInOrder(t *testing.T) {
 	}
 }
 
+// openAIWSTimedReaderLoopFakeConn 与真实客户端一样，在下一次读取开始时清空计时。
+// 计时字段只由读循环访问；通知通道用于确定性地安排生产者领先消费者。
+type openAIWSTimedReaderLoopFakeConn struct {
+	*openAIWSReaderLoopFakeConn
+	firstByteAt  time.Time
+	timestamps   map[string]time.Time
+	readStarted  chan int
+	readFinished chan int
+	readCount    int
+	readerLoop   bool
+}
+
+func (c *openAIWSTimedReaderLoopFakeConn) RequiresReaderLoop() bool { return c.readerLoop }
+
+func (c *openAIWSTimedReaderLoopFakeConn) MessageFirstByteAt() time.Time { return c.firstByteAt }
+
+func (c *openAIWSTimedReaderLoopFakeConn) ReadMessage(ctx context.Context) ([]byte, error) {
+	c.firstByteAt = time.Time{}
+	c.readCount++
+	c.readStarted <- c.readCount
+	payload, err := c.openAIWSReaderLoopFakeConn.ReadMessage(ctx)
+	if err == nil {
+		c.firstByteAt = c.timestamps[string(payload)]
+	}
+	c.readFinished <- c.readCount
+	return payload, err
+}
+
+func TestOpenAIWSConnReaderLoop_MessageFirstByteSnapshot(t *testing.T) {
+	first := time.Unix(100, 1)
+	second := first.Add(time.Second)
+	fake := &openAIWSTimedReaderLoopFakeConn{
+		openAIWSReaderLoopFakeConn: newOpenAIWSReaderLoopFakeConn(),
+		timestamps:                 map[string]time.Time{"A": first, "B": second},
+		readStarted:                make(chan int, 8),
+		readFinished:               make(chan int, 8),
+		readerLoop:                 true,
+	}
+	conn := newOpenAIWSConn("rl_timing", 1, fake, nil)
+	defer conn.close()
+	require.True(t, conn.tryAcquire())
+	lease := &openAIWSConnLease{conn: conn}
+	require.True(t, lease.MessageFirstByteAt().IsZero())
+	waitRead := func(ch <-chan int, want int) {
+		t.Helper()
+		select {
+		case got := <-ch:
+			require.Equal(t, want, got)
+		case <-time.After(time.Second):
+			t.Fatalf("等待读取 %d 超时", want)
+		}
+	}
+	waitRead(fake.readStarted, 1)
+	fake.messages <- []byte("A")
+	fake.messages <- []byte("B")
+	waitRead(fake.readFinished, 1)
+	waitRead(fake.readStarted, 2)
+	waitRead(fake.readFinished, 2)
+	// A 在队列中，B 已读完；取走 A 后读循环继续读 C，并清空底层计时。
+	payload, err := lease.ReadMessage(time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "A", string(payload))
+	waitRead(fake.readStarted, 3)
+	require.Equal(t, first, lease.MessageFirstByteAt())
+	payload, err = lease.ReadMessageContext(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "B", string(payload))
+	require.Equal(t, second, lease.MessageFirstByteAt())
+
+	// 空消息没有首字节，不能沿用前一条消息的计时。
+	fake.messages <- []byte{}
+	payload, err = lease.ReadMessageWithContextTimeout(context.Background(), time.Second)
+	require.NoError(t, err)
+	require.Empty(t, payload)
+	require.True(t, lease.MessageFirstByteAt().IsZero())
+	lease.Release()
+	require.True(t, lease.MessageFirstByteAt().IsZero())
+}
+
+func TestOpenAIWSConn_MessageFirstByteSnapshotWithoutReaderLoop(t *testing.T) {
+	first := time.Unix(100, 1)
+	fake := &openAIWSTimedReaderLoopFakeConn{
+		openAIWSReaderLoopFakeConn: newOpenAIWSReaderLoopFakeConn(),
+		timestamps:                 map[string]time.Time{"A": first},
+		readStarted:                make(chan int, 8),
+		readFinished:               make(chan int, 8),
+	}
+	conn := newOpenAIWSConn("plain_timing", 1, fake, nil)
+	defer conn.close()
+	require.False(t, conn.hasReaderLoop())
+	require.True(t, conn.tryAcquire())
+	lease := &openAIWSConnLease{conn: conn}
+	fake.messages <- []byte("A")
+	payload, err := lease.ReadMessage(time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "A", string(payload))
+	require.Equal(t, first, lease.MessageFirstByteAt())
+	fake.failReads(errors.New("read failed"))
+	_, err = lease.ReadMessage(time.Second)
+	require.Error(t, err)
+	require.True(t, lease.MessageFirstByteAt().IsZero())
+}
+
 func TestOpenAIWSConnReaderLoop_ReadTimeoutClosesConn(t *testing.T) {
 	fake := newOpenAIWSReaderLoopFakeConn()
 	conn := newOpenAIWSConn("rl_timeout", 1, fake, nil)

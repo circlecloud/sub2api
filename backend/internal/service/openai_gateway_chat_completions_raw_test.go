@@ -21,7 +21,83 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func TestBuildOpenAIChatCompletionsURL(t *testing.T) {
+func TestRawChatRectifierRetryUsesSelectedAttemptTiming(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+	account := rawChatCompletionsTestAccount()
+	oldStart := time.Now().Add(-time.Minute)
+	first := &http.Response{Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: delayedEOFReadCloser{delay: 20 * time.Millisecond}}
+	trackResponseFirstByte(first, oldStart)
+	ctx := WithOpenAIStreamFirstTokenRectifier(t.Context(), 1, 1, time.Second, time.Millisecond)
+	result, err := svc.streamRawChatCompletions(ctx, c, first, account, "gpt-5.4", "gpt-5.4", "gpt-5.4", nil, nil, oldStart, 0, openAIImageIntentBoundary{})
+	require.Nil(t, result)
+	_, timedOut := AsOpenAIRectifierTimeoutError(err)
+	require.True(t, timedOut)
+
+	second := &http.Response{Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))}
+	attemptStart := time.Now()
+	tracker := trackResponseFirstByte(second, attemptStart)
+	ctx = WithOpenAIStreamFirstTokenRectifier(t.Context(), 1, 2, time.Second, time.Second)
+	result, err = svc.streamRawChatCompletions(ctx, c, second, account, "gpt-5.4", "gpt-5.4", "gpt-5.4", nil, nil, oldStart, 0, openAIImageIntentBoundary{})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Less(t, result.Duration, time.Minute)
+	require.LessOrEqual(t, result.Duration, time.Since(attemptStart))
+	firstToken, stream := tracker.OutputLatencies()
+	require.NotNil(t, firstToken)
+	require.Equal(t, firstToken, result.FirstTokenMs)
+	require.Equal(t, stream, result.StreamFirstEventMs)
+	require.Less(t, *result.FirstTokenMs, int(time.Minute.Milliseconds()))
+}
+
+func TestRawChatAttemptEventTiming(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name      string
+		payload   string
+		wantEvent bool
+	}{
+		{"comments", ": keepalive\n\ndata: [DONE]\n\n", false},
+		{"invalid", "data: {\n\ndata: {}\n\ndata: [DONE]\n\n", true},
+		{"role", "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: [DONE]\n\n", true},
+		{"usage", "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1}}\n\ndata: [DONE]\n\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			resp := &http.Response{Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.payload))}
+			attemptStart := time.Now().Add(-25 * time.Millisecond)
+			tracker := trackResponseFirstByte(resp, attemptStart)
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+			result, _ := svc.streamRawChatCompletions(context.Background(), c, resp,
+				rawChatCompletionsTestAccount(), "gpt-5.4", "gpt-5.4", "gpt-5.4", nil, nil,
+				attemptStart.Add(-time.Minute), 0, openAIImageIntentBoundary{})
+			require.NotNil(t, result)
+			require.GreaterOrEqual(t, result.Duration, 25*time.Millisecond)
+			require.Less(t, result.Duration, time.Minute)
+			require.NotNil(t, tracker.Value())
+			if tc.name == "role" || tc.name == "invalid" {
+				require.NotNil(t, result.FirstTokenMs)
+				attemptTTFT, stream := tracker.OutputLatencies()
+				require.Equal(t, attemptTTFT, result.FirstTokenMs)
+				require.Equal(t, stream, result.StreamFirstEventMs)
+				require.NotNil(t, result.StreamFirstEventMs)
+				diff := *result.FirstTokenMs - *tracker.Value() - *result.StreamFirstEventMs
+				require.Contains(t, []int{0, 1}, diff)
+			} else {
+				require.Nil(t, result.FirstTokenMs)
+			}
+			if tc.wantEvent {
+				require.NotNil(t, result.StreamFirstEventMs)
+			} else {
+				require.Nil(t, result.StreamFirstEventMs)
+			}
+		})
+	}
+}
+
+func TestBuildOpenAIChatCompletionsURL_RawGatewayCoverage(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {

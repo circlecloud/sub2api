@@ -32,14 +32,21 @@ func newSessionIDUsageLog(sessionID *string) *service.UsageLog {
 // arg slice / arg-type table so the five INSERT column lists stay in sync. session_id
 // is immediately before native_compaction_v2; created_at is always last.
 func TestPrepareUsageLogInsert_SessionIDArgWiring(t *testing.T) {
+	require.Len(t, usageLogInsertArgTypes, len(expectedUsageLogInsertColumns()),
+		"arg-type table must match the complete insert column contract")
+
 	sessionID := "sess-persisted-123"
 	prepared := prepareUsageLogInsert(newSessionIDUsageLog(&sessionID))
 
 	require.Len(t, prepared.args, len(usageLogInsertArgTypes),
 		"prepared args must match the arg-type table length")
 
-	// created_at is last; native_compaction_v2 is penultimate; session_id precedes it.
-	sessionArg := prepared.args[len(prepared.args)-5]
+	// session_id precedes native_compaction_v2, the two TTL counters, and created_at.
+	sessionIndex := usageLogInsertArgIndexDefaultTest(t, "session_id")
+	require.Equal(t, len(prepared.args)-5, sessionIndex)
+	require.Equal(t, sessionIndex+1, usageLogInsertArgIndexDefaultTest(t, "native_compaction_v2"))
+	require.Equal(t, sessionIndex+4, usageLogInsertArgIndexDefaultTest(t, "created_at"))
+	sessionArg := prepared.args[sessionIndex]
 	ns, ok := sessionArg.(sql.NullString)
 	require.True(t, ok, "session_id arg should be a sql.NullString, got %T", sessionArg)
 	require.True(t, ns.Valid)
@@ -81,15 +88,18 @@ func TestPrepareUsageLogInsert_RequestedReasoningEffortArgWiring(t *testing.T) {
 	})
 
 	require.Len(t, prepared.args, len(usageLogInsertArgTypes))
-	require.Equal(t, "text", usageLogInsertArgTypes[48], "requested_reasoning_effort must follow reasoning_effort")
-	require.Equal(t, "text", usageLogInsertArgTypes[47], "reasoning_effort arg type must stay text")
+	forwardedIndex := usageLogInsertArgIndexDefaultTest(t, "reasoning_effort")
+	requestedIndex := usageLogInsertArgIndexDefaultTest(t, "requested_reasoning_effort")
+	require.Equal(t, forwardedIndex+1, requestedIndex, "requested_reasoning_effort must follow reasoning_effort")
+	require.Equal(t, "text", usageLogInsertArgTypes[requestedIndex])
+	require.Equal(t, "text", usageLogInsertArgTypes[forwardedIndex])
 
-	forwardedArg, ok := prepared.args[47].(sql.NullString)
+	forwardedArg, ok := prepared.args[forwardedIndex].(sql.NullString)
 	require.True(t, ok)
 	require.True(t, forwardedArg.Valid)
 	require.Equal(t, forwarded, forwardedArg.String)
 
-	requestedArg, ok := prepared.args[48].(sql.NullString)
+	requestedArg, ok := prepared.args[requestedIndex].(sql.NullString)
 	require.True(t, ok)
 	require.True(t, requestedArg.Valid)
 	require.Equal(t, requested, requestedArg.String)

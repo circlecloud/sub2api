@@ -114,6 +114,7 @@ type antigravityCompatStreamSession struct {
 	pendingEvents               []apicompat.AnthropicStreamEvent
 	firstTokenMs                *int
 	startTime                   time.Time
+	tracker                     *FirstByteTracker
 	meaningfulData              bool
 	preContentKeepaliveSent     bool
 	preContentKeepaliveInterval time.Duration
@@ -235,8 +236,12 @@ func (s *antigravityCompatStreamSession) emitOrBuffer(event apicompat.AnthropicS
 	}
 
 	s.meaningfulData = true
-	ms := int(time.Since(s.startTime).Milliseconds())
-	s.firstTokenMs = &ms
+	if s.tracker != nil {
+		s.firstTokenMs, _ = s.tracker.RecordOutputAt(time.Now())
+	} else {
+		ms := int(time.Since(s.startTime).Milliseconds())
+		s.firstTokenMs = &ms
+	}
 	for i := range s.pendingEvents {
 		s.adapter.Emit(&s.pendingEvents[i], s.writer)
 	}
@@ -328,7 +333,13 @@ func (s *AntigravityGatewayService) handleAntigravityCompatStreamWithKeepaliveIn
 func (s *AntigravityGatewayService) handleAntigravityCompatStreamWithTiming(
 	c *gin.Context, resp *http.Response, startTime, streamStart time.Time, originalModel string,
 	adapter antigravityCompatStreamAdapter, prefix string, interval, maxPreContentWait time.Duration,
-) (*antigravityStreamResult, error) {
+) (streamResult *antigravityStreamResult, streamErr error) {
+	tracker := streamResponseTiming(resp, startTime)
+	defer func() {
+		if streamResult != nil {
+			streamResult.firstTokenMs, _ = tracker.OutputLatencies()
+		}
+	}()
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
 		return nil, errors.New("streaming not supported")
@@ -345,6 +356,7 @@ func (s *AntigravityGatewayService) handleAntigravityCompatStreamWithTiming(
 	session := newAntigravityCompatStreamSession(originalModel, startTime, adapter, writer)
 	session.preContentKeepaliveSent = IsResponseCommitted(c) && c.Writer.Written()
 	session.preContentKeepaliveInterval = interval
+	session.tracker = tracker
 	events, stopScanner, maxLineSize, queueBudget := s.startAntigravityCompatScanner(resp.Body)
 	defer stopScanner()
 

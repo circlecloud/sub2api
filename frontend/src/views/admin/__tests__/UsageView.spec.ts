@@ -3,8 +3,33 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, ref } from 'vue'
 
 import UsageView from '../UsageView.vue'
+import Pagination from '@/components/common/Pagination.vue'
+import Select from '@/components/common/Select.vue'
+import DateRangePicker from '@/components/common/DateRangePicker.vue'
+import UsageCleanupDialog from '@/components/admin/usage/UsageCleanupDialog.vue'
+import UserTokenRanking from '@/components/admin/usage/UserTokenRanking.vue'
+import ModelDistributionChart from '@/components/charts/ModelDistributionChart.vue'
+import GroupDistributionChart from '@/components/charts/GroupDistributionChart.vue'
+import EndpointDistributionChart from '@/components/charts/EndpointDistributionChart.vue'
 
-const { list, exportList, getStats, getSnapshotV2, getById, getModelStats, listErrorLogs, routeQuery, aoaToSheet, sheetAddAoa, saveAs, xlsxWrite } = vi.hoisted(() => {
+const {
+  list,
+  getStats,
+  getSnapshotV2,
+  getModelStats,
+  getUserBreakdown,
+  showError,
+  getById,
+  listErrorLogs,
+  routeQuery,
+  adminUsageList,
+  aoaToSheet,
+  sheetAddAoa,
+  bookNew,
+  bookAppendSheet,
+  writeWorkbook,
+  saveAsMock,
+} = vi.hoisted(() => {
   vi.stubGlobal('localStorage', {
     getItem: vi.fn(() => null),
     setItem: vi.fn(),
@@ -13,17 +38,19 @@ const { list, exportList, getStats, getSnapshotV2, getById, getModelStats, listE
 
   return {
     list: vi.fn(),
-		exportList: vi.fn(),
     getStats: vi.fn(),
     getSnapshotV2: vi.fn(),
     getById: vi.fn(),
     getModelStats: vi.fn(),
     listErrorLogs: vi.fn(),
     routeQuery: {} as Record<string, string>,
-		aoaToSheet: vi.fn(() => ({})),
-		sheetAddAoa: vi.fn(),
-		saveAs: vi.fn(),
-		xlsxWrite: vi.fn(() => new Uint8Array([1, 2, 3])),
+    adminUsageList: vi.fn(),
+    aoaToSheet: vi.fn(() => ({})),
+    sheetAddAoa: vi.fn(),
+    bookNew: vi.fn(() => ({})),
+    bookAppendSheet: vi.fn(),
+    writeWorkbook: vi.fn(() => new Uint8Array([1, 2, 3])),
+    saveAsMock: vi.fn(),
   }
 })
 
@@ -34,14 +61,20 @@ const messages: Record<string, string> = {
   'admin.usage.failedToLoadUser': 'Failed to load user',
   'admin.usage.user': 'User',
   'admin.usage.username': 'Username',
-	'admin.usage.requestId': 'Request ID',
-	'admin.usage.upstreamRequestId': 'Upstream ID',
-	'usage.requestedModel': 'Requested model',
-	'usage.sentUpstreamModel': 'Sent upstream model',
-	'usage.upstreamResponseModel': 'Upstream response model',
-	'usage.upstreamModelMismatch': 'Upstream model mismatch',
-	'common.yes': 'Yes',
-	'common.no': 'No',
+  'admin.usage.requestId': 'Request ID',
+  'admin.usage.upstreamRequestId': 'Upstream ID',
+  'usage.requestedModel': 'Requested model',
+  'usage.sentUpstreamModel': 'Sent upstream model',
+  'usage.upstreamResponseModel': 'Upstream response model',
+  'usage.upstreamModelMismatch': 'Upstream model mismatch',
+  'usage.outputImageCount': 'Output Image Count',
+  'usage.inputImageCount': 'Input Image Count',
+  'usage.inputFileCount': 'Input File Count',
+  'usage.firstToken': 'First Latency',
+  'usage.sync': 'Sync',
+  'usage.imageExecutionPaid': 'Paid',
+  'common.yes': 'Yes',
+  'common.no': 'No',
 }
 
 const formatLocalDate = (date: Date): string => {
@@ -69,24 +102,28 @@ vi.mock('@/api/admin', () => ({
 
 vi.mock('@/api/admin/usage', () => ({
   adminUsageAPI: {
-		list: exportList,
+    list: adminUsageList,
   },
-}))
-
-vi.mock('file-saver', () => ({ saveAs }))
-
-vi.mock('xlsx', () => ({
-	utils: {
-		aoa_to_sheet: aoaToSheet,
-		sheet_add_aoa: sheetAddAoa,
-		book_new: vi.fn(() => ({})),
-		book_append_sheet: vi.fn(),
-	},
-	write: xlsxWrite,
 }))
 
 vi.mock('@/api/admin/ops', () => ({
   listErrorLogs,
+}))
+
+vi.mock('@/api/admin/dashboard', () => ({ getUserBreakdown }))
+
+vi.mock('xlsx', () => ({
+  utils: {
+    aoa_to_sheet: aoaToSheet,
+    sheet_add_aoa: sheetAddAoa,
+    book_new: bookNew,
+    book_append_sheet: bookAppendSheet,
+  },
+  write: writeWorkbook,
+}))
+
+vi.mock('file-saver', () => ({
+  saveAs: saveAsMock,
 }))
 
 vi.mock('@/stores/app', () => ({
@@ -164,6 +201,27 @@ const GroupDistributionChartStub = {
       <button class="switch-metric" @click="$emit('update:metric', 'actual_cost')">switch</button>
     </div>
   `,
+}
+const PaginationStub = {
+  props: ['page', 'total', 'pageSize', 'pageSizeOptions', 'pageSizeStorageKey'],
+  template: '<div data-test="usage-pagination" :data-options="(pageSizeOptions || []).join(\',\')"></div>',
+}
+
+const usageViewStubs = {
+  AppLayout: AppLayoutStub,
+  UsageStatsCards: true,
+  UsageFilters: UsageFiltersStub,
+  UsageTable: true,
+  UsageExportProgress: true,
+  UsageCleanupDialog: true,
+  UserBalanceHistoryModal: true,
+  Pagination: PaginationStub,
+  Select: true,
+  DateRangePicker: true,
+  Icon: true,
+  TokenUsageTrend: TokenUsageTrendStub,
+  ModelDistributionChart: ModelDistributionChartStub,
+  GroupDistributionChart: GroupDistributionChartStub,
 }
 
 const mountRouteFilteredUsageView = () => mount(UsageView, {
@@ -345,8 +403,19 @@ describe('admin UsageView distribution metric toggles', () => {
     list.mockReset()
     getStats.mockReset()
     getSnapshotV2.mockReset()
-    getById.mockReset()
     getModelStats.mockReset()
+    getById.mockReset()
+    adminUsageList.mockReset()
+    aoaToSheet.mockReset()
+    sheetAddAoa.mockReset()
+    bookNew.mockReset()
+    bookAppendSheet.mockReset()
+    writeWorkbook.mockReset()
+    saveAsMock.mockReset()
+    vi.mocked(localStorage.getItem).mockReset()
+    vi.mocked(localStorage.getItem).mockReturnValue(null)
+    vi.mocked(localStorage.setItem).mockReset()
+    vi.mocked(localStorage.removeItem).mockReset()
 
     list.mockResolvedValue({
       items: [],
@@ -368,7 +437,24 @@ describe('admin UsageView distribution metric toggles', () => {
       models: [],
       groups: [],
     })
-    getModelStats.mockResolvedValue({ models: [] })
+    getModelStats.mockResolvedValue({
+      models: [],
+    })
+    adminUsageList.mockResolvedValue({
+      items: [],
+      total: 0,
+      pages: 0,
+    })
+    aoaToSheet.mockImplementation((rows: unknown[][]) => ({ rows: [...rows] }))
+    sheetAddAoa.mockImplementation((ws: { rows: unknown[][] }, rows: unknown[][]) => {
+      ws.rows.push(...rows)
+      return ws
+    })
+    bookNew.mockImplementation(() => ({ sheets: [] }))
+    bookAppendSheet.mockImplementation((wb: { sheets: unknown[] }, ws: unknown, name: string) => {
+      wb.sheets.push({ ws, name })
+    })
+    writeWorkbook.mockReturnValue(new ArrayBuffer(8))
   })
 
   afterEach(() => {
@@ -408,27 +494,7 @@ describe('admin UsageView distribution metric toggles', () => {
   })
 
   it('keeps model and group metric toggles independent without refetching chart data', async () => {
-    const wrapper = mount(UsageView, {
-      global: {
-        stubs: {
-          AppLayout: AppLayoutStub,
-          UsageStatsCards: true,
-          UsageFilters: UsageFiltersStub,
-          UsageTable: true,
-          UsageExportProgress: true,
-          UsageCleanupDialog: true,
-          UserBalanceHistoryModal: true,
-          Pagination: true,
-          Select: true,
-          DateRangePicker: true,
-          Icon: true,
-          TokenUsageTrend: true,
-          ModelDistributionChart: ModelDistributionChartStub,
-          GroupDistributionChart: GroupDistributionChartStub,
-          UserTokenRanking: true,
-        },
-      },
-    })
+    const wrapper = mountUsageView()
 
     vi.advanceTimersByTime(120)
     await flushPromises()
@@ -462,6 +528,89 @@ describe('admin UsageView distribution metric toggles', () => {
     expect(modelChart.find('.metric').text()).toBe('actual_cost')
     expect(groupChart.find('.metric').text()).toBe('actual_cost')
     expect(getSnapshotV2).toHaveBeenCalledTimes(1)
+  })
+
+  it('uses safe usage log page size defaults and options', async () => {
+    vi.mocked(localStorage.getItem).mockImplementation((key: string) => (
+      key === 'table-page-size' ? '1000' : null
+    ))
+    list.mockResolvedValue({
+      items: [],
+      total: 120,
+      pages: 6,
+    })
+
+    const wrapper = mountUsageView()
+    await flushPromises()
+
+    expect(list).toHaveBeenCalledWith(
+      expect.objectContaining({ page: 1, page_size: 20 }),
+      expect.any(Object)
+    )
+    expect(wrapper.getComponent(PaginationStub).props('pageSizeOptions')).toEqual([10, 20, 50, 100])
+  })
+
+  it('exports requested and forwarded image quality with usage and account multipliers', async () => {
+    adminUsageList.mockResolvedValueOnce({
+      items: [
+        {
+          created_at: '2026-06-05T00:00:00Z',
+          user: { email: 'user@example.com' },
+          api_key: { name: 'key' },
+          account: { name: 'account' },
+          group: { name: 'group' },
+          upstream_endpoint: '/v1/responses',
+          request_type: 'sync',
+          input_tokens: 1,
+          output_tokens: 2,
+          thinking_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          image_count: 2,
+          image_input_count: 10,
+          file_input_count: 3,
+          input_cost: 0,
+          output_cost: 0,
+          cache_read_cost: 0,
+          cache_creation_cost: 0,
+          rate_multiplier: 0.031,
+          account_rate_multiplier: 0.031,
+          total_cost: 0.01,
+          actual_cost: 0.00031,
+          account_stats_cost: 0.01,
+          first_token_ms: null,
+          duration_ms: 10,
+          request_id: 'req-export-rate',
+          user_agent: 'vitest',
+          ip_address: '127.0.0.1',
+        },
+      ],
+      total: 1,
+      pages: 1,
+    })
+
+    const wrapper = mountUsageView()
+    await flushPromises()
+
+    const setupState = (wrapper.vm as any).$?.setupState
+    await setupState.exportToExcel()
+    await flushPromises()
+
+    expect(sheetAddAoa).toHaveBeenCalled()
+    const headers = (aoaToSheet.mock.calls[0][0] as unknown[][])[0]
+    const rows = sheetAddAoa.mock.calls[0][1] as unknown[][]
+    const outputImageCountIndex = headers.indexOf('Output Image Count')
+    expect(headers.slice(outputImageCountIndex, outputImageCountIndex + 3)).toEqual([
+      'Output Image Count',
+      'Input Image Count',
+      'Input File Count',
+    ])
+    expect(rows[0].slice(outputImageCountIndex, outputImageCountIndex + 3)).toEqual([2, 10, 3])
+    expect(rows[0][headers.indexOf('usage.type')]).toBe('Sync Paid')
+    expect(rows[0][headers.indexOf('usage.rate')]).toBe('0.031')
+    expect(rows[0][headers.indexOf('usage.accountMultiplier')]).toBe('0.031')
+    expect(headers).toContain('First Latency')
+    expect(saveAsMock).toHaveBeenCalled()
   })
 
   it('exports display actual cost first, including zero, and falls back to actual cost', async () => {
@@ -839,7 +988,7 @@ describe('admin UsageView Excel export', () => {
 	beforeEach(() => {
 		vi.useFakeTimers()
 		list.mockReset().mockResolvedValue({ items: [], total: 0, pages: 0 })
-		exportList.mockReset().mockResolvedValue({
+		adminUsageList.mockReset().mockResolvedValue({
 			items: [{
 				id: 1,
 				created_at: '2026-08-04T00:00:00Z',
@@ -864,10 +1013,12 @@ describe('admin UsageView Excel export', () => {
 		})
 		getSnapshotV2.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
 		getModelStats.mockReset().mockResolvedValue({ models: [] })
-		aoaToSheet.mockClear()
-		sheetAddAoa.mockClear()
-		saveAs.mockClear()
-		xlsxWrite.mockClear()
+		aoaToSheet.mockReset().mockImplementation((rows: unknown[][]) => ({ rows: [...rows] }))
+		sheetAddAoa.mockReset()
+		bookNew.mockReset().mockImplementation(() => ({}))
+		bookAppendSheet.mockReset()
+		writeWorkbook.mockReset().mockReturnValue(new Uint8Array([1, 2, 3]))
+		saveAsMock.mockReset()
 	})
 
 	afterEach(() => {
@@ -899,11 +1050,11 @@ describe('admin UsageView Excel export', () => {
 		const row = sheetAddAoa.mock.calls[0][1][0]
 		expect(row.slice(1, 3)).toEqual(['alice@test.com', 'Alice'])
 		expect(row.slice(5, 9)).toEqual(['gpt-5.6-sol', 'gpt-5.5', 'gpt-5.4', 'Yes'])
-		expect(saveAs).toHaveBeenCalledTimes(1)
+		expect(saveAsMock).toHaveBeenCalledTimes(1)
 	})
 
 	it('exports numeric cost components for image and text-only requests', async () => {
-		exportList.mockResolvedValueOnce({
+		adminUsageList.mockResolvedValueOnce({
 			items: [
 				{ input_cost: 0.001, image_input_cost: 0.020, image_output_cost: 0.120, total_cost: 0.141 },
 				{ output_cost: 0.003, cache_read_cost: 0.002, cache_creation_cost: 0.004, total_cost: 0.009 },

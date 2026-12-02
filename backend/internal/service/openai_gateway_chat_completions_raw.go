@@ -61,17 +61,18 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 	body []byte,
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
-	return s.forwardAsRawChatCompletionsWithStartTime(ctx, c, account, body, defaultMappedModel, time.Now())
+	return s.forwardAsRawChatCompletionsWithImageIntent(ctx, c, account, body, defaultMappedModel)
 }
 
-func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
+func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithImageIntent(
 	ctx context.Context,
 	c *gin.Context,
 	account *Account,
 	body []byte,
 	defaultMappedModel string,
-	startTime time.Time,
+	canonicalImageIntent ...bool,
 ) (*OpenAIForwardResult, error) {
+	startTime := time.Now()
 
 	// 1. Parse minimal fields needed for routing/billing
 	originalModel := gjson.GetBytes(body, "model").String()
@@ -298,6 +299,7 @@ func (s *OpenAIGatewayService) rawChatCompletionsURL(account *Account) (string, 
 // 网关会对上游强制打开 include_usage 以保证计费完整，并原样向下游透传 usage，
 // 让级联代理或下游计费系统也能拿到完整用量。
 func (s *OpenAIGatewayService) streamRawChatCompletions(
+	ctx context.Context,
 	c *gin.Context,
 	resp *http.Response,
 	account *Account,
@@ -315,6 +317,9 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	}
 	requestID := resp.Header.Get("x-request-id")
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
+	// Reuse the attempt clock installed at the actual upstream request.
+	firstByteTracker := streamResponseTiming(resp, startTime)
+	startTime = firstByteTracker.start
 
 	var usage OpenAIUsage
 	var firstTokenMs *int
@@ -552,6 +557,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	serviceTier *string,
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
+	startTime = responseFirstByteTracker(resp, startTime).start
 	requestID := resp.Header.Get("x-request-id")
 
 	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)

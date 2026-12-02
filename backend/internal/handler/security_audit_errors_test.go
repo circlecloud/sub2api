@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
@@ -104,6 +105,46 @@ func TestPromptGuardOpenAIAndClaudeErrorEnvelopesGolden(t *testing.T) {
 			} else {
 				require.Equal(t, "api_error", errorObject["type"])
 			}
+		})
+	}
+}
+
+func TestPromptGuardCommittedStreamsPreservePublicErrorCode(t *testing.T) {
+	decision := promptGuardDecision(securityaudit.DecisionBlock)
+	gateway := &GatewayHandler{}
+	for _, tc := range []struct {
+		name   string
+		path   string
+		handle func(*gin.Context, *securityaudit.Decision)
+	}{
+		{"responses", "/v1/responses", gateway.responsesSecurityAuditError},
+		{"responses_without_handler", "/v1/responses", (*OpenAIGatewayHandler)(nil).openAISecurityAuditError},
+		{"chat", "/v1/chat/completions", gateway.openAISecurityAuditError},
+		{"messages", "/v1/messages", gateway.anthropicSecurityAuditError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, recorder := newGinContextForEndpoint(t, tc.path)
+			c.Header("Content-Type", "text/event-stream")
+			c.Writer.Flush()
+
+			tc.handle(c, decision)
+
+			require.Equal(t, http.StatusOK, recorder.Code)
+			if tc.path == "/v1/responses" {
+				_, errorObject := parseResponsesFailedSSE(t, recorder.Body.String())
+				require.Equal(t, decision.ErrorCode, errorObject["code"])
+				require.Equal(t, decision.ClientMessage, errorObject["message"])
+				return
+			}
+			body := recorder.Body.String()
+			require.True(t, strings.HasPrefix(body, "data: "))
+			require.True(t, strings.HasSuffix(body, "\n\n"))
+			var payload map[string]any
+			require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(body, "data: ")), &payload))
+			require.Equal(t, "error", payload["type"])
+			errorObject := requireObject(t, payload["error"])
+			require.Equal(t, decision.ErrorCode, errorObject["code"])
+			require.Equal(t, decision.ClientMessage, errorObject["message"])
 		})
 	}
 }

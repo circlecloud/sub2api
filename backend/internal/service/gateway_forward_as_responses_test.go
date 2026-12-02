@@ -19,6 +19,179 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestForwardAsResponsesRecordsFirstEvent(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg\",\"usage\":{}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))}}
+	svc := newForwardPartialUsageServiceForTest(upstream)
+	result, err := svc.ForwardAsResponses(context.Background(), c, newAnthropicOAuthAccountForPartialUsageTest(), []byte(`{"model":"claude-sonnet-4-5","input":"hello","stream":true}`), nil)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Nil(t, result.FirstTokenMs)
+	require.Nil(t, result.StreamFirstEventMs)
+}
+
+func TestResponsesTimingWaitsForVisibleOutput(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	reader, writer := io.Pipe()
+	resp := &http.Response{Header: make(http.Header), Body: reader}
+	start := time.Now().Add(-100 * time.Millisecond)
+	go func() {
+		defer writer.Close()
+		_, _ = io.WriteString(writer, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg\",\"usage\":{}}}\n\n")
+		time.Sleep(60 * time.Millisecond)
+		_, _ = io.WriteString(writer, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n")
+		_, _ = io.WriteString(writer, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}()
+	result, err := (&GatewayService{}).handleResponsesStreamingResponse(resp, c, "model", "model", nil, start, apicompat.ResponsesClientToolMapping{})
+	require.NoError(t, err)
+	require.NotNil(t, result.FirstTokenMs)
+	require.NotNil(t, result.StreamFirstEventMs)
+	require.NotNil(t, result.FirstByteMs)
+	require.GreaterOrEqual(t, *result.FirstTokenMs, 160)
+	require.GreaterOrEqual(t, *result.StreamFirstEventMs, 60)
+	require.Contains(t, []int{0, 1}, *result.FirstTokenMs-*result.FirstByteMs-*result.StreamFirstEventMs)
+	require.Greater(t, *result.FirstTokenMs, *result.StreamFirstEventMs)
+}
+
+func TestResponsesTimingCompatibilityHandlersRecordOriginalTTFT(t *testing.T) {
+	for _, path := range []string{"chat", "messages", "anthropic_passthrough"} {
+		t.Run(path, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			body := "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n"
+			if path == "anthropic_passthrough" {
+				body = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{}}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+			}
+			resp := &http.Response{Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
+			start := time.Now().Add(-100 * time.Millisecond)
+			tracker := trackResponseFirstByte(resp, start)
+			account := &Account{ID: 1, Platform: PlatformOpenAI}
+			var first, event *int
+			if path == "anthropic_passthrough" {
+				result, err := (&GatewayService{}).handleStreamingResponseAnthropicAPIKeyPassthrough(context.Background(), resp, c, account, start.Add(-time.Minute), "model")
+				require.NoError(t, err)
+				first, event = result.firstTokenMs, result.streamFirstEventMs
+			} else {
+				svc := &OpenAIGatewayService{}
+				var result *OpenAIForwardResult
+				if path == "chat" {
+					result, _ = svc.handleChatStreamingResponse(context.Background(), resp, c, account, "model", "model", "model", start.Add(-time.Minute), 0, false)
+				} else {
+					result, _ = svc.handleAnthropicStreamingResponse(context.Background(), resp, c, account, "model", "model", "model", start.Add(-time.Minute))
+				}
+				require.NotNil(t, result)
+				first, event = result.FirstTokenMs, result.StreamFirstEventMs
+			}
+			if path == "messages" || path == "anthropic_passthrough" {
+				require.Nil(t, first, "Messages streams wait for client-visible output")
+				require.Nil(t, event)
+				require.NotNil(t, tracker.Value(), "metadata still records the upstream first byte")
+				return
+			}
+			require.NotNil(t, first, "Chat compatibility times its first metadata event")
+			require.NotNil(t, event)
+			require.GreaterOrEqual(t, *first, 100)
+			require.Less(t, *first, 60000, "use the instrumented attempt origin")
+			require.Contains(t, []int{0, 1}, *first-*tracker.Value()-*event)
+		})
+	}
+}
+
+func TestAnthropicBufferedFirstByte(t *testing.T) {
+	for _, path := range []string{"chat", "responses"} {
+		t.Run(path, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			resp := &http.Response{Header: make(http.Header), Body: io.NopCloser(strings.NewReader("event: message_start\r\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg\",\"usage\":{}}}\r\n\r\nevent: message_stop\r\ndata: {\"type\":\"message_stop\"}\r\n\r\n"))}
+			svc := &GatewayService{}
+			var result *ForwardResult
+			var err error
+			if path == "chat" {
+				result, err = svc.handleCCBufferedFromAnthropic(resp, c, "model", "model", nil, time.Now())
+			} else {
+				result, err = svc.handleResponsesBufferedStreamingResponse(resp, c, "model", "model", nil, time.Now(), apicompat.ResponsesClientToolMapping{})
+			}
+			require.NoError(t, err)
+			require.NotNil(t, result.FirstByteMs)
+			require.Nil(t, result.FirstTokenMs)
+			require.Nil(t, result.StreamFirstEventMs)
+		})
+	}
+}
+
+func TestAnthropicEventLatencyRawRounding(t *testing.T) {
+	start := time.Now()
+	tracker := NewFirstByteTracker(start)
+	tracker.MarkAt(start.Add(1900 * time.Microsecond))
+	first, stream := tracker.EventLatencies(start.Add(2100 * time.Microsecond))
+	require.Equal(t, 2, *first)
+	require.Equal(t, 0, *stream)
+	first, stream = tracker.EventLatencies(time.Time{})
+	require.Nil(t, first)
+	require.Nil(t, stream)
+}
+
+func TestAnthropicConvertedStreamEventTiming(t *testing.T) {
+	for _, path := range []string{"responses", "chat", "native_responses", "native_chat"} {
+		for _, tc := range []struct {
+			name, body string
+			observed   bool
+		}{
+			{"start", "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg\",\"usage\":{}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n", true},
+			{"crlf", "event: message_start\r\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg\",\"usage\":{}}}\r\n\r\nevent: message_stop\r\ndata: {\"type\":\"message_stop\"}\r\n\r\n", true},
+			{"ping", "event: ping\ndata: {\"type\":\"ping\"}\n\n", false},
+			{"invalid", "event: message_start\ndata: invalid\n\n", false},
+			{"incomplete", "event: message_start\ndata: {\"type\":\"message_start\"}\n", false},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				resp := &http.Response{Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body))}
+				start := time.Now().Add(-100 * time.Millisecond)
+				var first, event *int
+				var err error
+				if path == "responses" || path == "chat" {
+					s := &GatewayService{}
+					var result *ForwardResult
+					if path == "responses" {
+						result, err = s.handleResponsesStreamingResponse(resp, c, "model", "model", nil, start, apicompat.ResponsesClientToolMapping{})
+					} else {
+						result, err = s.handleCCStreamingFromAnthropic(resp, c, "model", "model", nil, start)
+					}
+					require.NoError(t, err)
+					require.NotNil(t, result)
+					first, event = result.FirstTokenMs, result.StreamFirstEventMs
+				} else {
+					s := &OpenAIGatewayService{}
+					var result *OpenAIForwardResult
+					if path == "native_responses" {
+						result, err = s.handleResponsesStreamingFromNativeAnthropic(resp, c, "model", "model", "model", nil, start, apicompat.ResponsesClientToolMapping{})
+					} else {
+						result, err = s.handleCCStreamingFromNativeAnthropic(resp, c, "model", "model", "model", nil, start)
+					}
+					require.NoError(t, err)
+					require.NotNil(t, result)
+					first, event = result.FirstTokenMs, result.StreamFirstEventMs
+				}
+				observed := tc.observed
+				if path == "responses" {
+					observed = false // HEAD requires visible Responses output, not message_start.
+				} else if tc.name == "ping" {
+					// Chat 心跳只输出 SSE 注释；原生转换路径仍记录首次解析事件。
+					observed = path != "chat"
+				}
+				if observed {
+					require.NotNil(t, first)
+					require.NotNil(t, event)
+					require.GreaterOrEqual(t, *first, 100)
+				} else {
+					require.Nil(t, first)
+					require.Nil(t, event)
+				}
+			})
+		}
+	}
+}
+
 func TestAdaptResponsesClientToolsForAnthropic_FlattensNamespace(t *testing.T) {
 	t.Parallel()
 
@@ -452,6 +625,35 @@ func TestHandleResponsesStreamingResponse_NormalizesTerminalUsage(t *testing.T) 
 			})
 		}
 	}
+}
+
+func TestHandleResponsesStreamingResponse_FirstTokenRequiresOutputDelta(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	resp := &http.Response{
+		Header: http.Header{},
+		Body: io.NopCloser(strings.NewReader(strings.Join([]string{
+			`event: message_start`,
+			`data: {"type":"message_start","message":{"id":"msg_timing","role":"assistant","content":[],"usage":{"input_tokens":20}}}`,
+			``,
+			`event: content_block_start`,
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+			``,
+			`event: content_block_delta`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}`,
+			``,
+			`event: message_stop`,
+			`data: {"type":"message_stop"}`,
+			``,
+		}, "\n"))),
+	}
+	result, err := (&GatewayService{}).handleResponsesStreamingResponse(resp, c, "claude-sonnet-4.5", "claude-sonnet-4.5", nil, time.Now(), apicompat.ResponsesClientToolMapping{})
+	require.NoError(t, err)
+	require.NotNil(t, result.StreamFirstEventMs)
+	require.NotNil(t, result.FirstTokenMs)
+	require.GreaterOrEqual(t, *result.FirstTokenMs, *result.StreamFirstEventMs)
+	require.Contains(t, rec.Body.String(), `response.output_text.delta`)
 }
 
 func TestParseAnthropicSSEField(t *testing.T) {

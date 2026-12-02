@@ -1,4 +1,5 @@
 import type { UsageLog } from '@/types'
+import { resolveUsageRequestType, type UsageRequestTypeLike } from './usageRequestType'
 
 /**
  * 请求延迟健康度分档（用于用量明细"延迟"列的纵向健康扫视）。
@@ -39,6 +40,33 @@ export const firstTokenSeverity = (ms: number): LatencySeverity =>
 export const durationSeverity = (ms: number): LatencySeverity =>
   classify(ms, DURATION_THRESHOLDS_MS)
 
+/** 首延迟优先使用首 Token；仅同步请求可用首字节补位，并保留计时来源。 */
+export const getUsageFirstLatency = (row: UsageRequestTypeLike & {
+  first_token_ms?: number | string | null
+  first_byte_ms?: number | string | null
+}): { ms: number | null; source: 'first_token' | 'first_byte' | null } => {
+  const normalize = (ms: number | string | null | undefined): number | null => {
+    if (typeof ms !== 'number' && (typeof ms !== 'string' || ms.trim() === '')) return null
+    const value = Number(ms)
+    return Number.isFinite(value) && value >= 0 ? value : null
+  }
+  const firstToken = normalize(row.first_token_ms)
+  if (firstToken != null) return { ms: firstToken, source: 'first_token' }
+  if (resolveUsageRequestType(row) === 'sync') {
+    const firstByte = normalize(row.first_byte_ms)
+    if (firstByte != null) return { ms: firstByte, source: 'first_byte' }
+  }
+  return { ms: null, source: null }
+}
+
+/** 秒输出按未舍入的真实速率分档，与总耗时独立。 */
+export const outputTpsSeverity = (tps: number | null | undefined): LatencySeverity | null => {
+  if (tps == null || !Number.isFinite(tps) || tps < 0) return null
+  if (tps < 8) return 'critical'
+  if (tps < 15) return 'warn'
+  return 'good'
+}
+
 export const LATENCY_TEXT_CLASSES: Record<LatencySeverity, string> = {
   good: 'text-emerald-600 dark:text-emerald-400',
   warn: 'text-amber-600 dark:text-amber-400',
@@ -70,16 +98,56 @@ export const LATENCY_BAR_TO_CLASSES: Record<LatencySeverity, string> = {
   critical: 'to-red-500',
 }
 
-// 与运维 Token 请求统计一致：使用完整耗时，输出可能包含推理 Token。
-export const formatUsageOutputRate = (row: Pick<UsageLog,
-  'output_tokens' | 'duration_ms' | 'image_count' | 'image_output_tokens' | 'billing_mode' | 'request_type'
->): string => {
-  const { output_tokens: outputTokens, duration_ms: durationMs } = row
-  if (row.image_count > 0 || row.image_output_tokens > 0 || row.billing_mode === 'image'
-    || (row.request_type && !['sync', 'stream', 'ws_v2', 'cyber'].includes(row.request_type))
-    || !Number.isFinite(outputTokens) || outputTokens <= 0
-    || durationMs == null || !Number.isFinite(durationMs) || durationMs <= 0) {
-    return '—'
+// 接受数值或非空数字字符串；负值、空串及非数字均视为缺失。
+const normalizeTimingMs = (ms: number | string | null | undefined): number | null => {
+  if (typeof ms !== 'number' && (typeof ms !== 'string' || ms.trim() === '')) return null
+  const value = Number(ms)
+  return Number.isFinite(value) && value >= 0 ? value : null
+}
+
+const normalizeOutputTokens = (tokens: number | string | null | undefined): number | null => {
+  if (tokens == null || (typeof tokens === 'string' && tokens.trim() === '')) return null
+  const value = Number(tokens)
+  return Number.isFinite(value) && value > 0 ? value : null
+}
+
+/**
+ * 输出时长 = 总耗时 − 首输出。首输出优先使用首 Token；仅首 Token 未记录时用首字节 + 首事件补位。
+ * 首 Token 已记录但无效、补位字段不全或首输出晚于总耗时时返回 null。
+ */
+export const getUsageOutputDuration = (row: Pick<UsageLog,
+  'duration_ms' | 'first_token_ms' | 'first_byte_ms' | 'stream_first_event_ms'
+>): number | null => {
+  const total = normalizeTimingMs(row.duration_ms)
+  if (total == null) return null
+  let firstOutput = normalizeTimingMs(row.first_token_ms)
+  if (row.first_token_ms == null) {
+    const firstByte = normalizeTimingMs(row.first_byte_ms)
+    const firstEvent = normalizeTimingMs(row.stream_first_event_ms)
+    if (firstByte == null || firstEvent == null) return null
+    // 首事件是 B→T 间隔，历史记录的首输出 R→T 需要加上首字节 R→B。
+    firstOutput = firstByte + firstEvent
   }
-  return `${(outputTokens * 1000 / durationMs).toFixed(1)} tok/s`
+  if (firstOutput == null || !Number.isFinite(firstOutput) || firstOutput > total) return null
+  return total - firstOutput
+}
+
+/**
+ * 秒输出 = 输出 Token ÷ 输出时长（总耗时减首输出），与请求耗时详情的输出速率同源。
+ * 输出 Token 可能包含推理或图片 Token；输出时长不可得或为 0 时不计算。
+ */
+export const getUsageOutputRate = (row: Pick<UsageLog,
+  'output_tokens' | 'duration_ms' | 'first_token_ms' | 'first_byte_ms' | 'stream_first_event_ms' | 'request_type'
+>): number | null => {
+  if (row.request_type && !['sync', 'stream', 'ws_v2', 'cyber'].includes(row.request_type)) return null
+  const outputTokens = normalizeOutputTokens(row.output_tokens)
+  const outputDuration = getUsageOutputDuration(row)
+  if (outputTokens == null || outputDuration == null || outputDuration <= 0) return null
+  const rate = outputTokens / (outputDuration / 1000)
+  return Number.isFinite(rate) && rate > 0 ? rate : null
+}
+
+export const formatUsageOutputRate = (row: Parameters<typeof getUsageOutputRate>[0]): string => {
+  const rate = getUsageOutputRate(row)
+  return rate == null ? '—' : `${rate.toFixed(1)} t/s`
 }

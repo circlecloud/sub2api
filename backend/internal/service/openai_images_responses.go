@@ -943,7 +943,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesErrorResponse(
 	c *gin.Context,
 	account *Account,
 	requestedModel ...string,
-) (*OpenAIForwardResult, error) {
+) (forwardResult *OpenAIForwardResult, forwardErr error) {
 	body := s.readUpstreamErrorBody(resp)
 
 	upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(body)))
@@ -1490,13 +1490,13 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthStreamingResponse(
 	processDataDone := false
 	writerSizeBeforeResponse := OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c)
 
+	upstreamTiming := streamResponseTiming(resp, startTime)
 	processData := func(dataBytes []byte) {
 		if processDataDone || processDataErr != nil {
 			return
 		}
 		if firstTokenMs == nil {
-			ms := int(time.Since(startTime).Milliseconds())
-			firstTokenMs = &ms
+			firstTokenMs, _ = upstreamTiming.RecordOutputAt(time.Now())
 		}
 		s.parseOpenAIImagesSSEUsageBytes(dataBytes, &usage)
 		if !gjson.ValidBytes(dataBytes) {
@@ -1851,7 +1851,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	account *Account,
 	parsed *OpenAIImagesRequest,
 	channelMappedModel string,
-) (*OpenAIForwardResult, error) {
+) (forwardResult *OpenAIForwardResult, forwardErr error) {
 	startTime := time.Now()
 	requestModel := strings.TrimSpace(parsed.Model)
 	if mapped := strings.TrimSpace(channelMappedModel); mapped != "" {
@@ -1946,6 +1946,12 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 		})
 		return nil, fmt.Errorf("upstream request failed: %s", safeErr)
 	}
+	firstByteTracker := trackResponseFirstByte(resp, upstreamStart)
+	defer func() {
+		if resp.StatusCode < http.StatusBadRequest {
+			firstByteTracker.applyOpenAITiming(forwardResult)
+		}
+	}()
 	if resp.StatusCode >= 400 {
 		respBody := s.readUpstreamErrorBody(resp)
 		_ = resp.Body.Close()

@@ -20,7 +20,7 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func TestForwardResponses_ChatFallbackPreservesProvidedStartTime(t *testing.T) {
+func TestForwardResponses_ChatFallbackUsesCurrentAttemptStartTime(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
 			body := []byte(fmt.Sprintf(`{"model":"gpt-5.4","input":"hello","stream":%t}`, stream))
@@ -39,11 +39,155 @@ func TestForwardResponses_ChatFallbackPreservesProvidedStartTime(t *testing.T) {
 			result, err := svc.forwardResponsesViaRawChatCompletions(context.Background(), c, forceChatResponsesFallbackAccount(), body, startTime)
 			require.NoError(t, err)
 			require.NotNil(t, result)
-			require.GreaterOrEqual(t, result.Duration, time.Minute)
+			require.Less(t, result.Duration, time.Minute)
 			if stream {
 				require.NotNil(t, result.FirstTokenMs)
-				require.GreaterOrEqual(t, *result.FirstTokenMs, int(time.Minute.Milliseconds()))
+				require.NotNil(t, result.FirstByteMs)
+				require.NotNil(t, result.StreamFirstEventMs)
+				diff := *result.FirstTokenMs - *result.FirstByteMs - *result.StreamFirstEventMs
+				require.Contains(t, []int{0, 1}, diff)
 			}
+		})
+	}
+}
+
+func TestBufferedCompatTimingUsesCurrentAttempt(t *testing.T) {
+	for _, protocol := range []string{"raw", "responses", "messages", "responses_to_chat", "responses_to_messages"} {
+		t.Run(protocol, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+protocol, nil)
+			payload := `{"id":"chatcmpl_timing","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`
+			if strings.HasPrefix(protocol, "responses_to_") {
+				payload = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_timing\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"
+			}
+			resp := &http.Response{Header: make(http.Header), Body: io.NopCloser(strings.NewReader(payload))}
+			attemptStart := time.Now().Add(-25 * time.Millisecond)
+			trackResponseFirstByte(resp, attemptStart)
+			oldStart := attemptStart.Add(-time.Minute)
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+			account := rawChatCompletionsTestAccount()
+			var result *OpenAIForwardResult
+			var err error
+			switch protocol {
+			case "raw":
+				result, err = svc.bufferRawChatCompletions(c, resp, account, "gpt-5.4", "gpt-5.4", "gpt-5.4", nil, nil, oldStart)
+			case "responses":
+				result, err = svc.bufferChatCompletionsAsResponses(c, resp, "gpt-5.4", nil, nil, false, nil, "gpt-5.4", "gpt-5.4", nil, nil, oldStart)
+			case "messages":
+				result, err = svc.bufferChatCompletionsAsAnthropic(c, resp, "gpt-5.4", "gpt-5.4", "gpt-5.4", nil, nil, oldStart)
+			case "responses_to_chat":
+				result, err = svc.handleChatBufferedStreamingResponse(resp, c, account, "gpt-5.4", "gpt-5.4", "gpt-5.4", oldStart, false)
+			case "responses_to_messages":
+				result, err = svc.handleAnthropicBufferedStreamingResponse(resp, c, account, "gpt-5.4", "gpt-5.4", "gpt-5.4", oldStart)
+			}
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.GreaterOrEqual(t, result.Duration, 25*time.Millisecond)
+			require.Less(t, result.Duration, time.Minute)
+			require.Nil(t, result.FirstTokenMs)
+		})
+	}
+}
+
+func TestChatFallbackStreamTimingUsesAttemptOutput(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const metadata = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n"
+	const usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":0}}\n\n"
+	for _, protocol := range []string{"responses", "messages"} {
+		for _, tc := range []struct {
+			name      string
+			delta     string
+			readError bool
+		}{
+			{name: "metadata_done"},
+			{name: "metadata_error", readError: true},
+			{name: "text", delta: `{"content":"hello"}`},
+			{name: "empty_content", delta: `{"content":""}`},
+			{name: "reasoning", delta: `{"reasoning_content":"thinking"}`},
+			{name: "tool", delta: `{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}`},
+			{name: "output_error", delta: `{"content":"hello"}`, readError: true},
+		} {
+			t.Run(protocol+"/"+tc.name, func(t *testing.T) {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+protocol, nil)
+				payload := metadata + usage
+				if tc.delta != "" {
+					payload += "data: {\"choices\":[{\"index\":0,\"delta\":" + tc.delta + "}]}\n\n"
+				}
+				var body io.ReadCloser = io.NopCloser(strings.NewReader(payload + "data: [DONE]\n\n"))
+				if tc.readError {
+					body = &antigravityCompatErrorReader{data: []byte(payload), err: io.ErrUnexpectedEOF}
+				}
+				resp := &http.Response{Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: body}
+				attemptStart := time.Now().Add(-100 * time.Millisecond)
+				timing := trackResponseFirstByte(resp, attemptStart)
+				timing.MarkAt(attemptStart.Add(20 * time.Millisecond))
+				timing.observeSSE([]byte(metadata), nil, attemptStart.Add(30*time.Millisecond))
+				svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+				// Forward entry predates this upstream attempt and must not become R.
+				forwardStart := attemptStart.Add(-time.Second)
+				var result *OpenAIForwardResult
+				var err error
+				if protocol == "responses" {
+					result, err = svc.streamChatCompletionsAsResponses(c, resp, "gpt-5.4", nil, nil, false, nil, "gpt-5.4", "gpt-5.4", nil, nil, forwardStart)
+				} else {
+					result, err = svc.streamChatCompletionsAsAnthropic(c, resp, "gpt-5.4", "gpt-5.4", "gpt-5.4", nil, nil, forwardStart)
+				}
+				if tc.readError {
+					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				} else {
+					require.NoError(t, err)
+				}
+				require.NotNil(t, result)
+				require.NotNil(t, result.FirstByteMs)
+				require.Equal(t, 20, *result.FirstByteMs)
+				first, stream := timing.OutputLatencies()
+				require.GreaterOrEqual(t, result.Duration, 100*time.Millisecond)
+				require.Less(t, result.Duration, time.Second)
+				require.Equal(t, first, result.FirstTokenMs)
+				require.Equal(t, stream, result.StreamFirstEventMs)
+				if tc.delta == "" {
+					require.Nil(t, result.FirstTokenMs)
+					require.Nil(t, result.StreamFirstEventMs)
+				} else {
+					require.NotNil(t, result.FirstTokenMs)
+					require.NotNil(t, result.StreamFirstEventMs)
+					require.GreaterOrEqual(t, *result.StreamFirstEventMs, 80)
+					diff := *first - *result.FirstByteMs - *result.StreamFirstEventMs
+					require.Contains(t, []int{0, 1}, diff)
+				}
+			})
+		}
+	}
+}
+
+func TestChatFallbackForwardPropagatesOutputTiming(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, protocol := range []string{"responses", "messages"} {
+		t.Run(protocol, func(t *testing.T) {
+			body := []byte(`{"model":"gpt-5.4","input":"hello","max_tokens":32,"messages":[{"role":"user","content":"hello"}],"stream":true}`)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+protocol, bytes.NewReader(body))
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n")),
+			}}
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+			var result *OpenAIForwardResult
+			var err error
+			if protocol == "responses" {
+				result, err = svc.Forward(context.Background(), c, forceChatResponsesFallbackAccount(), body)
+			} else {
+				result, err = svc.ForwardAsAnthropic(context.Background(), c, forceChatMessagesFallbackAccount(), body, "", "")
+			}
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.NotNil(t, result.FirstByteMs)
+			require.NotNil(t, result.FirstTokenMs)
+			require.NotNil(t, result.StreamFirstEventMs)
+			diff := *result.FirstTokenMs - *result.FirstByteMs - *result.StreamFirstEventMs
+			require.Contains(t, []int{0, 1}, diff)
 		})
 	}
 }

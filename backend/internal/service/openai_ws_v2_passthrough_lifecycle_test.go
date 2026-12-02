@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -171,6 +172,14 @@ func startPassthroughLifecycleServerWithHooks(
 	account *Account,
 	hooksFactory func(*gin.Context) *OpenAIWSIngressHooks,
 ) (*httptest.Server, <-chan error) {
+	return startWSFailureServer(t, controlCtx, svc, account, hooksFactory, nil)
+}
+
+func startWSFailureServer(
+	t *testing.T, controlCtx context.Context, svc *OpenAIGatewayService, account *Account,
+	hooksFactory func(*gin.Context) *OpenAIWSIngressHooks,
+	writerFactory func(*gin.Context, *coderws.Conn) func(context.Context, coderws.MessageType, []byte) error,
+) (*httptest.Server, <-chan error) {
 	t.Helper()
 	serverErr := make(chan error, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -202,13 +211,447 @@ func startPassthroughLifecycleServerWithHooks(
 		req := r.Clone(controlCtx)
 		req.Header = req.Header.Clone()
 		ginCtx.Request = req
+		SetOpenAIClientTransport(ginCtx, OpenAIClientTransportWS)
+		BeginOpsStreamTurn(ginCtx, 1)
 		var hooks *OpenAIWSIngressHooks
 		if hooksFactory != nil {
 			hooks = hooksFactory(ginCtx)
 		}
-		serverErr <- svc.ProxyResponsesWebSocketFromClient(controlCtx, ginCtx, conn, account, "sk-test", firstMessage, hooks)
+		if hooks == nil {
+			hooks = &OpenAIWSIngressHooks{}
+		}
+		before := hooks.BeforeRequest
+		hooks.BeforeRequest = func(turn int, body []byte, model string) error {
+			BeginOpsStreamTurn(ginCtx, turn)
+			if before != nil {
+				return before(turn, body, model)
+			}
+			return nil
+		}
+		writer := conn.Write
+		if writerFactory != nil {
+			writer = writerFactory(ginCtx, conn)
+		}
+		serverErr <- svc.proxyResponsesWebSocketFromClient(controlCtx, ginCtx, conn, account, "sk-test", firstMessage, hooks, writer)
 	}))
 	return server, serverErr
+}
+
+func TestOpenAIWSIngressIgnoredResponseErrorsDoNotPolluteTurn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	upstream := newStagedPassthroughConn()
+	cfg := passthroughLifecycleConfig()
+	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
+	cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 1
+	svc := newPassthroughLifecycleService(cfg, upstream)
+	account := passthroughLifecycleAccount()
+	account.Extra["openai_apikey_responses_websockets_v2_mode"] = OpenAIWSIngressModeCtxPool
+	svc.openaiWSPool = newOpenAIWSConnPool(cfg)
+	svc.openaiWSPool.setClientDialerForTest(&stagedPassthroughDialer{conn: upstream})
+	defer svc.openaiWSPool.Close()
+	repo := &openAIWSRateLimitSignalRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*account}}}
+	svc.accountRepo = repo
+	svc.rateLimitService = &RateLimitService{accountRepo: repo}
+	contexts := make(chan *gin.Context, 1)
+	turns := make(chan *OpenAIForwardResult, 2)
+	server, done := startWSFailureServer(t, ctx, svc, account, func(c *gin.Context) *OpenAIWSIngressHooks {
+		contexts <- c
+		return &OpenAIWSIngressHooks{AfterTurn: func(_ int, result *OpenAIForwardResult, _ error) {
+			if result != nil {
+				turns <- result
+			}
+		}}
+	}, nil)
+	defer server.Close()
+	client := dialPassthroughLifecycleClient(t, server)
+	defer client.CloseNow()
+	upstream.Send(`{"type":"response.completed","response":{"id":"resp_old","usage":{"input_tokens":1,"output_tokens":1}}}`)
+	_, err := readPassthroughLifecycleFrame(t, client, time.Second)
+	require.NoError(t, err)
+	require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1"}`)))
+	upstream.Send(`{"type":"error","response":{"id":"resp_old"},"error":{"code":"rate_limit_exceeded","message":"old failure"}}`)
+	upstream.Send(`{"type":"response.created","response":{"id":"resp_current"}}`)
+	created, err := readPassthroughLifecycleFrame(t, client, time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "resp_current", gjson.GetBytes(created, "response.id").String())
+	// Both continue sites must retain diagnostics without business side effects.
+	upstream.Send(`{"type":"response.failed","response":{"id":"resp_unknown","error":{"code":"rate_limit_exceeded","message":"unrelated failure"},"usage":{"input_tokens":999}}}`)
+	upstream.Send(`{"type":"response.failed","response":{"id":"resp_old","error":{"code":"rate_limit_exceeded","message":"old terminal"},"usage":{"input_tokens":999}}}`)
+	upstream.Send(`{"type":"response.failed","response":{"id":"resp_current","error":{"code":"bad_argument","message":"current failure"},"usage":{"input_tokens":2,"output_tokens":3}}}`)
+	body, err := readPassthroughLifecycleFrame(t, client, time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "current failure", gjson.GetBytes(body, "response.error.message").String())
+	for i := 0; i < 2; i++ {
+		select {
+		case result := <-turns:
+			if i == 1 {
+				require.Equal(t, 2, result.Usage.InputTokens)
+				require.Equal(t, 3, result.Usage.OutputTokens)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("turn was not settled")
+		}
+	}
+	require.NoError(t, client.Close(coderws.StatusNormalClosure, "done"))
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ingress did not exit")
+	}
+	failures := GetOpsStreamErrors(<-contexts)
+	require.Len(t, failures, 1)
+	require.Equal(t, 2, failures[0].Turn)
+	require.Equal(t, "bad_argument", failures[0].Code)
+	require.Empty(t, repo.rateLimitCalls)
+}
+
+func TestOpenAIWSIngressIgnoredErrorsAttachToFinalEOF(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	upstream := newStagedPassthroughConn()
+	cfg := passthroughLifecycleConfig()
+	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
+	cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 1
+	svc := newPassthroughLifecycleService(cfg, upstream)
+	account := passthroughLifecycleAccount()
+	account.Extra["openai_apikey_responses_websockets_v2_mode"] = OpenAIWSIngressModeCtxPool
+	svc.openaiWSPool = newOpenAIWSConnPool(cfg)
+	svc.openaiWSPool.setClientDialerForTest(&stagedPassthroughDialer{conn: upstream})
+	defer svc.openaiWSPool.Close()
+	contexts := make(chan *gin.Context, 1)
+	server, done := startWSFailureServer(t, ctx, svc, account, func(c *gin.Context) *OpenAIWSIngressHooks {
+		contexts <- c
+		return nil
+	}, nil)
+	defer server.Close()
+	client := dialPassthroughLifecycleClient(t, server)
+	defer client.CloseNow()
+	upstream.Send(`{"type":"response.created","response":{"id":"resp_current"}}`)
+	_, err := readPassthroughLifecycleFrame(t, client, time.Second)
+	require.NoError(t, err)
+	for i := 0; i < 6; i++ {
+		upstream.Send(fmt.Sprintf(`{"type":"response.failed","response":{"id":"resp_unknown_%d","error":{"code":"rate_limit_exceeded","message":"unrelated Bearer secret_private"}}}`, i))
+	}
+	upstream.Fail(io.EOF)
+	select {
+	case err = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ingress did not exit")
+	}
+	require.ErrorIs(t, err, io.EOF)
+	c := <-contexts
+	// The actual handler owns final read-failure recording for ingress.
+	require.True(t, RecordOpenAIWSFinalUpstreamError(c, err))
+	failures := GetOpsStreamErrors(c)
+	require.Len(t, failures, 1)
+	failure := failures[0]
+	require.Equal(t, "upstream_websocket_error", failure.Code)
+	require.Equal(t, http.StatusBadGateway, failure.UpstreamStatus)
+	require.Equal(t, "read_upstream", gjson.Get(failure.UpstreamDetail, "source").String())
+	require.Contains(t, gjson.Get(failure.UpstreamDetail, "error").String(), "EOF")
+	ignored := gjson.Get(failure.UpstreamDetail, "ignored_response_errors").Array()
+	require.Len(t, ignored, 4)
+	require.Equal(t, "resp_unknown_0", ignored[0].Get("response_id").String())
+	require.Equal(t, "resp_current", ignored[0].Get("current_response_id").String())
+	require.Equal(t, "response_id_mismatch", ignored[0].Get("source").String())
+	require.NotContains(t, failure.UpstreamDetail, "secret_private")
+	require.NotContains(t, failure.UpstreamDetail, "resp_unknown_4")
+	require.Equal(t, "upstream websocket request failed", failure.Message)
+}
+
+func TestOpenAIWSFinalFailureWriteBoundary(t *testing.T) {
+	for _, mode := range []string{OpenAIWSIngressModePassthrough, OpenAIWSIngressModeCtxPool} {
+		for _, output := range []bool{false, true} {
+			for _, event := range []string{"error", "response.failed"} {
+				t.Run(fmt.Sprintf("%s/output=%v/%s", mode, output, event), func(t *testing.T) {
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					upstream := newStagedPassthroughConn()
+					cfg := passthroughLifecycleConfig()
+					cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
+					cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 1
+					svc := newPassthroughLifecycleService(cfg, upstream)
+					account := passthroughLifecycleAccount()
+					account.Extra["openai_apikey_responses_websockets_v2_mode"] = mode
+					if mode == OpenAIWSIngressModeCtxPool {
+						svc.openaiWSPool = newOpenAIWSConnPool(cfg)
+						svc.openaiWSPool.setClientDialerForTest(&stagedPassthroughDialer{conn: upstream})
+						defer svc.openaiWSPool.Close()
+					}
+					contexts := make(chan *gin.Context, 1)
+					beforeWrite := make(chan []OpsStreamError, 1)
+					server, done := startWSFailureServer(t, ctx, svc, account, func(c *gin.Context) *OpenAIWSIngressHooks {
+						contexts <- c
+						return nil
+					}, func(c *gin.Context, conn *coderws.Conn) func(context.Context, coderws.MessageType, []byte) error {
+						return func(ctx context.Context, typ coderws.MessageType, body []byte) error {
+							if gjson.GetBytes(body, "type").String() != "response.output_text.delta" {
+								beforeWrite <- GetOpsStreamErrors(c)
+								return errors.New("deterministic downstream write failure")
+							}
+							return conn.Write(ctx, typ, body)
+						}
+					})
+					defer server.Close()
+					client := dialPassthroughLifecycleClient(t, server)
+					defer client.CloseNow()
+					if output {
+						upstream.Send(`{"type":"response.output_text.delta","response_id":"resp_failure","delta":"hi"}`)
+						_, err := readPassthroughLifecycleFrame(t, client, time.Second)
+						require.NoError(t, err)
+					}
+					body := `{"type":"error","response_id":"resp_failure","error":{"type":"invalid_request_error","code":"bad_argument","message":"original failure"}}`
+					if event == "response.failed" {
+						body = `{"type":"response.failed","response":{"id":"resp_failure","error":{"type":"invalid_request_error","code":"bad_argument","message":"original failure"}}}`
+					}
+					upstream.Send(body)
+					select {
+					case failures := <-beforeWrite:
+						require.Len(t, failures, 1, "must snapshot before a failed downstream write")
+						require.Equal(t, "bad_argument", failures[0].Code)
+					case <-time.After(3 * time.Second):
+						t.Fatal("error writer was not reached")
+					}
+					select {
+					case err := <-done:
+						require.Error(t, err)
+						var failover *UpstreamFailoverError
+						require.NotErrorAs(t, err, &failover)
+					case <-time.After(3 * time.Second):
+						t.Fatal("failed writer leaked relay")
+					}
+					c := <-contexts
+					failures := GetOpsStreamErrors(c)
+					require.Len(t, failures, 1)
+					require.Equal(t, "original failure", failures[0].Message)
+					require.Contains(t, failures[0].UpstreamDetail, "resp_failure")
+					if mode == OpenAIWSIngressModeCtxPool && output && event == "error" {
+						select {
+						case <-upstream.closed:
+						default:
+							t.Fatal("output error lease was not marked broken before writer returned")
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestPassthroughLifecycle_HiddenRetrySuccessDoesNotRecordFinalFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	upstream := newStagedPassthroughConn()
+	svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream)
+	contexts := make(chan *gin.Context, 1)
+	attemptErr := make(chan error, 1)
+	done := make(chan error, 1)
+	replacement := newStagedPassthroughConn()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			done <- err
+			return
+		}
+		defer conn.CloseNow()
+		_, first, err := conn.Read(ctx)
+		if err != nil {
+			done <- err
+			return
+		}
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = r
+		SetOpenAIClientTransport(c, OpenAIClientTransportWS)
+		BeginOpsStreamTurn(c, 1)
+		account := passthroughLifecycleAccount()
+		err = svc.ProxyResponsesWebSocketFromClient(ctx, c, conn, account, "sk-test", first, nil)
+		attemptErr <- err
+		svc.openaiWSPassthroughDialer.(*stagedPassthroughDialer).conn = replacement
+		account.ID++
+		err = svc.ProxyResponsesWebSocketFromClient(ctx, c, conn, account, "sk-test", first, nil)
+		contexts <- c
+		done <- err
+	}))
+	defer server.Close()
+	client := dialPassthroughLifecycleClient(t, server)
+	defer client.CloseNow()
+	requirePassthroughUpstreamWrite(t, upstream, time.Second)
+	upstream.Send(`{"type":"error","error":{"code":"rate_limit_exceeded","message":"rate limit exceeded"}}`)
+	select {
+	case err := <-attemptErr:
+		var failover *UpstreamFailoverError
+		require.ErrorAs(t, err, &failover)
+		require.False(t, OpenAIWSTerminationHandled(err))
+	case <-time.After(time.Second):
+		t.Fatal("hidden failover did not return")
+	}
+	requirePassthroughUpstreamWrite(t, replacement, time.Second)
+	replacement.Send(`{"type":"response.completed","response":{"id":"resp_recovered","usage":{"input_tokens":1,"output_tokens":1}}}`)
+	body, err := readPassthroughLifecycleFrame(t, client, time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "response.completed", gjson.GetBytes(body, "type").String(), "hidden error must not leak")
+	require.NoError(t, client.Close(coderws.StatusNormalClosure, "done"))
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("recovered relay did not exit")
+	}
+	require.Empty(t, GetOpsStreamErrors(<-contexts))
+}
+
+func TestPassthroughLifecycle_LaterTurnAuthBillingPreservesPayload(t *testing.T) {
+	for _, code := range []string{"invalid_api_key", "billing_hard_limit_reached"} {
+		t.Run(code, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			upstream := newStagedPassthroughConn()
+			contexts := make(chan *gin.Context, 1)
+			server, done := startWSFailureServer(t, ctx, newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream), passthroughLifecycleAccount(), func(c *gin.Context) *OpenAIWSIngressHooks {
+				contexts <- c
+				return nil
+			}, nil)
+			defer server.Close()
+			client := dialPassthroughLifecycleClient(t, server)
+			defer client.CloseNow()
+			requirePassthroughUpstreamWrite(t, upstream, time.Second)
+			upstream.Send(`{"type":"response.completed","response":{"id":"first"}}`)
+			_, err := readPassthroughLifecycleFrame(t, client, time.Second)
+			require.NoError(t, err)
+			require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1"}`)))
+			requirePassthroughUpstreamWrite(t, upstream, time.Second)
+			upstream.Send(fmt.Sprintf(`{"type":"error","request_id":"second_request","error":{"code":%q,"message":"upstream rejected this turn"}}`, code))
+			body, err := readPassthroughLifecycleFrame(t, client, time.Second)
+			require.NoError(t, err)
+			require.Equal(t, code, gjson.GetBytes(body, "error.code").String())
+			require.Equal(t, "second_request", gjson.GetBytes(body, "request_id").String())
+			_, err = readPassthroughLifecycleFrame(t, client, time.Second)
+			require.Equal(t, coderws.StatusTryAgainLater, coderws.CloseStatus(err))
+			select {
+			case err := <-done:
+				var failover *UpstreamFailoverError
+				require.NotErrorAs(t, err, &failover)
+				require.True(t, OpenAIWSTerminationHandled(err))
+			case <-time.After(time.Second):
+				t.Fatal("second turn did not terminate")
+			}
+			failures := GetOpsStreamErrors(<-contexts)
+			require.Len(t, failures, 1)
+			require.Equal(t, 2, failures[0].Turn)
+			require.Equal(t, code, failures[0].Code)
+			require.Empty(t, upstream.writes)
+		})
+	}
+}
+
+func TestPassthroughLifecycle_BlockedTerminalKeepsTurnAndStopsNextWrite(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	upstream := newStagedPassthroughConn()
+	entered, release := make(chan struct{}), make(chan struct{})
+	contexts := make(chan *gin.Context, 1)
+	server, done := startWSFailureServer(t, ctx, newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream), passthroughLifecycleAccount(), func(c *gin.Context) *OpenAIWSIngressHooks {
+		contexts <- c
+		return nil
+	}, func(c *gin.Context, conn *coderws.Conn) func(context.Context, coderws.MessageType, []byte) error {
+		return func(ctx context.Context, typ coderws.MessageType, body []byte) error {
+			if gjson.GetBytes(body, "type").String() == "response.failed" {
+				close(entered)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				return errors.New("terminal writer failed")
+			}
+			return conn.Write(ctx, typ, body)
+		}
+	})
+	defer server.Close()
+	client := dialPassthroughLifecycleClient(t, server)
+	defer client.CloseNow()
+	requirePassthroughUpstreamWrite(t, upstream, time.Second)
+	upstream.Send(`{"type":"response.output_text.delta","response_id":"resp_blocked","delta":"hi"}`)
+	_, err := readPassthroughLifecycleFrame(t, client, time.Second)
+	require.NoError(t, err)
+	upstream.Send(`{"type":"response.failed","response":{"id":"resp_blocked","error":{"code":"first_turn_failure","message":"first failed"}}}`)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("terminal write did not start")
+	}
+	writeCtx, cancelWrite := context.WithTimeout(ctx, time.Second)
+	err = client.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1"}`))
+	cancelWrite()
+	require.NoError(t, err)
+	close(release)
+	// Read the close frame so coder/websocket can complete its close handshake.
+	_, _ = readPassthroughLifecycleFrame(t, client, 3*time.Second)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("termination and lifecycle locks deadlocked")
+	}
+	failures := GetOpsStreamErrors(<-contexts)
+	require.Len(t, failures, 1)
+	require.Equal(t, 1, failures[0].Turn)
+	require.Equal(t, "first_turn_failure", failures[0].Code)
+	select {
+	case frame := <-upstream.writes:
+		t.Fatalf("next turn escaped failed terminal: %s", frame)
+	default:
+	}
+}
+
+func TestPassthroughLifecycle_FinalTransportFrameAndOps(t *testing.T) {
+	for _, output := range []bool{false, true} {
+		t.Run(fmt.Sprintf("output=%v", output), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			upstream := newStagedPassthroughConn()
+			contexts := make(chan *gin.Context, 1)
+			beforeWrite := make(chan []OpsStreamError, 1)
+			server, done := startWSFailureServer(t, ctx, newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream), passthroughLifecycleAccount(), func(c *gin.Context) *OpenAIWSIngressHooks {
+				contexts <- c
+				return nil
+			}, func(c *gin.Context, conn *coderws.Conn) func(context.Context, coderws.MessageType, []byte) error {
+				return func(ctx context.Context, typ coderws.MessageType, body []byte) error {
+					if gjson.GetBytes(body, "type").String() == "response.failed" {
+						beforeWrite <- GetOpsStreamErrors(c)
+					}
+					return conn.Write(ctx, typ, body)
+				}
+			})
+			defer server.Close()
+			client := dialPassthroughLifecycleClient(t, server)
+			defer client.CloseNow()
+			requirePassthroughUpstreamWrite(t, upstream, time.Second)
+			if output {
+				upstream.Send(`{"type":"response.output_text.delta","response_id":"resp_transport","delta":"hi"}`)
+				_, err := readPassthroughLifecycleFrame(t, client, time.Second)
+				require.NoError(t, err)
+			}
+			upstream.Fail(coderws.CloseError{Code: coderws.StatusInternalError, Reason: "private network diagnostic"})
+			failure, err := readPassthroughLifecycleFrame(t, client, time.Second)
+			require.NoError(t, err)
+			require.Equal(t, "response.failed", gjson.GetBytes(failure, "type").String())
+			require.NotContains(t, string(failure), "private network")
+			require.Len(t, <-beforeWrite, 1)
+			_, err = readPassthroughLifecycleFrame(t, client, time.Second)
+			require.Equal(t, coderws.StatusInternalError, coderws.CloseStatus(err))
+			select {
+			case err := <-done:
+				require.True(t, OpenAIWSTerminationHandled(err))
+			case <-time.After(time.Second):
+				t.Fatal("relay did not exit")
+			}
+			failures := GetOpsStreamErrors(<-contexts)
+			require.Len(t, failures, 1)
+			require.Equal(t, 1, failures[0].Turn)
+			require.EqualValues(t, 1011, gjson.Get(failures[0].UpstreamDetail, "ws_close_code").Int())
+		})
+	}
 }
 
 func TestPassthroughLifecycle_LaterTurnPreOutputRateLimitRequestsReconnect(t *testing.T) {
@@ -242,7 +685,12 @@ func TestPassthroughLifecycle_LaterTurnPreOutputRateLimitRequestsReconnect(t *te
 	require.Equal(t, "response.create", gjson.GetBytes(secondRequest, "type").String())
 
 	resetAt := time.Now().Add(90 * time.Minute).Unix()
-	upstream.Send(fmt.Sprintf(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"usage_limit_reached","message":"The usage limit has been reached","resets_at":%d}}`, resetAt))
+	upstream.Send(fmt.Sprintf(`{"type":"error","request_id":"req_second","error":{"code":"rate_limit_exceeded","type":"usage_limit_reached","message":"The usage limit has been reached","resets_at":%d}}`, resetAt))
+	failure, err := readPassthroughLifecycleFrame(t, clientConn, time.Second)
+	require.NoError(t, err, "original upstream error must precede close")
+	require.Equal(t, "rate_limit_exceeded", gjson.GetBytes(failure, "error.code").String())
+	require.Equal(t, "The usage limit has been reached", gjson.GetBytes(failure, "error.message").String())
+	require.Equal(t, "req_second", gjson.GetBytes(failure, "request_id").String())
 	_, err = readPassthroughLifecycleFrame(t, clientConn, time.Second)
 	var websocketCloseErr coderws.CloseError
 	require.ErrorAs(t, err, &websocketCloseErr)
@@ -720,7 +1168,10 @@ func TestPassthroughLifecycle_ActiveTurnInactivityUsesReadTimeout(t *testing.T) 
 	delta, err := readPassthroughLifecycleFrame(t, clientConn, 3*time.Second)
 	require.NoError(t, err)
 	require.Equal(t, "response.output_text.delta", gjson.GetBytes(delta, "type").String())
-	_, err = readPassthroughLifecycleFrame(t, clientConn, 2500*time.Millisecond)
+	failure, err := readPassthroughLifecycleFrame(t, clientConn, 2500*time.Millisecond)
+	require.NoError(t, err)
+	require.Equal(t, "response.failed", gjson.GetBytes(failure, "type").String())
+	_, err = readPassthroughLifecycleFrame(t, clientConn, time.Second)
 	var websocketCloseErr coderws.CloseError
 	require.ErrorAs(t, err, &websocketCloseErr)
 	require.Equal(t, coderws.StatusGoingAway, websocketCloseErr.Code)
@@ -927,7 +1378,10 @@ func TestPassthroughLifecycle_ResponseCreatedTimeoutClosesWithoutFailover(t *tes
 	created, err := readPassthroughLifecycleFrame(t, clientConn, 3*time.Second)
 	require.NoError(t, err)
 	require.Equal(t, "response.created", gjson.GetBytes(created, "type").String())
-	_, err = readPassthroughLifecycleFrame(t, clientConn, 2500*time.Millisecond)
+	failure, err := readPassthroughLifecycleFrame(t, clientConn, 2500*time.Millisecond)
+	require.NoError(t, err)
+	require.Equal(t, "response.failed", gjson.GetBytes(failure, "type").String())
+	_, err = readPassthroughLifecycleFrame(t, clientConn, time.Second)
 	var websocketCloseErr coderws.CloseError
 	require.ErrorAs(t, err, &websocketCloseErr)
 	require.Equal(t, coderws.StatusGoingAway, websocketCloseErr.Code)
@@ -968,7 +1422,10 @@ func TestPassthroughLifecycle_SecondTurnTimeoutIsNotFailoverSafe(t *testing.T) {
 	created, err := readPassthroughLifecycleFrame(t, clientConn, 3*time.Second)
 	require.NoError(t, err)
 	require.Equal(t, "response.created", gjson.GetBytes(created, "type").String())
-	_, err = readPassthroughLifecycleFrame(t, clientConn, 2500*time.Millisecond)
+	failure, err := readPassthroughLifecycleFrame(t, clientConn, 2500*time.Millisecond)
+	require.NoError(t, err)
+	require.Equal(t, "response.failed", gjson.GetBytes(failure, "type").String())
+	_, err = readPassthroughLifecycleFrame(t, clientConn, time.Second)
 	var websocketCloseErr coderws.CloseError
 	require.ErrorAs(t, err, &websocketCloseErr)
 	require.Equal(t, coderws.StatusGoingAway, websocketCloseErr.Code)

@@ -2910,6 +2910,54 @@ func TestForwardAsChatCompletionsForGrokComposerBridgesImageInput(t *testing.T) 
 	require.NotNil(t, repo.updates[55][grokQuotaSnapshotExtraKey])
 }
 
+func TestOpenAIInternalHTTPRetryUsesSelectedAttemptTiming(t *testing.T) {
+	for _, messages := range []bool{false, true} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("messages=%t/stream=%t", messages, stream), func(t *testing.T) {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+				account := structuredInputRetryTestAccount()
+				body := []byte(fmt.Sprintf(`{"model":"gpt-5","stream":%t,"input":[{"type":"reasoning","encrypted_content":"gAAA","summary":[]},{"type":"message","role":"user","content":"hi"}]}`, stream))
+				if messages {
+					account = healthyGrokOAuthGatewayTestAccount(54, "access-token")
+					body = []byte(fmt.Sprintf(`{"model":"grok","max_tokens":32,"stream":%t,"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"previous","signature":"gAAA"}]},{"role":"user","content":"hi"}]}`, stream))
+				}
+				firstBody := &openAIChatFallbackDelayReader{Reader: strings.NewReader(`{"error":{"code":"invalid_encrypted_content","message":"bad encrypted content"}}`)}
+				success := grokMessagesSSECompletedResponse("resp_retry_timing", 0)
+				if !messages && !stream {
+					success = &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"resp_retry_timing","usage":{"input_tokens":1,"output_tokens":1}}`))}
+				}
+				upstream := &httpUpstreamRecorder{responses: []*http.Response{
+					{StatusCode: http.StatusBadRequest, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(firstBody)}, success,
+				}}
+				repo := &grokQuotaAccountRepo{mockAccountRepoForPlatform: &mockAccountRepoForPlatform{accountsByID: map[int64]*Account{account.ID: account}}}
+				svc := &OpenAIGatewayService{cfg: structuredInputRetryTestConfig(), httpUpstream: upstream, accountRepo: repo, grokTokenProvider: NewGrokTokenProvider(repo, nil)}
+				var result *OpenAIForwardResult
+				var err error
+				if messages {
+					result, err = svc.ForwardAsAnthropic(context.Background(), c, account, body, "", "")
+				} else {
+					result, err = svc.Forward(context.Background(), c, account, body)
+				}
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Len(t, upstream.requests, 2)
+				require.Positive(t, firstBody.elapsed)
+				require.Less(t, result.Duration, firstBody.elapsed)
+				require.NotNil(t, result.FirstByteMs)
+				require.Less(t, *result.FirstByteMs, int(firstBody.elapsed.Milliseconds()))
+				if stream {
+					require.NotNil(t, result.FirstTokenMs)
+					require.Less(t, *result.FirstTokenMs, int(firstBody.elapsed.Milliseconds()))
+				} else {
+					require.Nil(t, result.FirstTokenMs)
+				}
+			})
+		}
+	}
+}
+
 func TestForwardAsAnthropicForGrokUsesXAIResponses(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

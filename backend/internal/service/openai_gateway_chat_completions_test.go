@@ -324,7 +324,7 @@ func (reader *openAIChatFallbackDelayReader) Read(buffer []byte) (int, error) {
 	return reader.Reader.Read(buffer)
 }
 
-func TestForwardAsChatCompletions_RawFallbackPreservesResponsesTiming(t *testing.T) {
+func TestForwardAsChatCompletions_RawFallbackUsesCurrentAttemptTiming(t *testing.T) {
 	for _, unknown := range []bool{false, true} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("unknown=%t/stream=%t", unknown, stream), func(t *testing.T) {
@@ -356,10 +356,17 @@ func TestForwardAsChatCompletions_RawFallbackPreservesResponsesTiming(t *testing
 				require.Len(t, upstream.requests, 2)
 				require.Equal(t, "/v1/responses", upstream.requests[0].URL.Path)
 				require.Equal(t, "/v1/chat/completions", upstream.requests[1].URL.Path)
-				require.GreaterOrEqual(t, result.Duration, initialBody.elapsed)
+				require.Less(t, result.Duration, initialBody.elapsed)
 				if stream {
 					require.NotNil(t, result.FirstTokenMs)
-					require.GreaterOrEqual(t, *result.FirstTokenMs, int(initialBody.elapsed.Milliseconds()))
+					require.NotNil(t, result.FirstByteMs)
+					require.NotNil(t, result.StreamFirstEventMs)
+					require.GreaterOrEqual(t, *result.FirstByteMs, 0)
+					require.GreaterOrEqual(t, *result.StreamFirstEventMs, 0)
+					// Duration, TTFT and its breakdown measure only the current Chat attempt.
+					require.Less(t, *result.FirstTokenMs, int(initialBody.elapsed.Milliseconds()))
+					diff := *result.FirstTokenMs - *result.FirstByteMs - *result.StreamFirstEventMs
+					require.Contains(t, []int{0, 1}, diff)
 				}
 			})
 		}

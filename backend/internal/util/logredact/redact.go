@@ -45,7 +45,7 @@ var (
 	// Gemini auth key：AQ.Ab 前缀 + 48 位，长度放宽以覆盖格式变体。
 	reGeminiAuthKey = regexp.MustCompile(`AQ\.Ab[0-9A-Za-z_-]{40,}`)
 
-	defaultTextRedactPatterns = compileTextRedactPatterns(nil)
+	defaultTextRedactPatterns = compileTextRedactPatterns(nil, nil)
 	extraTextPatternCache     sync.Map // map[string]*textRedactPatterns
 )
 
@@ -62,6 +62,10 @@ func RedactMap(input map[string]any, extraKeys ...string) map[string]any {
 }
 
 func RedactJSON(raw []byte, extraKeys ...string) string {
+	return redactJSON(raw, buildKeySet(extraKeys))
+}
+
+func redactJSON(raw []byte, keys map[string]struct{}) string {
 	if len(raw) == 0 {
 		return ""
 	}
@@ -69,7 +73,6 @@ func RedactJSON(raw []byte, extraKeys ...string) string {
 	if err := json.Unmarshal(raw, &value); err != nil {
 		return "<non-json payload redacted>"
 	}
-	keys := buildKeySet(extraKeys)
 	redacted := redactValueWithDepth(value, keys, 0)
 	encoded, err := json.Marshal(redacted)
 	if err != nil {
@@ -86,6 +89,12 @@ func RedactJSON(raw []byte, extraKeys ...string) string {
 //
 // 注意：该函数用于日志/错误信息兜底，不保证覆盖所有格式。
 func RedactText(input string, extraKeys ...string) string {
+	return RedactTextExcludingKeys(input, nil, extraKeys...)
+}
+
+// RedactTextExcludingKeys applies text redaction without the specified keys.
+// Exclusions apply to JSON and text alike and never modify the shared defaults.
+func RedactTextExcludingKeys(input string, excludedKeys []string, extraKeys ...string) string {
 	input = strings.TrimSpace(input)
 	if input == "" {
 		return ""
@@ -93,10 +102,14 @@ func RedactText(input string, extraKeys ...string) string {
 
 	raw := []byte(input)
 	if json.Valid(raw) {
-		return RedactJSON(raw, extraKeys...)
+		keys := buildKeySet(extraKeys)
+		for _, key := range excludedKeys {
+			delete(keys, normalizeKey(key))
+		}
+		return redactJSON(raw, keys)
 	}
 
-	patterns := getTextRedactPatterns(extraKeys)
+	patterns := getTextRedactPatterns(extraKeys, excludedKeys)
 
 	out := input
 	out = reGOCSPX.ReplaceAllString(out, "GOCSPX-***")
@@ -108,8 +121,8 @@ func RedactText(input string, extraKeys ...string) string {
 	return out
 }
 
-func compileTextRedactPatterns(extraKeys []string) *textRedactPatterns {
-	keyAlt := buildKeyAlternation(extraKeys)
+func compileTextRedactPatterns(extraKeys, excludedKeys []string) *textRedactPatterns {
+	keyAlt := buildKeyAlternation(extraKeys, excludedKeys)
 	return &textRedactPatterns{
 		// JSON-like: "access_token":"..."
 		reJSONLike: regexp.MustCompile(`(?i)("(?:` + keyAlt + `)"\s*:\s*")([^"]*)(")`),
@@ -120,20 +133,22 @@ func compileTextRedactPatterns(extraKeys []string) *textRedactPatterns {
 	}
 }
 
-func getTextRedactPatterns(extraKeys []string) *textRedactPatterns {
+func getTextRedactPatterns(extraKeys, excludedKeys []string) *textRedactPatterns {
 	normalizedExtraKeys := normalizeAndSortExtraKeys(extraKeys)
-	if len(normalizedExtraKeys) == 0 {
+	normalizedExcludedKeys := normalizeAndSortExtraKeys(excludedKeys)
+	if len(normalizedExtraKeys) == 0 && len(normalizedExcludedKeys) == 0 {
 		return defaultTextRedactPatterns
 	}
 
-	cacheKey := strings.Join(normalizedExtraKeys, ",")
+	encodedKey, _ := json.Marshal([][]string{normalizedExtraKeys, normalizedExcludedKeys})
+	cacheKey := string(encodedKey)
 	if cached, ok := extraTextPatternCache.Load(cacheKey); ok {
 		if patterns, ok := cached.(*textRedactPatterns); ok {
 			return patterns
 		}
 	}
 
-	compiled := compileTextRedactPatterns(normalizedExtraKeys)
+	compiled := compileTextRedactPatterns(normalizedExtraKeys, normalizedExcludedKeys)
 	actual, _ := extraTextPatternCache.LoadOrStore(cacheKey, compiled)
 	if patterns, ok := actual.(*textRedactPatterns); ok {
 		return patterns
@@ -162,10 +177,17 @@ func normalizeAndSortExtraKeys(extraKeys []string) []string {
 	return keys
 }
 
-func buildKeyAlternation(extraKeys []string) string {
+func buildKeyAlternation(extraKeys, excludedKeys []string) string {
+	excluded := make(map[string]struct{}, len(excludedKeys))
+	for _, key := range excludedKeys {
+		excluded[normalizeKey(key)] = struct{}{}
+	}
 	seen := make(map[string]struct{}, len(defaultSensitiveKeyList)+len(extraKeys))
 	keys := make([]string, 0, len(defaultSensitiveKeyList)+len(extraKeys))
 	for _, k := range defaultSensitiveKeyList {
+		if _, ok := excluded[k]; ok {
+			continue
+		}
 		seen[k] = struct{}{}
 		keys = append(keys, regexp.QuoteMeta(k))
 	}
@@ -174,11 +196,17 @@ func buildKeyAlternation(extraKeys []string) string {
 		if n == "" {
 			continue
 		}
+		if _, ok := excluded[n]; ok {
+			continue
+		}
 		if _, ok := seen[n]; ok {
 			continue
 		}
 		seen[n] = struct{}{}
 		keys = append(keys, regexp.QuoteMeta(n))
+	}
+	if len(keys) == 0 {
+		return `\b\B` // Match nothing when all keys are excluded.
 	}
 	return strings.Join(keys, "|")
 }

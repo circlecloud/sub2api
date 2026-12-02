@@ -14,6 +14,8 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
+	"golang.org/x/sync/singleflight"
 )
 
 var ErrOpsDisabled = infraerrors.NotFound("OPS_DISABLED", "Ops monitoring is disabled")
@@ -577,28 +579,45 @@ func sanitizeOpsUpstreamErrors(entry *OpsInsertErrorLogInput) error {
 			events = append(events, ev)
 		}
 	}
-	firstEventWithBody := len(events) - opsUpstreamErrorsBodyWindow
-	if firstEventWithBody < 0 {
-		firstEventWithBody = 0
+}
+
+func sanitizeOpsUpstreamErrors(entry *OpsInsertErrorLogInput) error {
+	if entry == nil {
+		return nil
 	}
+	if len(entry.UpstreamErrors) == 0 {
+		if entry.UpstreamErrorsJSON == nil || strings.TrimSpace(*entry.UpstreamErrorsJSON) == "" {
+			entry.UpstreamErrorsJSON = nil
+			return nil
+		}
+		parsed, err := ParseOpsUpstreamErrors(*entry.UpstreamErrorsJSON)
+		if err != nil {
+			return err
+		}
+		entry.UpstreamErrors = parsed
+	}
+
+	events := entry.UpstreamErrors
 
 	sanitized := make([]*OpsUpstreamErrorEvent, 0, len(events))
 	for i, ev := range events {
+		if ev == nil {
+			continue
+		}
 		out := *ev
 		normalizeOpsUpstreamProxyAttribution(&out)
-		// Only boundOpsUpstreamErrors may stamp this; never trust caller input.
 		out.DroppedEarlierAttempts = 0
-		keepBody := i >= firstEventWithBody
-		urlMaxLen, messageMaxLen := 2048, 2048
+		keepBody := i >= len(events)-16
+		textLimit := 2048
 		if !keepBody {
-			urlMaxLen, messageMaxLen = opsUpstreamErrorsOlderURLMaxLen, opsUpstreamErrorsOlderMessageMaxLen
+			textLimit = 512
 		}
 
 		out.Platform = truncateString(strings.TrimSpace(out.Platform), 32)
 		out.AccountName = truncateString(strings.TrimSpace(out.AccountName), 128)
-		out.ProxyName = truncateString(strings.TrimSpace(out.ProxyName), 128)
 		out.UpstreamRequestID = truncateString(strings.TrimSpace(out.UpstreamRequestID), 128)
-		out.UpstreamURL = truncateString(strings.TrimSpace(out.UpstreamURL), urlMaxLen)
+		out.UpstreamURL = SanitizeOpsErrorTextForQueue(out.UpstreamURL, textLimit)
+		out.ProxyName = truncateString(strings.TrimSpace(out.ProxyName), 128)
 		if body := strings.TrimSpace(out.UpstreamResponseBody); keepBody && body != "" {
 			out.UpstreamResponseBody, _ = sanitizeErrorBodyForStorage(body, OpsErrorLogQueueBodyMaxBytes)
 		} else {
@@ -619,14 +638,9 @@ func sanitizeOpsUpstreamErrors(entry *OpsInsertErrorLogInput) error {
 			out.AtUnixMs = 0
 		}
 
-		msg := sanitizeUpstreamErrorMessage(strings.TrimSpace(out.Message))
-		msg = truncateString(msg, messageMaxLen)
-		out.Message = msg
+		out.Message = SanitizeOpsErrorTextForQueue(out.Message, textLimit)
 
 		detail := strings.TrimSpace(out.Detail)
-		// Drop fully-empty events (can happen if only status code was known).
-		// Judged on the original detail so an older attempt whose detail is
-		// cleared by the body window below is still retained.
 		if out.UpstreamStatusCode == 0 && out.Message == "" && detail == "" {
 			continue
 		}
@@ -669,7 +683,8 @@ func boundOpsUpstreamErrors(events []*OpsUpstreamErrorEvent) ([]*OpsUpstreamErro
 		if err == nil {
 			size = len(raw) + 1 // trailing comma / bracket share
 		}
-		if i != len(events)-1 && size > budget {
+		size := len(raw) + 1
+		if i != len(sanitized)-1 && size > budget {
 			break
 		}
 		budget -= size
@@ -680,7 +695,9 @@ func boundOpsUpstreamErrors(events []*OpsUpstreamErrorEvent) ([]*OpsUpstreamErro
 	if dropped > 0 {
 		kept[0].DroppedEarlierAttempts = dropped
 	}
-	return kept, dropped
+	entry.UpstreamErrorsJSON = marshalOpsUpstreamErrors(sanitized)
+	entry.UpstreamErrors = nil
+	return nil
 }
 
 func (s *OpsService) GetErrorLogs(ctx context.Context, filter *OpsErrorLogFilter) (*OpsErrorLogList, error) {
@@ -1119,14 +1136,19 @@ func sanitizeErrorBodyForStorage(raw string, maxBytes int) (sanitized string, tr
 		return "", false
 	}
 
+	// Apply the Ops credential policy to complete JSON as well as text/SSE.
+	if json.Valid([]byte(raw)) {
+		raw = redactOpsSensitiveText(raw)
+	}
 	// Prefer JSON-safe sanitization when possible.
 	if out, trunc, _ := sanitizeAndTrimJSONPayload([]byte(raw), maxBytes); out != "" {
 		return out, trunc
 	}
 
-	// Non-JSON: best-effort truncate.
-	if maxBytes > 0 && len(raw) > maxBytes {
-		return truncateString(raw, maxBytes), true
+	// Non-JSON text still needs credential redaction before truncation.
+	redacted := strings.TrimSpace(redactOpsSensitiveText(raw))
+	if maxBytes > 0 && len(redacted) > maxBytes {
+		return truncateString(redacted, maxBytes), true
 	}
-	return raw, false
+	return redacted, redacted != raw
 }

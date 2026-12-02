@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strconv"
@@ -50,6 +51,11 @@ type RelayResult struct {
 	ClientToUpstreamFrames  int64
 	UpstreamToClientFrames  int64
 	DroppedDownstreamFrames int64
+}
+
+type FirstByteSnapshot struct {
+	At time.Time
+	Ms *int
 }
 
 type RelayTurnResult struct {
@@ -197,6 +203,9 @@ type relayTurnTiming struct {
 	// terminalResponseServiceTier is only taken from terminal events: earlier
 	// events echo the requested tier, not the one the upstream actually used.
 	terminalResponseServiceTier string
+	firstByteMarked             bool
+	firstByteAt                 time.Time
+	finishedAt                  time.Time
 }
 
 func Relay(
@@ -644,15 +653,21 @@ func runUpstreamToClient(
 	for {
 		msgType, payload, err := upstreamConn.ReadFrame(ctx)
 		if err != nil {
+			settled := state.hasCompletedTurn && (state.terminalEventType == "response.completed" || state.terminalEventType == "response.done") && !state.hasUnfinishedTurn() && state.pendingBareError == nil
 			emitTurnComplete(onTurnComplete, state, finalizePendingBareError(state, nowFn()))
-			graceful := isDisconnectError(err)
+			// A transport close cannot retroactively fail a settled business turn.
+			// A newly admitted turn or pending error still follows the failure path.
+			graceful := settled || isDisconnectError(err)
 			// A clean WebSocket close only describes the transport handshake. Once
 			// the upstream has started a Responses turn, success still requires a
 			// terminal protocol event. Treat an early 1000/EOF as a relay failure so
 			// the adapter does not report relay_completed with an active turn.
 			if graceful && state.hasUnfinishedTurn() {
 				graceful = false
-				err = errors.New("upstream websocket closed before terminal event: " + err.Error())
+				err = fmt.Errorf("upstream websocket closed before terminal event: %w", err)
+			}
+			if state.onUpstreamReadExit != nil {
+				state.onUpstreamReadExit(RelayExit{Stage: "read_upstream", Err: err, Graceful: graceful, WroteDownstream: wroteDownstream})
 			}
 			emitRelayTrace(onTrace, RelayTraceEvent{
 				Stage:           "read_upstream_failed",
@@ -698,6 +713,10 @@ func runUpstreamToClient(
 			eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
 			if shouldFinalizePendingBareError(state, payload, eventType) {
 				emitTurnComplete(onTurnComplete, state, finalizePendingBareError(state, nowFn()))
+			}
+			state.messageFirstByteAt = time.Time{}
+			if timed, ok := upstreamConn.(interface{ MessageFirstByteAt() time.Time }); ok {
+				state.messageFirstByteAt = timed.MessageFirstByteAt()
 			}
 			observedEvent = observeUpstreamMessage(state, payload, startAt, nowFn, onUsageParseFailure)
 		case coderws.MessageBinary:
@@ -843,6 +862,17 @@ func relayErrorString(err error) string {
 	return err.Error()
 }
 
+func markRelayPayloadFirstByte(state *relayState, turn *relayTurnTiming) {
+	if turn == nil || turn.firstByteMarked || turn.firstTokenMs != nil || state.messageFirstByteAt.IsZero() || state.messageFirstByteAt.Before(turn.startAt) {
+		return
+	}
+	turn.firstByteMarked = true
+	turn.firstByteAt = state.messageFirstByteAt
+	if state.onFirstByte != nil {
+		state.onFirstByte(turn.turnIndex, turn.firstByteAt)
+	}
+}
+
 func observeUpstreamMessage(
 	state *relayState,
 	message []byte,
@@ -851,6 +881,16 @@ func observeUpstreamMessage(
 	onUsageParseFailure func(eventType string, usageRaw string),
 ) observedUpstreamEvent {
 	if state == nil || len(message) == 0 {
+		return observedUpstreamEvent{}
+	}
+	// Untyped/partial payloads still carry B, but never T. Bind only to an
+	// already pending/active turn; response-scoped frames are checked below.
+	if !gjson.ValidBytes(message) || strings.TrimSpace(gjson.GetBytes(message, "type").String()) == "" {
+		turn := state.activeTurn
+		if turn == nil && state.pendingTurnStart.Load() != nil {
+			turn = openAIWSRelayEnsureActiveTurn(state, nowFn())
+		}
+		markRelayPayloadFirstByte(state, turn)
 		return observedUpstreamEvent{}
 	}
 	values := gjson.GetManyBytes(message, "type", "response.id", "response_id", "id")
@@ -866,14 +906,13 @@ func observeUpstreamMessage(
 	if responseID == "" && isTerminalEvent(eventType) {
 		responseID = strings.TrimSpace(values[3].String())
 	}
-	now := nowFn()
-
-	if state.firstTokenMs == nil && state.startsFirstToken(eventType, message) {
-		ms := int(now.Sub(startAt).Milliseconds())
-		if ms >= 0 {
-			state.firstTokenMs = &ms
+	if responseID != "" {
+		if _, completed := state.completedResponseIDs[responseID]; completed {
+			return observedUpstreamEvent{}
 		}
 	}
+	now := nowFn()
+	meaningful := isResponseScopedRelayEvent(eventType) && (eventType != "error" || IsMeaningfulEvent(eventType, message))
 	parsedUsage := parseUsageAndAccumulate(state, message, eventType, onUsageParseFailure)
 	observed := observedUpstreamEvent{
 		eventType:  eventType,
@@ -890,16 +929,41 @@ func observeUpstreamMessage(
 			turnTiming = openAIWSRelayEnsureActiveTurn(state, now)
 		}
 	}
-	// 每个 turn 独立记录首 token；连接级 firstTokenMs 只反映整条连接的第一个 token。
-	if turnTiming != nil && turnTiming.firstTokenMs == nil && state.startsFirstToken(eventType, message) {
-		ms := int(now.Sub(turnTiming.startAt).Milliseconds())
-		if ms >= 0 {
-			turnTiming.firstTokenMs = &ms
+	if turnTiming == nil && responseID == "" && state.pendingTurnStart.Load() != nil {
+		turnTiming = openAIWSRelayEnsureActiveTurn(state, now)
+	}
+	if turnTiming == nil && responseID == "" {
+		turnTiming = state.activeTurn
+	}
+	if turnTiming != nil {
+		observed.turnIndex = turnTiming.turnIndex
+	}
+	markRelayPayloadFirstByte(state, turnTiming)
+	if turnTiming != nil && state.startsFirstToken(eventType, message) {
+		if state.firstTokenMs == nil {
+			ms := int(now.Sub(startAt).Milliseconds())
+			if ms >= 0 {
+				state.firstTokenMs = &ms
+			}
+		}
+		// 每个 turn 在同一首 token 时刻记录 T-R 与 T-B，独立于其他 turn。
+		if turnTiming.firstTokenMs == nil {
+			ms := int(now.Sub(turnTiming.startAt).Milliseconds())
+			if ms >= 0 {
+				turnTiming.firstTokenMs = &ms
+				turnTiming.streamFirstEventMs = openAIWSRelayStreamFirstEventMs(now, turnTiming.firstByteAt)
+				if state.streamFirstEventMs == nil {
+					state.streamFirstEventMs = openAIWSRelayCloneIntPtr(turnTiming.streamFirstEventMs)
+				}
+			}
 		}
 	}
 	observeRelayTurnResponseModel(turnTiming, firstRelayResponseModel(message), isTerminalEvent(eventType))
 	if !isTerminalEvent(eventType) {
 		return observed
+	}
+	if turnTiming != nil && turnTiming.finishedAt.IsZero() {
+		turnTiming.finishedAt = now
 	}
 	observeRelayTurnResponseServiceTier(turnTiming, firstRelayResponseServiceTier(message))
 	state.terminalEventType = eventType
@@ -956,6 +1020,10 @@ func finalizeObservedRelayTerminal(state *relayState, observed observedUpstreamE
 	observed.terminal = true
 	responseID := strings.TrimSpace(observed.responseID)
 	if responseID != "" {
+		if state.completedResponseIDs == nil {
+			state.completedResponseIDs = make(map[string]struct{})
+		}
+		state.completedResponseIDs[responseID] = struct{}{}
 		state.lastResponseID = responseID
 		if turnTiming, ok := openAIWSRelayDeleteTurnTiming(state, responseID); ok {
 			observed.turnIndex = turnTiming.turnIndex
@@ -965,7 +1033,11 @@ func finalizeObservedRelayTerminal(state *relayState, observed observedUpstreamE
 			state.lastResponseModel = observed.responseModel
 			state.responseConflict = observed.responseConflict
 			state.lastResponseServiceTier = observed.responseServiceTier
-			duration := now.Sub(turnTiming.startAt)
+			finishedAt := turnTiming.finishedAt
+			if finishedAt.IsZero() {
+				finishedAt = now
+			}
+			duration := finishedAt.Sub(turnTiming.startAt)
 			if duration < 0 {
 				duration = 0
 			}
@@ -988,6 +1060,7 @@ func finalizeObservedRelayTerminal(state *relayState, observed observedUpstreamE
 		if finishedAt.IsZero() {
 			finishedAt = now
 		}
+		duration := finishedAt.Sub(turnTiming.startAt)
 		if duration < 0 {
 			duration = 0
 		}
@@ -998,6 +1071,10 @@ func finalizeObservedRelayTerminal(state *relayState, observed observedUpstreamE
 		state.consumePendingTurnStartedAt()
 		openAIWSRelayDiscardActiveTurnTiming(state)
 	}
+	state.lastTurnDuration = observed.duration
+	state.hasCompletedTurn = true
+	state.firstTokenMs = openAIWSRelayCloneIntPtr(observed.firstToken)
+	state.streamFirstEventMs = openAIWSRelayCloneIntPtr(observed.streamFirstEvent)
 	return observed
 }
 
@@ -1303,6 +1380,13 @@ func openAIWSRelayCloneIntPtr(v *int) *int {
 	return &cloned
 }
 
+func openAIWSRelayFirstByteAt(provider func() time.Time) time.Time {
+	if provider == nil {
+		return time.Time{}
+	}
+	return provider()
+}
+
 func openAIWSRelayStreamFirstEventMs(outputAt, firstByteAt time.Time) *int {
 	if firstByteAt.IsZero() || outputAt.Before(firstByteAt) {
 		return nil
@@ -1522,6 +1606,9 @@ func enrichResult(result *RelayResult, state *relayState, duration time.Duration
 	result.Duration = duration
 	if state == nil {
 		return
+	}
+	if state.hasCompletedTurn {
+		result.Duration = state.lastTurnDuration
 	}
 	result.RequestModel = state.currentRequestModel()
 	result.ResponseModel = state.lastResponseModel

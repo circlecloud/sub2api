@@ -87,6 +87,53 @@ func TestSetOpsRequestContextCapturesBillingGroupDisplayModel(t *testing.T) {
 	require.Equal(t, "fallback-model", withoutRequest.GetString(billingGroupDisplayModelKey))
 }
 
+func TestSetOpsRequestMetadataKeepsConnectionRequestStable(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	setOpsRequestContext(c, "first-model", true)
+	request := c.Request
+	start := make(chan struct{})
+	readError := make(chan error, 1)
+	var done sync.WaitGroup
+	done.Add(2)
+	go func() {
+		defer done.Done()
+		<-start
+		for turn := range 1000 {
+			model := fmt.Sprintf("turn-model-%d", turn)
+			setBillingGroupDisplayModel(c, model)
+			setOpsRequestMetadata(c, model, true)
+		}
+	}()
+	go func() {
+		defer done.Done()
+		<-start
+		for range 1000 {
+			if c.Request != request || c.Request.Context().Value(ctxkey.Model) != "first-model" {
+				readError <- fmt.Errorf("turn metadata replaced the connection request context")
+				return
+			}
+			if sessionID := service.ExtractClientSessionID(c); sessionID != "" {
+				readError <- fmt.Errorf("turn metadata changed the connection session ID: %q", sessionID)
+				return
+			}
+		}
+	}()
+	close(start)
+	done.Wait()
+	close(readError)
+	for err := range readError {
+		require.NoError(t, err)
+	}
+	require.Same(t, request, c.Request)
+	require.Equal(t, "first-model", c.Request.Context().Value(ctxkey.Model))
+	require.Equal(t, "turn-model-999", c.GetString(opsModelKey))
+	require.Equal(t, "turn-model-999", c.GetString(billingGroupDisplayModelKey))
+	require.True(t, c.GetBool(opsStreamKey))
+	setOpsRequestMetadata(nil, "model", false)
+}
+
 func TestOpsErrorLoggerMiddleware_MultiGroupModelMessage(t *testing.T) {
 	setupOpsErrorLogTestQueue(t, 2)
 	gin.SetMode(gin.TestMode)
@@ -160,6 +207,10 @@ func TestEstimateOpsErrorLogJobBytesIncludesVariablePayloads(t *testing.T) {
 	if got := estimateOpsErrorLogJobBytes(entry); got <= base+1024 {
 		t.Fatalf("estimated bytes = %d, expected variable payloads above %d", got, base+1024)
 	}
+}
+
+type opsIgnoreSettingRepoStub struct {
+	value string
 }
 
 func resetOpsErrorLoggerStateForTest(t *testing.T) {
@@ -281,16 +332,39 @@ func TestEnqueueOpsErrorLog_SanitizesAndBoundsBodyBeforeQueue(t *testing.T) {
 	setupOpsErrorLogTestQueue(t, 1)
 	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	secret := strings.Repeat("s", service.OpsErrorLogQueueBodyMaxBytes)
+	plainBearerSecret := "queue-bearer-secret"
+	upstreamMessage := "transport failed with Bearer " + plainBearerSecret
+	upstreamDetail := "refresh_token=" + secret
 	entry := &service.OpsInsertErrorLogInput{
-		ErrorPhase: "request",
-		ErrorType:  "api_error",
-		ErrorBody:  `{"authorization":"Bearer ` + secret + `","message":"failed"}`,
+		ErrorPhase:           "request",
+		ErrorType:            "api_error",
+		ErrorMessage:         "authorization=Bearer " + plainBearerSecret,
+		ErrorBody:            `{"authorization":"Bearer ` + secret + `","message":"failed"}`,
+		UserAgent:            "test-client access_token=" + plainBearerSecret,
+		UpstreamEndpoint:     "/proxy?refresh_token=" + plainBearerSecret,
+		UpstreamErrorMessage: &upstreamMessage,
+		UpstreamErrorDetail:  &upstreamDetail,
+		UpstreamErrors: []*service.OpsUpstreamErrorEvent{{
+			Kind:    "request_error",
+			Message: "access_token=" + secret,
+			Detail:  "private_key=" + secret,
+		}},
 	}
 
 	enqueueOpsErrorLog(ops, entry)
 	job := <-opsErrorLogQueue
 	require.LessOrEqual(t, len(job.entry.ErrorBody), service.OpsErrorLogQueueBodyMaxBytes)
 	require.NotContains(t, job.entry.ErrorBody, secret)
+	require.NotContains(t, job.entry.ErrorMessage, plainBearerSecret)
+	require.NotContains(t, job.entry.UserAgent, plainBearerSecret)
+	require.NotContains(t, job.entry.UpstreamEndpoint, plainBearerSecret)
+	require.NotContains(t, *job.entry.UpstreamErrorMessage, plainBearerSecret)
+	require.Contains(t, *job.entry.UpstreamErrorMessage, "Bearer [REDACTED]")
+	require.NotContains(t, *job.entry.UpstreamErrorDetail, secret)
+	require.Nil(t, job.entry.UpstreamErrors)
+	require.NotNil(t, job.entry.UpstreamErrorsJSON)
+	require.NotContains(t, *job.entry.UpstreamErrorsJSON, secret)
+	require.Contains(t, *job.entry.UpstreamErrorsJSON, "***")
 	require.Equal(t, int64(1), OpsErrorLogSanitizedTotal())
 }
 
@@ -858,10 +932,14 @@ func TestNormalizeOpsErrorType(t *testing.T) {
 		{"nil literal from upstream", "<nil>", "", "api_error"},
 		{"null string", "null", "", "api_error"},
 		{"random string", "something_weird", "", "api_error"},
+		// Only the dedicated model-router logger preserves invalid_response in Ops logs.
+		{"upstream invalid response", "invalid_response", "", "api_error"},
+		{"upstream invalid response with code", "invalid_response", "invalid_response", "api_error"},
 
 		// Unknown type but known code still maps correctly.
 		{"nil with INSUFFICIENT_BALANCE code", "<nil>", "INSUFFICIENT_BALANCE", "billing_error"},
 		{"nil with USAGE_LIMIT_EXCEEDED code", "<nil>", "USAGE_LIMIT_EXCEEDED", "subscription_error"},
+		{"nil with API_KEY_QUOTA_EXHAUSTED code", "<nil>", "API_KEY_QUOTA_EXHAUSTED", "subscription_error"},
 
 		// Empty type falls through to code-based mapping.
 		{"empty type with balance code", "", "INSUFFICIENT_BALANCE", "billing_error"},
@@ -888,7 +966,7 @@ func TestClassifyOpsNoAvailableAccountsExcludedFromSLA(t *testing.T) {
 	markOpsRoutingCapacityLimited(c)
 
 	errType := normalizeOpsErrorType("api_error", "")
-	phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, errType, message, "", http.StatusServiceUnavailable)
+	phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, errType, message, "", "", http.StatusServiceUnavailable)
 
 	require.Equal(t, "api_error", errType)
 	require.Equal(t, "routing", phase)
@@ -908,6 +986,7 @@ func TestClassifyOpsRoutingCapacityMarkerExcludesMaskedSelectionFailureFromSLA(t
 		c,
 		"api_error",
 		"Service temporarily unavailable",
+		"",
 		"",
 		http.StatusServiceUnavailable,
 	)
@@ -929,6 +1008,7 @@ func TestClassifyOpsLocalModelConfigurationRejection(t *testing.T) {
 		"model_not_found",
 		"Model \"gpt-missing\" is not supported by any configured account in this group",
 		"",
+		"",
 		http.StatusNotFound,
 	)
 
@@ -948,7 +1028,7 @@ func TestClassifyOpsLocalModelConfigurationOverridesStaleUpstreamMarkers(t *test
 		UpstreamStatusCode: http.StatusUnauthorized,
 	}})
 
-	phase, limited, owner, source := classifyOpsErrorLog(c, "model_not_found", "unsupported configured model", "", http.StatusNotFound)
+	phase, limited, owner, source := classifyOpsErrorLog(c, "model_not_found", "unsupported configured model", "", "", http.StatusNotFound)
 
 	require.Equal(t, "routing", phase)
 	require.True(t, limited)
@@ -962,7 +1042,7 @@ func TestClassifyOpsLocalModelConfigurationRequiresMarkerAndReason(t *testing.T)
 	c.Set(service.OpsClientBusinessLimitedReasonKey, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 	c.Set(service.OpsUpstreamStatusCodeKey, http.StatusBadGateway)
 
-	phase, limited, owner, source := classifyOpsErrorLog(c, "upstream_error", "provider failed", "", http.StatusBadGateway)
+	phase, limited, owner, source := classifyOpsErrorLog(c, "upstream_error", "provider failed", "", "", http.StatusBadGateway)
 
 	require.Equal(t, "upstream", phase)
 	require.False(t, limited)
@@ -1021,116 +1101,132 @@ func TestOpsErrorLoggerMiddleware_LocalModelConfigurationFields(t *testing.T) {
 
 func TestClassifyOpsAuthClientErrorsExcludedFromSLA(t *testing.T) {
 	tests := []struct {
-		name    string
-		errType string
-		message string
-		code    string
-		status  int
+		name        string
+		errType     string
+		message     string
+		code        string
+		status      int
+		wantErrType string
 	}{
 		{
-			name:    "standard invalid API key",
-			errType: "api_error",
-			message: "Invalid API key",
-			code:    "INVALID_API_KEY",
-			status:  http.StatusUnauthorized,
+			name:        "standard invalid API key",
+			errType:     "api_error",
+			message:     "Invalid API key",
+			code:        "INVALID_API_KEY",
+			status:      http.StatusUnauthorized,
+			wantErrType: "authentication_error",
 		},
 		{
-			name:    "standard missing API key",
-			errType: "api_error",
-			message: "API key is required in Authorization header (Bearer scheme), x-api-key header, or x-goog-api-key header",
-			code:    "API_KEY_REQUIRED",
-			status:  http.StatusUnauthorized,
+			name:        "standard missing API key",
+			errType:     "api_error",
+			message:     "API key is required in Authorization header (Bearer scheme), x-api-key header, or x-goog-api-key header",
+			code:        "API_KEY_REQUIRED",
+			status:      http.StatusUnauthorized,
+			wantErrType: "authentication_error",
 		},
 		{
-			name:    "expired local API key",
-			errType: "api_error",
-			message: "API key 已过期",
-			code:    "API_KEY_EXPIRED",
-			status:  http.StatusForbidden,
+			name:        "expired local API key",
+			errType:     "api_error",
+			message:     "API key 已过期",
+			code:        "API_KEY_EXPIRED",
+			status:      http.StatusForbidden,
+			wantErrType: "api_error",
 		},
 		{
-			name:    "disabled local API key",
-			errType: "api_error",
-			message: "API key is disabled",
-			code:    "API_KEY_DISABLED",
-			status:  http.StatusUnauthorized,
+			name:        "disabled local API key",
+			errType:     "api_error",
+			message:     "API key is disabled",
+			code:        "API_KEY_DISABLED",
+			status:      http.StatusUnauthorized,
+			wantErrType: "api_error",
 		},
 		{
-			name:    "local API key user missing",
-			errType: "api_error",
-			message: "User associated with API key not found",
-			code:    "USER_NOT_FOUND",
-			status:  http.StatusUnauthorized,
+			name:        "local API key user missing",
+			errType:     "api_error",
+			message:     "User associated with API key not found",
+			code:        "USER_NOT_FOUND",
+			status:      http.StatusUnauthorized,
+			wantErrType: "api_error",
 		},
 		{
-			name:    "inactive local API key user",
-			errType: "api_error",
-			message: "User account is not active",
-			code:    "USER_INACTIVE",
-			status:  http.StatusUnauthorized,
+			name:        "inactive local API key user",
+			errType:     "api_error",
+			message:     "User account is not active",
+			code:        "USER_INACTIVE",
+			status:      http.StatusUnauthorized,
+			wantErrType: "api_error",
 		},
 		{
-			name:    "deleted local API key group",
-			errType: "api_error",
-			message: "API Key 所属分组已删除",
-			code:    "GROUP_DELETED",
-			status:  http.StatusForbidden,
+			name:        "deleted local API key group",
+			errType:     "api_error",
+			message:     "API Key 所属分组已删除",
+			code:        "GROUP_DELETED",
+			status:      http.StatusForbidden,
+			wantErrType: "api_error",
 		},
 		{
-			name:    "disabled local API key group",
-			errType: "api_error",
-			message: "API Key 所属分组已停用",
-			code:    "GROUP_DISABLED",
-			status:  http.StatusForbidden,
+			name:        "disabled local API key group",
+			errType:     "api_error",
+			message:     "API Key 所属分组已停用",
+			code:        "GROUP_DISABLED",
+			status:      http.StatusForbidden,
+			wantErrType: "api_error",
 		},
 		{
-			name:    "google deleted API key group message without semantic code",
-			errType: "api_error",
-			message: "API Key 所属分组已删除",
-			code:    "403",
-			status:  http.StatusForbidden,
+			name:        "google deleted API key group message without semantic code",
+			errType:     "api_error",
+			message:     "API Key 所属分组已删除",
+			code:        "403",
+			status:      http.StatusForbidden,
+			wantErrType: "api_error",
 		},
 		{
-			name:    "anthropic unassigned API key group",
-			errType: "permission_error",
-			message: "API Key is not assigned to any group and cannot be used. Please contact the administrator to assign it to a group.",
-			code:    "",
-			status:  http.StatusForbidden,
+			name:        "anthropic unassigned API key group",
+			errType:     "permission_error",
+			message:     "API Key is not assigned to any group and cannot be used. Please contact the administrator to assign it to a group.",
+			code:        "",
+			status:      http.StatusForbidden,
+			wantErrType: "permission_error",
 		},
 		{
-			name:    "google invalid API key",
-			errType: "api_error",
-			message: "Invalid API key",
-			code:    "401",
-			status:  http.StatusUnauthorized,
+			name:        "google invalid API key",
+			errType:     "api_error",
+			message:     "Invalid API key",
+			code:        "401",
+			status:      http.StatusUnauthorized,
+			wantErrType: "api_error",
 		},
 		{
-			name:    "google missing API key",
-			errType: "api_error",
-			message: "API key is required",
-			code:    "401",
-			status:  http.StatusUnauthorized,
+			name:        "google missing API key",
+			errType:     "api_error",
+			message:     "API key is required",
+			code:        "401",
+			status:      http.StatusUnauthorized,
+			wantErrType: "api_error",
 		},
 		{
-			name:    "google disabled API key",
-			errType: "api_error",
-			message: "API key is disabled",
-			code:    "401",
-			status:  http.StatusUnauthorized,
+			name:        "google disabled API key",
+			errType:     "api_error",
+			message:     "API key is disabled",
+			code:        "401",
+			status:      http.StatusUnauthorized,
+			wantErrType: "api_error",
 		},
 		{
-			name:    "google local API key user missing",
-			errType: "api_error",
-			message: "User associated with API key not found",
-			code:    "401",
-			status:  http.StatusUnauthorized,
+			name:        "google local API key user missing",
+			errType:     "api_error",
+			message:     "User associated with API key not found",
+			code:        "401",
+			status:      http.StatusUnauthorized,
+			wantErrType: "api_error",
 		},
 		{
-			name:    "google inactive local API key user",
-			errType: "api_error",
-			message: "User account is not active",
-			code:    "401",
-			status:  http.StatusUnauthorized,
+			name:        "google inactive local API key user",
+			errType:     "api_error",
+			message:     "User account is not active",
+			code:        "401",
+			status:      http.StatusUnauthorized,
+			wantErrType: "api_error",
 		},
 	}
 
@@ -1141,13 +1237,9 @@ func TestClassifyOpsAuthClientErrorsExcludedFromSLA(t *testing.T) {
 			c, _ := gin.CreateTestContext(rec)
 
 			errType := normalizeOpsErrorType(tt.errType, tt.code)
-			phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, errType, tt.message, tt.code, tt.status)
+			phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, errType, tt.message, tt.code, "", tt.status)
 
-			wantErrType := "api_error"
-			if tt.errType == "permission_error" {
-				wantErrType = "permission_error"
-			}
-			require.Equal(t, wantErrType, errType)
+			require.Equal(t, tt.wantErrType, errType)
 			require.Equal(t, "auth", phase)
 			require.True(t, isBusinessLimited)
 			require.Equal(t, "client", errorOwner)
@@ -1172,7 +1264,7 @@ func TestClassifyOpsLocalBusinessLimitErrorsExcludedFromSLA(t *testing.T) {
 			message:     "API key 额度已用完",
 			code:        "API_KEY_QUOTA_EXHAUSTED",
 			status:      http.StatusTooManyRequests,
-			wantErrType: "api_error",
+			wantErrType: "subscription_error",
 			wantPhase:   "request",
 		},
 		{
@@ -1400,7 +1492,7 @@ func TestClassifyOpsLocalBusinessLimitErrorsExcludedFromSLA(t *testing.T) {
 			c, _ := gin.CreateTestContext(rec)
 
 			errType := normalizeOpsErrorType(tt.errType, tt.code)
-			phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, errType, tt.message, tt.code, tt.status)
+			phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, errType, tt.message, tt.code, "", tt.status)
 
 			require.Equal(t, tt.wantErrType, errType)
 			require.Equal(t, tt.wantPhase, phase)
@@ -1418,7 +1510,7 @@ func TestClassifyOpsIPRestrictionAccessDeniedExcludedFromSLA(t *testing.T) {
 	service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonIPRestriction)
 
 	errType := normalizeOpsErrorType("api_error", "ACCESS_DENIED")
-	phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, errType, "Access denied", "ACCESS_DENIED", http.StatusForbidden)
+	phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, errType, "Access denied", "ACCESS_DENIED", "", http.StatusForbidden)
 
 	require.Equal(t, "api_error", errType)
 	require.Equal(t, "auth", phase)
@@ -1434,7 +1526,7 @@ func TestClassifyOpsClientBusinessLimitedMarkerExcludesCustomPolicyDenialFromSLA
 	service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
 
 	errType := normalizeOpsErrorType("invalid_request_error", "")
-	phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, errType, "custom admin policy message", "", http.StatusBadRequest)
+	phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, errType, "custom admin policy message", "", "", http.StatusBadRequest)
 
 	require.Equal(t, "invalid_request_error", errType)
 	require.Equal(t, "auth", phase)
@@ -1449,7 +1541,7 @@ func TestClassifyOpsOtherErrorsStillCountForSLA(t *testing.T) {
 	c, _ := gin.CreateTestContext(rec)
 
 	errType := normalizeOpsErrorType("api_error", "INTERNAL_ERROR")
-	phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, errType, "Failed to validate API key", "INTERNAL_ERROR", http.StatusInternalServerError)
+	phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, errType, "Failed to validate API key", "INTERNAL_ERROR", "", http.StatusInternalServerError)
 
 	require.Equal(t, "api_error", errType)
 	require.Equal(t, "internal", phase)
@@ -1474,7 +1566,7 @@ func TestClassifyOpsUnsupportedModelExcludedFromSLA(t *testing.T) {
 			markOpsRoutingCapacityLimited(c)
 
 			errType := normalizeOpsErrorType("api_error", "")
-			phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, errType, message, "", http.StatusServiceUnavailable)
+			phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, errType, message, "", "", http.StatusServiceUnavailable)
 
 			require.Equal(t, "api_error", errType)
 			require.Equal(t, "routing", phase)
@@ -1494,6 +1586,7 @@ func TestClassifyOpsUnmarkedNoAvailableTextStillCountsForSLA(t *testing.T) {
 		c,
 		"api_error",
 		"No available accounts",
+		"",
 		"",
 		http.StatusServiceUnavailable,
 	)
@@ -1633,6 +1726,7 @@ func TestClassifyOpsUpstreamAuthTextStillCountsForSLA(t *testing.T) {
 				"api_error",
 				tt.message,
 				tt.code,
+				"",
 				tt.status,
 			)
 
@@ -1654,6 +1748,7 @@ func TestClassifyOpsUpstreamNoAvailableTextStillCountsForSLA(t *testing.T) {
 		c,
 		"api_error",
 		"No available accounts",
+		"",
 		"",
 		http.StatusServiceUnavailable,
 	)
@@ -2040,6 +2135,7 @@ func TestClassifyOpsLocalModelConfigurationWithoutIngressMarkStaysRouting(t *tes
 		c,
 		"model_not_found",
 		"Model \"gpt-missing\" is not supported by any configured account in this group",
+		"",
 		"",
 		http.StatusNotFound,
 	)

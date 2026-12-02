@@ -147,8 +147,10 @@ type UsageLog struct {
 	GroupID        *int64
 	SubscriptionID *int64
 
-	InputTokens         int
-	OutputTokens        int
+	InputTokens  int
+	OutputTokens int
+	// ThinkingTokens is a display-only breakdown already included in OutputTokens.
+	ThinkingTokens      int
 	CacheCreationTokens int
 	CacheReadTokens     int
 
@@ -157,7 +159,9 @@ type UsageLog struct {
 	CacheCreation30mTokens int `gorm:"column:cache_creation_30m_tokens"`
 	CacheCreation12hTokens int `gorm:"column:cache_creation_12h_tokens"`
 
+	TextInputTokens   int
 	ImageInputTokens  int
+	TextOutputTokens  int
 	ImageInputCost    float64
 	ImageOutputTokens int
 	ImageOutputCost   float64
@@ -174,16 +178,29 @@ type UsageLog struct {
 	AccountRateMultiplier *float64
 	// AccountStatsCost 账号统计定价预计算费用（nil = 使用默认公式 total_cost × account_rate_multiplier）
 	AccountStatsCost *float64
+	// UpstreamUsage* records provider-native usage units for generic display/debugging.
+	UpstreamUsageQuantity   *float64
+	UpstreamUsageUnit       *string
+	UpstreamUsageUSDPerUnit *float64
+	UpstreamUsageSource     *string
+	// ContextUsagePercentage records Kiro's raw contextUsagePercentage event value.
+	ContextUsagePercentage *float64
 
-	BillingType        int8
-	RequestType        RequestType
-	Stream             bool
-	OpenAIWSMode       bool
-	NativeCompactionV2 bool
-	DurationMs         *int
-	FirstTokenMs       *int
-	UserAgent          *string
-	IPAddress          *string
+	BillingType             int8
+	RequestType             RequestType
+	Stream                  bool
+	OpenAIWSMode            bool
+	NativeCompactionV2      bool
+	DurationMs              *int
+	FirstTokenMs            *int
+	FirstByteMs             *int
+	AuthLatencyMs           *int
+	RoutingLatencyMs        *int
+	GatewayPrepareLatencyMs *int
+	UpstreamLatencyMs       *int
+	StreamFirstEventMs      *int
+	UserAgent               *string
+	IPAddress               *string
 	// SessionID is the explicit client-provided request correlation identifier
 	// (e.g. the session_id / X-Session-Id headers). Nil when the client sent no
 	// valid session header. It is never derived from prompt_cache_key or content.
@@ -197,7 +214,10 @@ type UsageLog struct {
 	CacheTTLOverridden bool
 
 	// 图片生成字段
-	ImageCount         int
+	ImageCount int
+	// 输入媒体数量字段（图生图/文件参考输入），区别于 ImageInputTokens。
+	ImageInputCount    int
+	FileInputCount     int
 	ImageSize          *string
 	ImageInputSize     *string
 	ImageOutputSize    *string

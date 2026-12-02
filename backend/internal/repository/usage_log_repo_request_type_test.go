@@ -54,13 +54,16 @@ func TestUsageLogRepositoryCreateSyncRequestTypeAndLegacyFields(t *testing.T) {
 			sqlmock.AnyArg(), // subscription_id
 			log.InputTokens,
 			log.OutputTokens,
+			log.ThinkingTokens,
 			log.CacheCreationTokens,
 			log.CacheReadTokens,
 			log.CacheCreation5mTokens,
 			log.CacheCreation1hTokens,
+			log.TextInputTokens,
+			log.ImageInputTokens,
+			log.TextOutputTokens,
 			log.ImageOutputTokens,
 			log.ImageOutputCost,
-			log.ImageInputTokens,
 			log.ImageInputCost,
 			log.InputCost,
 			log.OutputCost,
@@ -76,9 +79,12 @@ func TestUsageLogRepositoryCreateSyncRequestTypeAndLegacyFields(t *testing.T) {
 			true,
 			sqlmock.AnyArg(), // duration_ms
 			sqlmock.AnyArg(), // first_token_ms
+			sqlmock.AnyArg(), // first_byte_ms
 			sqlmock.AnyArg(), // user_agent
 			sqlmock.AnyArg(), // ip_address
 			log.ImageCount,
+			log.ImageInputCount,
+			log.FileInputCount,
 			sqlmock.AnyArg(), // image_size
 			sqlmock.AnyArg(), // image_input_size
 			sqlmock.AnyArg(), // image_output_size
@@ -99,7 +105,17 @@ func TestUsageLogRepositoryCreateSyncRequestTypeAndLegacyFields(t *testing.T) {
 			sqlmock.AnyArg(), // billing_tier
 			sqlmock.AnyArg(), // billing_mode
 			sqlmock.AnyArg(), // account_stats_cost
-			sqlmock.AnyArg(), // upstream_request_id
+			sqlmock.AnyArg(), // upstream_usage_quantity
+			sqlmock.AnyArg(), // upstream_usage_unit
+			sqlmock.AnyArg(), // upstream_usage_usd_per_unit
+			sqlmock.AnyArg(), // upstream_usage_source
+			sqlmock.AnyArg(), // auth_latency_ms
+			sqlmock.AnyArg(), // routing_latency_ms
+			sqlmock.AnyArg(), // gateway_prepare_latency_ms
+			sqlmock.AnyArg(), // upstream_latency_ms
+			sqlmock.AnyArg(), // stream_first_event_ms
+			sql.NullString{}, // upstream_request_id
+			sqlmock.AnyArg(), // context_usage_percentage
 			sqlmock.AnyArg(), // session_id
 			log.NativeCompactionV2,
 			log.CacheCreation30mTokens,
@@ -151,13 +167,16 @@ func TestUsageLogRepositoryCreate_PersistsServiceTier(t *testing.T) {
 			sqlmock.AnyArg(), // subscription_id
 			log.InputTokens,
 			log.OutputTokens,
+			log.ThinkingTokens,
 			log.CacheCreationTokens,
 			log.CacheReadTokens,
 			log.CacheCreation5mTokens,
 			log.CacheCreation1hTokens,
+			log.TextInputTokens,
+			log.ImageInputTokens,
+			log.TextOutputTokens,
 			log.ImageOutputTokens,
 			log.ImageOutputCost,
-			log.ImageInputTokens,
 			log.ImageInputCost,
 			log.InputCost,
 			log.OutputCost,
@@ -175,7 +194,10 @@ func TestUsageLogRepositoryCreate_PersistsServiceTier(t *testing.T) {
 			sqlmock.AnyArg(),
 			sqlmock.AnyArg(),
 			sqlmock.AnyArg(),
+			sqlmock.AnyArg(),
 			log.ImageCount,
+			log.ImageInputCount,
+			log.FileInputCount,
 			sqlmock.AnyArg(),
 			sqlmock.AnyArg(), // image_input_size
 			sqlmock.AnyArg(), // image_output_size
@@ -196,7 +218,17 @@ func TestUsageLogRepositoryCreate_PersistsServiceTier(t *testing.T) {
 			sqlmock.AnyArg(), // billing_tier
 			sqlmock.AnyArg(), // billing_mode
 			sqlmock.AnyArg(), // account_stats_cost
-			sqlmock.AnyArg(), // upstream_request_id
+			sqlmock.AnyArg(), // upstream_usage_quantity
+			sqlmock.AnyArg(), // upstream_usage_unit
+			sqlmock.AnyArg(), // upstream_usage_usd_per_unit
+			sqlmock.AnyArg(), // upstream_usage_source
+			sqlmock.AnyArg(), // auth_latency_ms
+			sqlmock.AnyArg(), // routing_latency_ms
+			sqlmock.AnyArg(), // gateway_prepare_latency_ms
+			sqlmock.AnyArg(), // upstream_latency_ms
+			sqlmock.AnyArg(), // stream_first_event_ms
+			sql.NullString{}, // upstream_request_id
+			sqlmock.AnyArg(), // context_usage_percentage
 			sqlmock.AnyArg(), // session_id
 			log.NativeCompactionV2,
 			log.CacheCreation30mTokens,
@@ -284,10 +316,22 @@ func TestPrepareUsageLogInsert_PersistsNativeCompactionV2WithoutChangingRequestT
 	require.Len(t, prepared.args, len(usageLogInsertArgTypes))
 	require.Equal(t, "boolean", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-4])
 	require.Equal(t, true, prepared.args[len(prepared.args)-4])
-	require.Equal(t, int16(service.RequestTypeStream), prepared.args[30])
+	require.Equal(t, int16(service.RequestTypeStream), prepared.args[usageLogInsertArgIndexDefaultTest(t, "request_type")])
 	require.Equal(t, service.RequestTypeStream, log.RequestType)
 	require.True(t, log.Stream)
 	require.False(t, log.OpenAIWSMode)
+}
+
+func usageLogInsertArgIndexDefaultTest(t *testing.T, column string) int {
+	t.Helper()
+	for i, selectedColumn := range strings.Split(usageLogSelectColumns, ",") {
+		if strings.TrimSpace(selectedColumn) == column {
+			require.Greater(t, i, 0, "usage log insert args omit only the selected id column")
+			return i - 1
+		}
+	}
+	require.Failf(t, "usage log column not found", "column %q not found in usageLogSelectColumns", column)
+	return -1
 }
 
 func TestPrepareUsageLogInsert_PersistsImageSizeMetadata(t *testing.T) {
@@ -311,11 +355,11 @@ func TestPrepareUsageLogInsert_PersistsImageSizeMetadata(t *testing.T) {
 		CreatedAt:          time.Date(2025, 1, 6, 12, 0, 0, 0, time.UTC),
 	})
 
-	require.Equal(t, sql.NullString{String: imageSize, Valid: true}, prepared.args[38])
-	require.Equal(t, sql.NullString{String: inputSize, Valid: true}, prepared.args[39])
-	require.Equal(t, sql.NullString{String: outputSize, Valid: true}, prepared.args[40])
-	require.Equal(t, sql.NullString{String: source, Valid: true}, prepared.args[41])
-	breakdownJSON, ok := prepared.args[42].(string)
+	require.Equal(t, sql.NullString{String: imageSize, Valid: true}, prepared.args[usageLogInsertArgIndexDefaultTest(t, "image_size")])
+	require.Equal(t, sql.NullString{String: inputSize, Valid: true}, prepared.args[usageLogInsertArgIndexDefaultTest(t, "image_input_size")])
+	require.Equal(t, sql.NullString{String: outputSize, Valid: true}, prepared.args[usageLogInsertArgIndexDefaultTest(t, "image_output_size")])
+	require.Equal(t, sql.NullString{String: source, Valid: true}, prepared.args[usageLogInsertArgIndexDefaultTest(t, "image_size_source")])
+	breakdownJSON, ok := prepared.args[usageLogInsertArgIndexDefaultTest(t, "image_size_breakdown")].(string)
 	require.True(t, ok)
 	require.JSONEq(t, `{"1K":1,"4K":1}`, breakdownJSON)
 }
@@ -765,6 +809,7 @@ func TestUsageLogRepositoryGetGroupStatsDisplayCostIsolation(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 	}
 }
+
 func TestUsageLogRepositoryGetGroupStatsAccountCostColumn(t *testing.T) {
 	db, mock := newSQLMock(t)
 	repo := &usageLogRepository{sql: db}
@@ -857,6 +902,7 @@ func TestUsageLogRepositoryAdminDisplayCostSQL(t *testing.T) {
 		})
 	}
 }
+
 func TestUsageLogRepositoryGetUserSpendingRanking(t *testing.T) {
 	db, mock := newSQLMock(t)
 	repo := &usageLogRepository{sql: db}
@@ -959,14 +1005,15 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{Valid: true, String: "req-image-metadata"},
 			"gpt-image-2",
 			sql.NullString{Valid: true, String: "gpt-image-2"},
-			sql.NullString{},
-			sql.NullString{},
-			sql.NullBool{},
+			sql.NullString{Valid: true, String: "gpt-image-2-upstream"},
+			sql.NullString{Valid: true, String: "gpt-image-2-2025-01-01"},
+			sql.NullBool{Valid: true, Bool: true},
 			sql.NullInt64{},
 			sql.NullInt64{},
-			0, 0, 0, 0, 0, 0,
+			0, 0, 0, 0, 0, 0, 0,
+			0, 0, 0,
 			0, 0.0, // image_output_tokens, image_output_cost
-			0, 0.0, // image_input_tokens, image_input_cost
+			0.0, // image_input_cost
 			0.0, 0.0, 0.0, 0.0, 0.8, 0.8,
 			1.0,
 			sql.NullFloat64{},
@@ -976,9 +1023,12 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			false,
 			sql.NullInt64{},
 			sql.NullInt64{},
+			sql.NullInt64{},
 			sql.NullString{},
 			sql.NullString{},
 			2,
+			10,
+			3,
 			sql.NullString{Valid: true, String: "4K"},
 			sql.NullString{Valid: true, String: "1024x1024"},
 			sql.NullString{Valid: true, String: "3840x2160"},
@@ -999,15 +1049,33 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{},
 			sql.NullString{},
 			sql.NullFloat64{},
-			sql.NullString{}, // upstream_request_id
+			sql.NullFloat64{},
 			sql.NullString{},
-			false, // native_compaction_v2
-			0,     // cache_creation_30m_tokens
-			0,     // cache_creation_12h_tokens
+			sql.NullFloat64{},
+			sql.NullString{},
+			sql.NullInt64{},
+			sql.NullInt64{},
+			sql.NullInt64{},
+			sql.NullInt64{},
+			sql.NullInt64{},
+			sql.NullString{},  // upstream_request_id
+			sql.NullFloat64{}, // context_usage_percentage
+			sql.NullString{},  // session_id
+			false,             // native_compaction_v2
+			0,                 // cache_creation_30m_tokens
+			0,                 // cache_creation_12h_tokens
 			now,
 		}})
 		require.NoError(t, err)
+		require.NotNil(t, log.UpstreamModel)
+		require.Equal(t, "gpt-image-2-upstream", *log.UpstreamModel)
+		require.NotNil(t, log.UpstreamResponseModel)
+		require.Equal(t, "gpt-image-2-2025-01-01", *log.UpstreamResponseModel)
+		require.NotNil(t, log.UpstreamModelMismatch)
+		require.True(t, *log.UpstreamModelMismatch)
 		require.Equal(t, 2, log.ImageCount)
+		require.Equal(t, 10, log.ImageInputCount)
+		require.Equal(t, 3, log.FileInputCount)
 		require.NotNil(t, log.ImageSize)
 		require.Equal(t, "4K", *log.ImageSize)
 		require.NotNil(t, log.ImageInputSize)
@@ -1036,13 +1104,16 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullInt64{},   // subscription_id
 			1,                 // input_tokens
 			2,                 // output_tokens
+			0,                 // thinking_tokens
 			3,                 // cache_creation_tokens
 			4,                 // cache_read_tokens
 			5,                 // cache_creation_5m_tokens
 			6,                 // cache_creation_1h_tokens
+			7,                 // text_input_tokens
+			8,                 // image_input_tokens
+			9,                 // text_output_tokens
 			0,                 // image_output_tokens
 			0.0,               // image_output_cost
-			0,                 // image_input_tokens
 			0.0,               // image_input_cost
 			0.1,               // input_cost
 			0.2,               // output_cost
@@ -1058,8 +1129,11 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			false, // legacy openai ws
 			sql.NullInt64{},
 			sql.NullInt64{},
+			sql.NullInt64{},
 			sql.NullString{},
 			sql.NullString{},
+			0,
+			0,
 			0,
 			sql.NullString{},
 			sql.NullString{}, // image_input_size
@@ -1081,6 +1155,15 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{},  // billing_tier
 			sql.NullString{},  // billing_mode
 			sql.NullFloat64{}, // account_stats_cost
+			sql.NullFloat64{}, // upstream_usage_quantity
+			sql.NullString{},  // upstream_usage_unit
+			sql.NullFloat64{}, // upstream_usage_usd_per_unit
+			sql.NullString{},  // upstream_usage_source
+			sql.NullInt64{},   // auth_latency_ms
+			sql.NullInt64{},   // routing_latency_ms
+			sql.NullInt64{},   // gateway_prepare_latency_ms
+			sql.NullInt64{},   // upstream_latency_ms
+			sql.NullInt64{},   // stream_first_event_ms
 			sql.NullString{},  // upstream_request_id
 			sql.NullString{},  // session_id
 			false,             // native_compaction_v2
@@ -1111,9 +1194,10 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullBool{},
 			sql.NullInt64{},
 			sql.NullInt64{},
-			1, 2, 3, 4, 5, 6,
+			1, 2, 0, 3, 4, 5, 6,
+			7, 8, 9,
 			0, 0.0, // image_output_tokens, image_output_cost
-			0, 0.0, // image_input_tokens, image_input_cost
+			0.0, // image_input_cost
 			0.1, 0.2, 0.3, 0.4, 1.0, 0.9,
 			1.0,
 			sql.NullFloat64{},
@@ -1123,8 +1207,11 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			false,
 			sql.NullInt64{},
 			sql.NullInt64{},
+			sql.NullInt64{},
 			sql.NullString{},
 			sql.NullString{},
+			0,
+			0,
 			0,
 			sql.NullString{},
 			sql.NullString{}, // image_input_size
@@ -1146,6 +1233,15 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{},  // billing_tier
 			sql.NullString{},  // billing_mode
 			sql.NullFloat64{}, // account_stats_cost
+			sql.NullFloat64{}, // upstream_usage_quantity
+			sql.NullString{},  // upstream_usage_unit
+			sql.NullFloat64{}, // upstream_usage_usd_per_unit
+			sql.NullString{},  // upstream_usage_source
+			sql.NullInt64{},   // auth_latency_ms
+			sql.NullInt64{},   // routing_latency_ms
+			sql.NullInt64{},   // gateway_prepare_latency_ms
+			sql.NullInt64{},   // upstream_latency_ms
+			sql.NullInt64{},   // stream_first_event_ms
 			sql.NullString{},  // upstream_request_id
 			sql.NullString{},  // session_id
 			true,              // native_compaction_v2
@@ -1177,9 +1273,10 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullBool{},
 			sql.NullInt64{},
 			sql.NullInt64{},
-			1, 2, 3, 4, 5, 6,
+			1, 2, 0, 3, 4, 5, 6,
+			7, 8, 9,
 			0, 0.0, // image_output_tokens, image_output_cost
-			0, 0.0, // image_input_tokens, image_input_cost
+			0.0, // image_input_cost
 			0.1, 0.2, 0.3, 0.4, 1.0, 0.9,
 			1.0,
 			sql.NullFloat64{},
@@ -1189,8 +1286,11 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			false,
 			sql.NullInt64{},
 			sql.NullInt64{},
+			sql.NullInt64{},
 			sql.NullString{},
 			sql.NullString{},
+			0,
+			0,
 			0,
 			sql.NullString{},
 			sql.NullString{}, // image_input_size
@@ -1212,6 +1312,15 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{},  // billing_tier
 			sql.NullString{},  // billing_mode
 			sql.NullFloat64{}, // account_stats_cost
+			sql.NullFloat64{}, // upstream_usage_quantity
+			sql.NullString{},  // upstream_usage_unit
+			sql.NullFloat64{}, // upstream_usage_usd_per_unit
+			sql.NullString{},  // upstream_usage_source
+			sql.NullInt64{},   // auth_latency_ms
+			sql.NullInt64{},   // routing_latency_ms
+			sql.NullInt64{},   // gateway_prepare_latency_ms
+			sql.NullInt64{},   // upstream_latency_ms
+			sql.NullInt64{},   // stream_first_event_ms
 			sql.NullString{},  // upstream_request_id
 			sql.NullString{},  // session_id
 			false,             // native_compaction_v2

@@ -43,7 +43,8 @@ type antigravityRetryLoopParams struct {
 
 // antigravityRetryLoopResult 重试循环的结果
 type antigravityRetryLoopResult struct {
-	resp *http.Response
+	resp             *http.Response
+	firstByteTracker *FirstByteTracker
 }
 
 // resolveAntigravityForwardBaseURL 解析转发用 base URL。
@@ -92,10 +93,11 @@ const (
 
 // smartRetryResult 智能重试的结果
 type smartRetryResult struct {
-	action      smartRetryAction
-	resp        *http.Response
-	err         error
-	switchError *AntigravityAccountSwitchError // 模型限流时返回账号切换信号
+	action           smartRetryAction
+	resp             *http.Response
+	firstByteTracker *FirstByteTracker
+	err              error
+	switchError      *AntigravityAccountSwitchError // 模型限流时返回账号切换信号
 }
 
 // handleSmartRetry 处理 OAuth 账号的智能重试逻辑
@@ -124,8 +126,9 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 		result := s.attemptCreditsOveragesRetry(p, baseURL, modelName, waitDuration, resp.StatusCode, respBody)
 		if result.handled && result.resp != nil {
 			return &smartRetryResult{
-				action: smartRetryActionBreakWithResp,
-				resp:   result.resp,
+				action:           smartRetryActionBreakWithResp,
+				resp:             result.resp,
+				firstByteTracker: result.firstByteTracker,
 			}
 		}
 	}
@@ -256,7 +259,9 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 				}
 			}
 
+			retryStart := time.Now()
 			retryResp, retryErr := p.httpUpstream.Do(retryReq, p.proxyURL, p.account.ID, p.account.Concurrency)
+			retryFirstByteTracker := trackResponseFirstByte(retryResp, retryStart)
 			if retryErr == nil && retryResp != nil && retryResp.StatusCode != http.StatusTooManyRequests && retryResp.StatusCode != http.StatusServiceUnavailable {
 				log.Printf("%s status=%d smart_retry_success attempt=%d/%d", p.prefix, retryResp.StatusCode, attempt, maxAttempts)
 				// 重试成功，清除 MODEL_CAPACITY_EXHAUSTED cooldown
@@ -265,7 +270,7 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 					delete(modelCapacityExhaustedUntil, modelName)
 					modelCapacityExhaustedMu.Unlock()
 				}
-				return &smartRetryResult{action: smartRetryActionBreakWithResp, resp: retryResp}
+				return &smartRetryResult{action: smartRetryActionBreakWithResp, resp: retryResp, firstByteTracker: retryFirstByteTracker}
 			}
 
 			// 网络错误时，继续重试
@@ -434,7 +439,9 @@ func (s *AntigravityGatewayService) handleSingleAccountRetryInPlace(
 			break
 		}
 
+		retryStart := time.Now()
 		retryResp, retryErr := p.httpUpstream.Do(retryReq, p.proxyURL, p.account.ID, p.account.Concurrency)
+		retryFirstByteTracker := trackResponseFirstByte(retryResp, retryStart)
 		if retryErr == nil && retryResp != nil && retryResp.StatusCode != http.StatusTooManyRequests && retryResp.StatusCode != http.StatusServiceUnavailable {
 			logger.LegacyPrintf("service.antigravity_gateway", "%s status=%d single_account_503_retry_success attempt=%d/%d total_waited=%v",
 				p.prefix, retryResp.StatusCode, attempt, antigravitySingleAccountSmartRetryMaxAttempts, totalWaited)
@@ -442,7 +449,7 @@ func (s *AntigravityGatewayService) handleSingleAccountRetryInPlace(
 			if lastRetryResp != nil {
 				_ = lastRetryResp.Body.Close()
 			}
-			return &smartRetryResult{action: smartRetryActionBreakWithResp, resp: retryResp}
+			return &smartRetryResult{action: smartRetryActionBreakWithResp, resp: retryResp, firstByteTracker: retryFirstByteTracker}
 		}
 
 		// 网络错误时继续重试
@@ -542,6 +549,7 @@ func (s *AntigravityGatewayService) antigravityRetryLoop(p antigravityRetryLoopP
 	availableURLs := []string{baseURL}
 
 	var resp *http.Response
+	var firstByteTracker *FirstByteTracker
 	var usedBaseURL string
 	logBody := p.settingService != nil && p.settingService.cfg != nil && p.settingService.cfg.Gateway.LogUpstreamErrorBody
 	maxBytes := 2048
@@ -572,7 +580,9 @@ urlFallbackLoop:
 				return nil, err
 			}
 
+			upstreamStart := time.Now()
 			resp, err = p.httpUpstream.Do(upstreamReq, p.proxyURL, p.account.ID, p.account.Concurrency)
+			firstByteTracker = trackResponseFirstByte(resp, upstreamStart)
 			if err == nil && resp == nil {
 				err = errors.New("upstream returned nil response")
 			}
@@ -649,6 +659,9 @@ urlFallbackLoop:
 							return nil, smartResult.switchError
 						}
 						resp = smartResult.resp
+						if smartResult.firstByteTracker != nil {
+							firstByteTracker = smartResult.firstByteTracker
+						}
 						break urlFallbackLoop
 					}
 					// smartRetryActionContinue: 继续默认重试逻辑
@@ -748,7 +761,7 @@ urlFallbackLoop:
 		s.resetInternal500Counter(p.ctx, p.prefix, p.account.ID)
 	}
 
-	return &antigravityRetryLoopResult{resp: resp}, nil
+	return &antigravityRetryLoopResult{resp: resp, firstByteTracker: firstByteTracker}, nil
 }
 
 // shouldRetryAntigravityError 判断是否应该重试

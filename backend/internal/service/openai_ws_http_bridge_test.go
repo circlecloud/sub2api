@@ -811,7 +811,7 @@ func TestProxyOpenAIWSHTTPBridgeTurnTransportErrorFailoverSafety(t *testing.T) {
 			var failoverErr *UpstreamFailoverError
 			if tt.wantFailover {
 				require.ErrorAs(t, err, &failoverErr)
-				require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
+				require.Equal(t, 0, failoverErr.StatusCode)
 				require.JSONEq(t, string(openAITransportFailoverBody), string(failoverErr.ResponseBody))
 			} else {
 				require.Error(t, err)
@@ -1153,8 +1153,37 @@ func TestProxyOpenAIWSHTTPBridgeTurnFirstTokenUsesWSTokenEvent(t *testing.T) {
 				`data: {"type":"response.completed","response":{"id":"resp_metadata","status":"completed","usage":{"input_tokens":1,"output_tokens":0}}}`,
 			},
 		},
+		{
+			name: "delta_after_metadata_sets_first_token",
+			events: []string{
+				`data: {"type":"response.created","response":{"id":"resp_delta"}}`,
+				`data: {"type":"response.in_progress","response":{"id":"resp_delta"}}`,
+				`data: {"type":"response.output_text.delta","response":{"id":"resp_delta"},"delta":"ok"}`,
+				`data: {"type":"response.completed","response":{"id":"resp_delta","status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}`,
+			},
+			wantFirstToken: true,
+		},
 	}
 
+	for _, candidate := range []struct {
+		eventType string
+		wantToken bool
+	}{
+		{"response.output_text.delta", true},
+		{"response.function_call_arguments.delta", true},
+		{"response.output_text.done", true},
+		{"response.function_call_arguments.done", false},
+	} {
+		tests = append(tests, struct {
+			name           string
+			events         []string
+			wantFirstToken bool
+		}{candidate.eventType, []string{
+			`data: {"type":"response.created","response":{"id":"r"}}`,
+			`data: {"type":"` + candidate.eventType + `","response_id":"r","delta":"","text":"   ","arguments":""}`,
+			`data: {"type":"response.completed","response":{"id":"r","usage":{"input_tokens":1,"output_tokens":0}}}`,
+		}, candidate.wantToken})
+	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			body := strings.Join(tt.events, "\n\n") + "\n\n"
@@ -1177,9 +1206,56 @@ func TestProxyOpenAIWSHTTPBridgeTurnFirstTokenUsesWSTokenEvent(t *testing.T) {
 
 			require.NoError(t, err)
 			require.NotNil(t, result)
-			require.Equal(t, tt.wantFirstToken, result.FirstTokenMs != nil)
+			require.NotNil(t, result.FirstByteMs)
+			if tt.wantFirstToken {
+				require.NotNil(t, result.FirstTokenMs)
+				require.NotNil(t, result.StreamFirstEventMs)
+				require.GreaterOrEqual(t, *result.FirstTokenMs, *result.StreamFirstEventMs)
+			} else {
+				require.Nil(t, result.FirstTokenMs)
+				require.Nil(t, result.StreamFirstEventMs)
+			}
 		})
 	}
+
+}
+
+func TestProxyOpenAIWSHTTPBridgeTurnStreamFirstEventSegmentsLatency(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body: &splitDelayedReadCloser{
+			chunks: [][]byte{
+				[]byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_segmented\"}}\n\n"),
+				[]byte("data: {\"type\":\"response.output_text.delta\",\"response_id\":\"resp_segmented\",\"delta\":\"ok\"}\n\n"),
+				[]byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_segmented\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"),
+			},
+			delays: []time.Duration{20 * time.Millisecond, 30 * time.Millisecond, 0},
+		},
+	}}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	account := &Account{ID: 15, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	payload := []byte(`{"type":"response.create","model":"gpt-5","input":"hi"}`)
+
+	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(
+		context.Background(), c, account, "sk-test", payload, len(payload),
+		"gpt-5", "", "", "", "", 2, nil, func([]byte) error { return nil },
+	)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.FirstByteMs)
+	require.NotNil(t, result.FirstTokenMs)
+	require.NotNil(t, result.StreamFirstEventMs)
+	require.GreaterOrEqual(t, *result.FirstByteMs, 15)
+	require.GreaterOrEqual(t, *result.StreamFirstEventMs, 30)
+	require.Contains(t, []int{0, 1}, *result.FirstTokenMs-*result.FirstByteMs-*result.StreamFirstEventMs)
+	require.GreaterOrEqual(t, *result.FirstTokenMs, *result.StreamFirstEventMs)
 }
 
 func TestProxyOpenAIWSHTTPBridgeTurnBareErrorEOFSynthesizesFailed(t *testing.T) {

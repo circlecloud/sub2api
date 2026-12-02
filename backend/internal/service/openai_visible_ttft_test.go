@@ -163,7 +163,7 @@ func runSyntheticVisibleTTFTStream(t *testing.T, passthrough bool, visibleDelay 
 		var passthroughResult *openaiStreamingResultPassthrough
 		passthroughResult, err = svc.handleStreamingResponsePassthrough(context.Background(), resp, c, account, started, "test-model", "test-model")
 		if passthroughResult != nil {
-			result = &openaiStreamingResult{firstTokenMs: passthroughResult.firstTokenMs}
+			result = &openaiStreamingResult{firstTokenMs: passthroughResult.firstTokenMs, streamFirstEventMs: passthroughResult.streamFirstEventMs}
 		}
 	} else {
 		result, err = svc.handleStreamingResponse(context.Background(), resp, c, account, started, "test-model", "test-model")

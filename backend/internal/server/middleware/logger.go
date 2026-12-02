@@ -1,14 +1,19 @@
 package middleware
 
 import (
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 )
+
+// Gateway handlers publish per-turn models through synchronized Gin metadata.
+const opsModelContextKey = "ops_model"
 
 // Logger 请求日志中间件
 func Logger() gin.HandlerFunc {
@@ -37,6 +42,11 @@ func Logger() gin.HandlerFunc {
 		accountID, hasAccountID := c.Request.Context().Value(ctxkey.AccountID).(int64)
 		platform, _ := c.Request.Context().Value(ctxkey.Platform).(string)
 		model, _ := c.Request.Context().Value(ctxkey.Model).(string)
+		if service.GetOpenAIClientTransport(c) == service.OpenAIClientTransportWS {
+			if turnModel := strings.TrimSpace(c.GetString(opsModelContextKey)); turnModel != "" {
+				model = turnModel
+			}
+		}
 		reason, rejected := GetIngressRejectReason(c)
 		if rejected {
 			recordIngressReject(c, reason)

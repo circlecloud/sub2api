@@ -170,7 +170,7 @@ func TestResponsesStreamingFromNativeAnthropic_NormalizesTerminalUsage(t *testin
 	}
 
 	for _, tt := range tests {
-		for _, terminal := range []string{"message_stop", "eof"} {
+		for _, terminal := range []string{"message_stop", "framed_stop_reason", "eof"} {
 			t.Run(tt.name+"/"+terminal, func(t *testing.T) {
 				lines := []string{
 					`event: message_start`,
@@ -184,7 +184,9 @@ func TestResponsesStreamingFromNativeAnthropic_NormalizesTerminalUsage(t *testin
 					lines = append(lines, `event: message_delta`, `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{`+tt.deltaUsage+`}}`, ``)
 				}
 				if terminal == "message_stop" {
-					lines = append(lines, `event: message_stop`, `data: {"type":"message_stop"}`, ``)
+					lines = append(lines, `event: message_stop`, `data: {"type":"message_stop"}`, ``, ``)
+				} else if terminal == "framed_stop_reason" {
+					lines = append(lines, ``)
 				}
 
 				rec := httptest.NewRecorder()
@@ -194,11 +196,22 @@ func TestResponsesStreamingFromNativeAnthropic_NormalizesTerminalUsage(t *testin
 
 				result, err := (&OpenAIGatewayService{}).handleResponsesStreamingFromNativeAnthropic(
 					resp, c, "k3", "k3", "k3", nil, time.Now(), apicompat.ResponsesClientToolMapping{})
-				require.NoError(t, err)
+				missingTerminal := terminal == "eof" && !tt.repeatDelta
+				if missingTerminal {
+					require.ErrorContains(t, err, "missing terminal event")
+				} else {
+					require.NoError(t, err)
+				}
+				require.NotNil(t, result)
 				require.Equal(t, tt.wantInput+tt.wantCached+tt.wantCacheCreation, result.Usage.InputTokens)
 				require.Equal(t, tt.wantOutput, result.Usage.OutputTokens)
 				require.Equal(t, tt.wantCached, result.Usage.CacheReadInputTokens)
 				require.Equal(t, tt.wantCacheCreation, result.Usage.CacheCreationInputTokens)
+				if missingTerminal {
+					require.Contains(t, rec.Body.String(), "event: response.failed\n")
+					require.NotContains(t, rec.Body.String(), "event: response.completed\n")
+					return
+				}
 
 				var completed apicompat.ResponsesStreamEvent
 				for _, line := range strings.Split(rec.Body.String(), "\n") {

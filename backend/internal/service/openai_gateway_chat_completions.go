@@ -408,6 +408,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
+	firstByteTracker := trackResponseFirstByte(resp, upstreamStart)
 	defer func() {
 		cancelUpstream()
 		_ = resp.Body.Close()
@@ -432,7 +433,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 				zap.Int("upstream_status", resp.StatusCode),
 				zap.String("upstream_message", upstreamMsg),
 			)
-			return s.forwardAsRawChatCompletionsWithStartTime(ctx, c, account, body, defaultMappedModel, startTime)
+			return s.forwardAsRawChatCompletionsWithImageIntent(ctx, c, account, body, defaultMappedModel, canonicalImageIntent)
 		}
 		responsesMode, _ := account.Extra[openai_compat.ExtraKeyResponsesMode].(string)
 		if account.IsOpenAIApiKey() &&
@@ -449,7 +450,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 				zap.Int64("account_id", account.ID),
 				zap.Int("upstream_status", resp.StatusCode),
 			)
-			return s.forwardAsRawChatCompletionsWithStartTime(ctx, c, account, body, defaultMappedModel, startTime)
+			return s.forwardAsRawChatCompletionsWithImageIntent(ctx, c, account, body, defaultMappedModel, canonicalImageIntent)
 		}
 		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
@@ -461,7 +462,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	var result *OpenAIForwardResult
 	var handleErr error
 	if clientStream {
-		result, handleErr = s.handleChatStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime, len(body))
+		result, handleErr = s.handleChatStreamingResponse(ctx, resp, c, account, originalModel, billingModel, upstreamModel, startTime, len(body), canonicalImageIntent)
 	} else {
 		result, handleErr = s.handleChatBufferedStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime)
 	}
@@ -500,6 +501,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		notifyOpenAIAutoReset(*account.ParentAccountID)
 	}
 
+	if result != nil {
+		result.FirstByteMs = firstByteTracker.Value()
+	}
 	return result, handleErr
 }
 
@@ -867,6 +871,7 @@ func (s *OpenAIGatewayService) newOpenAICompatBufferedReadFailoverError(
 // handleChatStreamingResponse reads Responses SSE events from upstream,
 // converts each to Chat Completions SSE chunks, and writes them to the client.
 func (s *OpenAIGatewayService) handleChatStreamingResponse(
+	ctx context.Context,
 	resp *http.Response,
 	c *gin.Context,
 	account *Account,
@@ -935,6 +940,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			Stream:                        true,
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  firstTokenMs,
+			StreamFirstEventMs:            firstByteTracker.StreamEventLatency(),
 		}
 		if searchCount > 0 {
 			out.SearchCount = searchCount

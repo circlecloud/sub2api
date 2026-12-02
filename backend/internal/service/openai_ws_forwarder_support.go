@@ -229,9 +229,15 @@ func normalizeOpenAIWSTerminalEvent(eventType string) string {
 // that were delivered to the client. Callers invoke it only after any hidden
 // failover/recovery decision and a successful downstream write.
 func markOpenAIWSClientVisibleFailure(c *gin.Context, eventType string, payload []byte) {
+	if failure, ok := openAIWSProtocolFailure(eventType, payload); ok {
+		markOpsStreamError(c, failure)
+	}
+}
+
+func openAIWSProtocolFailure(eventType string, payload []byte) (OpsStreamError, bool) {
 	eventType = strings.TrimSpace(eventType)
 	if eventType != "error" && eventType != "response.failed" {
-		return
+		return OpsStreamError{}, false
 	}
 	prefix := "error"
 	if eventType == "response.failed" {
@@ -265,7 +271,25 @@ func markOpenAIWSClientVisibleFailure(c *gin.Context, eventType string, payload 
 	if message == "" {
 		message = "upstream websocket request failed"
 	}
-	MarkOpsStreamFailure(c, errType, code, message, status)
+	if status < 400 || status > 599 {
+		status = http.StatusBadGateway
+	}
+	return OpsStreamError{ErrType: errType, Code: code, Message: message, IntendedStatus: status, CountTowardsSLA: true}, true
+}
+
+// markOpenAIWSFinalUpstreamFailure runs after retry decisions and before any
+// downstream write (including dropped drain frames). Delivery is not required.
+func markOpenAIWSFinalUpstreamFailure(c *gin.Context, eventType string, payload []byte, headers http.Header) {
+	failure, ok := openAIWSProtocolFailure(eventType, payload)
+	if !ok || c == nil {
+		return
+	}
+	if previous, exists := GetOpsStreamError(c); exists && previous.Turn == c.GetInt(OpsStreamTurnKey) {
+		return
+	}
+	detail := openAIWSFailureDetail("protocol_frame", payload, headers, nil)
+	SetOpsUpstreamError(c, failure.IntendedStatus, failure.Message, detail)
+	markOpsStreamError(c, failure)
 }
 
 func openAIWSPayloadTransientStatus(payload []byte) int {
@@ -378,7 +402,29 @@ func (s *OpenAIGatewayService) handleOpenAIWSDialTransientFailure(ctx context.Co
 		}
 		return s.handleOpenAIWSAccountUpstreamErrorOnceForImageIntent(openAIWSAccountUpstreamErrorEffect{}, ctx, account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, true, canonicalModel)
 	}
-	s.handleOpenAIAccountUpstreamError(ctx, account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, canonicalModel)
+	if ShouldRetryProxyPoolSwitchFailover(account, dialErr.StatusCode) ||
+		!shouldCooldownOpenAITransientUpstreamError(dialErr.StatusCode, dialErr.ResponseBody) {
+		return openAIWSAccountUpstreamErrorEffect{}
+	}
+	return s.handleOpenAIWSAccountUpstreamErrorOnce(openAIWSAccountUpstreamErrorEffect{}, ctx, account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, canonicalModel)
+}
+
+// isOpenAIWSMeaningfulEvent delegates to the v2 relay's shared business-event
+// predicate so legacy ingress and passthrough use identical first-event rules.
+// first-token keeps its separate legacy predicate.
+func isOpenAIWSMeaningfulEvent(eventType string, message []byte) bool {
+	return openaiwsv2.IsMeaningfulEvent(eventType, message)
+}
+
+func isOpenAIWSBusinessEvent(eventType string, message []byte) bool {
+	return gjson.ValidBytes(message) && (strings.HasPrefix(eventType, "response.") && eventType != "response.create" || eventType == "error" && isOpenAIWSMeaningfulEvent(eventType, message))
+}
+
+func openAIWSAttemptDuration(start, end time.Time) time.Duration {
+	if end.IsZero() {
+		end = time.Now()
+	}
+	return end.Sub(start)
 }
 
 func isOpenAIWSTokenEvent(eventType string) bool {
@@ -886,6 +932,8 @@ func openAIWSErrorHTTPStatusFromRaw(codeRaw, errTypeRaw string) int {
 		return http.StatusTooManyRequests
 	case isOpenAIWSRateLimitError(codeRaw, errTypeRaw, ""):
 		return http.StatusTooManyRequests
+	case isOpenAIWSBillingLimitedError(codeRaw, errTypeRaw, ""):
+		return http.StatusPaymentRequired
 	default:
 		return http.StatusBadGateway
 	}

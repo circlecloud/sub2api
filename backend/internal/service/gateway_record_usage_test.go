@@ -749,6 +749,48 @@ func TestGatewayServiceRecordUsage_BillingErrorWritesUnsettledUsageLog(t *testin
 	require.Zero(t, usageRepo.lastLog.ActualCost)
 }
 
+func TestGatewayServiceRecordUsage_TimingBreakdown(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value *int
+	}{
+		{name: "missing"},
+		{name: "zero", value: new(int)},
+		{name: "observed", value: func() *int { v := 17; return &v }()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usageRepo := &openAIRecordUsageBestEffortLogRepoStub{}
+			svc := newGatewayRecordUsageServiceForTest(usageRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{})
+			err := svc.RecordUsage(context.Background(), &RecordUsageInput{
+				Result: &ForwardResult{
+					RequestID:          "timing-" + tc.name,
+					Model:              "claude-sonnet-4",
+					Usage:              ClaudeUsage{InputTokens: 10, OutputTokens: 5},
+					Stream:             true,
+					Duration:           time.Second,
+					AuthLatencyMs:      tc.value,
+					RoutingLatencyMs:   tc.value,
+					FirstByteMs:        tc.value,
+					FirstTokenMs:       tc.value,
+					StreamFirstEventMs: tc.value,
+				},
+				APIKey:  &APIKey{ID: 1},
+				User:    &User{ID: 1},
+				Account: &Account{ID: 1},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, usageRepo.lastLog)
+			require.Equal(t, tc.value, usageRepo.lastLog.AuthLatencyMs)
+			require.Equal(t, tc.value, usageRepo.lastLog.RoutingLatencyMs)
+			require.Equal(t, tc.value, usageRepo.lastLog.FirstByteMs)
+			require.Equal(t, tc.value, usageRepo.lastLog.FirstTokenMs)
+			require.Equal(t, tc.value, usageRepo.lastLog.StreamFirstEventMs)
+			require.Nil(t, usageRepo.lastLog.GatewayPrepareLatencyMs)
+			require.Nil(t, usageRepo.lastLog.UpstreamLatencyMs)
+		})
+	}
+}
+
 func TestGatewayServiceRecordUsage_ReasoningEffortPersisted(t *testing.T) {
 	usageRepo := &openAIRecordUsageBestEffortLogRepoStub{}
 	svc := newGatewayRecordUsageServiceForTest(usageRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{})

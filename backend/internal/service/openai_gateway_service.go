@@ -283,6 +283,11 @@ type OpenAIForwardResult struct {
 	UpstreamTerminalEvent string
 	ResponseHeaders       http.Header
 	Duration              time.Duration
+	AuthLatencyMs         *int
+	RoutingLatencyMs      *int
+	GatewayPrepareMs      *int
+	UpstreamLatencyMs     *int
+	FirstByteMs           *int
 	FirstTokenMs          *int
 	ClientDisconnect      bool
 	ImageCount            int
@@ -971,6 +976,10 @@ func resolveOpenAIWSFallbackErrorResponse(err error) (statusCode int, errType st
 	case "upstream_rate_limited":
 		if statusCode == 0 {
 			statusCode = http.StatusTooManyRequests
+		}
+	case "billing_limited":
+		if statusCode == 0 {
+			statusCode = http.StatusPaymentRequired
 		}
 	default:
 		if statusCode == 0 {

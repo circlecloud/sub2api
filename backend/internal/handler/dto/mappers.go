@@ -473,6 +473,7 @@ func accountCredentialsFromService(a *service.Account) map[string]any {
 	}
 	return service.FilterLegacyHeaderOverrideCredentials(a.Credentials)
 }
+
 func AccountFromService(a *service.Account) *Account {
 	if a == nil {
 		return nil
@@ -770,8 +771,13 @@ func usageLogFromServiceUser(l *service.UsageLog) UsageLog {
 		SubscriptionID:            l.SubscriptionID,
 		InputTokens:               l.InputTokens,
 		OutputTokens:              l.OutputTokens,
+		ThinkingTokens:            l.ThinkingTokens,
 		CacheCreationTokens:       l.CacheCreationTokens,
 		CacheReadTokens:           l.CacheReadTokens,
+		TextInputTokens:           l.TextInputTokens,
+		ImageInputTokens:          l.ImageInputTokens,
+		TextOutputTokens:          l.TextOutputTokens,
+		ImageOutputTokens:         l.ImageOutputTokens,
 		CacheCreation5mTokens:     l.CacheCreation5mTokens,
 		CacheCreation1hTokens:     l.CacheCreation1hTokens,
 		CacheCreation30mTokens:    l.CacheCreation30mTokens,
@@ -784,6 +790,11 @@ func usageLogFromServiceUser(l *service.UsageLog) UsageLog {
 		ActualCost:                l.ActualCost,
 		RateMultiplier:            l.RateMultiplier,
 		LongContextBillingApplied: l.LongContextBillingApplied,
+		UpstreamUsageQuantity:     l.UpstreamUsageQuantity,
+		UpstreamUsageUnit:         l.UpstreamUsageUnit,
+		UpstreamUsageUSDPerUnit:   l.UpstreamUsageUSDPerUnit,
+		UpstreamUsageSource:       l.UpstreamUsageSource,
+		ContextUsagePercentage:    l.ContextUsagePercentage,
 		BillingType:               l.BillingType,
 		RequestType:               requestType.String(),
 		Stream:                    stream,
@@ -791,13 +802,19 @@ func usageLogFromServiceUser(l *service.UsageLog) UsageLog {
 		NativeCompactionV2:        l.NativeCompactionV2,
 		DurationMs:                l.DurationMs,
 		FirstTokenMs:              l.FirstTokenMs,
+		FirstByteMs:               l.FirstByteMs,
+		AuthLatencyMs:             l.AuthLatencyMs,
+		RoutingLatencyMs:          l.RoutingLatencyMs,
+		GatewayPrepareLatencyMs:   l.GatewayPrepareLatencyMs,
+		UpstreamLatencyMs:         l.UpstreamLatencyMs,
+		StreamFirstEventMs:        l.StreamFirstEventMs,
 		ImageCount:                l.ImageCount,
+		ImageInputCount:           l.ImageInputCount,
+		FileInputCount:            l.FileInputCount,
 		ImageSize:                 l.ImageSize,
 		ImageInputSize:            l.ImageInputSize,
 		ImageOutputSize:           l.ImageOutputSize,
-		ImageInputTokens:          l.ImageInputTokens,
 		ImageInputCost:            l.ImageInputCost,
-		ImageOutputTokens:         l.ImageOutputTokens,
 		ImageOutputCost:           l.ImageOutputCost,
 		ImageSizeSource:           l.ImageSizeSource,
 		ImageSizeBreakdown:        l.ImageSizeBreakdown,
@@ -893,8 +910,17 @@ func adminUpstreamReasoningEffort(l *service.UsageLog) *string {
 		return nil
 	}
 	requested := userFacingReasoningEffort(l)
-	if requested != nil && service.NormalizeMaxReasoningEffort(*requested) == service.NormalizeMaxReasoningEffort(forwarded) {
-		return nil
+	if requested != nil {
+		requestedValue := service.NormalizeMaxReasoningEffort(*requested)
+		forwardedValue := service.NormalizeMaxReasoningEffort(forwarded)
+		if requestedValue == "" || forwardedValue == "" {
+			// Log values such as auto and none are not group policy values.
+			requestedValue = strings.ToLower(strings.TrimSpace(*requested))
+			forwardedValue = strings.ToLower(forwarded)
+		}
+		if requestedValue == forwardedValue {
+			return nil
+		}
 	}
 	return &forwarded
 }

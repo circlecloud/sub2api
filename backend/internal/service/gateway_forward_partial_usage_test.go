@@ -79,6 +79,107 @@ func newAnthropicOAuthAccountForPartialUsageTest() *Account {
 	}
 }
 
+func TestGatewayService_Forward_ResponseFirstByteTiming(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, stream := range []bool{false, true} {
+		for _, reuseTracker := range []bool{false, true} {
+			name := "non_streaming"
+			if stream {
+				name = "streaming"
+			}
+			if reuseTracker {
+				name += "/existing_zero"
+			}
+			t.Run(name, func(t *testing.T) {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+				parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(`{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hello"}]}`)), PlatformAnthropic)
+				require.NoError(t, err)
+				parsed.Stream = stream
+				responseBody := `{"type":"message","usage":{"input_tokens":3,"output_tokens":2}}`
+				contentType := "application/json"
+				if stream {
+					responseBody = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\n" +
+						"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n" +
+						"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}\n\n" +
+						"data: {\"type\":\"message_stop\"}\n\n"
+					contentType = "text/event-stream"
+				}
+				resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{contentType}}, Body: io.NopCloser(strings.NewReader(responseBody))}
+				if reuseTracker {
+					start := time.Now().Add(-time.Second)
+					tracker := trackResponseFirstByte(resp, start)
+					tracker.MarkAt(start)
+				}
+				svc := newForwardPartialUsageServiceForTest(&anthropicHTTPUpstreamRecorder{resp: resp})
+				result, err := svc.Forward(context.Background(), c, newAnthropicOAuthAccountForPartialUsageTest(), parsed)
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Equal(t, 3, result.Usage.InputTokens)
+				require.Equal(t, 2, result.Usage.OutputTokens)
+				require.NotNil(t, result.FirstByteMs)
+				if reuseTracker {
+					require.Zero(t, *result.FirstByteMs, "the existing response tracker owns the attempt origin")
+				}
+				if stream {
+					require.NotNil(t, result.FirstTokenMs)
+					require.NotNil(t, result.StreamFirstEventMs)
+					require.InDelta(t, *result.FirstTokenMs, *result.FirstByteMs+*result.StreamFirstEventMs, 1)
+				} else {
+					require.Nil(t, result.FirstTokenMs)
+					require.Nil(t, result.StreamFirstEventMs)
+				}
+			})
+		}
+	}
+}
+
+func TestGatewayService_Forward_EmptyResponseKeepsFirstByteMissing(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(`{"model":"claude-sonnet-4-5","stream":true,"messages":[{"role":"user","content":"hello"}]}`)), PlatformAnthropic)
+	require.NoError(t, err)
+	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(""))}
+	svc := newForwardPartialUsageServiceForTest(&anthropicHTTPUpstreamRecorder{resp: resp})
+	result, err := svc.Forward(context.Background(), c, newAnthropicOAuthAccountForPartialUsageTest(), parsed)
+	require.Error(t, err)
+	require.Nil(t, result)
+	require.Nil(t, responseFirstByteTracker(resp, time.Now()).Value())
+}
+
+func TestGatewayService_Forward_FirstByteTimingIsolatedAcrossRetries(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(`{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hello"}]}`)), PlatformAnthropic)
+	require.NoError(t, err)
+	failed := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("invalid json"))}
+	failedStart := time.Now().Add(-time.Second)
+	failedTracker := trackResponseFirstByte(failed, failedStart)
+	failedTracker.MarkAt(failedStart.Add(900 * time.Millisecond))
+	upstream := &anthropicHTTPUpstreamRecorder{resp: failed}
+	svc := newForwardPartialUsageServiceForTest(upstream)
+	account := newAnthropicOAuthAccountForPartialUsageTest()
+	result, err := svc.Forward(context.Background(), c, account, parsed)
+	require.Error(t, err)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Nil(t, result)
+
+	succeeded := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"usage":{"input_tokens":1,"output_tokens":1}}`))}
+	successStart := time.Now()
+	successTracker := trackResponseFirstByte(succeeded, successStart)
+	successTracker.MarkAt(successStart)
+	upstream.resp = succeeded
+	result, err = svc.Forward(context.Background(), c, account, parsed)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.FirstByteMs)
+	require.Zero(t, *result.FirstByteMs, "the successful attempt must not inherit the failed response's timing")
+	require.Equal(t, 900, *failedTracker.Value())
+}
+
 func TestGatewayService_Forward_StreamMissingTerminalPreservesPartialUsage(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -125,6 +226,9 @@ func TestGatewayService_Forward_StreamMissingTerminalPreservesPartialUsage(t *te
 	require.Equal(t, 5, result.Usage.OutputTokens)
 	require.Equal(t, "rid-partial", result.RequestID)
 	require.NotNil(t, result.FirstTokenMs)
+	require.NotNil(t, result.FirstByteMs)
+	require.NotNil(t, result.StreamFirstEventMs)
+	require.InDelta(t, *result.FirstTokenMs, *result.FirstByteMs+*result.StreamFirstEventMs, 1)
 }
 
 func TestGatewayService_Forward_StreamReadErrorAfterOutputPreservesPartialUsage(t *testing.T) {
@@ -156,6 +260,7 @@ func TestGatewayService_Forward_StreamReadErrorAfterOutputPreservesPartialUsage(
 	require.NotNil(t, result, "已写出内容后的读错误必须保留部分 usage")
 	require.Equal(t, 9, result.Usage.InputTokens)
 	require.Equal(t, 4, result.Usage.CacheCreationInputTokens)
+	require.NotNil(t, result.FirstByteMs)
 }
 
 func TestGatewayService_Forward_StreamErrorWithoutUsageReturnsNilResult(t *testing.T) {

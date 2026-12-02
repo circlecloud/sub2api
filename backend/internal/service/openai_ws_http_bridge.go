@@ -603,7 +603,6 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		c.Set("openai_ws_http_bridge", true)
 	}
 
-	turnStart := time.Now()
 	rejectedFieldRetryState := newOpenAIResponsesRejectedFieldRetryState(body)
 	var resp *http.Response
 	for {
@@ -648,6 +647,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 				turn,
 				truncateOpenAIWSLogValue(retryReason, openAIWSLogValueMaxLen),
 			)
+			turnStart = time.Now()
 			body = retryBody
 			payloadBytes = len(body)
 			continue
@@ -676,6 +676,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		}
 		return nil, fmt.Errorf("upstream http bridge error: status=%d message=%s", resp.StatusCode, upstreamMsg)
 	}
+	firstByteTracker := trackResponseFirstByte(resp, turnStart)
 	defer func() { _ = resp.Body.Close() }()
 	stopCancelBody := context.AfterFunc(ctx, func() { _ = resp.Body.Close() })
 	defer stopCancelBody()
@@ -686,6 +687,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	responseID := ""
 	usage := OpenAIUsage{}
 	imageCounter := newOpenAIImageOutputCounter()
+	var finishedAt time.Time
 	var firstTokenMs *int
 	reqStream := openAIWSPayloadBoolFromRaw(body, "stream", true)
 	eventCount := 0
@@ -735,8 +737,10 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			OpenAIWSMode:                  true,
 			UpstreamTerminalEvent:         upstreamTerminalEvent,
 			ResponseHeaders:               cloneHeader(resp.Header),
-			Duration:                      time.Since(turnStart),
+			Duration:                      openAIWSAttemptDuration(turnStart, finishedAt),
 			FirstTokenMs:                  firstTokenMs,
+			FirstByteMs:                   firstByteTracker.Value(),
+			StreamFirstEventMs:            firstByteTracker.StreamEventLatency(),
 		}
 		if replayInput := replayCollector.Items(); len(replayInput) > 0 {
 			result.wsReplayInput = replayInput
@@ -839,9 +843,14 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		}
 		if isOpenAIWSTokenEvent(eventType) {
 			tokenEventCount++
+		}
+		if isOpenAIWSTerminalEvent(eventType) && finishedAt.IsZero() {
+			finishedAt = time.Now()
+		}
+		if isOpenAIWSTokenEvent(eventType) {
 			if firstTokenMs == nil {
-				ms := int(time.Since(turnStart).Milliseconds())
-				firstTokenMs = &ms
+				firstTokenAt := time.Now()
+				firstTokenMs, _ = firstByteTracker.RecordOutputAt(firstTokenAt)
 			}
 		}
 		if openAIWSMessageShouldParseUsage(eventType, upstreamMessage) {

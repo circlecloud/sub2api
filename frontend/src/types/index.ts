@@ -2162,8 +2162,15 @@ export interface UsageLog {
 
   input_tokens: number
   output_tokens: number
+  thinking_tokens: number
   cache_creation_tokens: number
   cache_read_tokens: number
+  text_input_tokens: number
+  image_input_tokens: number
+  text_output_tokens: number
+  image_output_tokens: number
+  image_input_count: number
+  file_input_count: number
   cache_creation_5m_tokens: number
   cache_creation_1h_tokens: number
   cache_creation_30m_tokens?: number
@@ -2177,6 +2184,10 @@ export interface UsageLog {
   actual_cost: number
   rate_multiplier: number
   long_context_billing_applied: boolean
+  upstream_usage_quantity?: number | null
+  upstream_usage_unit?: string | null
+  upstream_usage_usd_per_unit?: number | null
+  upstream_usage_source?: string | null
   billing_type: number
 
   request_type?: UsageRequestType
@@ -2185,6 +2196,12 @@ export interface UsageLog {
   native_compaction_v2: boolean
   duration_ms: number | null
   first_token_ms: number | null
+  first_byte_ms?: number | null
+  auth_latency_ms?: number | null
+  routing_latency_ms?: number | null
+  gateway_prepare_latency_ms?: number | null
+  upstream_latency_ms?: number | null
+  stream_first_event_ms?: number | null
 
   // 图片生成字段
   image_count: number
@@ -2193,10 +2210,9 @@ export interface UsageLog {
   image_output_size: string | null
   image_size_source: ImageSizeSource | null
   image_size_breakdown: ImageSizeBreakdown | null
-  image_input_tokens: number
   image_input_cost: number
-  image_output_tokens: number
   image_output_cost: number
+  media_type?: string | null
 
   // User-Agent
   user_agent: string | null

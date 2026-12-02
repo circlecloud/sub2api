@@ -246,6 +246,16 @@ func (l *openAIWSConnLease) ReadMessageWithContextTimeout(ctx context.Context, t
 	return conn.readMessageWithContextTimeout(ctx, timeout)
 }
 
+func (l *openAIWSConnLease) MessageFirstByteAt() time.Time {
+	conn, err := l.activeConn()
+	if err != nil {
+		return time.Time{}
+	}
+	conn.readMu.Lock()
+	defer conn.readMu.Unlock()
+	return conn.messageFirstByteAt
+}
+
 func (l *openAIWSConnLease) PingWithTimeout(timeout time.Duration) error {
 	conn, err := l.activeConn()
 	if err != nil {
@@ -282,6 +292,23 @@ func (l *openAIWSConnLease) Release() {
 	}
 }
 
+type openAIWSReadResult struct {
+	payload     []byte
+	firstByteAt time.Time
+}
+
+// readOpenAIWSMessage 在同一读取者开始下一次读取前，将消息与其首字节时间绑定。
+func readOpenAIWSMessage(ws openAIWSClientConn, ctx context.Context) (openAIWSReadResult, error) {
+	payload, err := ws.ReadMessage(ctx)
+	result := openAIWSReadResult{payload: payload}
+	if err == nil {
+		if timed, ok := ws.(interface{ MessageFirstByteAt() time.Time }); ok {
+			result.firstByteAt = timed.MessageFirstByteAt()
+		}
+	}
+	return result, err
+}
+
 type openAIWSConn struct {
 	id string
 	ws openAIWSClientConn
@@ -300,9 +327,12 @@ type openAIWSConn struct {
 	responseCreateSent bool // guarded by writeMu
 	initialWebSearch   bool // guarded by writeMu
 
+	// messageFirstByteAt 是消费者最后一次读取的快照，由 readMu 保护。
+	messageFirstByteAt time.Time
+
 	// readerLoopResults 非 nil 表示池为该连接常驻了读循环：coder/websocket 只在
 	// 阻塞读期间应答上游 ping，空闲连接没有读循环会被上游按保活超时关闭。
-	readerLoopResults    chan []byte
+	readerLoopResults    chan openAIWSReadResult
 	readerLoopErrMu      sync.Mutex
 	readerLoopErr        error
 	readerLoopPeerClosed atomic.Bool
@@ -330,7 +360,7 @@ func newOpenAIWSConn(id string, _ int64, ws openAIWSClientConn, handshakeHeaders
 	conn.createdAtNano.Store(now.UnixNano())
 	conn.lastUsedNano.Store(now.UnixNano())
 	if capable, ok := ws.(openAIWSReaderLoopCapable); ok && capable.RequiresReaderLoop() {
-		conn.readerLoopResults = make(chan []byte, 1)
+		conn.readerLoopResults = make(chan openAIWSReadResult, 1)
 		go conn.runReaderLoop()
 	}
 	return conn
@@ -339,7 +369,7 @@ func newOpenAIWSConn(id string, _ int64, ws openAIWSClientConn, handshakeHeaders
 func (c *openAIWSConn) runReaderLoop() {
 	defer close(c.readerLoopResults)
 	for {
-		payload, err := c.ws.ReadMessage(context.Background())
+		result, err := readOpenAIWSMessage(c.ws, context.Background())
 		if err != nil {
 			c.readerLoopErrMu.Lock()
 			c.readerLoopErr = err
@@ -374,7 +404,7 @@ func (c *openAIWSConn) runReaderLoop() {
 			return
 		}
 		select {
-		case c.readerLoopResults <- payload:
+		case c.readerLoopResults <- result:
 		case <-c.closedCh:
 			return
 		}
@@ -427,8 +457,8 @@ func (c *openAIWSConn) leaseTokenUsable() bool {
 		// 只记事件类型，不记报文原文，避免模型输出进日志。
 		eventType := ""
 		select {
-		case payload := <-c.readerLoopResults:
-			eventType = effectiveOpenAISSEEventType(payload, "")
+		case result := <-c.readerLoopResults:
+			eventType = effectiveOpenAISSEEventType(result.payload, "")
 		default:
 		}
 		logOpenAIWSModeWarn(
@@ -645,6 +675,7 @@ func (c *openAIWSConn) readMessageWithContextTimeout(parent context.Context, tim
 func (c *openAIWSConn) readMessage(readCtx context.Context) ([]byte, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
+	c.messageFirstByteAt = time.Time{}
 	if c.ws == nil {
 		return nil, errOpenAIWSConnClosed
 	}
@@ -652,20 +683,22 @@ func (c *openAIWSConn) readMessage(readCtx context.Context) ([]byte, error) {
 		readCtx = context.Background()
 	}
 	if c.readerLoopResults == nil {
-		payload, err := c.ws.ReadMessage(readCtx)
+		result, err := readOpenAIWSMessage(c.ws, readCtx)
 		if err != nil {
 			return nil, err
 		}
+		c.messageFirstByteAt = result.firstByteAt
 		c.touch()
-		return payload, nil
+		return result.payload, nil
 	}
 	select {
-	case payload, ok := <-c.readerLoopResults:
+	case result, ok := <-c.readerLoopResults:
 		if !ok {
 			return nil, c.readerLoopError()
 		}
+		c.messageFirstByteAt = result.firstByteAt
 		c.touch()
-		return payload, nil
+		return result.payload, nil
 	case <-readCtx.Done():
 		// 与库在 ctx 取消时切断连接的语义一致：读超时后消息边界已不可信，且对端多半
 		// 已不响应，直接切断而不做关闭握手。

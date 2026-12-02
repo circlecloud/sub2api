@@ -1919,18 +1919,50 @@ func (r *contentModerationHandlerTestRepo) resetLogs() {
 	r.logs = nil
 }
 
-func (r *contentModerationHandlerTestRepo) logSnapshot() []service.ContentModerationLog {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]service.ContentModerationLog(nil), r.logs...)
+func TestLogOpenAIAccountSelectFailure_EmitsFailureReasonFields(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	reqLog := zap.New(core)
+	decision := service.OpenAIAccountScheduleDecision{
+		Layer:                  "load_balance",
+		CandidateCount:         0,
+		WarmPoolTried:          true,
+		WarmPoolCandidateCount: 0,
+		FailureReason:          "warm_pool_empty",
+		FailureDetail:          "schedulable_accounts=0 warm_pool_candidates=0",
+	}
+
+	logOpenAIAccountSelectFailure(nil, reqLog, "openai.account_select_failed", decision, service.ErrNoAvailableAccounts, 2)
+
+	entries := logs.All()
+	require.Len(t, entries, 1)
+	require.Equal(t, "openai.account_select_failed", entries[0].Message)
+	fields := entries[0].ContextMap()
+	require.Equal(t, "load_balance", fields["layer"])
+	require.EqualValues(t, 0, fields["candidate_count"])
+	require.EqualValues(t, 2, fields["excluded_account_count"])
+	require.EqualValues(t, true, fields["warm_pool_tried"])
+	require.EqualValues(t, 0, fields["warm_pool_candidate_count"])
+	require.Equal(t, "warm_pool_empty", fields["failure_reason"])
+	require.Equal(t, "schedulable_accounts=0 warm_pool_candidates=0", fields["failure_detail"])
 }
 
 func (r *contentModerationHandlerTestRepo) ListLogs(ctx context.Context, filter service.ContentModerationLogFilter) ([]service.ContentModerationLog, *pagination.PaginationResult, error) {
 	return nil, nil, nil
 }
 
-func (r *contentModerationHandlerTestRepo) CountFlaggedByUserSince(ctx context.Context, userID int64, since time.Time, excludeCyberPolicy bool) (int, error) {
-	return 0, nil
+func TestLogOpenAIAccountSelectFailure_InfersReasonFromErrorWhenDecisionMissing(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	reqLog := zap.New(core)
+	err := fmt.Errorf("no available OpenAI accounts supporting model: gpt-5.4: %w", service.ErrNoAvailableAccounts)
+
+	logOpenAIAccountSelectFailure(nil, reqLog, "openai.account_select_failed", service.OpenAIAccountScheduleDecision{}, err, 0)
+
+	entries := logs.All()
+	require.Len(t, entries, 1)
+	fields := entries[0].ContextMap()
+	require.Equal(t, "no_available_accounts", fields["failure_reason"])
+	require.Equal(t, err.Error(), fields["failure_detail"])
+	require.Equal(t, err.Error(), fields["error"])
 }
 
 func (r *contentModerationHandlerTestRepo) SearchModerationAccounts(context.Context, service.ContentModerationAccountSearchFilter) ([]service.ContentModerationExcludedAccount, error) {
@@ -3751,6 +3783,354 @@ func TestOpenAIHandler_InstructionsInjection(t *testing.T) {
 	result, setErr := sjson.SetBytes(validBody, "instructions", "hello")
 	require.NoError(t, setErr)
 	require.True(t, gjson.ValidBytes(result))
+}
+
+func TestSetContextLatencyMsIfAbsent(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+
+	setContextLatencyMsIfAbsent(c, service.OpsRoutingLatencyMsKey, 12)
+	setContextLatencyMsIfAbsent(c, service.OpsRoutingLatencyMsKey, 99)
+
+	ms, ok := getContextInt64(c, service.OpsRoutingLatencyMsKey)
+	require.True(t, ok)
+	require.EqualValues(t, 12, ms)
+}
+
+func TestAttachOpenAITimingBreakdownIsolatesSelectedAttempts(t *testing.T) {
+	for _, nextAccount := range []int64{1, 2} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		setOpsSelectedAccount(c, 1)
+		service.SetOpsLatencyMs(c, service.OpsFirstByteLatencyMsKey, 80)
+		service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, 120)
+		service.SetOpsLatencyMs(c, service.OpsStreamFirstEventLatencyMsKey, 40)
+		setOpsSelectedAccount(c, nextAccount)
+		result := &service.OpenAIForwardResult{}
+		attachOpenAITimingBreakdownFromContext(c, result)
+		require.Nil(t, result.FirstByteMs)
+		require.Nil(t, result.FirstTokenMs)
+		require.Nil(t, result.StreamFirstEventMs)
+		service.SetOpsLatencyMs(c, service.OpsFirstByteLatencyMsKey, 0)
+		service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, 0)
+		service.SetOpsLatencyMs(c, service.OpsStreamFirstEventLatencyMsKey, 0)
+		attachOpenAITimingBreakdownFromContext(c, result)
+		require.Equal(t, 0, *result.FirstByteMs)
+		require.Equal(t, 0, *result.FirstTokenMs)
+		require.Equal(t, 0, *result.StreamFirstEventMs)
+	}
+}
+
+func TestAttachOpenAITimingBreakdownFromContext(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+
+	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, 11)
+	service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, 22)
+	service.SetOpsLatencyMs(c, service.OpsGatewayPrepareLatencyMsKey, 33)
+	service.SetOpsLatencyMs(c, service.OpsUpstreamLatencyMsKey, 44)
+	service.SetOpsLatencyMs(c, service.OpsStreamFirstEventLatencyMsKey, 55)
+	service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, 66)
+	service.SetOpsLatencyMs(c, service.OpsFirstByteLatencyMsKey, 77)
+
+	result := &service.OpenAIForwardResult{}
+	attachOpenAITimingBreakdownFromContext(c, result)
+
+	require.NotNil(t, result.AuthLatencyMs)
+	require.NotNil(t, result.RoutingLatencyMs)
+	require.NotNil(t, result.GatewayPrepareMs)
+	require.NotNil(t, result.UpstreamLatencyMs)
+	require.NotNil(t, result.StreamFirstEventMs)
+	require.NotNil(t, result.FirstTokenMs)
+	require.NotNil(t, result.FirstByteMs)
+	assert.Equal(t, 11, *result.AuthLatencyMs)
+	assert.Equal(t, 22, *result.RoutingLatencyMs)
+	assert.Equal(t, 33, *result.GatewayPrepareMs)
+	assert.Equal(t, 44, *result.UpstreamLatencyMs)
+	assert.Equal(t, 55, *result.StreamFirstEventMs)
+	assert.Equal(t, 66, *result.FirstTokenMs)
+	assert.Equal(t, 77, *result.FirstByteMs)
+
+	fallbackResult := &service.OpenAIForwardResult{}
+	fallbackCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	service.SetOpsLatencyMs(fallbackCtx, service.OpsFirstByteLatencyMsKey, 88)
+	attachOpenAITimingBreakdownFromContext(fallbackCtx, fallbackResult)
+	assert.Nil(t, fallbackResult.FirstTokenMs, "first_byte_ms must not be used as TTFT fallback")
+}
+
+func TestAttachOpenAITimingBreakdownPreservesOutputMeasurements(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	service.SetOpsLatencyMs(c, service.OpsFirstByteLatencyMsKey, 111)
+	service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, 222)
+	service.SetOpsLatencyMs(c, service.OpsStreamFirstEventLatencyMsKey, 333)
+	zero := 0
+	result := &service.OpenAIForwardResult{FirstByteMs: &zero, FirstTokenMs: &zero, StreamFirstEventMs: &zero}
+	attachOpenAITimingBreakdownFromContext(c, result)
+	require.Equal(t, 0, *result.FirstByteMs)
+	require.Equal(t, 0, *result.FirstTokenMs)
+	require.Equal(t, 0, *result.StreamFirstEventMs)
+
+	emptyContext, _ := gin.CreateTestContext(httptest.NewRecorder())
+	missing := &service.OpenAIForwardResult{}
+	attachOpenAITimingBreakdownFromContext(emptyContext, missing)
+	require.Nil(t, missing.FirstByteMs)
+	require.Nil(t, missing.FirstTokenMs)
+	require.Nil(t, missing.StreamFirstEventMs)
+
+	service.SetOpsLatencyMs(emptyContext, service.OpsAuthLatencyMsKey, 0)
+	service.SetOpsLatencyMs(emptyContext, service.OpsRoutingLatencyMsKey, 0)
+	service.SetOpsLatencyMs(emptyContext, service.OpsFirstByteLatencyMsKey, 0)
+	service.SetOpsLatencyMs(emptyContext, service.OpsTimeToFirstTokenMsKey, 0)
+	service.SetOpsLatencyMs(emptyContext, service.OpsStreamFirstEventLatencyMsKey, 0)
+	attachOpenAITimingBreakdownFromContext(emptyContext, missing)
+	service.SetOpsLatencyMs(emptyContext, service.OpsTimeToFirstTokenMsKey, 999)
+	require.NotNil(t, missing.AuthLatencyMs)
+	require.NotNil(t, missing.RoutingLatencyMs)
+	require.NotNil(t, missing.FirstByteMs)
+	require.NotNil(t, missing.FirstTokenMs)
+	require.NotNil(t, missing.StreamFirstEventMs)
+	require.Zero(t, *missing.AuthLatencyMs)
+	require.Zero(t, *missing.RoutingLatencyMs)
+	require.Zero(t, *missing.FirstByteMs)
+	require.Zero(t, *missing.FirstTokenMs)
+	require.Zero(t, *missing.StreamFirstEventMs)
+}
+
+func TestOpenAIMessages_UsageCapturesTimingAndChannelFieldsBeforeAsyncTask(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		for _, withOutput := range []bool{false, true} {
+			t.Run(fmt.Sprintf("partial=%t/output=%t", partial, withOutput), func(t *testing.T) {
+				groupID := int64(260)
+				account := service.Account{
+					ID: 306, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+					Status: service.StatusActive, Schedulable: true, Concurrency: 1,
+					GroupIDs: []int64{groupID}, Credentials: map[string]any{"api_key": "sk-messages-timing"},
+				}
+				stream := "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_messages_timing\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n"
+				if withOutput {
+					stream += "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hello\"}\n\n"
+				}
+				if !partial {
+					stream += "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_messages_timing\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n"
+				}
+				upstream := &openAIHandlerHTTPUpstreamStub{
+					statusCode: http.StatusOK,
+					headers:    http.Header{"Content-Type": []string{"text/event-stream"}},
+					body:       stream,
+				}
+				created := make(chan *service.UsageLog, 2)
+				usageRepo := &openAIHandlerUsageLogRepoStub{created: created}
+				h := newOpenAIHandlerForEndpointCapabilityTestWithUsageRepo(t, []service.Account{account}, &config.Config{}, upstream, usageRepo)
+				pool := service.NewUsageRecordWorkerPoolWithOptions(service.UsageRecordWorkerPoolOptions{
+					WorkerCount: 1, QueueSize: 10, TaskTimeout: time.Second, OverflowPolicy: "sync",
+				})
+				h.usageRecordWorkerPool = pool
+				block := make(chan struct{})
+				started := make(chan struct{})
+				var releaseOnce sync.Once
+				releaseWorker := func() { releaseOnce.Do(func() { close(block) }) }
+				t.Cleanup(func() {
+					releaseWorker()
+					pool.Stop()
+				})
+				h.submitUsageRecordTask(context.Background(), func(context.Context) {
+					close(started)
+					<-block
+				})
+				select {
+				case <-started:
+				case <-time.After(time.Second):
+					t.Fatal("usage worker did not start")
+				}
+
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/messages", strings.NewReader(`{"model":"gpt-5.4","max_tokens":32,"messages":[{"role":"user","content":"hello"}],"stream":true}`))
+				c.Request.Header.Set("Content-Type", "application/json")
+				c.Request.Header.Set("User-Agent", "messages-timing-client")
+				c.Request.Header.Set("X-Session-Id", "messages-timing-session")
+				c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+					ID: 106, UserID: 1, GroupID: &groupID, User: &service.User{ID: 1, Balance: 100},
+					Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI, Status: service.StatusActive, AllowMessagesDispatch: true},
+				})
+				c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1, Concurrency: 1})
+
+				h.Messages(c)
+				require.Len(t, upstream.requests, 1, "response=%s", rec.Body.String())
+				require.Zero(t, usageRepo.snapshot().calls, "usage is queued behind the blocked worker")
+				expectedTiming := make(map[string]int64)
+				for _, key := range []string{
+					service.OpsAuthLatencyMsKey, service.OpsRoutingLatencyMsKey,
+					service.OpsGatewayPrepareLatencyMsKey, service.OpsUpstreamLatencyMsKey,
+					service.OpsFirstByteLatencyMsKey, service.OpsTimeToFirstTokenMsKey,
+					service.OpsStreamFirstEventLatencyMsKey,
+				} {
+					if value, ok := getContextInt64(c, key); ok {
+						expectedTiming[key] = value
+					}
+					service.SetOpsLatencyMs(c, key, 999)
+				}
+				// Model and endpoint reads would now observe a different request if
+				// the queued task still accessed the Gin context.
+				c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", nil).WithContext(context.WithValue(context.Background(), ctxkey.RequestedPublicModel, "later-model"))
+				releaseWorker()
+				usageLog := awaitOpenAIHandlerUsageLog(t, created)
+				require.Equal(t, 5, usageLog.InputTokens)
+				require.Equal(t, 2, usageLog.OutputTokens)
+				require.Equal(t, "gpt-5.4", usageLog.RequestedModel)
+				require.NotNil(t, usageLog.InboundEndpoint)
+				require.Equal(t, "/v1/messages", *usageLog.InboundEndpoint)
+				require.NotNil(t, usageLog.UpstreamEndpoint)
+				require.Equal(t, "/v1/responses", *usageLog.UpstreamEndpoint)
+				require.NotNil(t, usageLog.UserAgent)
+				require.Equal(t, "messages-timing-client", *usageLog.UserAgent)
+				require.NotNil(t, usageLog.SessionID)
+				require.Equal(t, "messages-timing-session", *usageLog.SessionID)
+				for key, value := range map[string]*int{
+					service.OpsAuthLatencyMsKey:             usageLog.AuthLatencyMs,
+					service.OpsRoutingLatencyMsKey:          usageLog.RoutingLatencyMs,
+					service.OpsGatewayPrepareLatencyMsKey:   usageLog.GatewayPrepareLatencyMs,
+					service.OpsUpstreamLatencyMsKey:         usageLog.UpstreamLatencyMs,
+					service.OpsFirstByteLatencyMsKey:        usageLog.FirstByteMs,
+					service.OpsTimeToFirstTokenMsKey:        usageLog.FirstTokenMs,
+					service.OpsStreamFirstEventLatencyMsKey: usageLog.StreamFirstEventMs,
+				} {
+					if want, ok := expectedTiming[key]; ok {
+						require.NotNil(t, value, key)
+						require.EqualValues(t, want, *value, key)
+					} else {
+						require.Nil(t, value, key)
+					}
+				}
+				require.NotNil(t, usageLog.AuthLatencyMs)
+				require.NotNil(t, usageLog.RoutingLatencyMs)
+				require.NotNil(t, usageLog.FirstByteMs)
+				if withOutput {
+					require.NotNil(t, usageLog.FirstTokenMs)
+					require.NotNil(t, usageLog.StreamFirstEventMs)
+					require.Contains(t, []int{0, 1}, *usageLog.FirstTokenMs-*usageLog.FirstByteMs-*usageLog.StreamFirstEventMs)
+				} else {
+					require.Nil(t, usageLog.FirstTokenMs)
+					require.Nil(t, usageLog.StreamFirstEventMs)
+				}
+				require.Equal(t, 1, usageRepo.snapshot().calls)
+			})
+		}
+	}
+}
+
+func TestOpenAIMessages_ClientDisconnectRecordsObservedUsageOnce(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	for _, disconnect := range []string{"write_failure", "canceled_context"} {
+		for _, tt := range []struct {
+			name       string
+			usage      string
+			nilResult  bool
+			wantCalls  int
+			wantInput  int
+			wantOutput int
+			wantCache  int
+			wantWrite  int
+		}{
+			{name: "input_output", usage: `{"input_tokens":5,"output_tokens":2}`, wantCalls: 1, wantInput: 5, wantOutput: 2},
+			{name: "cache_only", usage: `{"input_tokens":5,"output_tokens":0,"input_tokens_details":{"cached_tokens":3},"cache_creation_input_tokens":2}`, wantCalls: 1, wantCache: 3, wantWrite: 2},
+			{name: "zero_usage", usage: `{"input_tokens":0,"output_tokens":0}`},
+			{name: "missing_usage"},
+			{name: "nil_result", nilResult: true},
+		} {
+			if disconnect == "write_failure" && tt.nilResult {
+				continue // A nil result carries no disconnect flag; cancellation covers it.
+			}
+			t.Run(disconnect+"/"+tt.name, func(t *testing.T) {
+				groupID := int64(261)
+				account := service.Account{
+					ID: 307, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+					Status: service.StatusActive, Schedulable: true, Concurrency: 1,
+					GroupIDs: []int64{groupID}, Credentials: map[string]any{"api_key": "sk-messages-disconnect"},
+				}
+				requestCtx, cancelRequest := context.WithCancel(context.Background())
+				defer cancelRequest()
+				response := `{"id":"resp_disconnect","model":"gpt-5.4","status":"in_progress","output":[]}`
+				if tt.usage != "" {
+					response = strings.TrimSuffix(response, "}") + `,"usage":` + tt.usage + `}`
+				}
+				// The upstream ends before response.completed, returning partial usage + error.
+				stream := "data: {\"type\":\"response.created\",\"response\":" + response + "}\n\n" +
+					"data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hello\"}\n\n"
+				upstream := &openAIHandlerHTTPUpstreamStub{
+					responder: func(req *http.Request, _ int64) (*http.Response, error) {
+						if disconnect == "canceled_context" {
+							cancelRequest()
+						}
+						if tt.nilResult {
+							return nil, context.Canceled
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK, Request: req,
+							Header: http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"req_messages_disconnect"}},
+							Body:   io.NopCloser(strings.NewReader(stream)),
+						}, nil
+					},
+				}
+				usageRepo := &openAIHandlerUsageLogRepoStub{}
+				billingRepo := &openAIHandlerUsageBillingRepoStub{}
+				user := &service.User{ID: 1, Balance: 100, Concurrency: 1}
+				cfg := &config.Config{RunMode: config.RunModeStandard}
+				cfg.Default.RateMultiplier = 1
+				// Per-request pricing makes an empty usage submission charge real money.
+				price := 0.25
+				channelService := service.NewChannelService(openAIHandlerChannelRepoStub{
+					channels: []service.Channel{{
+						ID: 2610, Status: service.StatusActive, GroupIDs: []int64{groupID},
+						ModelPricing: []service.ChannelModelPricing{{Platform: service.PlatformOpenAI, Models: []string{"gpt-5.4"}, BillingMode: service.BillingModePerRequest, PerRequestPrice: &price}},
+					}},
+					groupPlatforms: map[int64]string{groupID: service.PlatformOpenAI},
+				}, nil, nil, nil, nil)
+				resolver := service.NewModelPricingResolver(channelService, service.NewBillingService(cfg, nil))
+				backup := account
+				backup.ID++
+				h := newOpenAIHandlerForEndpointCapabilityTestWithUsageBillingDeps(t, []service.Account{account, backup}, cfg, upstream, usageRepo, billingRepo, &openAIHandlerUserRepoStub{user: user}, &openAIHandlerUserSubscriptionRepoStub{}, channelService, resolver)
+
+				writer := &openAIHandlerFailingStreamWriter{}
+				if disconnect == "write_failure" {
+					writer.failSubstring = "data:"
+				}
+				c, _ := gin.CreateTestContext(writer)
+				c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/messages", strings.NewReader(`{"model":"gpt-5.4","max_tokens":32,"messages":[{"role":"user","content":"hello"}],"stream":true}`)).WithContext(requestCtx)
+				c.Request.Header.Set("Content-Type", "application/json")
+				c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+					ID: 107, UserID: user.ID, GroupID: &groupID, User: user, Status: service.StatusActive,
+					Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI, Status: service.StatusActive, RateMultiplier: 1, AllowMessagesDispatch: true},
+				})
+				c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: user.ID, Concurrency: 1})
+
+				h.Messages(c)
+
+				require.Len(t, upstream.requests, 1, "disconnect must not retry or switch accounts: %s", writer.body.String())
+				require.Equal(t, "/v1/responses", upstream.lastReq.URL.Path)
+				require.NotContains(t, writer.body.String(), `"type":"error"`, "disconnect must not append a fallback error")
+				if disconnect == "write_failure" {
+					require.NoError(t, requestCtx.Err(), "exercise the result flag independently of context cancellation")
+				} else {
+					require.ErrorIs(t, requestCtx.Err(), context.Canceled)
+				}
+				logged := usageRepo.snapshot()
+				require.Equal(t, tt.wantCalls, logged.calls, "record only observed usage, exactly once")
+				require.Equal(t, tt.wantCalls, billingRepo.calls, "empty and nil results must not incur a per-request charge")
+				if tt.wantCalls == 0 {
+					return
+				}
+				require.NoError(t, logged.lastContextErr, "usage recording must survive client cancellation")
+				require.Equal(t, tt.wantInput, logged.lastLog.InputTokens)
+				require.Equal(t, tt.wantOutput, logged.lastLog.OutputTokens)
+				require.Equal(t, tt.wantCache, logged.lastLog.CacheReadTokens)
+				require.Equal(t, tt.wantWrite, logged.lastLog.CacheCreationTokens)
+				require.InDelta(t, price, billingRepo.lastCommand.BalanceCost, 1e-12)
+			})
+		}
+	}
 }
 
 func TestOpenAIResponses_ChannelModelRestrictionPreservesDetailForNativeRequest(t *testing.T) {
