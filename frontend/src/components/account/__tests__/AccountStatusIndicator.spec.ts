@@ -51,6 +51,93 @@ function makeAccount(overrides: Partial<Account>): Account {
 }
 
 describe('AccountStatusIndicator', () => {
+  const future = '2099-01-01T00:00:00Z'
+  const modelLimit = { rate_limited_at: '2026-01-01T00:00:00Z', rate_limit_reset_at: future }
+
+  it.each([
+    ['账号错误', { status: 'error', error_message: 'Full error details' }, 'Full error details'],
+    ['429', { rate_limit_reset_at: future }, 'admin.accounts.status.rateLimitedUntil'],
+    ['529', { overload_until: future }, 'admin.accounts.status.overloadedUntil'],
+    ['模型限流', { extra: { model_rate_limits: { model: modelLimit } } }, 'admin.accounts.status.modelRateLimitedUntil'],
+    ['积分超量', { extra: { allow_overages: true, model_rate_limits: { model: modelLimit } } }, 'admin.accounts.status.modelCreditOveragesUntil'],
+    ['积分耗尽', { extra: { model_rate_limits: { AICredits: modelLimit } } }, 'admin.accounts.status.creditsExhaustedUntil'],
+  ] as const)('%s 入口支持触屏切换、键盘聚焦、Escape 与外部点击关闭', async (_name, overrides, content) => {
+    const wrapper = mount(AccountStatusIndicator, {
+      attachTo: document.body,
+      props: { account: makeAccount(overrides as Partial<Account>) },
+    })
+    const button = wrapper.get<HTMLButtonElement>('button[aria-haspopup="dialog"]')
+    const panel = tooltipFor(button)
+    expect(button.element.tabIndex).toBe(0)
+    expect(panel.getAttribute('aria-labelledby')).toBe(button.attributes('id'))
+    expect(panel.style.display).toBe('none')
+
+    await button.trigger('touchstart')
+    await button.trigger('focusin')
+    await button.trigger('mouseenter')
+    expect(button.attributes('aria-expanded')).toBe('false')
+    await button.trigger('click')
+    expect(button.attributes('aria-expanded')).toBe('true')
+    expect(panel.textContent).toContain(content)
+    await button.trigger('click')
+    expect(panel.style.display).toBe('none')
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }))
+    button.element.focus()
+    await nextTick()
+    expect(button.attributes('aria-expanded')).toBe('true')
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await nextTick()
+    expect(panel.style.display).toBe('none')
+    expect(document.activeElement).toBe(button.element)
+
+    await button.trigger('click')
+    panel.click()
+    await nextTick()
+    expect(button.attributes('aria-expanded')).toBe('true')
+    document.body.click()
+    await nextTick()
+    expect(panel.style.display).toBe('none')
+  })
+
+  it.each([
+    { left: 0, top: 2, expectedLeft: 160, expectedTop: 34 },
+    { left: 300, top: 540, expectedLeft: 160, expectedTop: 8 },
+  ])('移动视口边缘长错误完整换行并在可用高度内滚动：$left/$top', async ({ left, top, expectedLeft, expectedTop }) => {
+    vi.stubGlobal('innerWidth', 320)
+    vi.stubGlobal('innerHeight', 568)
+    const message = `Upstream error\n${'x'.repeat(4000)}\nFinal diagnostic detail`
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account: makeAccount({ status: 'error', error_message: message }) },
+    })
+    const trigger = wrapper.get('[data-testid="account-credential-status"]')
+    vi.spyOn(trigger.element, 'getBoundingClientRect').mockReturnValue({
+      left, right: left + 20, top, bottom: top + 24, width: 20, height: 24, x: left, y: top, toJSON: () => ({}),
+    })
+    const button = trigger.get('button')
+    const panel = tooltipFor(button)
+    Object.defineProperties(panel, {
+      offsetWidth: { configurable: true, value: 304 },
+      offsetHeight: { configurable: true, value: 1200 },
+      clientHeight: { configurable: true, value: 1198 },
+      scrollHeight: { configurable: true, value: 1200 },
+    })
+    await button.trigger('click')
+    await nextTick()
+    expect(panel.style.left).toBe(`${expectedLeft}px`)
+    expect(panel.style.top).toBe(`${expectedTop}px`)
+    expect(Number.parseFloat(panel.style.top) + Number.parseFloat(panel.style.maxHeight)).toBeLessThanOrEqual(560)
+    expect(panel.style.overflowY).toBe('auto')
+    expect(panel.classList.contains('max-w-[calc(100vw-1rem)]')).toBe(true)
+    expect(panel.querySelector('.whitespace-pre-wrap')?.textContent).toBe(message)
+    expect(panel.querySelector('.whitespace-pre-wrap')?.classList.contains('[overflow-wrap:anywhere]')).toBe(true)
+  })
+
+    const account = makeAccount({
+    })
+    const wrapper = mount(AccountStatusIndicator, { props: { account } })
+    await wrapper.get('button.badge').trigger('click')
+    expect(wrapper.emitted('show-temp-unsched')).toEqual([[account]])
   it('Claude 5 系列模型限流时显示 Opus 和 Sonnet 的短别名', () => {
     const wrapper = mount(AccountStatusIndicator, {
       props: {

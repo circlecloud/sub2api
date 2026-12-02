@@ -1450,6 +1450,7 @@ export interface UsageProgress {
   window_stats?: WindowStats | null // 窗口期统计（从窗口开始到当前的使用量）
   used_requests?: number
   limit_requests?: number
+  remaining_requests?: number | null
 }
 
 // Antigravity 单个模型的配额信息
@@ -1516,6 +1517,7 @@ export interface GrokBillingSummary {
 
 export interface AccountUsageInfo {
   source?: 'passive' | 'active'
+  update_method?: 'usage' | 'response'
   updated_at: string | null
   five_hour: UsageProgress | null
   seven_day: UsageProgress | null
@@ -1547,6 +1549,8 @@ export interface AccountUsageInfo {
   grok_billing?: GrokBillingSummary | null
   subscription_tier?: string
   subscription_tier_raw?: string
+  media_usage?: Record<string, number> | null
+  plus_priority?: UsageProgress | null
   ai_credits?: Array<{
     credit_type?: string
     amount?: number

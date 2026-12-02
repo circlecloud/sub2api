@@ -1463,7 +1463,15 @@ func enrichUsageWithAccountError(info *UsageInfo, account *Account) {
 	if info == nil || account == nil || account.Status != StatusError {
 		return
 	}
-	msg := strings.ToLower(account.ErrorMessage)
+	msg := strings.ToLower(strings.TrimSpace(account.ErrorMessage))
+	if msg == "" {
+		return
+	}
+	if strings.Contains(msg, "402") || strings.Contains(msg, "payment required") || strings.Contains(msg, "workspace deactivated") {
+		info.ErrorCode = errorCodeForbidden
+		info.NeedsReauth = false
+		return
+	}
 	if !strings.Contains(msg, "403") && !strings.Contains(msg, "forbidden") &&
 		!strings.Contains(msg, "violation") && !strings.Contains(msg, "validation") {
 		return

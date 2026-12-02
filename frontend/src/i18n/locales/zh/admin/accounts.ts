@@ -514,6 +514,8 @@ export default {
         remainingHours: '约 {hours} 小时',
         remainingHoursMinutes: '约 {hours} 小时 {minutes} 分钟',
         presets: {
+          transportLabel: '0 传输错误',
+          transportDesc: '网络或代理传输失败 - 暂停 10 分钟',
           overloadLabel: '529 过载',
           overloadDesc: '服务过载 - 暂停 60 分钟',
           rateLimitLabel: '429 限流',
@@ -803,6 +805,7 @@ export default {
         wsModeHttpBridge: 'HTTP 桥接（http_bridge）',
         wsModeShared: '共享（shared）',
         wsModeDedicated: '独享（dedicated）',
+        wsModeConcurrencyHint: '账号并发数限制同时执行的请求数；上下文池的连接上限由网关连接池配置决定。',
         wsModeCtxPoolHint: '网关从连接池获取并复用上游 WS 连接，连接池上限由网关配置决定。',
         wsModePassthroughHint: '网关为每个客户端会话单独建立上游 WS 连接，不使用连接池。',
         wsModeHttpBridgeHint: '网关将客户端 WS 请求转换为上游 HTTP 请求，再将 SSE 流式响应转换为 WS 消息返回。',
@@ -996,7 +999,7 @@ export default {
       poolModeRetryCount: '同账号重试次数',
       poolModeRetryCountHint: '仅在池模式下生效。0 表示不原地重试；默认 {default}，最大 {max}。',
       poolModeRetryStatusCodes: '同账号重试状态码',
-      poolModeRetryStatusCodesHint: '仅在池模式下生效。以英文逗号分隔的 HTTP 状态码（100-599），命中时触发同账号重试。留空使用默认值（{default}）。',
+      poolModeRetryStatusCodesHint: '仅在池模式下生效。0 表示 DNS/TCP/TLS/代理等传输错误，也可填写 HTTP 状态码（100-599）。留空使用默认值（{default}），默认值不包含 0。',
       explicitCacheUpstream: '上游支持显式缓存',
       explicitCacheUpstreamHint: '仅当上游是已支持显式缓存的本系统时开启',
       explicitCacheUpstreamInfo:

@@ -57,9 +57,19 @@
         <span>{{ privacyBadge.label }}</span>
       </span>
     </div>
-    <!-- Row 3: Subscription expiration (non-free paid accounts only) -->
-    <div v-if="expiresLabel" class="text-[10px] leading-tight text-gray-400 dark:text-gray-500 pl-0.5" :title="subscriptionExpiresAt">
-      {{ expiresLabel }}
+    <!-- Row 3: Paid subscription expiration -->
+    <div
+      v-if="expiresLabel"
+      data-testid="subscription-expiration-row"
+      class="inline-flex items-center"
+    >
+      <span
+        data-testid="subscription-expires-badge"
+        class="inline-flex items-center gap-1 rounded-md bg-gray-100 px-1.5 py-1 text-gray-600 dark:bg-gray-800 dark:text-gray-300"
+        :title="subscriptionExpiresAt"
+      >
+        {{ expiresLabel }}
+      </span>
     </div>
   </div>
 </template>
@@ -70,6 +80,7 @@ import { useI18n } from 'vue-i18n'
 import type { AccountPlatform, AccountType } from '@/types'
 import { platformLabel as sharedPlatformLabel } from '@/utils/platformColors'
 import { normalizePlanType, openAIPlanTypeLabel } from '@/utils/planType'
+import { formatDateOnly, formatDateTimeToMinute } from '@/utils/format'
 import GrokFreeIcon from './GrokFreeIcon.vue'
 import PlatformIcon from './PlatformIcon.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -83,6 +94,9 @@ interface Props {
   planType?: string
   privacyMode?: string
   subscriptionExpiresAt?: string
+  compactState?: 'supported' | 'unsupported' | 'unknown' | null
+  compactClass?: string
+  compactTitle?: string
 }
 
 const props = defineProps<Props>()
@@ -129,6 +143,13 @@ const planLabel = computed(() => {
       return 'Plus'
     case 'team':
       return 'Team'
+    case 'selfservebusinessprolite':
+      return 'Team ProLite'
+    case 'selfservebusinesspro':
+      return 'Team Pro'
+    case 'chatgptprolite':
+    case 'prolite':
+      return 'ProLite'
     case 'chatgptpro':
     case 'pro':
       return 'Pro'
@@ -200,7 +221,13 @@ const platformClass = computed(() => {
   if (props.platform === 'minimax') {
     return 'bg-rose-100 text-rose-700 dark:bg-rose-900/30 dark:text-rose-400'
   }
-  return 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400'
+  if (props.platform === 'kiro') {
+    return 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400'
+  }
+  if (props.platform === 'gemini') {
+    return 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400'
+  }
+  return 'bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300'
 })
 
 const typeClass = computed(() => {
@@ -228,7 +255,13 @@ const typeClass = computed(() => {
   if (props.platform === 'minimax') {
     return 'bg-rose-100 text-rose-600 dark:bg-rose-900/30 dark:text-rose-400'
   }
-  return 'bg-blue-100 text-blue-600 dark:bg-blue-900/30 dark:text-blue-400'
+  if (props.platform === 'kiro') {
+    return 'bg-purple-100 text-purple-600 dark:bg-purple-900/30 dark:text-purple-400'
+  }
+  if (props.platform === 'gemini') {
+    return 'bg-blue-100 text-blue-600 dark:bg-blue-900/30 dark:text-blue-400'
+  }
+  return 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300'
 })
 
 const planBadgeClass = computed(() => {
@@ -267,6 +300,7 @@ const planBadgeClass = computed(() => {
     normalizedPlanType.value === 'pro' ||
     normalizedPlanType.value === 'chatgptpro' ||
     normalizedPlanType.value === 'prolite' ||
+    normalizedPlanType.value === 'selfservebusinesspro' ||
     (props.platform === 'openai' && normalizedPlanType.value === 'promax')
   ) {
     return 'bg-violet-100 text-violet-700 dark:bg-violet-900/30 dark:text-violet-300'
@@ -274,24 +308,68 @@ const planBadgeClass = computed(() => {
   return typeClass.value
 })
 
+const buildValidLocalDate = (year: number, month: number, day: number): Date | null => {
+  const localDate = new Date(0)
+  localDate.setHours(12, 0, 0, 0)
+  localDate.setFullYear(year, month - 1, day)
+  if (
+    localDate.getFullYear() !== year ||
+    localDate.getMonth() !== month - 1 ||
+    localDate.getDate() !== day
+  ) {
+    return null
+  }
+  return localDate
+}
+
 // Subscription expiration label (non-free only)
 const expiresLabel = computed(() => {
-  if (!props.subscriptionExpiresAt || !props.planType) return ''
+  const raw = props.subscriptionExpiresAt?.trim()
+  if (!raw || !normalizedPlanType.value) return ''
   if (
     normalizedPlanType.value === 'free' ||
     normalizedPlanType.value === 'basic' ||
     normalizedPlanType.value === 'xbasic'
   ) return ''
-  try {
-    const d = new Date(props.subscriptionExpiresAt)
-    if (isNaN(d.getTime())) return ''
-    const yyyy = d.getFullYear()
-    const mm = String(d.getMonth() + 1).padStart(2, '0')
-    const dd = String(d.getDate()).padStart(2, '0')
-    return `${t('admin.accounts.subscriptionExpires')} ${yyyy}-${mm}-${dd}`
-  } catch {
-    return ''
+
+  const dateOnlyMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  let formatted = ''
+  if (dateOnlyMatch) {
+    const localDate = buildValidLocalDate(
+      Number(dateOnlyMatch[1]),
+      Number(dateOnlyMatch[2]),
+      Number(dateOnlyMatch[3])
+    )
+    if (!localDate) return ''
+    formatted = formatDateOnly(localDate)
+  } else {
+    const dateTimeMatch = raw.match(
+      /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:[Zz]|([+-])(\d{2}):(\d{2}))?$/
+    )
+    if (!dateTimeMatch) return ''
+    if (!buildValidLocalDate(
+      Number(dateTimeMatch[1]),
+      Number(dateTimeMatch[2]),
+      Number(dateTimeMatch[3])
+    )) return ''
+
+    const hour = Number(dateTimeMatch[4])
+    const minute = Number(dateTimeMatch[5])
+    const second = Number(dateTimeMatch[6] || 0)
+    const offsetHour = Number(dateTimeMatch[8] || 0)
+    const offsetMinute = Number(dateTimeMatch[9] || 0)
+    if (
+      hour > 23 ||
+      minute > 59 ||
+      second > 59 ||
+      offsetHour > 23 ||
+      offsetMinute > 59
+    ) return ''
+
+    formatted = formatDateTimeToMinute(raw)
   }
+
+  return formatted ? `${t('admin.accounts.subscriptionExpires')} ${formatted}` : ''
 })
 
 // Privacy badge — shows different states for OpenAI/Antigravity OAuth privacy setting

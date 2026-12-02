@@ -296,6 +296,44 @@ func TestAccountUsageService_GetOpenAIUsage_RefreshFailureWithoutSnapshot(t *tes
 	}
 }
 
+func TestAccountUsageService_GetUsage_OpenAIPaymentRequiredStatusReturnsSnapshot(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+		ID:           905,
+		Platform:     PlatformOpenAI,
+		Type:         AccountTypeOAuth,
+		Status:       StatusError,
+		ErrorMessage: "Workspace deactivated (402): workspace has been deactivated",
+		Extra: map[string]any{
+			"openai_oauth_responses_websockets_v2_enabled": true,
+			"codex_usage_updated_at":                       now.Format(time.RFC3339),
+			"codex_5h_used_percent":                        12.0,
+			"codex_5h_reset_at":                            now.Add(2 * time.Hour).Format(time.RFC3339),
+			"codex_7d_used_percent":                        34.0,
+			"codex_7d_reset_at":                            now.Add(24 * time.Hour).Format(time.RFC3339),
+		},
+	}}}}
+	svc := &AccountUsageService{accountRepo: repo}
+
+	usage, err := svc.GetUsage(context.Background(), 905, false)
+	require.NoError(t, err)
+	require.NotNil(t, usage)
+	require.Empty(t, usage.ErrorCode)
+	require.Empty(t, usage.Error)
+	require.False(t, usage.NeedsReauth)
+	require.False(t, usage.IsForbidden)
+	require.NotNil(t, usage.FiveHour)
+	require.NotNil(t, usage.SevenDay)
+	require.Equal(t, 12.0, usage.FiveHour.Utilization)
+	require.Equal(t, 34.0, usage.SevenDay.Utilization)
+	require.Zero(t, repo.clearErrorCalls)
+	require.Zero(t, repo.errorID)
+	require.Equal(t, StatusError, repo.accounts[0].Status)
+	require.Equal(t, "Workspace deactivated (402): workspace has been deactivated", repo.accounts[0].ErrorMessage)
+}
+
 func TestBuildCodexUsageProgressFromExtra_ZerosExpiredWindow(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 3, 16, 12, 0, 0, 0, time.UTC)

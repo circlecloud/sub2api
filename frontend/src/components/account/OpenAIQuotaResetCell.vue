@@ -1,5 +1,5 @@
 <template>
-  <div v-if="visible" class="space-y-1">
+  <div v-if="visible" class="space-y-1" data-testid="openai-quota-reset-cell">
     <!--
       Unified action row. Parents that already render their own "local query"
       affordance (e.g. AccountUsageCell's active-sampling refresh) pass it in

@@ -259,11 +259,20 @@ func calculateTokenStatsCost(pricing *ChannelModelPricing, tokens UsageTokens) *
 	if cost, ok := openAICacheCreationTTLCost(tokens, deref(p.CacheWritePrice), p.CacheWrite12hPrice); ok {
 		cacheCreationCost = cost
 	}
+	textOutputTokens := tokens.OutputTokens - tokens.ImageOutputTokens
+	if textOutputTokens < 0 {
+		textOutputTokens = 0
+	}
+	outputPrice := deref(p.OutputPrice)
+	imageOutputPrice := deref(p.ImageOutputPrice)
+	if imageOutputPrice == 0 {
+		imageOutputPrice = outputPrice
+	}
 	cost := float64(tokens.InputTokens)*deref(p.InputPrice) +
-		float64(tokens.OutputTokens)*deref(p.OutputPrice) +
+		float64(textOutputTokens)*outputPrice +
 		cacheCreationCost +
 		float64(tokens.CacheReadTokens)*deref(p.CacheReadPrice) +
-		float64(tokens.ImageOutputTokens)*deref(p.ImageOutputPrice)
+		float64(tokens.ImageOutputTokens)*imageOutputPrice
 	if cost <= 0 {
 		return nil
 	}
