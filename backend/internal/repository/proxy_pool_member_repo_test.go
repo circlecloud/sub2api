@@ -4,6 +4,33 @@ import (
 )
 
 
+func TestProxyPoolMemberRepositoryListPersistedReadyMembersFiltersAndSorts(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 6, 29, 12, 0, 0, 0, time.UTC)
+	checkedAtFast := now.Add(-time.Minute)
+	checkedAtSlow := now.Add(-30 * time.Second)
+	repo := &proxyPoolMemberRepository{db: db}
+	mock.ExpectQuery(`SELECT id, proxy_id, raw_url.+FROM proxy_pool_members.+latency_ms IS NOT NULL.+last_error IS NULL.+last_checked_at IS NOT NULL.+last_checked_at \+ \(\$4::text \|\| ' seconds'\)::interval > \$3.+id = ANY\(\$5::bigint\[\]\).+NOT \(id = ANY\(\$6::bigint\[\]\)\).+ORDER BY latency_ms ASC NULLS LAST, last_checked_at DESC, sort_order ASC, id ASC.+LIMIT \$7`).
+		WithArgs(int64(9), service.ProxyPoolMemberStatusActive, now, 300, sqlmock.AnyArg(), sqlmock.AnyArg(), 2).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "proxy_id", "raw_url", "normalized_url", "scheme", "name", "status", "enabled", "weight", "priority", "sort_order", "latency_ms", "last_error", "last_checked_at", "disabled_until", "success_count", "failure_count", "consecutive_failures", "created_at", "updated_at", "deleted_at"}).
+			AddRow(int64(101), int64(9), "socks5h://fast.example:1080", "socks5h://fast.example:1080", "socks5h", "fast", service.ProxyPoolMemberStatusActive, true, 1, 0, 2, 10, nil, checkedAtFast, nil, int64(3), int64(0), 0, now, now, nil).
+			AddRow(int64(102), int64(9), "socks5h://slow.example:1080", "socks5h://slow.example:1080", "socks5h", "slow", service.ProxyPoolMemberStatusActive, true, 1, 0, 1, 20, nil, checkedAtSlow, nil, int64(2), int64(0), 0, now, now, nil))
+
+	members, err := repo.ListPersistedReadyMembers(context.Background(), service.ProxyPoolPersistedReadyQuery{PoolID: 9, Now: now, Limit: 2, MemberIDs: []int64{101, 102}, ExcludeMemberIDs: []int64{100}, EntryTTLSeconds: 300})
+	require.NoError(t, err)
+	require.Len(t, members, 2)
+	require.Equal(t, int64(101), members[0].ID)
+	require.Equal(t, int64(102), members[1].ID)
+	require.NotNil(t, members[0].LatencyMs)
+	require.NotNil(t, members[0].LastCheckedAt)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestProxyPoolMemberRepositoryRecordMemberSuccess(t *testing.T) {
 	t.Parallel()
 

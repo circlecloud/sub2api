@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 )
 
 // ─── Mocks ───
@@ -269,6 +270,101 @@ func (m *mockObjectStore) PresignURL(_ context.Context, key string, _ time.Durat
 
 func (m *mockObjectStore) HeadBucket(_ context.Context) error {
 	return nil
+}
+
+type fakeProxyRepo struct {
+	proxies       map[int64]*Proxy
+	getByIDErr    error
+	listByIDsErr  error
+	getByIDCalls  []int64
+	listByIDCalls [][]int64
+}
+
+func (r *fakeProxyRepo) Create(context.Context, *Proxy) error {
+	return fmt.Errorf("unexpected Create call")
+}
+
+func (r *fakeProxyRepo) GetByID(_ context.Context, id int64) (*Proxy, error) {
+	r.getByIDCalls = append(r.getByIDCalls, id)
+	if r.getByIDErr != nil {
+		return nil, r.getByIDErr
+	}
+	proxy, ok := r.proxies[id]
+	if !ok {
+		return nil, ErrProxyNotFound
+	}
+	cloned := *proxy
+	return &cloned, nil
+}
+
+func (r *fakeProxyRepo) ListByIDs(_ context.Context, ids []int64) ([]Proxy, error) {
+	r.listByIDCalls = append(r.listByIDCalls, append([]int64(nil), ids...))
+	if r.listByIDsErr != nil {
+		return nil, r.listByIDsErr
+	}
+	proxies := make([]Proxy, 0, len(ids))
+	for _, id := range ids {
+		if proxy, ok := r.proxies[id]; ok {
+			proxies = append(proxies, *proxy)
+		}
+	}
+	return proxies, nil
+}
+
+func (r *fakeProxyRepo) Update(context.Context, *Proxy) error {
+	return fmt.Errorf("unexpected Update call")
+}
+
+func (r *fakeProxyRepo) Delete(context.Context, int64) error {
+	return fmt.Errorf("unexpected Delete call")
+}
+
+func (r *fakeProxyRepo) List(context.Context, pagination.PaginationParams) ([]Proxy, *pagination.PaginationResult, error) {
+	return nil, nil, fmt.Errorf("unexpected List call")
+}
+
+func (r *fakeProxyRepo) ListWithFilters(context.Context, pagination.PaginationParams, string, string, string) ([]Proxy, *pagination.PaginationResult, error) {
+	return nil, nil, fmt.Errorf("unexpected ListWithFilters call")
+}
+
+func (r *fakeProxyRepo) ListWithFiltersAndAccountCount(context.Context, pagination.PaginationParams, string, string, string) ([]ProxyWithAccountCount, *pagination.PaginationResult, error) {
+	return nil, nil, fmt.Errorf("unexpected ListWithFiltersAndAccountCount call")
+}
+
+func (r *fakeProxyRepo) ListActive(context.Context) ([]Proxy, error) {
+	return nil, fmt.Errorf("unexpected ListActive call")
+}
+
+func (r *fakeProxyRepo) ListActiveWithAccountCount(context.Context) ([]ProxyWithAccountCount, error) {
+	return nil, fmt.Errorf("unexpected ListActiveWithAccountCount call")
+}
+
+func (r *fakeProxyRepo) ExistsByHostPortAuth(context.Context, string, int, string, string) (bool, error) {
+	return false, fmt.Errorf("unexpected ExistsByHostPortAuth call")
+}
+
+func (r *fakeProxyRepo) CountAccountsByProxyID(context.Context, int64) (int64, error) {
+	return 0, fmt.Errorf("unexpected CountAccountsByProxyID call")
+}
+
+func (r *fakeProxyRepo) ListAccountSummariesByProxyID(context.Context, int64) ([]ProxyAccountSummary, error) {
+	return nil, fmt.Errorf("unexpected ListAccountSummariesByProxyID call")
+}
+
+func (r *fakeProxyRepo) SweepExpiredProxies(context.Context, time.Time) (int64, error) {
+	return 0, fmt.Errorf("unexpected SweepExpiredProxies call")
+}
+
+func (r *fakeProxyRepo) ListAllForFallback(context.Context) ([]Proxy, error) {
+	return nil, fmt.Errorf("unexpected ListAllForFallback call")
+}
+
+func (r *fakeProxyRepo) CountExpired(context.Context) (int64, error) {
+	return 0, fmt.Errorf("unexpected CountExpired call")
+}
+
+func (r *fakeProxyRepo) CountExpiringSoon(context.Context, time.Time) (int64, error) {
+	return 0, fmt.Errorf("unexpected CountExpiringSoon call")
 }
 
 type backupProxyRepoSetter interface {

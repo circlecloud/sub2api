@@ -3,12 +3,36 @@ package service
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"net"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"go.uber.org/zap"
 )
+
+const defaultProxyPoolAvailableCacheTTL = 2 * time.Second
+
+
+type proxyPoolAvailableCacheEntry struct {
+	members  []ProxyPoolMember
+	loadedAt time.Time
+}
+
+type ProxyPoolCandidateSource interface {
+	ReadyMembers(ctx context.Context, proxy *Proxy, now time.Time) ([]ProxyPoolMember, error)
+	ReportMemberFailure(poolID, memberID int64, disabledUntil time.Time)
+	ReportMemberSuccess(poolID, memberID int64)
+}
+
+type ProxyPoolCandidateStatsSource interface {
+	Stats(proxy *Proxy, now time.Time) ProxyPoolCandidateStats
+}
 
 
 type ResolveProxyInput struct {
@@ -48,10 +72,330 @@ type proxyResolutionRecord struct {
 	updated  time.Time
 }
 
+type ProxyPoolFailoverInput struct {
+	Account     *Account
+	TargetURL   string
+	MaxTries    int
+	BeforeRetry func(ctx context.Context, err error, retry int) error
+	Do          func(ctx context.Context) error
+}
+
+type proxyPoolStatusCodeError interface {
+	ProxyPoolStatusCode() int
+}
+
+type proxyPoolNetworkError interface {
+	ProxyPoolNetworkError() bool
+}
+
+type proxyPoolRetryAfterError interface {
+	ProxyPoolRetryAfter() time.Duration
+}
+
+type proxyPoolResponseHeaderError interface {
+	ProxyPoolResponseHeaders() http.Header
+}
+
+type proxyPoolMemberKey struct {
+	poolID   int64
+	memberID int64
+}
+
+type proxyPoolAttemptTracker struct {
+	telemetry *ProxyPoolTelemetry
+	mu        sync.Mutex
+	leases    []proxyPoolMemberKey
+}
+
+type proxyPoolAttemptTrackerContextKey struct{}
+
 func NewProxyResolver(members ProxyPoolMemberRepository) *ProxyResolver {
 	return newProxyResolver(members, nil, nil, nil, nil)
 }
 
+
+func (r *ProxyResolver) Stop() {
+	if r == nil {
+		return
+	}
+	if r.initCancel != nil {
+		r.initCancel()
+	}
+	if r.ownedCandidate != nil {
+		r.ownedCandidate.Stop()
+	}
+	if r.observabilityWriter != nil {
+		r.observabilityWriter.stop()
+	}
+}
+
+func (r *ProxyResolver) Telemetry() *ProxyPoolTelemetry {
+	if r == nil {
+		return nil
+	}
+	return r.telemetry
+}
+
+func (r *ProxyResolver) WithCandidateSource(source ProxyPoolCandidateSource) *ProxyResolver {
+	if r == nil {
+		return nil
+	}
+	r.candidates = source
+	if r.assignment != nil {
+		r.assignment.WithCandidateSource(source)
+	}
+	return r
+}
+
+
+func (r *ProxyResolver) RunWithProxyPoolFailover(ctx context.Context, input ProxyPoolFailoverInput) error {
+	if input.Do == nil {
+		return nil
+	}
+	account := input.Account
+	if r == nil || account == nil || account.Proxy == nil || !account.Proxy.IsPool() {
+		return input.Do(ctx)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if rootDone := ctx.Done(); rootDone != nil {
+		ctx = withProxyPoolRequestDone(ctx, rootDone)
+	} else {
+		// Failover without an inbound cancellation channel still needs a stable
+		// request lifecycle so selection records and Redis leases can be released.
+		leaseCtx, leaseCancel := context.WithCancel(ctx)
+		defer leaseCancel()
+		ctx = withProxyPoolRequestDone(leaseCtx, leaseCtx.Done())
+	}
+	maxTries := input.MaxTries
+	if maxTries <= 0 {
+		maxTries = proxyPoolMaxDistinctTries(account.Proxy)
+	}
+	if maxTries <= 0 {
+		maxTries = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxTries; attempt++ {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		attemptBaseCtx, cancelAttempt := context.WithCancel(ctx)
+		tracker := &proxyPoolAttemptTracker{telemetry: r.telemetry}
+		attemptCtx := context.WithValue(attemptBaseCtx, proxyPoolAttemptTrackerContextKey{}, tracker)
+		err := input.Do(attemptCtx)
+		tracker.releaseAll()
+		if err == nil {
+			cancelAttempt()
+			return nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			r.discardAttemptResolutionForContext(attemptCtx, account, input.TargetURL)
+			cancelAttempt()
+			return ctxErr
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			r.discardAttemptResolutionForContext(attemptCtx, account, input.TargetURL)
+			cancelAttempt()
+			return err
+		}
+		if errors.Is(err, ErrProxyPoolAssignedMembersExhausted) {
+			r.discardAttemptResolutionForContext(attemptCtx, account, input.TargetURL)
+			cancelAttempt()
+			if lastErr != nil && proxyPoolErrorOnlyAssignedMembersExhausted(err) {
+				return lastErr
+			}
+			return err
+		}
+		lastErr = err
+		statusCode, switchable := proxyPoolSwitchStatusForError(account.Proxy, err)
+		if !switchable {
+			cancelAttempt()
+			return err
+		}
+		r.reportUpstreamErrorForContext(attemptCtx, account, input.TargetURL, statusCode, err, true)
+		cancelAttempt()
+		if attempt+1 >= maxTries {
+			return err
+		}
+		if input.BeforeRetry != nil {
+			if callbackErr := input.BeforeRetry(ctx, err, attempt+1); callbackErr != nil {
+				return callbackErr
+			}
+		}
+	}
+	return lastErr
+}
+
+func proxyPoolMaxDistinctTries(proxy *Proxy) int {
+	if proxy == nil || proxy.PoolFailThreshold <= 0 {
+		return DefaultProxyPoolFailThreshold
+	}
+	return proxy.PoolFailThreshold
+}
+
+func proxyPoolSwitchStatusForError(proxy *Proxy, err error) (int, bool) {
+	if err == nil || proxy == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return 0, false
+	}
+	if statusCode, ok := proxyPoolErrorStatusCode(err); ok {
+		return statusCode, proxy.IsPoolSwitchStatus(statusCode)
+	}
+	if proxyPoolErrorIsNetwork(err) {
+		return 0, true
+	}
+	return 0, false
+}
+
+func proxyPoolErrorStatusCode(err error) (int, bool) {
+	var statusErr proxyPoolStatusCodeError
+	if errors.As(err, &statusErr) && statusErr != nil {
+		statusCode := statusErr.ProxyPoolStatusCode()
+		return statusCode, statusCode > 0
+	}
+	return 0, false
+}
+
+func proxyPoolErrorIsNetwork(err error) bool {
+	return proxyPoolNetworkErrorFromError(err)
+}
+
+func proxyPoolNetworkErrorFromError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var marked proxyPoolNetworkError
+	if errors.As(err, &marked) && marked != nil {
+		return marked.ProxyPoolNetworkError()
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
+}
+
+func proxyPoolRetryAfter(err error) time.Duration {
+	var retryErr proxyPoolRetryAfterError
+	if errors.As(err, &retryErr) && retryErr != nil {
+		return retryErr.ProxyPoolRetryAfter()
+	}
+	return 0
+}
+
+func proxyPoolResponseHeaders(err error) http.Header {
+	var headerErr proxyPoolResponseHeaderError
+	if errors.As(err, &headerErr) && headerErr != nil {
+		return headerErr.ProxyPoolResponseHeaders()
+	}
+	return nil
+}
+
+func (t *proxyPoolAttemptTracker) addLease(poolID, memberID int64, now time.Time) {
+	if t == nil || t.telemetry == nil || poolID == 0 || memberID == 0 {
+		return
+	}
+	t.telemetry.BeginUse(poolID, memberID, now)
+	t.mu.Lock()
+	t.leases = append(t.leases, proxyPoolMemberKey{poolID: poolID, memberID: memberID})
+	t.mu.Unlock()
+}
+
+func (t *proxyPoolAttemptTracker) releaseAll() {
+	if t == nil || t.telemetry == nil {
+		return
+	}
+	t.mu.Lock()
+	leases := append([]proxyPoolMemberKey(nil), t.leases...)
+	t.leases = nil
+	t.mu.Unlock()
+	for _, lease := range leases {
+		t.telemetry.EndUse(lease.poolID, lease.memberID)
+	}
+}
+
+func retryAfterRawFromHeader(header http.Header) string {
+	return firstHeaderValue(header, "Retry-After")
+}
+
+func firstHeaderValue(header http.Header, key string) string {
+	if len(header) == 0 {
+		return ""
+	}
+	if value := strings.TrimSpace(header.Get(key)); value != "" {
+		return value
+	}
+	for headerKey, values := range header {
+		if !strings.EqualFold(headerKey, key) || len(values) == 0 {
+			continue
+		}
+		return strings.TrimSpace(values[0])
+	}
+	return ""
+}
+
+func retryAfterSecondsFromDuration(d time.Duration) int {
+	if d <= 0 {
+		return 0
+	}
+	return int(d.Round(time.Second) / time.Second)
+}
+
+func retryAfterDurationFromHeader(header http.Header) time.Duration {
+	value := firstHeaderValue(header, "Retry-After")
+	if value == "" {
+		return 0
+	}
+	if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if when, err := http.ParseTime(value); err == nil {
+		return time.Until(when)
+	}
+	return 0
+}
+
+
+func logProxyPoolSwitchCompleted(entry ProxyPoolSwitchLogEntry) {
+	fields := []zap.Field{
+		zap.String("component", "service.proxy_pool"),
+		zap.Int64("pool_id", entry.PoolID),
+		zap.Int64("account_id", entry.AccountID),
+		zap.Int64("from_member_id", entry.FromMemberID),
+		zap.Int64("to_member_id", entry.ToMemberID),
+		zap.Int("status_code", entry.StatusCode),
+		zap.String("event_type", entry.EventType),
+		zap.String("reason", entry.Reason),
+		zap.String("target_url", entry.TargetURL),
+		zap.String("target_host", entry.TargetHost),
+		zap.String("retry_after_raw", entry.RetryAfterRaw),
+		zap.Int("retry_after_seconds", entry.RetryAfterSeconds),
+	}
+	if !entry.DisabledUntil.IsZero() {
+		fields = append(fields, zap.Time("disabled_until", entry.DisabledUntil))
+	}
+	if entry.Error != "" {
+		fields = append(fields, zap.String("error", entry.Error))
+	}
+	logger.L().Named("service.proxy_pool").Info("代理池成员切换", fields...)
+}
+
+func logProxyPoolSwitchSelectionMissing(account *Account, targetURL string, statusCode int, err error) {
+	if account == nil || account.Proxy == nil {
+		return
+	}
+	fields := []zap.Field{
+		zap.String("component", "service.proxy_pool"),
+		zap.Int64("pool_id", account.Proxy.ID),
+		zap.Int64("account_id", account.ID),
+		zap.Int("status_code", statusCode),
+		zap.String("target_url", safeProxyPoolTargetURL(targetURL)),
+	}
+	if parsed, parseErr := url.Parse(targetURL); parseErr == nil && parsed != nil {
+		fields = append(fields, zap.String("target_host", parsed.Host))
+	}
+	if err != nil {
+		fields = append(fields, zap.String("error", err.Error()))
+	}
+	logger.L().Named("service.proxy_pool").Warn("代理池切换跳过：缺少本次代理成员选择记录", fields...)
+}
 
 func (r *ProxyResolver) ReportUpstreamStatus(account *Account, statusCode int) {
 	r.ReportUpstreamStatusForTarget(account, "", statusCode)
@@ -69,6 +413,61 @@ func (r *ProxyResolver) ReportUpstreamStatusForContext(ctx context.Context, acco
 func (r *ProxyResolver) ReportResolvedUpstreamStatus(account *Account, resolved *ResolvedProxy, targetURL string, statusCode int) {
 	r.discardContextResolution(resolved)
 	r.reportUpstreamErrorForResolved(account, resolved, targetURL, statusCode, nil, false, false)
+}
+
+func (r *ProxyResolver) ReportUpstreamStatusForTargetAndRecordFailure(account *Account, targetURL string, statusCode int) {
+	r.reportUpstreamErrorForResolved(account, nil, targetURL, statusCode, nil, true, true)
+}
+
+func (r *ProxyResolver) ReportUpstreamErrorForTargetAndRecordFailure(account *Account, targetURL string, statusCode int, err error) {
+	r.reportUpstreamErrorForResolved(account, nil, targetURL, statusCode, err, true, true)
+}
+
+func (r *ProxyResolver) reportUpstreamErrorForContext(ctx context.Context, account *Account, targetURL string, statusCode int, err error, forceRecordFailure bool) {
+	resolved := r.consumeAccountContextResolution(ctx, account, targetURL)
+	r.reportUpstreamErrorForResolved(account, resolved, targetURL, statusCode, err, forceRecordFailure, false)
+}
+
+func (r *ProxyResolver) consumeAccountContextResolution(ctx context.Context, account *Account, targetURL string) *ResolvedProxy {
+	if r == nil || account == nil || account.Proxy == nil {
+		return nil
+	}
+	return r.consumeContextResolution(ctx, account.ID, account.Proxy.ID, targetURL)
+}
+
+func (r *ProxyResolver) discardAttemptResolutionForContext(ctx context.Context, account *Account, targetURL string) {
+	resolved := r.consumeAccountContextResolution(ctx, account, targetURL)
+	if resolved == nil || resolved.MemberID == nil || r == nil {
+		return
+	}
+	if selector := r.ensureSelector(); selector != nil {
+		selector.ConsumeSelection(resolved.AccountID, resolved.ProxyID, *resolved.MemberID)
+	}
+}
+
+
+func proxyPoolSwitchLogReason(statusCode int) string {
+	if statusCode > 0 {
+		return "status"
+	}
+	return "network"
+}
+
+func proxyPoolSwitchEventType(statusCode int) string {
+	if statusCode == http.StatusTooManyRequests {
+		return ProxyPoolEventRateLimitSwitch
+	}
+	if statusCode > 0 {
+		return ProxyPoolEventStatusSwitch
+	}
+	return ProxyPoolEventNetworkSwitch
+}
+
+func proxyPoolErrorString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 
@@ -331,6 +730,147 @@ func (r *ProxyResolver) ResolveURL(ctx context.Context, account *Account, target
 		return "", err
 	}
 	return resolved.ProxyURL, nil
+}
+
+func (r *ProxyResolver) ResolveURLWithLease(ctx context.Context, account *Account, targetURL string) (string, func(), error) {
+	releaseNoop := func() {}
+	resolved, err := r.ResolveAccountProxy(ctx, account, targetURL)
+	if err != nil {
+		return "", releaseNoop, err
+	}
+	if resolved == nil || resolved.IsDirect {
+		return "", releaseNoop, nil
+	}
+	if !resolved.IsPool || resolved.MemberID == nil || r == nil || r.telemetry == nil {
+		return resolved.ProxyURL, releaseNoop, nil
+	}
+	if ctx != nil {
+		if tracker, _ := ctx.Value(proxyPoolAttemptTrackerContextKey{}).(*proxyPoolAttemptTracker); tracker != nil {
+			return resolved.ProxyURL, releaseNoop, nil
+		}
+	}
+	r.telemetry.BeginUse(resolved.ProxyID, *resolved.MemberID, time.Now())
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			r.telemetry.EndUse(resolved.ProxyID, *resolved.MemberID)
+		})
+	}
+	return resolved.ProxyURL, release, nil
+}
+
+func (r *ProxyResolver) ensureSelector() *ProxyPoolSelector {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.selector == nil {
+		r.selector = NewProxyPoolSelector()
+	}
+	return r.selector
+}
+
+func (r *ProxyResolver) availableMembers(ctx context.Context, proxy *Proxy, now time.Time) ([]ProxyPoolMember, error) {
+	if r == nil || proxy == nil {
+		return nil, ErrNoProxyPoolMembersAvailable
+	}
+	proxy = proxyPoolCandidateProxySnapshot(proxy)
+	_, legacySource := r.candidates.(proxyPoolLegacyAssignmentCandidateSource)
+	if r.candidates == nil {
+		_, candidateRepository := r.members.(ProxyPoolMemberCandidateRepository)
+		legacySource = !candidateRepository
+	}
+	if proxy.PoolCandidateEnabled && !legacySource {
+		if r.candidates == nil {
+			return nil, ErrProxyPoolCandidateDisabled
+		}
+		members, err := r.candidates.ReadyMembers(ctx, proxy, now)
+		if err != nil {
+			return nil, err
+		}
+		if len(members) == 0 {
+			return nil, ErrNoProxyPoolMembersAvailable
+		}
+		return members, nil
+	}
+	if r.members == nil {
+		return nil, ErrNoProxyPoolMembersAvailable
+	}
+	poolID := proxy.ID
+	ttl := r.cacheTTL
+	if ttl <= 0 {
+		ttl = defaultProxyPoolAvailableCacheTTL
+	}
+	r.mu.Lock()
+	if r.cache == nil {
+		r.cache = make(map[int64]proxyPoolAvailableCacheEntry)
+	}
+	if entry, ok := r.cache[poolID]; ok && now.Sub(entry.loadedAt) <= ttl {
+		members := filterAvailableMembers(cloneProxyPoolMembers(entry.members), now)
+		if len(members) > 0 {
+			r.mu.Unlock()
+			return members, nil
+		}
+	}
+	r.mu.Unlock()
+
+	members, err := r.members.ListAvailableMembers(ctx, poolID, now)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	r.cache[poolID] = proxyPoolAvailableCacheEntry{members: cloneProxyPoolMembers(members), loadedAt: now}
+	r.mu.Unlock()
+	return members, nil
+}
+
+func (r *ProxyResolver) markCachedMemberDisabled(poolID, memberID int64, disabledUntil time.Time) {
+	if r == nil || poolID == 0 || memberID == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry, ok := r.cache[poolID]
+	if !ok {
+		return
+	}
+	for i := range entry.members {
+		if entry.members[i].ID == memberID {
+			entry.members[i].DisabledUntil = &disabledUntil
+			break
+		}
+	}
+	r.cache[poolID] = entry
+}
+
+func (r *ProxyResolver) markCachedMemberEnabled(poolID, memberID int64) {
+	if r == nil || poolID == 0 || memberID == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry, ok := r.cache[poolID]
+	if !ok {
+		return
+	}
+	for i := range entry.members {
+		if entry.members[i].ID == memberID {
+			entry.members[i].DisabledUntil = nil
+			entry.members[i].ConsecutiveFailures = 0
+			break
+		}
+	}
+	r.cache[poolID] = entry
+}
+
+func cloneProxyPoolMembers(members []ProxyPoolMember) []ProxyPoolMember {
+	if len(members) == 0 {
+		return nil
+	}
+	out := make([]ProxyPoolMember, len(members))
+	copy(out, members)
+	return out
 }
 
 func ResolveAccountProxy(ctx context.Context, resolver *ProxyResolver, account *Account, targetURL string) (*ResolvedProxy, error) {

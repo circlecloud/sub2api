@@ -748,6 +748,12 @@ func provideCleanup(
 				}
 				return nil
 			}},
+			{"ProxyResolver", func() error {
+				if proxyResolver != nil {
+					proxyResolver.Stop()
+				}
+				return nil
+			}},
 		}
 
 		infraSteps := []cleanupStep{

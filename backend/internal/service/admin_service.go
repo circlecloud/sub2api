@@ -556,6 +556,15 @@ type CreateProxyInput struct {
 	PoolSwitchOnStatus                  bool
 	PoolAutoDisableOnFailure            bool
 	PoolSwitchStatusCodes               []int
+	PoolCandidateEnabled                *bool
+	PoolCandidateSize                   int
+	PoolCandidateRefillBelow            int
+	PoolCandidateEntryTTLSeconds        int
+	PoolCandidateProbeIntervalSeconds   int
+	PoolCandidateProbeTimeoutSeconds    int
+	PoolCandidateProbeConcurrency       int
+	PoolCandidateFailureCooldownSeconds int
+	PoolCandidateScanBatchSize          int
 }
 
 // UpdateProxyInput preserves omitted expiry/backup values; Clear flags explicitly
@@ -584,6 +593,15 @@ type UpdateProxyInput struct {
 	PoolSwitchOnStatus                  bool
 	PoolAutoDisableOnFailure            bool
 	PoolSwitchStatusCodes               []int
+	PoolCandidateEnabled                *bool
+	PoolCandidateSize                   int
+	PoolCandidateRefillBelow            int
+	PoolCandidateEntryTTLSeconds        int
+	PoolCandidateProbeIntervalSeconds   int
+	PoolCandidateProbeTimeoutSeconds    int
+	PoolCandidateProbeConcurrency       int
+	PoolCandidateFailureCooldownSeconds int
+	PoolCandidateScanBatchSize          int
 }
 
 type GenerateRedeemCodesInput struct {

@@ -26,6 +26,23 @@ const (
 	ProxyPoolMemberStatusInactive = "inactive"
 )
 
+const (
+	DefaultProxyPoolStrategy                        = PoolStrategyStickyAccount
+	DefaultProxyPoolEngine                          = PoolEngineNative
+	DefaultProxyPoolFailThreshold                   = 3
+	DefaultProxyPoolRecoverySeconds                 = 60
+	DefaultProxyPoolAssignmentTTL                   = 2 * time.Hour
+	DefaultProxyPoolCandidateEnabled                = true
+	DefaultProxyPoolCandidateSize                   = 256
+	DefaultProxyPoolCandidateRefillBelow            = 64
+	DefaultProxyPoolCandidateEntryTTLSeconds        = 300
+	DefaultProxyPoolCandidateProbeIntervalSeconds   = 30
+	DefaultProxyPoolCandidateProbeTimeoutSeconds    = 10
+	DefaultProxyPoolCandidateProbeConcurrency       = 16
+	DefaultProxyPoolCandidateFailureCooldownSeconds = 120
+	DefaultProxyPoolCandidateScanBatchSize          = 512
+	DefaultProxyPoolHealthCheckURL                  = "https://www.gstatic.com/generate_204"
+)
 
 var DefaultProxyPoolSwitchStatusCodes = []int{429}
 
@@ -75,6 +92,38 @@ type ProxyPoolMemberFailureInput struct {
 	Now             time.Time
 }
 
+type ProxyPoolCandidateProbeQuery struct {
+	PoolID           int64
+	Now              time.Time
+	Limit            int
+	MemberIDs        []int64
+	ExcludeMemberIDs []int64
+}
+
+type ProxyPoolPersistedReadyQuery struct {
+	PoolID           int64
+	Now              time.Time
+	Limit            int
+	MemberIDs        []int64
+	ExcludeMemberIDs []int64
+	EntryTTLSeconds  int
+}
+
+type ProxyPoolMemberProbeSuccessInput struct {
+	PoolID    int64
+	MemberID  int64
+	LatencyMs int
+	Now       time.Time
+}
+
+type ProxyPoolMemberProbeFailureInput struct {
+	PoolID          int64
+	MemberID        int64
+	Error           string
+	CooldownSeconds int
+	Now             time.Time
+}
+
 type ProxyPoolMemberSuccessInput struct {
 	PoolID   int64
 	MemberID int64
@@ -86,6 +135,67 @@ type ProxyPoolMemberSuccessRecorder interface {
 	RecordProxyPoolMemberSuccess(ctx context.Context, input ProxyPoolMemberSuccessInput) error
 }
 
+type ProxyPoolMemberCandidateRepository interface {
+	ListPersistedReadyMembers(ctx context.Context, input ProxyPoolPersistedReadyQuery) ([]ProxyPoolMember, error)
+	ListCandidateProbeMembers(ctx context.Context, input ProxyPoolCandidateProbeQuery) ([]ProxyPoolMember, error)
+	RecordProxyPoolMemberProbeSuccess(ctx context.Context, input ProxyPoolMemberProbeSuccessInput) error
+	RecordProxyPoolMemberProbeFailure(ctx context.Context, input ProxyPoolMemberProbeFailureInput) error
+}
+
+func ApplyProxyPoolDefaults(p *Proxy) {
+	if p == nil || !p.IsPool() {
+		return
+	}
+	if strings.TrimSpace(p.PoolStrategy) == "" {
+		p.PoolStrategy = DefaultProxyPoolStrategy
+	}
+	if strings.TrimSpace(p.PoolEngine) == "" {
+		p.PoolEngine = DefaultProxyPoolEngine
+	}
+	if p.PoolFailThreshold <= 0 {
+		p.PoolFailThreshold = DefaultProxyPoolFailThreshold
+	}
+	if p.PoolRecoverySeconds <= 0 {
+		p.PoolRecoverySeconds = DefaultProxyPoolRecoverySeconds
+	}
+	if p.PoolCandidateSize <= 0 {
+		p.PoolCandidateSize = DefaultProxyPoolCandidateSize
+	}
+	if p.PoolCandidateRefillBelow <= 0 || p.PoolCandidateRefillBelow >= p.PoolCandidateSize {
+		p.PoolCandidateRefillBelow = DefaultProxyPoolCandidateRefillBelow
+		if p.PoolCandidateRefillBelow >= p.PoolCandidateSize {
+			p.PoolCandidateRefillBelow = p.PoolCandidateSize / 4
+			if p.PoolCandidateRefillBelow <= 0 {
+				p.PoolCandidateRefillBelow = 1
+			}
+		}
+	}
+	if p.PoolCandidateEntryTTLSeconds <= 0 {
+		p.PoolCandidateEntryTTLSeconds = DefaultProxyPoolCandidateEntryTTLSeconds
+	}
+	if p.PoolCandidateProbeIntervalSeconds <= 0 {
+		p.PoolCandidateProbeIntervalSeconds = p.PoolCheckIntervalSeconds
+		if p.PoolCandidateProbeIntervalSeconds <= 0 {
+			p.PoolCandidateProbeIntervalSeconds = DefaultProxyPoolCandidateProbeIntervalSeconds
+		}
+	}
+	if p.PoolCandidateProbeTimeoutSeconds <= 0 {
+		p.PoolCandidateProbeTimeoutSeconds = DefaultProxyPoolCandidateProbeTimeoutSeconds
+	}
+	if p.PoolCandidateProbeConcurrency <= 0 {
+		p.PoolCandidateProbeConcurrency = DefaultProxyPoolCandidateProbeConcurrency
+	}
+	if p.PoolCandidateFailureCooldownSeconds <= 0 {
+		p.PoolCandidateFailureCooldownSeconds = DefaultProxyPoolCandidateFailureCooldownSeconds
+	}
+	if p.PoolCandidateScanBatchSize <= 0 {
+		p.PoolCandidateScanBatchSize = DefaultProxyPoolCandidateScanBatchSize
+	}
+	if !p.PoolCandidateEnabledSet {
+		p.PoolCandidateEnabled = DefaultProxyPoolCandidateEnabled
+	}
+	p.PoolSwitchStatusCodes = NormalizeProxyPoolSwitchStatusCodes(p.PoolSwitchStatusCodes)
+}
 
 type ProxyPoolSelector struct {
 	mu          sync.Mutex
@@ -94,6 +204,13 @@ type ProxyPoolSelector struct {
 	assignments map[string]proxyPoolAssignment
 	last        map[int64][]proxyPoolLastSelection
 	now         func() time.Time
+}
+
+type ProxyPoolAssignmentSnapshot struct {
+	PoolID    int64
+	AccountID int64
+	MemberID  int64
+	Updated   time.Time
 }
 
 type proxyPoolAssignment struct {
@@ -120,6 +237,13 @@ func NewProxyPoolSelector() *ProxyPoolSelector {
 	}
 }
 
+func (s *ProxyPoolSelector) currentTime() time.Time {
+	if s != nil && s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
 func (s *ProxyPoolSelector) SwitchNext(poolID, accountID int64, targetHost string) {
 	if s == nil {
 		return
@@ -131,6 +255,35 @@ func (s *ProxyPoolSelector) SwitchNext(poolID, accountID int64, targetHost strin
 	s.bumps[assignmentBumpKey(poolID, accountID)]++
 	s.bumps[exactKey]++
 	delete(s.assignments, assignmentKey)
+}
+
+func (s *ProxyPoolSelector) AssignmentSnapshot(poolID int64, now time.Time) []ProxyPoolAssignmentSnapshot {
+	if s == nil || poolID == 0 {
+		return nil
+	}
+	if now.IsZero() {
+		now = s.currentTime()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]ProxyPoolAssignmentSnapshot, 0, len(s.assignments))
+	for key, assignment := range s.assignments {
+		if now.Sub(assignment.Updated) > DefaultProxyPoolAssignmentTTL {
+			delete(s.assignments, key)
+			continue
+		}
+		if assignment.PoolID != poolID {
+			continue
+		}
+		out = append(out, ProxyPoolAssignmentSnapshot{PoolID: assignment.PoolID, AccountID: assignment.AccountID, MemberID: assignment.MemberID, Updated: assignment.Updated})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].MemberID == out[j].MemberID {
+			return out[i].AccountID < out[j].AccountID
+		}
+		return out[i].MemberID < out[j].MemberID
+	})
+	return out
 }
 
 func (s *ProxyPoolSelector) Select(strategy string, poolID, accountID int64, targetHost string, members []ProxyPoolMember) (*ProxyPoolMember, error) {
@@ -343,6 +496,14 @@ func (s *ProxyPoolSelector) ConsumeLastSelection(accountID int64) (poolID int64,
 	return selection.PoolID, selection.MemberID, true
 }
 
+func (s *ProxyPoolSelector) ConsumeLastSelectionForPool(accountID, poolID int64) (memberID int64, ok bool) {
+	return s.consumeSelectionForPool(accountID, poolID, false)
+}
+
+func (s *ProxyPoolSelector) ConsumeLatestSelectionForPool(accountID, poolID int64) (memberID int64, ok bool) {
+	return s.consumeSelectionForPool(accountID, poolID, true)
+}
+
 func (s *ProxyPoolSelector) consumeSelectionForPool(accountID, poolID int64, latest bool) (memberID int64, ok bool) {
 	if s == nil || accountID == 0 || poolID == 0 {
 		return 0, false
@@ -412,6 +573,15 @@ func unexpiredLastSelections(selections []proxyPoolLastSelection, now time.Time)
 		}
 	}
 	return out
+}
+
+func proxyPoolHasUnassignedMember(members []ProxyPoolMember, ownerCounts map[int64]int) bool {
+	for _, member := range members {
+		if ownerCounts[member.ID] == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func filterAvailableMembers(members []ProxyPoolMember, now time.Time) []ProxyPoolMember {

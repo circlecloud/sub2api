@@ -54,6 +54,28 @@ func TestProxyURL(t *testing.T) {
 			},
 			want: "http://first%20last%40corp:p%40%20ss%3A%23word@proxy.example.com:3128",
 		},
+		{
+			name: "direct protocol returns empty URL",
+			proxy: Proxy{
+				Protocol: "direct",
+				Host:     "ignored.example.com",
+				Port:     8080,
+				Username: "ignored",
+				Password: "ignored",
+			},
+			want: "",
+		},
+		{
+			name: "pool protocol returns empty URL",
+			proxy: Proxy{
+				Protocol: "pool",
+				Host:     "ignored.example.com",
+				Port:     8080,
+				Username: "ignored",
+				Password: "ignored",
+			},
+			want: "",
+		},
 	}
 
 	for _, tc := range tests {
