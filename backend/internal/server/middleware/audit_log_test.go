@@ -17,6 +17,53 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMailCodeMailboxMutationsOmitCredentialBodiesOnEveryResult(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repository := &auditCaptureRepository{}
+	auditService := service.NewAuditLogService(repository, nil)
+	auditService.Start()
+	router := gin.New()
+	router.Use(gin.HandlerFunc(NewAuditLogMiddleware(auditService)))
+	base := "/api/v1/admin/mail-services/providers/:provider_id/mailboxes"
+	router.POST(base, func(c *gin.Context) {
+		var body map[string]any
+		require.NoError(t, c.ShouldBindJSON(&body))
+		require.NotEmpty(t, body["credentials"])
+		c.Status(http.StatusCreated)
+	})
+	router.PUT(base+"/:mailbox_id", func(c *gin.Context) { c.Status(http.StatusBadRequest) })
+	router.POST(base+"/import", func(c *gin.Context) { c.Status(http.StatusBadRequest) })
+	requests := []struct {
+		method, path, body string
+		status             int
+	}{
+		{http.MethodPost, "/api/v1/admin/mail-services/providers/1/mailboxes", `{"email":"one@example.com","credentials":{"refresh_token":"refresh-canary"}}`, http.StatusCreated},
+		{http.MethodPut, "/api/v1/admin/mail-services/providers/1/mailboxes/2", `{"credentials":{"password":"password-canary"}}`, http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/admin/mail-services/providers/1/mailboxes/import", `{"text":"one@example.com----password-canary----refresh-canary"}`, http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/admin/mail-services/providers/invalid/mailboxes/import", `{"text":"refresh-canary",`, http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/admin/mail-services/providers/1/mailboxes/unknown/mutation", `{"text":"password-canary----refresh-canary"}`, http.StatusNotFound},
+	}
+	for _, tc := range requests {
+		req := httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		require.Equal(t, tc.status, rec.Code)
+	}
+	auditService.Stop()
+	repository.mu.Lock()
+	logs := append([]*service.AuditLog(nil), repository.logs...)
+	repository.mu.Unlock()
+	require.Len(t, logs, len(requests))
+	for _, entry := range logs {
+		require.Equal(t, "<credential-bearing body omitted>", entry.RequestBody)
+		require.NotContains(t, entry.RequestBody, "canary")
+	}
+	for _, route := range []string{"POST " + base, "PUT " + base + "/:mailbox_id", "POST " + base + "/import"} {
+		require.Contains(t, auditBodyOmittedRoutes, route)
+	}
+}
+
 func TestDeriveAuditAction(t *testing.T) {
 	cases := []struct {
 		method string

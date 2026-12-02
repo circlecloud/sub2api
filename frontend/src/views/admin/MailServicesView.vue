@@ -609,6 +609,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { extractApiErrorMessage } from '@/utils/apiError'
+import { parseMailboxImport, requiresMailboxCredentials } from '@/utils/mailServices'
 import * as mailServicesAPI from '@/api/admin/mailServices'
 import type {
   ImportMailboxesRequest,
@@ -676,6 +677,9 @@ const importText = ref('')
 const importLoading = ref(false)
 const importResult = ref<MailboxImportResult | null>(null)
 const mailboxActionId = ref<number | null>(null)
+const editingMailbox = ref<Mailbox | null>(null)
+const savingMailboxCredentials = ref(false)
+const mailboxCredentialsForm = reactive({ client_id: '', refresh_token: '', username: '', password: '' })
 
 const previewMailbox = ref<Mailbox | null>(null)
 const messages = ref<MailMessageSummary[]>([])
@@ -733,6 +737,7 @@ const importMailboxesPlaceholder = computed(() => {
   const providerType = type && ['inbucket', 'outlook', 'imap'].includes(type) ? type : 'default'
   return t(`admin.mailServices.form.importMailboxesPlaceholderByType.${providerType}`)
 })
+const parsedImport = computed(() => parseMailboxImport(importText.value, selectedImportProvider.value?.type || 'inbucket'))
 
 const filteredMailboxes = computed(() => {
   const query = mailboxSearch.value.trim().toLowerCase()
@@ -800,6 +805,16 @@ onMounted(() => {
   void loadProviders()
 })
 
+onBeforeUnmount(() => {
+  document.removeEventListener('click', closeMailboxActions)
+  clearImportState()
+  resetMailboxCredentials()
+})
+
+watch(selectedProviderId, () => {
+  if (!importLoading.value) clearImportState()
+  resetMailboxCredentials()
+})
 
 function notifyError(error: unknown, fallback: string): string {
   const message = extractApiErrorMessage(error, fallback)
@@ -909,6 +924,11 @@ function openEditProviderDialog(provider: MailProvider): void {
 function closeProviderDialog(): void {
   if (savingProvider.value) return
   showProviderDialog.value = false
+}
+
+function clearImportState(): void {
+  importText.value = ''
+  importResult.value = null
 }
 
 function openMailboxImportDialog(): void {
@@ -1097,6 +1117,85 @@ async function handleImportMailboxes(): Promise<void> {
   } finally {
     importLoading.value = false
   }
+}
+
+function resetMailboxCredentials(): void {
+  editingMailbox.value = null
+  Object.assign(mailboxCredentialsForm, { client_id: '', refresh_token: '', username: '', password: '' })
+}
+
+function openMailboxCredentials(mailbox: Mailbox): void {
+  resetMailboxCredentials()
+  editingMailbox.value = mailbox
+  mailboxCredentialsForm.client_id = mailbox.oauth_client_id || ''
+  mailboxCredentialsForm.username = mailbox.imap_username || mailbox.email
+  closeMailboxActions()
+}
+
+function closeMailboxCredentials(): void {
+  if (!savingMailboxCredentials.value) resetMailboxCredentials()
+}
+
+async function saveMailboxCredentials(): Promise<void> {
+  const mailbox = editingMailbox.value
+  const provider = selectedProvider.value
+  if (!mailbox || !provider || savingMailboxCredentials.value) return
+  const credentials: MailboxCredentials = {}
+  if (provider.type === 'outlook') {
+    const clientId = mailboxCredentialsForm.client_id.trim()
+    const refreshToken = mailboxCredentialsForm.refresh_token.trim()
+    if (!clientId || (!refreshToken && (!mailbox.credentials_configured || clientId !== (mailbox.oauth_client_id || '')))) {
+      appStore.showError(t('admin.mailServices.errors.outlookCredentialsRequired'))
+      return
+    }
+    credentials.client_id = clientId
+    if (refreshToken) credentials.refresh_token = refreshToken
+  } else if (provider.type === 'imap') {
+    credentials.username = mailboxCredentialsForm.username.trim() || mailbox.email
+    if (!mailboxCredentialsForm.password && !mailbox.credentials_configured) {
+      appStore.showError(t('admin.mailServices.errors.imapPasswordRequired'))
+      return
+    }
+    if (mailboxCredentialsForm.password) credentials.password = mailboxCredentialsForm.password
+  } else return
+  savingMailboxCredentials.value = true
+  try {
+    const updated = await mailServicesAPI.updateMailbox(provider.id, mailbox.id, { credentials })
+    if (selectedProvider.value?.id === provider.id) {
+      mailboxes.value = mailboxes.value.map(item => item.id === updated.id ? updated : item)
+      if (previewMailbox.value?.id === updated.id) previewMailbox.value = updated
+    }
+    resetMailboxCredentials()
+    appStore.showSuccess(t('admin.mailServices.feedback.credentialsSaved'))
+  } catch {
+    appStore.showError(t('admin.mailServices.errors.saveCredentials'))
+  } finally {
+    mailboxCredentialsForm.refresh_token = ''
+    mailboxCredentialsForm.password = ''
+    savingMailboxCredentials.value = false
+  }
+}
+
+async function testMailboxReceiving(mailbox: Mailbox): Promise<void> {
+  const provider = selectedProvider.value
+  if (!provider) return
+  closeMailboxActions()
+  mailboxActionId.value = mailbox.id
+  try {
+    const result = await mailServicesAPI.testMailbox(provider.id, mailbox.id)
+    if (result.success) appStore.showSuccess(t('admin.mailServices.feedback.mailboxTestPassed'))
+    else appStore.showError(t('admin.mailServices.errors.mailboxTestFailed'))
+  } catch {
+    appStore.showError(t('admin.mailServices.errors.mailboxTestFailed'))
+  } finally {
+    mailboxActionId.value = null
+  }
+}
+
+function providerConnectionLabel(provider: MailProvider): string {
+  if (provider.type === 'imap') return `${provider.config.host || '-'}:${provider.config.port || 993} (TLS)`
+  if (provider.type === 'outlook') return 'Microsoft Graph / IMAP'
+  return maskBaseUrl(provider.config.base_url)
 }
 
 function openMailboxActions(mailbox: Mailbox, event?: MouseEvent): void {

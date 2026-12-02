@@ -1380,7 +1380,12 @@ func init() {
 	mailcodemailbox.DefaultStatus = mailcodemailboxDescStatus.Default.(string)
 	// mailcodemailbox.StatusValidator is a validator for the "status" field. It is called by the builders before save.
 	mailcodemailbox.StatusValidator = mailcodemailboxDescStatus.Validators[0].(func(string) error)
+	// mailcodemailboxDescCredentials is the schema descriptor for credentials field.
+	mailcodemailboxDescCredentials := mailcodemailboxFields[7].Descriptor()
+	// mailcodemailbox.DefaultCredentials holds the default value on creation for the credentials field.
+	mailcodemailbox.DefaultCredentials = mailcodemailboxDescCredentials.Default.(func() map[string]interface{})
 	// mailcodemailboxDescMetadata is the schema descriptor for metadata field.
+	mailcodemailboxDescMetadata := mailcodemailboxFields[8].Descriptor()
 	// mailcodemailbox.DefaultMetadata holds the default value on creation for the metadata field.
 	mailcodemailbox.DefaultMetadata = mailcodemailboxDescMetadata.Default.(func() map[string]interface{})
 	mailcodeproviderMixin := schema.MailCodeProvider{}.Mixin()

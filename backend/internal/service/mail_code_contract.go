@@ -60,6 +60,14 @@ type MailCodeProviderInput struct {
 	Config    map[string]any
 }
 
+type MailCodeMailboxInput struct {
+	Credentials map[string]any
+	Email       string
+	Mailbox     string
+	Status      string
+	Notes       *string
+	Metadata    map[string]any
+}
 
 type MailCodeMailboxImportInput struct {
 	Items []MailCodeMailboxInput
@@ -97,6 +105,13 @@ type MailCodeMailboxRepository interface {
 	UnbindAccount(ctx context.Context, accountID int64) error
 }
 
+// MailCodeMailboxCredentialsRepository isolates credential writes from ordinary mailbox edits.
+// UpdateCredentials applies only nonempty whitelisted fields; refresh-token rotation is conditional.
+type MailCodeMailboxCredentialsRepository interface {
+	UpdateCredentials(ctx context.Context, providerID, mailboxID int64, credentials map[string]any) error
+	UpdateOutlookRefreshToken(ctx context.Context, providerID, mailboxID int64, expectedClientID, expectedRefreshToken, newRefreshToken string) (bool, error)
+}
+
 type MailCodeImportError struct {
 	Line    int    `json:"line,omitempty"`
 	Email   string `json:"email,omitempty"`
@@ -128,6 +143,11 @@ type MailCodeOTPResult struct {
 	Message   *MailCodeMessage  `json:"message,omitempty"`
 	Provider  *MailCodeProvider `json:"-"`
 	Mailbox   *MailCodeMailbox  `json:"-"`
+}
+
+// MailCodeMailboxTester checks a mailbox without consuming an OTP or changing message state.
+type MailCodeMailboxTester interface {
+	TestMailbox(ctx context.Context, provider *MailCodeProvider, mailbox string) error
 }
 
 // MailCodeFetcher abstracts provider-specific mailbox APIs.

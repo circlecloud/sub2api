@@ -18,6 +18,23 @@ type MailCodeProvider struct {
 	UpdatedAt time.Time      `json:"updated_at"`
 }
 
+type MailCodeMailbox struct {
+	CredentialsConfigured bool                         `json:"credentials_configured"`
+	OAuthClientID         string                       `json:"oauth_client_id"`
+	IMAPUsername          string                       `json:"imap_username"`
+	ID                    int64                        `json:"id"`
+	ProviderID            int64                        `json:"provider_id"`
+	Email                 string                       `json:"email"`
+	Mailbox               string                       `json:"mailbox"`
+	Status                string                       `json:"status"`
+	Notes                 *string                      `json:"notes,omitempty"`
+	BoundAccountID        *int64                       `json:"bound_account_id,omitempty"`
+	BoundAccount          *MailCodeMailboxBoundAccount `json:"bound_account,omitempty"`
+	LastSeenAt            *time.Time                   `json:"last_seen_at,omitempty"`
+	Metadata              map[string]any               `json:"metadata"`
+	CreatedAt             time.Time                    `json:"created_at"`
+	UpdatedAt             time.Time                    `json:"updated_at"`
+}
 
 type MailCodeMailboxBoundAccount struct {
 	ID       int64  `json:"id"`
@@ -50,6 +67,44 @@ func MailCodeProviderFromService(provider *service.MailCodeProvider) *MailCodePr
 	}
 }
 
+func MailCodeMailboxFromService(mailbox *service.MailCodeMailbox) *MailCodeMailbox {
+	if mailbox == nil {
+		return nil
+	}
+	providerType := mailbox.ProviderType
+	if providerType == "" {
+		providerType = service.MailCodeProviderTypeInbucket
+	}
+	out := &MailCodeMailbox{
+		CredentialsConfigured: service.MailCodeMailboxCredentialsConfigured(providerType, mailbox.Credentials),
+		ID:                    mailbox.ID,
+		ProviderID:            mailbox.ProviderID,
+		Email:                 mailbox.Email,
+		Mailbox:               mailbox.Mailbox,
+		Status:                mailbox.Status,
+		Notes:                 mailbox.Notes,
+		BoundAccountID:        mailbox.BoundAccountID,
+		LastSeenAt:            mailbox.LastSeenAt,
+		Metadata:              redactMailCodeConfig(mailbox.Metadata),
+		CreatedAt:             mailbox.CreatedAt,
+		UpdatedAt:             mailbox.UpdatedAt,
+	}
+	switch providerType {
+	case service.MailCodeProviderTypeOutlook:
+		out.OAuthClientID, _ = mailbox.Credentials["client_id"].(string)
+	case service.MailCodeProviderTypeIMAP:
+		out.IMAPUsername, _ = mailbox.Credentials["username"].(string)
+	}
+	if mailbox.BoundAccount != nil {
+		out.BoundAccount = &MailCodeMailboxBoundAccount{
+			ID:       mailbox.BoundAccount.ID,
+			Name:     mailbox.BoundAccount.Name,
+			Platform: mailbox.BoundAccount.Platform,
+			Type:     mailbox.BoundAccount.Type,
+		}
+	}
+	return out
+}
 
 func MailCodeMailboxImportResultFromService(result *service.MailCodeMailboxImportResult) *MailCodeMailboxImportResult {
 	if result == nil {

@@ -607,6 +607,9 @@ export default {
           totpTitle: '验证器验证码',
           totpDescription: '输入验证器当前显示的六位验证码。'
         },
+        configuredEmailPlaceholder: '搜索已配置的完整邮箱地址',
+        configuredMailboxSearchHint: '仅可使用当前服务中已导入、启用且授权齐全的邮箱；输入完整地址或从搜索结果选择。',
+        configuredMailboxRequired: '请选择或输入已导入且授权齐全的完整邮箱地址',
         mailProvider: '邮件 Provider',
         mailbox: '邮箱（可选）',
         selectProvider: '选择 Provider',

@@ -381,6 +381,9 @@ export default {
           totpTitle: 'Authenticator code',
           totpDescription: 'Enter the current six-digit code from your authenticator.'
         },
+        configuredEmailPlaceholder: 'Search configured full email addresses',
+        configuredMailboxSearchHint: 'Use an imported, active mailbox with complete credentials in this provider. Enter its full address or select a search result.',
+        configuredMailboxRequired: 'Select or enter the full address of an imported mailbox with complete credentials',
         mailProvider: 'Mail Provider',
         mailbox: 'Mailbox (optional)',
         selectProvider: 'Select provider',

@@ -552,6 +552,7 @@ func registerMailCodeRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 				mailboxes.GET("/:mailbox_id", h.Admin.MailCode.GetMailbox)
 				mailboxes.PUT("/:mailbox_id", h.Admin.MailCode.UpdateMailbox)
 				mailboxes.DELETE("/:mailbox_id", h.Admin.MailCode.DeleteMailbox)
+				mailboxes.POST("/:mailbox_id/test", h.Admin.MailCode.TestMailbox)
 				mailboxes.POST("/:mailbox_id/bind-account", h.Admin.MailCode.BindMailboxAccount)
 				mailboxes.POST("/:mailbox_id/unbind-account", h.Admin.MailCode.UnbindMailboxAccount)
 				mailboxes.GET("/:mailbox_id/messages", h.Admin.MailCode.ListMessages)

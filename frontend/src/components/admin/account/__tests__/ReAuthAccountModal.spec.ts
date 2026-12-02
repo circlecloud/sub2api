@@ -621,6 +621,60 @@ describe('admin/account/ReAuthAccountModal', () => {
     expect(createGrokFromSSOMock).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['outlook', 'web'], ['imap', 'web'], ['outlook', 'oauth'], ['imap', 'oauth']
+  ])('requires a configured eligible %s mailbox for %s email OTP reauthorization', async (type, target) => {
+    const account = target === 'web' ? makeOpenAILoginAccount() : makeOpenAIOAuthAccount()
+    listMailProvidersMock.mockResolvedValue([{ id: 1, name: type, enabled: true, type, is_default: true, config: {}, created_at: '', updated_at: '' }])
+    const ready = { id: 10, provider_id: 1, email: 'login@example.com', mailbox: 'login@example.com', status: 'active', credentials_configured: true, bound_account_id: account.id, created_at: '', updated_at: '' }
+    listMailboxesMock.mockResolvedValue([
+      ready,
+      { ...ready, id: 11, email: 'free+tag@example.com', bound_account_id: null },
+      { ...ready, id: 12, email: 'pending@example.com', credentials_configured: false },
+      { ...ready, id: 13, email: 'disabled@example.com', status: 'disabled' },
+      { ...ready, id: 14, email: 'other@example.com', bound_account_id: 99 }
+    ])
+    const wrapper = mountModal(account)
+    await flushPromises()
+    await wrapper.get('[data-testid="emit-email-otp-method"]').trigger('click')
+    await flushPromises()
+    expect(listMailboxesMock).toHaveBeenCalledWith(1)
+    const input = wrapper.get('[data-testid="reauth-openai-login-email-input"]')
+    const submit = wrapper.get('[data-testid="reauth-openai-submit"]')
+    await input.setValue('')
+    await input.trigger('focus')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="reauth-openai-login-mailbox-option-10"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="reauth-openai-login-mailbox-option-11"]').exists()).toBe(true)
+    for (const id of [12, 13, 14]) expect(wrapper.find(`[data-testid="reauth-openai-login-mailbox-option-${id}"]`).exists()).toBe(false)
+    await input.setValue('unknown@example.com')
+    await flushPromises()
+    expect((submit.element as HTMLButtonElement).disabled).toBe(true)
+    await submit.trigger('click')
+    expect(wrapper.find('[data-testid="openai-login-flow-log-modal"]').exists()).toBe(false)
+    await input.setValue('free@example.com')
+    await flushPromises()
+    expect((submit.element as HTMLButtonElement).disabled).toBe(true)
+    await input.setValue('FREE+TAG@EXAMPLE.COM')
+    await flushPromises()
+    expect((submit.element as HTMLButtonElement).disabled).toBe(false)
+    await submit.trigger('click')
+    await flushPromises()
+    expect(JSON.parse(wrapper.get('[data-testid="openai-login-flow-payload"]').text())).toMatchObject({ email: 'free+tag@example.com', mail_provider_id: 1, mailbox_id: 11 })
+    wrapper.unmount()
+  })
+
+  it.each(['outlook', 'imap'])('uses the existing %s binding for conversion without expanding the payload', async type => {
+    listMailProvidersMock.mockResolvedValue([{ id: 1, name: type, enabled: true, type, is_default: true, config: {}, created_at: '', updated_at: '' }])
+    listMailboxesMock.mockResolvedValue([])
+    const wrapper = mountModal()
+    await flushPromises()
+    await wrapper.get('[data-testid="reauth-openai-login-convert-oauth"]').trigger('click')
+    await flushPromises()
+    expect(JSON.parse(wrapper.get('[data-testid="openai-login-flow-payload"]').text())).toEqual({ proxy_id: 7 })
+    wrapper.unmount()
+  })
+
   it('keeps only unbound or same-account mailboxes for OpenAI Login re-auth', async () => {
     listMailboxesMock.mockResolvedValue([
       { id: 10, provider_id: 1, email: 'same@example.com', mailbox: 'same', status: 'active', bound_account_id: 42, created_at: '', updated_at: '' },

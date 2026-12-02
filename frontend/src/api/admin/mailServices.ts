@@ -1,6 +1,7 @@
 import { apiClient } from '@/api/client'
 import type { Account } from '@/types'
 
+export type MailProviderType = 'inbucket' | 'outlook' | 'imap' | string
 export type MailboxStatus = 'active' | 'disabled'
 
 export interface MailProviderConfig {
@@ -74,6 +75,13 @@ export interface UpsertMailProviderRequest {
   enabled?: boolean
   is_default?: boolean
   config: MailProviderConfig
+}
+
+export interface MailboxCredentials {
+  client_id?: string
+  refresh_token?: string
+  username?: string
+  password?: string
 }
 
 export interface UpsertMailboxRequest {
@@ -151,6 +159,11 @@ export async function importMailboxes(providerId: number, payload: ImportMailbox
 
 export async function updateMailbox(providerId: number, mailboxId: number, payload: Partial<UpsertMailboxRequest>): Promise<Mailbox> {
   const { data } = await apiClient.put<Mailbox>(`/admin/mail-services/providers/${providerId}/mailboxes/${mailboxId}`, payload)
+  return data
+}
+
+export async function testMailbox(providerId: number, mailboxId: number): Promise<{ success: boolean; message?: string }> {
+  const { data } = await apiClient.post<{ success: boolean; message?: string }>(`/admin/mail-services/providers/${providerId}/mailboxes/${mailboxId}/test`)
   return data
 }
 

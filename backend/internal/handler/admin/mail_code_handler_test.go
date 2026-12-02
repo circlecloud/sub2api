@@ -66,6 +66,77 @@ func TestMailCodeHandlerTestProviderReturnsFrontendSuccessContract(t *testing.T)
 	require.Contains(t, rec.Body.String(), `"message":"Provider test passed"`)
 }
 
+func TestMailCodeHandlerMailboxTestUsesSuccessContract(t *testing.T) {
+	fake := &stubMailCodeAdminService{}
+	router := setupMailCodeRouter(fake)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/providers/1/mailboxes/2/test", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), `"success":true`)
+	require.Equal(t, 1, fake.testMailboxCalls)
+	fake.testMailboxError = service.NewTerminalMailCodeError("MAIL_CODE_AUTH_FAILED", "mailbox authentication failed")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/providers/1/mailboxes/2/test", nil))
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), "mailbox authentication failed")
+}
+
+func TestMailCodeHandlerMailboxRequestsPassCredentialsAndReturnPublicDTO(t *testing.T) {
+	fake := &stubMailCodeAdminService{providerType: service.MailCodeProviderTypeOutlook}
+	router := setupMailCodeRouter(fake)
+	for _, tc := range []struct{ method, path string }{{http.MethodPost, "/providers/1/mailboxes"}, {http.MethodPut, "/providers/1/mailboxes/2"}} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{"email":"one@example.com","credentials":{"client_id":"public-client","refresh_token":"refresh-canary"}}`))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "refresh-canary", fake.lastMailboxInput.Credentials["refresh_token"])
+		require.Contains(t, rec.Body.String(), `"credentials_configured":true`)
+		require.Contains(t, rec.Body.String(), `"oauth_client_id":"public-client"`)
+		require.NotContains(t, rec.Body.String(), "refresh-canary")
+		require.NotContains(t, rec.Body.String(), "refresh_token")
+	}
+}
+
+func TestMailCodeHandlerCredentialsImportRequiresStructuredItems(t *testing.T) {
+	for _, providerType := range []string{service.MailCodeProviderTypeOutlook, service.MailCodeProviderTypeIMAP} {
+		for _, body := range []string{`{"text":"one@example.com----password-canary----refresh-canary"}`, `{"emails":["one@example.com----refresh-canary"]}`} {
+			fake := &stubMailCodeAdminService{providerType: providerType}
+			router := setupMailCodeRouter(fake)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/providers/1/mailboxes/import", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.Zero(t, fake.importMailboxesCalls)
+			require.NotContains(t, rec.Body.String(), "canary")
+		}
+	}
+	fake := &stubMailCodeAdminService{providerType: service.MailCodeProviderTypeOutlook, importResult: &service.MailCodeMailboxImportResult{Created: 1, Mailboxes: []service.MailCodeMailbox{{ProviderType: service.MailCodeProviderTypeOutlook, Credentials: map[string]any{"client_id": "public-client", "refresh_token": "refresh-canary"}}}}}
+	router := setupMailCodeRouter(fake)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/providers/1/mailboxes/import", strings.NewReader(`{"items":[{"email":"one@example.com","credentials":{"client_id":"public-client","refresh_token":"refresh-canary"}}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "refresh-canary", fake.lastImportMailboxesInput.Items[0].Credentials["refresh_token"])
+	require.NotContains(t, rec.Body.String(), "refresh-canary")
+	require.NotContains(t, rec.Body.String(), "refresh_token")
+}
+
+func TestMailCodeHandlerMalformedCredentialRequestsHaveSafeErrors(t *testing.T) {
+	fake := &stubMailCodeAdminService{}
+	router := setupMailCodeRouter(fake)
+	for _, body := range []string{`{"items":[{"email":"one@example.com","credentials":"refresh-canary"}]}`, `{"items":[{"email":{"token":"secret-canary"}}]}`} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/providers/1/mailboxes/import", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.NotContains(t, rec.Body.String(), "canary")
+	}
+}
+
 func TestMailCodeHandlerBindMailboxAccountValidatesAccountID(t *testing.T) {
 	fake := &stubMailCodeAdminService{}
 	router := setupMailCodeRouter(fake)
@@ -102,6 +173,13 @@ func (s *stubMailCodeAdminService) ListProviders(context.Context) ([]service.Mai
 	return nil, nil
 }
 
+func (s *stubMailCodeAdminService) GetProvider(context.Context, int64) (*service.MailCodeProvider, error) {
+	providerType := s.providerType
+	if providerType == "" {
+		providerType = service.MailCodeProviderTypeInbucket
+	}
+	return &service.MailCodeProvider{ID: 1, Name: "main", Type: providerType, Enabled: true, Config: map[string]any{}}, nil
+}
 
 func (s *stubMailCodeAdminService) GetDefaultProvider(context.Context) (*service.MailCodeProvider, error) {
 	return &service.MailCodeProvider{ID: 1, Name: "main", Type: service.MailCodeProviderTypeInbucket, Enabled: true, IsDefault: true, Config: map[string]any{}}, nil
@@ -118,6 +196,10 @@ func (s *stubMailCodeAdminService) SetDefaultProvider(_ context.Context, id int6
 }
 
 func (s *stubMailCodeAdminService) TestProvider(context.Context, int64) error { return nil }
+func (s *stubMailCodeAdminService) TestMailbox(context.Context, int64, int64) error {
+	s.testMailboxCalls++
+	return s.testMailboxError
+}
 
 func (s *stubMailCodeAdminService) CreateMailbox(_ context.Context, providerID int64, input service.MailCodeMailboxInput) (*service.MailCodeMailbox, error) {
 	s.lastMailboxInput = input

@@ -178,6 +178,12 @@ func (_u *MailCodeMailboxUpdate) ClearLastSeenAt() *MailCodeMailboxUpdate {
 	return _u
 }
 
+// SetCredentials sets the "credentials" field.
+func (_u *MailCodeMailboxUpdate) SetCredentials(v map[string]interface{}) *MailCodeMailboxUpdate {
+	_u.mutation.SetCredentials(v)
+	return _u
+}
+
 // SetMetadata sets the "metadata" field.
 func (_u *MailCodeMailboxUpdate) SetMetadata(v map[string]interface{}) *MailCodeMailboxUpdate {
 	_u.mutation.SetMetadata(v)
@@ -315,6 +321,9 @@ func (_u *MailCodeMailboxUpdate) sqlSave(ctx context.Context) (_node int, err er
 	}
 	if _u.mutation.LastSeenAtCleared() {
 		_spec.ClearField(mailcodemailbox.FieldLastSeenAt, field.TypeTime)
+	}
+	if value, ok := _u.mutation.Credentials(); ok {
+		_spec.SetField(mailcodemailbox.FieldCredentials, field.TypeJSON, value)
 	}
 	if value, ok := _u.mutation.Metadata(); ok {
 		_spec.SetField(mailcodemailbox.FieldMetadata, field.TypeJSON, value)
@@ -517,6 +526,12 @@ func (_u *MailCodeMailboxUpdateOne) ClearLastSeenAt() *MailCodeMailboxUpdateOne 
 	return _u
 }
 
+// SetCredentials sets the "credentials" field.
+func (_u *MailCodeMailboxUpdateOne) SetCredentials(v map[string]interface{}) *MailCodeMailboxUpdateOne {
+	_u.mutation.SetCredentials(v)
+	return _u
+}
+
 // SetMetadata sets the "metadata" field.
 func (_u *MailCodeMailboxUpdateOne) SetMetadata(v map[string]interface{}) *MailCodeMailboxUpdateOne {
 	_u.mutation.SetMetadata(v)
@@ -684,6 +699,9 @@ func (_u *MailCodeMailboxUpdateOne) sqlSave(ctx context.Context) (_node *MailCod
 	}
 	if _u.mutation.LastSeenAtCleared() {
 		_spec.ClearField(mailcodemailbox.FieldLastSeenAt, field.TypeTime)
+	}
+	if value, ok := _u.mutation.Credentials(); ok {
+		_spec.SetField(mailcodemailbox.FieldCredentials, field.TypeJSON, value)
 	}
 	if value, ok := _u.mutation.Metadata(); ok {
 		_spec.SetField(mailcodemailbox.FieldMetadata, field.TypeJSON, value)

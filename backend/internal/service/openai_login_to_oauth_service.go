@@ -162,6 +162,12 @@ func (s *OpenAILoginToOAuthService) Convert(ctx context.Context, input OpenAILog
 	if email == "" {
 		return nil, infraerrors.New(http.StatusConflict, OpenAILoginToOAuthOTPMailboxRequiredReason, "openai login account is missing mailbox metadata for oauth conversion")
 	}
+	if provider != nil && MailCodeProviderRequiresCredentials(provider.Type) {
+		if err := validateResolvedOpenAILoginMailbox(provider, mailbox, email, account.ID); err != nil {
+			return nil, err
+		}
+		mailbox.Mailbox = normalizeOpenAILoginEmail(mailbox.Email)
+	}
 	mailboxName := strings.TrimSpace(mailbox.Mailbox)
 	if mailboxName == "" {
 		mailboxName = openAILoginMailboxNameFromEmail(mailbox.Email)
@@ -186,6 +192,11 @@ func (s *OpenAILoginToOAuthService) Convert(ctx context.Context, input OpenAILog
 	if err != nil {
 		return nil, err
 	}
+	fallbackEmail := ""
+	if provider != nil && MailCodeProviderRequiresCredentials(provider.Type) {
+		fallbackEmail = email
+	}
+	newCredentials := s.buildOpenAIOAuthAccountCredentials(tokenInfo, fallbackEmail)
 	newCredentials["authorized_email"] = normalizeOpenAILoginEmail(email)
 	newExtra := migrateOpenAILoginToOAuthExtra(account.Extra, providerID, mailboxID, s.currentTime())
 
@@ -275,6 +286,10 @@ func (s *OpenAILoginToOAuthService) CreateOAuthFromEmailOTP(ctx context.Context,
 		account.Credentials["password"] = result.createdPassword
 	}
 	account.Credentials["authorized_email"] = normalizeOpenAILoginEmail(result.email)
+	if result.provider != nil && MailCodeProviderRequiresCredentials(result.provider.Type) {
+		account.Extra["openai_oauth_mail_provider_id"] = result.providerID
+		account.Extra["openai_oauth_mailbox_id"] = result.mailboxID
+	}
 	if account.Concurrency == 0 {
 		account.Concurrency = 1
 	}
@@ -372,6 +387,13 @@ func (s *OpenAILoginToOAuthService) ReauthorizeOAuthFromEmailOTP(ctx context.Con
 	newCredentials["login_method"] = loginCredentials.LoginMethod
 	newCredentials["authorized_email"] = normalizeOpenAILoginEmail(result.email)
 	account.Credentials = mergeOpenAIOAuthReauthorizationCredentials(account.Credentials, newCredentials)
+	if result.provider != nil && MailCodeProviderRequiresCredentials(result.provider.Type) {
+		if account.Extra == nil {
+			account.Extra = map[string]any{}
+		}
+		account.Extra["openai_oauth_mail_provider_id"] = result.providerID
+		account.Extra["openai_oauth_mailbox_id"] = result.mailboxID
+	}
 	account.ProxyID = cloneInt64Ptr(accountProxyID)
 	account.Status = StatusActive
 	account.Schedulable = true
@@ -571,6 +593,9 @@ func (s *OpenAILoginToOAuthService) waitOpenAILoginToOAuthEmailOTPWithRetry(ctx 
 			return otp, nil
 		}
 		if err != nil {
+			if IsTerminalMailCodeError(err) {
+				return nil, err
+			}
 			lastErr = err
 		}
 		if attempt == 2 {
@@ -590,6 +615,7 @@ func (s *OpenAILoginToOAuthService) waitOpenAILoginToOAuthEmailOTPWithRetry(ctx 
 }
 
 func (s *OpenAILoginToOAuthService) resolveOpenAILoginToOAuthEmailOTPMailbox(ctx context.Context, providerID, mailboxID int64, email string, allowedAccountID int64) (*MailCodeProvider, *MailCodeMailbox, error) {
+	return resolveOpenAILoginMailBinding(ctx, s.providerRepo, s.mailboxRepo, providerID, mailboxID, email, allowedAccountID)
 }
 
 func (s *OpenAILoginToOAuthService) buildOpenAIOAuthAccountCredentials(tokenInfo *OpenAITokenInfo, email string) map[string]any {

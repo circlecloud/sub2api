@@ -505,6 +505,9 @@ const openAILoginMailboxes = ref<Mailbox[]>([])
 const openAILoginMailboxesLoadedProviderId = ref<number | null>(null)
 const openAILoginProviderId = ref<number | null>(null)
 const openAILoginMailboxId = ref<number | null>(null)
+const selectedOpenAILoginProvider = computed(() => openAILoginProviders.value.find(provider => provider.id === openAILoginProviderId.value))
+const matchedOpenAILoginMailbox = computed(() => matchLoginMailbox(openAILoginMailboxes.value, openAILoginEmailInput.value))
+const openAILoginRequiresConfiguredMailbox = computed(() => requiresMailboxCredentials(selectedOpenAILoginProvider.value?.type))
 const openAILoginEmailInput = ref('')
 const openAILoginProxyId = ref<number | null>(null)
 const openAIOAuthLoginProxyId = ref<number | null>(null)
@@ -870,6 +873,10 @@ watch(openAILoginProviderId, async (providerId, oldProviderId) => {
   }
   openAILoginMailboxes.value = []
   openAILoginMailboxesLoadedProviderId.value = null
+})
+
+watch(selectedOpenAILoginProvider, (provider) => {
+  if (requiresMailboxCredentials(provider?.type)) ensureOpenAILoginMailboxesLoaded()
 })
 
 watch(openAILoginMailboxId, (mailboxId) => {

@@ -35,6 +35,8 @@ const (
 	FieldBoundAccountID = "bound_account_id"
 	// FieldLastSeenAt holds the string denoting the last_seen_at field in the database.
 	FieldLastSeenAt = "last_seen_at"
+	// FieldCredentials holds the string denoting the credentials field in the database.
+	FieldCredentials = "credentials"
 	// FieldMetadata holds the string denoting the metadata field in the database.
 	FieldMetadata = "metadata"
 	// EdgeProvider holds the string denoting the provider edge name in mutations.
@@ -63,6 +65,7 @@ var Columns = []string{
 	FieldNotes,
 	FieldBoundAccountID,
 	FieldLastSeenAt,
+	FieldCredentials,
 	FieldMetadata,
 }
 
@@ -98,6 +101,8 @@ var (
 	DefaultStatus string
 	// StatusValidator is a validator for the "status" field. It is called by the builders before save.
 	StatusValidator func(string) error
+	// DefaultCredentials holds the default value on creation for the "credentials" field.
+	DefaultCredentials func() map[string]interface{}
 	// DefaultMetadata holds the default value on creation for the "metadata" field.
 	DefaultMetadata func() map[string]interface{}
 )

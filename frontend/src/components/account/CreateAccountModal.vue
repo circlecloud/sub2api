@@ -4588,6 +4588,7 @@ import {
   type MailProvider,
   type Mailbox
 } from '@/api/admin/mailServices'
+import { isLoginMailboxEligible, matchLoginMailbox, requiresMailboxCredentials } from '@/utils/mailServices'
 import type {
   Proxy,
   AdminGroup,
@@ -6094,6 +6095,9 @@ const loadOpenAILoginMailboxes = async (providerId: number) => {
     }
   }
 }
+
+const selectedOpenAILoginProvider = computed(() => openAILoginProviders.value.find(provider => provider.id === openAILoginProviderId.value))
+const matchedOpenAILoginMailbox = computed(() => matchLoginMailbox(openAILoginMailboxes.value, openAILoginEmailInput.value))
 
 const selectedOpenAILoginMailbox = computed(() =>
   openAILoginMailboxes.value.find((mailbox) => mailbox.id === openAILoginMailboxId.value) || null

@@ -1114,6 +1114,7 @@ var (
 		{Name: "notes", Type: field.TypeString, Nullable: true, SchemaType: map[string]string{"postgres": "text"}},
 		{Name: "bound_account_id", Type: field.TypeInt64, Nullable: true},
 		{Name: "last_seen_at", Type: field.TypeTime, Nullable: true, SchemaType: map[string]string{"postgres": "timestamptz"}},
+		{Name: "credentials", Type: field.TypeJSON, SchemaType: map[string]string{"postgres": "jsonb"}},
 		{Name: "metadata", Type: field.TypeJSON, SchemaType: map[string]string{"postgres": "jsonb"}},
 		{Name: "provider_id", Type: field.TypeInt64},
 	}
@@ -1125,6 +1126,7 @@ var (
 		ForeignKeys: []*schema.ForeignKey{
 			{
 				Symbol:     "mail_code_mailboxes_mail_code_providers_mailboxes",
+				Columns:    []*schema.Column{MailCodeMailboxesColumns[12]},
 				RefColumns: []*schema.Column{MailCodeProvidersColumns[0]},
 				OnDelete:   schema.NoAction,
 			},
@@ -1133,6 +1135,7 @@ var (
 			{
 				Name:    "mailcodemailbox_provider_id",
 				Unique:  false,
+				Columns: []*schema.Column{MailCodeMailboxesColumns[12]},
 			},
 			{
 				Name:    "mailcodemailbox_status",
@@ -1142,6 +1145,7 @@ var (
 			{
 				Name:    "mailcodemailbox_provider_id_email",
 				Unique:  true,
+				Columns: []*schema.Column{MailCodeMailboxesColumns[12], MailCodeMailboxesColumns[4]},
 				Annotation: &entsql.IndexAnnotation{
 					Where: "deleted_at IS NULL",
 				},
@@ -1149,6 +1153,7 @@ var (
 			{
 				Name:    "mailcodemailbox_provider_id_mailbox",
 				Unique:  true,
+				Columns: []*schema.Column{MailCodeMailboxesColumns[12], MailCodeMailboxesColumns[5]},
 				Annotation: &entsql.IndexAnnotation{
 					Where: "deleted_at IS NULL",
 				},
