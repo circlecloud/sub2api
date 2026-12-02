@@ -41,10 +41,11 @@ import { usePaymentStore } from '@/stores/payment'
 import { paymentAPI } from '@/api/payment'
 import { extractI18nErrorMessage } from '@/utils/apiError'
 import { useAppStore } from '@/stores'
-import { isBuiltInAlipayMethod, isBuiltInWxpayMethod } from '@/components/payment/providerConfig'
+import { normalizeVisibleMethod } from '@/components/payment/paymentFlow'
 import QRCode from 'qrcode'
 import alipayIcon from '@/assets/icons/alipay.svg'
 import wxpayIcon from '@/assets/icons/wxpay.svg'
+import miaopayIcon from '@/assets/icons/miaopay.svg'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -70,8 +71,10 @@ const countdownDisplay = computed(() => {
   return m.toString().padStart(2, '0') + ':' + s.toString().padStart(2, '0')
 })
 
-const isAlipay = computed(() => isBuiltInAlipayMethod(paymentType.value))
-const isWxpay = computed(() => isBuiltInWxpayMethod(paymentType.value))
+const paymentBrand = computed(() => normalizeVisibleMethod(paymentType.value) || paymentType.value.trim().toLowerCase())
+const isAlipay = computed(() => paymentBrand.value === 'alipay')
+const isWxpay = computed(() => paymentBrand.value === 'wxpay')
+const isMiaoPay = computed(() => paymentBrand.value === 'miaopay')
 
 const scanTitle = computed(() => {
   if (isAlipay.value) return t('payment.qr.scanAlipay')
@@ -88,6 +91,7 @@ const scanHint = computed(() => {
 function getLogoForType(): string | null {
   if (isAlipay.value) return alipayIcon
   if (isWxpay.value) return wxpayIcon
+  if (isMiaoPay.value) return miaopayIcon
   return null
 }
 

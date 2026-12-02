@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
 import type { PaymentOrder } from '@/types/payment'
 import AdminOrderDetail from '../AdminOrderDetail.vue'
 import AdminOrderTable from '../AdminOrderTable.vue'
@@ -52,6 +53,10 @@ function orderFactory(overrides: Partial<PaymentOrder> = {}): PaymentOrder {
 }
 
 describe('admin order currency display', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+  })
+
   it('uses order currency for paid/base/fee amounts and USD for credited/refund amounts', () => {
     const wrapper = mount(AdminOrderDetail, {
       props: {

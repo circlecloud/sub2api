@@ -9,17 +9,22 @@ import type {
 
 export const PAYMENT_RECOVERY_STORAGE_KEY = 'payment.recovery.current'
 
+const DIRECT_VISIBLE_METHODS = ['alipay', 'wxpay', 'miaopay'] as const
 const VISIBLE_METHOD_ALIASES = {
-  alipay: 'alipay',
   alipay_direct: 'alipay',
-  wxpay: 'wxpay',
   wxpay_direct: 'wxpay',
   stripe: 'stripe',
   airwallex: 'airwallex',
 } as const
 
-export type VisiblePaymentMethod = 'alipay' | 'wxpay' | 'stripe' | 'airwallex'
+type DirectVisiblePaymentMethod = (typeof DIRECT_VISIBLE_METHODS)[number]
+
+export type VisiblePaymentMethod = DirectVisiblePaymentMethod | 'stripe' | 'airwallex'
 export type StripeVisibleMethod = 'alipay' | 'wechat_pay'
+
+function isDirectVisiblePaymentMethod(method: string): method is DirectVisiblePaymentMethod {
+  return DIRECT_VISIBLE_METHODS.includes(method as DirectVisiblePaymentMethod)
+}
 export type PaymentLaunchKind =
   | 'qr_waiting'
   | 'alipay_deep_link'
@@ -37,6 +42,7 @@ export interface PaymentRecoverySnapshot {
   qrCode: string
   expiresAt: string
   paymentType: string
+  providerDisplayName?: string
   payUrl: string
   outTradeNo: string
   clientSecret: string
@@ -97,7 +103,12 @@ type CreateOrderFlowResult = CreateOrderResult & {
 type StorageWriter = Pick<Storage, 'removeItem' | 'setItem'>
 
 export function normalizeVisibleMethod(method: string): VisiblePaymentMethod | '' {
-  const normalized = VISIBLE_METHOD_ALIASES[method.trim() as keyof typeof VISIBLE_METHOD_ALIASES]
+  const trimmed = method.trim().toLowerCase()
+  if (isDirectVisiblePaymentMethod(trimmed)) {
+    return trimmed
+  }
+
+  const normalized = VISIBLE_METHOD_ALIASES[trimmed as keyof typeof VISIBLE_METHOD_ALIASES]
   return normalized ?? ''
 }
 
@@ -157,6 +168,7 @@ export function decidePaymentLaunch(
     qrCode: result.qr_code || '',
     expiresAt: result.expires_at || '',
     paymentType: visibleMethod,
+    providerDisplayName: (result.provider_display_name || '').trim(),
     payUrl: result.pay_url || '',
     outTradeNo: result.out_trade_no || '',
     clientSecret: result.client_secret || '',
@@ -285,6 +297,7 @@ export function readPaymentRecoverySnapshot(
       || typeof parsed.qrCode !== 'string'
       || typeof parsed.expiresAt !== 'string'
       || typeof parsed.paymentType !== 'string'
+      || (parsed.providerDisplayName != null && typeof parsed.providerDisplayName !== 'string')
       || typeof parsed.payUrl !== 'string'
       || (parsed.outTradeNo != null && typeof parsed.outTradeNo !== 'string')
       || typeof parsed.clientSecret !== 'string'
@@ -316,6 +329,7 @@ export function readPaymentRecoverySnapshot(
       qrCode: parsed.qrCode,
       expiresAt: parsed.expiresAt,
       paymentType: parsed.paymentType,
+      providerDisplayName: parsed.providerDisplayName || '',
       payUrl: parsed.payUrl,
       outTradeNo: parsed.outTradeNo || '',
       clientSecret: parsed.clientSecret,

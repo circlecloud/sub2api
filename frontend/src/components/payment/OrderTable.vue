@@ -29,6 +29,11 @@
     <template #cell-payment_type="{ value }">
       <span class="text-sm text-gray-700 dark:text-gray-300">{{ t('payment.methods.' + value, value) }}</span>
     </template>
+    <template #cell-order_type="{ value }">
+      <span data-testid="order-type-badge" :class="['badge', orderTypeBadgeClass(value)]">
+        {{ orderTypeLabel(value) }}
+      </span>
+    </template>
     <template #cell-status="{ value }">
       <OrderStatusBadge :status="value" />
     </template>
@@ -66,6 +71,28 @@ function paymentAmountSymbol(order: PaymentOrder): string {
   return currencySymbol(order.currency)
 }
 
+function orderTypeLabel(type: string): string {
+  switch (type) {
+    case 'balance':
+      return t('payment.admin.balanceOrder')
+    case 'subscription':
+      return t('payment.admin.subscriptionOrder')
+    default:
+      return type || '-'
+  }
+}
+
+function orderTypeBadgeClass(type: string): string {
+  switch (type) {
+    case 'balance':
+      return 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400'
+    case 'subscription':
+      return 'badge-purple'
+    default:
+      return 'badge-gray'
+  }
+}
+
 const columns = computed((): Column[] => {
   const cols: Column[] = [
     { key: 'id', label: t('payment.orders.orderId') },
@@ -77,6 +104,7 @@ const columns = computed((): Column[] => {
   cols.push(
     { key: 'pay_amount', label: t('payment.orders.payAmount') },
     { key: 'payment_type', label: t('payment.orders.paymentMethod') },
+    { key: 'order_type', label: t('payment.admin.orderType') },
     { key: 'status', label: t('payment.orders.status') },
     { key: 'created_at', label: t('payment.orders.createdAt') },
     { key: 'actions', label: t('common.actions') },

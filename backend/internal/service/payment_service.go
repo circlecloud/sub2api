@@ -96,6 +96,7 @@ type CreateOrderResponse struct {
 	Status                        string                          `json:"status"`
 	ResultType                    payment.CreatePaymentResultType `json:"result_type,omitempty"`
 	PaymentType                   string                          `json:"payment_type"`
+	ProviderDisplayName           string                          `json:"provider_display_name,omitempty"`
 	OutTradeNo                    string                          `json:"out_trade_no,omitempty"`
 	PayURL                        string                          `json:"pay_url,omitempty"`
 	QRCode                        string                          `json:"qr_code,omitempty"`
@@ -357,7 +358,7 @@ const (
 )
 
 func psComputeValidityDays(days int, unit string) int {
-	switch unit {
+	switch strings.TrimSpace(strings.ToLower(unit)) {
 	case validityUnitWeek, validityUnitWeeks:
 		return days * 7
 	case validityUnitMonth, validityUnitMonths:

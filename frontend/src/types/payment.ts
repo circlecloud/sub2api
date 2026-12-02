@@ -19,7 +19,7 @@ export type OrderStatus =
   | 'REFUNDED'
   | 'REFUND_FAILED'
 
-export type PaymentType = 'alipay' | 'wxpay' | 'alipay_direct' | 'wxpay_direct' | 'stripe' | 'easypay' | 'airwallex'
+export type PaymentType = 'alipay' | 'wxpay' | 'alipay_direct' | 'wxpay_direct' | 'miaopay' | 'stripe' | 'easypay' | 'airwallex'
 
 export type OrderType = 'balance' | 'subscription'
 
@@ -49,6 +49,7 @@ export interface PaymentConfig {
 
 export interface MethodLimit {
   currency?: string
+  /** Display name for provider/custom methods, including EasyPay custom methods */
   display_name?: string
   daily_limit: number
   daily_used: number
@@ -230,6 +231,7 @@ export interface CreateOrderResult {
   expires_at: string
   result_type?: CreateOrderResultType
   payment_type?: string
+  provider_display_name?: string
   out_trade_no?: string
   payment_mode?: string
   resume_token?: string

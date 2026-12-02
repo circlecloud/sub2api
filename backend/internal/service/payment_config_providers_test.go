@@ -66,6 +66,13 @@ func TestValidateProviderRequest(t *testing.T) {
 			wantErr:        false,
 		},
 		{
+			name:           "valid miaopay provider",
+			providerKey:    "miaopay",
+			providerName:   "MiaoPay",
+			supportedTypes: "miaopay",
+			wantErr:        false,
+		},
+		{
 			name:           "invalid provider key",
 			providerKey:    "invalid",
 			providerName:   "Name",
@@ -260,6 +267,12 @@ func TestIsSensitiveProviderConfigField(t *testing.T) {
 		{payment.TypeAirwallex, "apiBase", false},
 		{payment.TypeAirwallex, "accountId", false},
 		{payment.TypeAirwallex, "currency", false},
+
+		// MiaoPay
+		{payment.TypeMiaoPay, "secretKey", true},
+		{payment.TypeMiaoPay, "SecretKey", true},
+		{payment.TypeMiaoPay, "appId", false},
+		{payment.TypeMiaoPay, "notifyUrl", false},
 
 		// Unknown provider: never sensitive
 		{"unknown", "secretKey", false},
@@ -506,6 +519,24 @@ func TestUpdateProviderInstanceRejectsProtectedConfigChangesWhilePendingOrders(t
 			wantValue:     "alipay-app-test",
 		},
 		{
+			name:          "miaopay appId",
+			providerKey:   payment.TypeMiaoPay,
+			createConfig:  validMiaoPayProviderConfig,
+			supportedType: []string{payment.TypeMiaoPay},
+			updateConfig:  map[string]string{"appId": "miaopay-app-updated"},
+			fieldName:     "appId",
+			wantValue:     "miaopay-app-test",
+		},
+		{
+			name:          "miaopay secretKey",
+			providerKey:   payment.TypeMiaoPay,
+			createConfig:  validMiaoPayProviderConfig,
+			supportedType: []string{payment.TypeMiaoPay},
+			updateConfig:  map[string]string{"secretKey": "miaopay-secret-updated"},
+			fieldName:     "secretKey",
+			wantValue:     "miaopay-secret-test",
+		},
+		{
 			name:          "easypay pid",
 			providerKey:   payment.TypeEasyPay,
 			createConfig:  validEasyPayProviderConfig,
@@ -621,6 +652,15 @@ func TestUpdateProviderInstanceAllowsSafeConfigChangesWhilePendingOrders(t *test
 			fieldName:     "appId",
 			wantValue:     "alipay-app-test",
 		},
+		{
+			name:          "miaopay notifyUrl",
+			providerKey:   payment.TypeMiaoPay,
+			createConfig:  validMiaoPayProviderConfig,
+			supportedType: []string{payment.TypeMiaoPay},
+			updateConfig:  map[string]string{"notifyUrl": "https://merchant.example.com/miaopay/notify-v2"},
+			fieldName:     "notifyUrl",
+			wantValue:     "https://merchant.example.com/miaopay/notify-v2",
+		},
 	}
 
 	for _, tc := range tests {
@@ -694,6 +734,74 @@ func TestUpdateProviderInstanceClearsAirwallexAccountID(t *testing.T) {
 	require.Equal(t, "client-id-test", cfg["clientId"])
 }
 
+func TestCreateProviderInstanceAllowsMiaoPayAdminRefundButRejectsUserRefund(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	svc := &PaymentConfigService{
+		entClient:     client,
+		encryptionKey: []byte("0123456789abcdef0123456789abcdef"),
+	}
+
+	instance, err := svc.CreateProviderInstance(ctx, CreateProviderInstanceRequest{
+		ProviderKey:    payment.TypeMiaoPay,
+		Name:           "miaopay-refund-enabled",
+		Config:         validMiaoPayProviderConfig(t),
+		SupportedTypes: []string{payment.TypeMiaoPay},
+		Enabled:        true,
+		RefundEnabled:  true,
+	})
+	require.NoError(t, err)
+	require.True(t, instance.RefundEnabled)
+	require.False(t, instance.AllowUserRefund)
+
+	_, err = svc.CreateProviderInstance(ctx, CreateProviderInstanceRequest{
+		ProviderKey:     payment.TypeMiaoPay,
+		Name:            "miaopay-user-refund-disabled",
+		Config:          validMiaoPayProviderConfig(t),
+		SupportedTypes:  []string{payment.TypeMiaoPay},
+		Enabled:         true,
+		RefundEnabled:   true,
+		AllowUserRefund: true,
+	})
+	require.Error(t, err)
+	require.Equal(t, "REFUND_UNSUPPORTED", infraerrors.Reason(err))
+}
+
+func TestUpdateProviderInstanceAllowsMiaoPayAdminRefundButRejectsUserRefund(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	svc := &PaymentConfigService{
+		entClient:     client,
+		encryptionKey: []byte("0123456789abcdef0123456789abcdef"),
+	}
+
+	instance, err := svc.CreateProviderInstance(ctx, CreateProviderInstanceRequest{
+		ProviderKey:    payment.TypeMiaoPay,
+		Name:           "miaopay-update-refund-enabled",
+		Config:         validMiaoPayProviderConfig(t),
+		SupportedTypes: []string{payment.TypeMiaoPay},
+		Enabled:        true,
+		RefundEnabled:  true,
+	})
+	require.NoError(t, err)
+
+	updated, err := svc.UpdateProviderInstance(ctx, instance.ID, UpdateProviderInstanceRequest{
+		RefundEnabled: boolPtrValue(true),
+	})
+	require.NoError(t, err)
+	require.True(t, updated.RefundEnabled)
+
+	_, err = svc.UpdateProviderInstance(ctx, instance.ID, UpdateProviderInstanceRequest{
+		AllowUserRefund: boolPtrValue(true),
+	})
+	require.Error(t, err)
+	require.Equal(t, "REFUND_UNSUPPORTED", infraerrors.Reason(err))
+}
+
 func createPendingProviderConfigOrder(t *testing.T, ctx context.Context, client *dbent.Client, instance *dbent.PaymentProviderInstance) {
 	t.Helper()
 
@@ -737,6 +845,8 @@ func providerPendingOrderPaymentType(providerKey string) string {
 		return payment.TypeAirwallex
 	case payment.TypeStripe:
 		return payment.TypeStripe
+	case payment.TypeMiaoPay:
+		return payment.TypeMiaoPay
 	default:
 		return payment.TypeAlipay
 	}
@@ -790,6 +900,16 @@ func validAirwallexProviderConfig(t *testing.T) map[string]string {
 		"apiBase":       "https://api-demo.airwallex.com/api/v1",
 		"accountId":     "acct-test",
 		"currency":      "CNY",
+	}
+}
+
+func validMiaoPayProviderConfig(t *testing.T) map[string]string {
+	t.Helper()
+
+	return map[string]string{
+		"appId":     "miaopay-app-test",
+		"secretKey": "miaopay-secret-test",
+		"notifyUrl": "https://merchant.example.com/miaopay/notify",
 	}
 }
 

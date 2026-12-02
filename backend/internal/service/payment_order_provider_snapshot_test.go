@@ -148,6 +148,23 @@ func TestBuildPaymentOrderProviderSnapshot_IncludesAlipayMerchantIdentity(t *tes
 	require.NotContains(t, snapshot, "privateKey")
 }
 
+func TestBuildPaymentOrderProviderSnapshot_IncludesMiaoPayMerchantIdentity(t *testing.T) {
+	t.Parallel()
+
+	snapshot := buildPaymentOrderProviderSnapshot(&payment.InstanceSelection{
+		InstanceID:  "77",
+		ProviderKey: payment.TypeMiaoPay,
+		Config: map[string]string{
+			"appId":     "miaopay-app-77",
+			"secretKey": "secret",
+		},
+		PaymentMode: "redirect",
+	}, CreateOrderRequest{PaymentType: payment.TypeMiaoPay})
+
+	require.Equal(t, "miaopay-app-77", snapshot["merchant_app_id"])
+	require.NotContains(t, snapshot, "secretKey")
+}
+
 func TestBuildPaymentOrderProviderSnapshot_IncludesEasyPayMerchantIdentity(t *testing.T) {
 	t.Parallel()
 

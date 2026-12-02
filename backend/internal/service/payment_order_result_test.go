@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -64,6 +65,17 @@ func TestIsOfficialAlipayProviderInstance(t *testing.T) {
 	}
 }
 
+func createOrderResponseProviderDisplayName(resp *CreateOrderResponse) string {
+	if resp == nil {
+		return ""
+	}
+	field := reflect.ValueOf(resp).Elem().FieldByName("ProviderDisplayName")
+	if !field.IsValid() || field.Kind() != reflect.String {
+		return ""
+	}
+	return field.String()
+}
+
 func TestBuildCreateOrderResponseDefaultsToOrderCreated(t *testing.T) {
 	t.Parallel()
 
@@ -100,6 +112,32 @@ func TestBuildCreateOrderResponseDefaultsToOrderCreated(t *testing.T) {
 	}
 	if !resp.ExpiresAt.Equal(expiresAt) {
 		t.Fatalf("expires_at = %v, want %v", resp.ExpiresAt, expiresAt)
+	}
+}
+
+func TestBuildCreateOrderResponseIncludesProviderDisplayName(t *testing.T) {
+	t.Parallel()
+
+	resp := buildCreateOrderResponse(
+		&dbent.PaymentOrder{
+			ID:         66,
+			Amount:     18.5,
+			FeeRate:    0,
+			ExpiresAt:  time.Date(2026, 4, 16, 15, 0, 0, 0, time.UTC),
+			OutTradeNo: "sub2_66",
+		},
+		CreateOrderRequest{PaymentType: payment.TypeMiaoPay},
+		18.5,
+		&payment.InstanceSelection{PaymentMode: "qrcode", InstanceName: "圈云支付"},
+		&payment.CreatePaymentResponse{
+			TradeNo: "sub2_66",
+			QRCode:  "https://pay.example.com/qr/66",
+		},
+		payment.CreatePaymentResultOrderCreated,
+	)
+
+	if got := createOrderResponseProviderDisplayName(resp); got != "圈云支付" {
+		t.Fatalf("provider display name = %q, want %q", got, "圈云支付")
 	}
 }
 
@@ -331,7 +369,22 @@ func TestComputeValidityDaysSupportsSingularAndPluralUnits(t *testing.T) {
 	}
 }
 
-func TestBuildPaymentSubjectAppliesAffixToSubscriptionPlanProductName(t *testing.T) {
+func TestBuildPaymentSubjectAppliesAffixToBalanceAmount(t *testing.T) {
+	t.Parallel()
+
+	svc := &PaymentService{}
+	cfg := &PaymentConfig{
+		ProductNamePrefix: "PRE",
+		ProductNameSuffix: "SUF",
+	}
+
+	got := svc.buildPaymentSubject(nil, 12.34, cfg, nil)
+	if got != "PRE 12.34 SUF" {
+		t.Fatalf("buildPaymentSubject() = %q, want %q", got, "PRE 12.34 SUF")
+	}
+}
+
+func TestBuildPaymentSubjectDoesNotApplyAffixToSubscriptionPlanProductName(t *testing.T) {
 	t.Parallel()
 
 	svc := &PaymentService{}
@@ -345,12 +398,12 @@ func TestBuildPaymentSubjectAppliesAffixToSubscriptionPlanProductName(t *testing
 	}
 
 	got := svc.buildPaymentSubject(plan, 0, cfg, nil)
-	if got != "PRE Claude Pro SUF" {
-		t.Fatalf("buildPaymentSubject() = %q, want %q", got, "PRE Claude Pro SUF")
+	if got != "Claude Pro" {
+		t.Fatalf("buildPaymentSubject() = %q, want %q", got, "Claude Pro")
 	}
 }
 
-func TestBuildPaymentSubjectAppliesAffixToSubscriptionPlanDefaultName(t *testing.T) {
+func TestBuildPaymentSubjectDoesNotApplyAffixToSubscriptionPlanDefaultName(t *testing.T) {
 	t.Parallel()
 
 	svc := &PaymentService{}
@@ -361,8 +414,8 @@ func TestBuildPaymentSubjectAppliesAffixToSubscriptionPlanDefaultName(t *testing
 	plan := &dbent.SubscriptionPlan{Name: "Team Monthly"}
 
 	got := svc.buildPaymentSubject(plan, 0, cfg, nil)
-	if got != "PRE Sub2API Subscription Team Monthly SUF" {
-		t.Fatalf("buildPaymentSubject() = %q, want %q", got, "PRE Sub2API Subscription Team Monthly SUF")
+	if got != "Sub2API Subscription Team Monthly" {
+		t.Fatalf("buildPaymentSubject() = %q, want %q", got, "Sub2API Subscription Team Monthly")
 	}
 }
 

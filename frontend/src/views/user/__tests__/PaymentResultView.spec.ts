@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 
 const routeState = vi.hoisted(() => ({
   query: {} as Record<string, unknown>,
@@ -76,6 +76,7 @@ const recoverySnapshotFactory = (resumeToken: string) => ({
   qrCode: '',
   expiresAt: '2099-01-01T00:10:00.000Z',
   paymentType: 'alipay',
+  providerDisplayName: '圈云支付',
   payUrl: 'https://pay.example.com/session/42',
   outTradeNo: 'sub2_20260420abcd1234',
   clientSecret: '',
@@ -91,6 +92,20 @@ const recoverySnapshotFactory = (resumeToken: string) => ({
 })
 
 describe('PaymentResultView', () => {
+  let mountedWrappers: VueWrapper[] = []
+
+  const mountPaymentResultView = () => {
+    const wrapper = mount(PaymentResultView, {
+      global: {
+        stubs: {
+          OrderStatusBadge: true,
+        },
+      },
+    })
+    mountedWrappers.push(wrapper)
+    return wrapper
+  }
+
   beforeEach(() => {
     routeState.query = {}
     routerPush.mockReset()
@@ -104,6 +119,10 @@ describe('PaymentResultView', () => {
   })
 
   afterEach(() => {
+    for (const wrapper of mountedWrappers) {
+      wrapper.unmount()
+    }
+    mountedWrappers = []
     vi.useRealTimers()
   })
 
@@ -136,13 +155,7 @@ describe('PaymentResultView', () => {
       data: orderFactory('PENDING'),
     })
 
-    const wrapper = mount(PaymentResultView, {
-      global: {
-        stubs: {
-          OrderStatusBadge: true,
-        },
-      },
-    })
+    const wrapper = mountPaymentResultView()
 
     await flushPromises()
 
@@ -153,31 +166,13 @@ describe('PaymentResultView', () => {
     expect(wrapper.text()).not.toContain('payment.result.failed')
   })
 
-  it('prefers the public resume-token result over a stale restored DB snapshot', async () => {
+  it('prefers the provider display name restored from local recovery state', async () => {
     routeState.query = {
       resume_token: 'resume-authoritative',
       order_id: '42',
       status: 'success',
     }
-    window.localStorage.setItem(PAYMENT_RECOVERY_STORAGE_KEY, JSON.stringify({
-      orderId: 42,
-      amount: 88,
-      qrCode: '',
-      expiresAt: '2099-01-01T00:10:00.000Z',
-      paymentType: 'alipay',
-      payUrl: 'https://pay.example.com/session/42',
-      outTradeNo: 'sub2_20260420abcd1234',
-      clientSecret: '',
-      intentId: '',
-      currency: '',
-      countryCode: '',
-      paymentEnv: '',
-      payAmount: 88,
-      orderType: 'balance',
-      paymentMode: 'popup',
-      resumeToken: 'resume-authoritative',
-      createdAt: Date.UTC(2099, 0, 1, 0, 0, 0),
-    }))
+    window.localStorage.setItem(PAYMENT_RECOVERY_STORAGE_KEY, JSON.stringify(recoverySnapshotFactory('resume-authoritative')))
     resolveOrderPublicByResumeToken.mockResolvedValue({
       data: {
         ...orderFactory('COMPLETED'),
@@ -187,13 +182,7 @@ describe('PaymentResultView', () => {
       },
     })
 
-    const wrapper = mount(PaymentResultView, {
-      global: {
-        stubs: {
-          OrderStatusBadge: true,
-        },
-      },
-    })
+    const wrapper = mountPaymentResultView()
 
     await flushPromises()
 
@@ -203,6 +192,7 @@ describe('PaymentResultView', () => {
     expect(wrapper.text()).toContain('payment.result.success')
     expect(wrapper.text()).toContain('103.00')
     expect(wrapper.text()).toContain('100.00')
+    expect(wrapper.text()).toContain('圈云支付')
     expect(window.localStorage.getItem(PAYMENT_RECOVERY_STORAGE_KEY)).toBeNull()
   })
 
@@ -223,13 +213,7 @@ describe('PaymentResultView', () => {
         data: orderFactory('COMPLETED'),
       })
 
-    const wrapper = mount(PaymentResultView, {
-      global: {
-        stubs: {
-          OrderStatusBadge: true,
-        },
-      },
-    })
+    const wrapper = mountPaymentResultView()
 
     await flushPromises()
 
@@ -290,13 +274,7 @@ describe('PaymentResultView', () => {
       id: 77,
     })
 
-    const wrapper = mount(PaymentResultView, {
-      global: {
-        stubs: {
-          OrderStatusBadge: true,
-        },
-      },
-    })
+    const wrapper = mountPaymentResultView()
 
     await flushPromises()
 
@@ -321,13 +299,7 @@ describe('PaymentResultView', () => {
       },
     })
 
-    const wrapper = mount(PaymentResultView, {
-      global: {
-        stubs: {
-          OrderStatusBadge: true,
-        },
-      },
-    })
+    const wrapper = mountPaymentResultView()
 
     await flushPromises()
 
@@ -346,13 +318,7 @@ describe('PaymentResultView', () => {
       JSON.stringify(recoverySnapshotFactory('resume-stale')),
     )
 
-    const wrapper = mount(PaymentResultView, {
-      global: {
-        stubs: {
-          OrderStatusBadge: true,
-        },
-      },
-    })
+    const wrapper = mountPaymentResultView()
 
     await flushPromises()
 
@@ -373,13 +339,7 @@ describe('PaymentResultView', () => {
       data: orderFactory('PAID'),
     })
 
-    const wrapper = mount(PaymentResultView, {
-      global: {
-        stubs: {
-          OrderStatusBadge: true,
-        },
-      },
-    })
+    const wrapper = mountPaymentResultView()
 
     await flushPromises()
 
@@ -429,13 +389,7 @@ describe('PaymentResultView', () => {
       data: orderFactory('COMPLETED'),
     })
 
-    const wrapper = mount(PaymentResultView, {
-      global: {
-        stubs: {
-          OrderStatusBadge: true,
-        },
-      },
-    })
+    const wrapper = mountPaymentResultView()
 
     await flushPromises()
 
@@ -449,13 +403,7 @@ describe('PaymentResultView', () => {
       out_trade_no: 'legacy-bare',
     }
 
-    mount(PaymentResultView, {
-      global: {
-        stubs: {
-          OrderStatusBadge: true,
-        },
-      },
-    })
+    mountPaymentResultView()
 
     await flushPromises()
 
@@ -470,13 +418,7 @@ describe('PaymentResultView', () => {
       data: orderFactory('PAID'),
     })
 
-    const wrapper = mount(PaymentResultView, {
-      global: {
-        stubs: {
-          OrderStatusBadge: true,
-        },
-      },
-    })
+    const wrapper = mountPaymentResultView()
 
     await flushPromises()
 
@@ -498,13 +440,7 @@ describe('PaymentResultView', () => {
       },
     })
 
-    const wrapper = mount(PaymentResultView, {
-      global: {
-        stubs: {
-          OrderStatusBadge: true,
-        },
-      },
-    })
+    const wrapper = mountPaymentResultView()
 
     await flushPromises()
 
@@ -522,13 +458,7 @@ describe('PaymentResultView', () => {
       },
     })
 
-    const wrapper = mount(PaymentResultView, {
-      global: {
-        stubs: {
-          OrderStatusBadge: true,
-        },
-      },
-    })
+    const wrapper = mountPaymentResultView()
 
     await flushPromises()
 

@@ -182,7 +182,7 @@ func (s *PaymentConfigService) pcAggregateMethodDisplayName(pt string, instances
 			return displayName
 		}
 	}
-	return ""
+	return pcResolveMethodDisplayName(instances)
 }
 
 func (s *PaymentConfigService) pcInstanceEasyPayCustomMethodDisplayName(inst *dbent.PaymentProviderInstance, pt string) string {
@@ -291,13 +291,16 @@ func unionFloat(agg float64, limited bool, val float64, wantMin bool) (float64, 
 //   - SingleMax: highest ceiling across instances; 0 if any is unlimited
 //   - DailyLimit: highest cap across instances; 0 if any is unlimited
 func pcAggregateMethodLimits(pt string, instances []*dbent.PaymentProviderInstance) MethodLimits {
-	ml := MethodLimits{PaymentType: pt}
+	ml := MethodLimits{
+		PaymentType: pt,
+		DisplayName: pcResolveMethodDisplayName(instances),
+	}
 	minLimited, maxLimited, dailyLimited := true, true, true
 
 	for _, inst := range instances {
 		cl, hasLimits := pcInstanceTypeLimits(inst, pt)
 		if !hasLimits {
-			return MethodLimits{PaymentType: pt} // any unlimited instance → all zeros
+			return MethodLimits{PaymentType: pt, DisplayName: ml.DisplayName} // any unlimited instance → all zeros
 		}
 		ml.SingleMin, minLimited = unionFloat(ml.SingleMin, minLimited, cl.SingleMin, true)
 		ml.SingleMax, maxLimited = unionFloat(ml.SingleMax, maxLimited, cl.SingleMax, false)
@@ -314,6 +317,30 @@ func pcAggregateMethodLimits(pt string, instances []*dbent.PaymentProviderInstan
 		ml.DailyLimit = 0
 	}
 	return ml
+}
+
+func pcResolveMethodDisplayName(instances []*dbent.PaymentProviderInstance) string {
+	seen := map[string]string{}
+	for _, inst := range instances {
+		if inst == nil {
+			continue
+		}
+		name := strings.TrimSpace(inst.Name)
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if _, exists := seen[key]; !exists {
+			seen[key] = name
+		}
+		if len(seen) > 1 {
+			return ""
+		}
+	}
+	for _, name := range seen {
+		return name
+	}
+	return ""
 }
 
 // pcComputeGlobalRange computes the widest [min, max] across all methods.

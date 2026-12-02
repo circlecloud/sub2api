@@ -21,6 +21,7 @@ const (
 	TypeLink         PaymentType = "link"
 	TypeEasyPay      PaymentType = "easypay"
 	TypeAirwallex    PaymentType = "airwallex"
+	TypeMiaoPay      PaymentType = "miaopay"
 )
 
 // Order status constants shared across payment and service layers.
@@ -89,6 +90,8 @@ func GetBasePaymentType(t string) string {
 		return TypeEasyPay
 	case t == TypeAirwallex:
 		return TypeAirwallex
+	case t == TypeMiaoPay:
+		return TypeMiaoPay
 	case t == TypeStripe || t == TypeCard || t == TypeLink:
 		return TypeStripe
 	case len(t) >= len(TypeAlipay) && t[:len(TypeAlipay)] == TypeAlipay:
@@ -114,6 +117,8 @@ type CreatePaymentRequest struct {
 	// AlipayMobilePrecreate routes a mobile Alipay request through
 	// alipay.trade.precreate instead of alipay.trade.wap.pay.
 	AlipayMobilePrecreate bool
+	UserName              string // User display name/username for upstream providers that need it
+	UserEmail             string // User email for upstream providers that need a stable identifier
 	InstanceSubMethods    string // Comma-separated sub-methods from instance supported_types (for Stripe)
 }
 
@@ -186,6 +191,7 @@ type RefundRequest struct {
 	OrderID string
 	Amount  string // Refund amount formatted to 2 decimal places
 	Reason  string
+	Code    string
 }
 
 // RefundQueryRequest contains identifiers needed to query a previously
@@ -208,6 +214,7 @@ type RefundResponse struct {
 // InstanceSelection holds the selected provider instance and its decrypted config.
 type InstanceSelection struct {
 	InstanceID     string
+	InstanceName   string
 	ProviderKey    string // Provider key of the selected instance (e.g. "alipay", "easypay")
 	Config         map[string]string
 	SupportedTypes string // Comma-separated list of supported payment types from the instance

@@ -69,6 +69,13 @@ func TestWriteSuccessResponse(t *testing.T) {
 			wantBody:        "success",
 		},
 		{
+			name:            "miaopay returns plain text ok",
+			providerKey:     "miaopay",
+			wantCode:        http.StatusOK,
+			wantContentType: "text/plain",
+			wantBody:        "ok",
+		},
+		{
 			name:            "unknown provider returns plain text success",
 			providerKey:     "unknown_provider",
 			wantCode:        http.StatusOK,
@@ -165,6 +172,18 @@ func TestExtractOutTradeNo(t *testing.T) {
 			providerKey: "alipay",
 			rawBody:     "notify_time=2026-04-20+12%3A00%3A00&out_trade_no=sub2_456",
 			want:        "sub2_456",
+		},
+		{
+			name:        "miaopay nested json payload",
+			providerKey: "miaopay",
+			rawBody:     `{"event":"payment.notify","data":{"out_order_id":"sub2_789"}}`,
+			want:        "sub2_789",
+		},
+		{
+			name:        "miaopay camel case payload",
+			providerKey: "miaopay",
+			rawBody:     `{"event":"payment.notify","data":{"outOrderId":"sub2_790"}}`,
+			want:        "sub2_790",
 		},
 		{
 			name:        "unknown provider",

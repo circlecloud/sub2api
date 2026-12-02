@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
   PAYMENT_CURRENCY_OPTIONS,
+  PROVIDER_CALLBACK_PATHS,
   PROVIDER_CONFIG_FIELDS,
+  WEBHOOK_PATHS,
   isBuiltInAlipayMethod,
   isBuiltInWxpayMethod,
   parseEasyPayCustomMethods,
@@ -91,5 +93,24 @@ describe('built-in payment method helpers', () => {
     expect(isBuiltInWxpayMethod('wxpay')).toBe(true)
     expect(isBuiltInWxpayMethod('wxpay_direct')).toBe(true)
     expect(isBuiltInWxpayMethod('card_wxpay')).toBe(false)
+  })
+})
+
+describe('PROVIDER_CONFIG_FIELDS.miaopay', () => {
+  it('registers Miaopay-specific credentials and callback paths', () => {
+    expect(PROVIDER_CONFIG_FIELDS.miaopay).toEqual([
+      { key: 'appId', label: '', sensitive: false },
+      { key: 'secretKey', label: '', sensitive: true },
+      {
+        key: 'apiBase',
+        label: '',
+        sensitive: false,
+        defaultValue: 'https://pay.c5mc.cn/api',
+      },
+    ])
+    expect(WEBHOOK_PATHS.miaopay).toBe('/api/v1/payment/webhook/miaopay')
+    expect(PROVIDER_CALLBACK_PATHS.miaopay).toEqual({
+      notifyUrl: WEBHOOK_PATHS.miaopay,
+    })
   })
 })

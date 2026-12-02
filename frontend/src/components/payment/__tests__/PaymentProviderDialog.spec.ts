@@ -21,6 +21,9 @@ const messages: Record<string, string> = {
   'admin.settings.payment.stripeWebhookHint': 'Configure Stripe webhook.',
   'admin.settings.payment.stripeWebhookApiVersionHint': 'Use Stripe API version {version}.',
   'admin.settings.payment.airwallexWebhookHint': 'Select payment_intent.succeeded and use the latest stable API version.',
+  'admin.settings.payment.field_appId': 'App ID',
+  'admin.settings.payment.field_secretKey': 'Secret Key',
+  'admin.settings.payment.field_apiBase': 'API Base URL',
 }
 
 vi.mock('vue-i18n', () => ({
@@ -63,6 +66,7 @@ function mountDialog(options: { editing?: ProviderInstance | null } = {}) {
         { value: 'easypay', label: 'EasyPay' },
         { value: 'alipay', label: 'Alipay' },
         { value: 'wxpay', label: 'WeChat Pay' },
+        { value: 'miaopay', label: 'MiaoPay' },
         { value: 'stripe', label: 'Stripe' },
         { value: 'airwallex', label: 'Airwallex' },
       ],
@@ -70,11 +74,13 @@ function mountDialog(options: { editing?: ProviderInstance | null } = {}) {
         { value: 'easypay', label: 'EasyPay' },
         { value: 'alipay', label: 'Alipay' },
         { value: 'wxpay', label: 'WeChat Pay' },
+        { value: 'miaopay', label: 'MiaoPay' },
         { value: 'airwallex', label: 'Airwallex' },
       ],
       allPaymentTypes: [
         { value: 'alipay', label: 'Alipay' },
         { value: 'wxpay', label: 'WeChat Pay' },
+        { value: 'miaopay', label: 'MiaoPay' },
       ],
       redirectLabel: 'Redirect',
     },
@@ -304,5 +310,20 @@ describe('PaymentProviderDialog payment guide', () => {
     await wrapper.find('form').trigger('submit.prevent')
 
     expect(wrapper.emitted('save')).toBeUndefined()
+  })
+
+  it('hydrates Miaopay defaults from providerConfig without a dedicated dialog branch', async () => {
+    const wrapper = mountDialog()
+
+    ;(wrapper.vm as unknown as { reset: (key: string) => void }).reset('miaopay')
+    await nextTick()
+
+    expect(wrapper.text()).toContain(messages['admin.settings.payment.field_appId'])
+    expect(wrapper.text()).toContain(messages['admin.settings.payment.field_secretKey'])
+    expect(wrapper.text()).toContain(messages['admin.settings.payment.field_apiBase'])
+    expect(wrapper.find('button[title="View payment guide"]').exists()).toBe(false)
+    expect(
+      wrapper.findAll('input').some((input) => (input.element as HTMLInputElement).value === 'https://pay.c5mc.cn/api'),
+    ).toBe(true)
   })
 })

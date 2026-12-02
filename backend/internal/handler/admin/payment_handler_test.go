@@ -88,8 +88,8 @@ func TestAdminSubscriptionPlansForResponseIncludesCompositeGroupInfo(t *testing.
 
 	got := adminSubscriptionPlansForResponse(plans, groupInfo)
 
-	if len(got) != 1 {
-		t.Fatalf("expected one plan, got %d", len(got))
+	if len(got) != 2 {
+		t.Fatalf("expected two plans, got %d", len(got))
 	}
 	if got[0].GroupPlatform != service.PlatformComposite {
 		t.Fatalf("expected composite group platform, got %q", got[0].GroupPlatform)

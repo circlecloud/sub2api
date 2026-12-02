@@ -33,18 +33,20 @@ function createOrderResult(overrides: Partial<CreateOrderResult> = {}): CreateOr
 }
 
 describe('getVisibleMethods', () => {
-  it('normalizes provider aliases and keeps stripe as a top-level method', () => {
+  it('filters hidden provider methods, normalizes aliases, and keeps standalone visible methods', () => {
     const visible = getVisibleMethods({
       alipay_direct: methodLimit({ single_min: 5 }),
       wxpay: methodLimit({ single_max: 100 }),
-      stripe: methodLimit({ fee_rate: 3 }),
+      miaopay: methodLimit({ fee_rate: 3 }),
+      stripe: methodLimit({ fee_rate: 2.5 }),
       airwallex: methodLimit({ single_min: 10 }),
     })
 
     expect(visible).toEqual({
       alipay: methodLimit({ single_min: 5 }),
       wxpay: methodLimit({ single_max: 100 }),
-      stripe: methodLimit({ fee_rate: 3 }),
+      miaopay: methodLimit({ fee_rate: 3 }),
+      stripe: methodLimit({ fee_rate: 2.5 }),
       airwallex: methodLimit({ single_min: 10 }),
     })
   })
@@ -54,10 +56,12 @@ describe('getVisibleMethods', () => {
       alipay: methodLimit({ single_min: 2 }),
       alipay_direct: methodLimit({ single_min: 9 }),
       wxpay_direct: methodLimit({ fee_rate: 1.2 }),
+      miaopay: methodLimit({ single_max: 256 }),
     })
 
     expect(visible.alipay.single_min).toBe(2)
     expect(visible.wxpay.fee_rate).toBe(1.2)
+    expect(visible.miaopay.single_max).toBe(256)
   })
 
   it('keeps custom EasyPay methods as visible methods', () => {
@@ -158,6 +162,22 @@ describe('decidePaymentLaunch', () => {
     expect(decision.recovery.paymentMode).toBe('popup')
     expect(decision.recovery.outTradeNo).toBe('sub2_abc')
     expect(decision.recovery.resumeToken).toBe('resume-2')
+  })
+
+  it('preserves provider display names in active payment and recovery state', () => {
+    const decision = decidePaymentLaunch(createOrderResult({
+      qr_code: 'https://pay.example.com/qr/901',
+      payment_type: 'miaopay',
+      provider_display_name: '圈云支付',
+    } as any), {
+      visibleMethod: 'miaopay',
+      orderType: 'balance',
+      isMobile: false,
+    })
+
+    expect(decision.kind).toBe('qr_waiting')
+    expect((decision.paymentState as any).providerDisplayName).toBe('圈云支付')
+    expect((decision.recovery as any).providerDisplayName).toBe('圈云支付')
   })
 
   it('prefers redirect on mobile when both pay_url and qr_code are present', () => {
@@ -394,8 +414,9 @@ describe('readPaymentRecoverySnapshot', () => {
       orderType: 'balance',
       paymentMode: 'popup',
       resumeToken: 'resume-33',
+      providerDisplayName: '圈云支付',
       createdAt: Date.UTC(2099, 0, 1, 0, 0, 0),
-    }
+    } as any
 
     const restored = readPaymentRecoverySnapshot(JSON.stringify(snapshot), {
       now: Date.UTC(2099, 0, 1, 0, 1, 0),
@@ -403,6 +424,7 @@ describe('readPaymentRecoverySnapshot', () => {
     })
 
     expect(restored?.orderId).toBe(33)
+    expect((restored as any)?.providerDisplayName).toBe('圈云支付')
   })
 
   it('drops expired or mismatched recovery snapshots', () => {
