@@ -7,6 +7,7 @@ import (
 	"errors"
 	"testing"
 
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -260,4 +261,50 @@ func TestAdminService_UpdateUserBalance_AffiliateFailureDoesNotRollbackRecharge(
 	require.Equal(t, 15.0, user.Balance)
 	require.Equal(t, []adminRechargeAffiliateAccrual{{userID: 7, amount: 5}}, affiliate.calls)
 	require.Len(t, redeemRepo.created, 1)
+}
+
+func TestAdminService_UpdateUserBalance_NegativeBalanceReturnsBadRequest(t *testing.T) {
+	baseRepo := &userRepoStub{user: &User{ID: 7, Balance: 105.97}}
+	repo := &balanceUserRepoStub{userRepoStub: baseRepo}
+	redeemRepo := &balanceRedeemRepoStub{redeemRepoStub: &redeemRepoStub{}}
+	invalidator := &authCacheInvalidatorStub{}
+	svc := &adminServiceImpl{
+		userRepo:             repo,
+		redeemCodeRepo:       redeemRepo,
+		authCacheInvalidator: invalidator,
+	}
+
+	user, err := svc.UpdateUserBalance(context.Background(), 7, 106.03, "subtract", "")
+	require.Nil(t, user)
+	require.Error(t, err)
+	require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
+	require.Equal(t, "BALANCE_NEGATIVE", infraerrors.Reason(err))
+	require.Contains(t, infraerrors.Message(err), "balance cannot be negative")
+	require.Empty(t, invalidator.userIDs)
+	require.Empty(t, redeemRepo.created)
+	require.Empty(t, repo.changes)
+}
+
+func TestAdminService_UpdateUserBalance_UpdateFailureDoesNotApplySideEffects(t *testing.T) {
+	updateErr := errors.New("update balance failed")
+	baseRepo := &userRepoStub{user: &User{ID: 7, Balance: 10}}
+	repo := &balanceUserRepoStub{userRepoStub: baseRepo, adjustErr: updateErr}
+	redeemRepo := &balanceRedeemRepoStub{redeemRepoStub: &redeemRepoStub{}}
+	invalidator := &authCacheInvalidatorStub{}
+	affiliate := &adminRechargeAffiliateAccruerStub{}
+	svc := &adminServiceImpl{
+		userRepo:             repo,
+		redeemCodeRepo:       redeemRepo,
+		authCacheInvalidator: invalidator,
+		settingService:       adminRechargeSettingService(true),
+		affiliateService:     affiliate,
+	}
+
+	user, err := svc.UpdateUserBalance(context.Background(), 7, 5, "add", "")
+	require.Nil(t, user)
+	require.ErrorIs(t, err, updateErr)
+	require.Empty(t, repo.changes)
+	require.Empty(t, invalidator.userIDs)
+	require.Empty(t, redeemRepo.created)
+	require.Empty(t, affiliate.calls)
 }

@@ -37,7 +37,7 @@
               v-model="newPlan.model_id"
               :options="modelOptions"
               :placeholder="t('admin.scheduledTests.model')"
-              :searchable="modelOptions.length > 5"
+              :searchable="modelOptions.length > 10"
             />
           </div>
           <div>
@@ -247,7 +247,7 @@
                   v-model="editForm.model_id"
                   :options="modelOptions"
                   :placeholder="t('admin.scheduledTests.model')"
-                  :searchable="modelOptions.length > 5"
+                  :searchable="modelOptions.length > 10"
                 />
               </div>
               <div>

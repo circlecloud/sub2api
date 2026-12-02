@@ -10,6 +10,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
+
+
 func (s *AccountRepoSuite) TestList_DefaultSortByNameAsc() {
 	mustCreateAccount(s.T(), s.client, &service.Account{Name: "z-account"})
 	mustCreateAccount(s.T(), s.client, &service.Account{Name: "a-account"})
@@ -30,7 +32,7 @@ func (s *AccountRepoSuite) TestListWithFilters_SortByPriorityDesc() {
 		PageSize:  10,
 		SortBy:    "priority",
 		SortOrder: "desc",
-	}, "", "", "", "", 0, "")
+	}, service.AccountListFilters{})
 	s.Require().NoError(err)
 	s.Require().Len(accounts, 2)
 	s.Require().Equal("high-priority", accounts[0].Name)
@@ -62,7 +64,7 @@ func (s *AccountRepoSuite) TestListWithFilters_SortByUpstreamBillingRateWithMiss
 	} {
 		accounts, _, err := s.repo.ListWithFilters(s.ctx, pagination.PaginationParams{
 			Page: 1, PageSize: 10, SortBy: "upstream_billing_rate", SortOrder: tc.order,
-		}, "", "", "", "", 0, "")
+		}, service.AccountListFilters{})
 		s.Require().NoError(err)
 		s.Require().Len(accounts, 4)
 		for i, name := range tc.want {
@@ -130,7 +132,7 @@ func (s *AccountRepoSuite) TestListWithFilters_SortByCurrentUpstreamBillingRateD
 	} {
 		accounts, _, err := s.repo.ListWithFilters(s.ctx, pagination.PaginationParams{
 			Page: 1, PageSize: 10, SortBy: "upstream_billing_rate", SortOrder: tc.order,
-		}, "", "", "", "", 0, "")
+		}, service.AccountListFilters{})
 		s.Require().NoError(err)
 		s.Require().Len(accounts, 2)
 		for i, name := range tc.want {

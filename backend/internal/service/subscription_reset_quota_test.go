@@ -198,6 +198,7 @@ func TestAdminResetQuota_ResetWeeklyUsageError(t *testing.T) {
 	_, err := svc.AdminResetQuota(context.Background(), 5, false, true, false)
 
 	require.ErrorIs(t, err, dbErr)
+	require.Equal(t, 1, stub.resetUsageWindowsCalls)
 	require.True(t, stub.resetWeeklyCalled)
 }
 
@@ -251,6 +252,7 @@ func TestAdminResetQuota_ResetMonthlyUsageError(t *testing.T) {
 	_, err := svc.AdminResetQuota(context.Background(), 9, false, false, true)
 
 	require.ErrorIs(t, err, dbErr)
+	require.Equal(t, 1, stub.resetUsageWindowsCalls)
 	require.True(t, stub.resetMonthlyCalled)
 }
 

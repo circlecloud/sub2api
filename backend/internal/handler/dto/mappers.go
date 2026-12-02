@@ -440,6 +440,12 @@ func redactAccountManagedExtra(extra map[string]any) map[string]any {
 	return redacted
 }
 
+func accountCredentialsFromService(a *service.Account) map[string]any {
+	if a == nil || a.Credentials == nil {
+		return nil
+	}
+	return service.FilterLegacyHeaderOverrideCredentials(a.Credentials)
+}
 func AccountFromService(a *service.Account) *Account {
 	if a == nil {
 		return nil

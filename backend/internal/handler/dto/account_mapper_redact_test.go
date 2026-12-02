@@ -2,7 +2,9 @@ package dto
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -91,6 +93,67 @@ func TestAccountFromServiceShallow_RedactsOllamaCloudManagedExtra(t *testing.T) 
 	require.NotContains(t, string(raw), "ciphertext-secret")
 	require.NotContains(t, string(raw), "secret-key")
 	require.Contains(t, src.Extra, service.OllamaCloudUsageSessionExtraKey)
+}
+
+func TestAccountFromServiceShallow_RedactsCodexTurnTicketState(t *testing.T) {
+	blob := "gAAAAA" + strings.Repeat("B", 286)
+	src := &service.Account{
+		ID: 41, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Extra: map[string]any{
+			"codex_harvest_proxy_url": "http://user:legacy-proxy-secret@proxy.example.com:8080",
+			"codex_turn_ticket:gpt-6-astra": map[string]any{
+				"state":       blob,
+				"length":      292,
+				"model":       "gpt-6-astra",
+				"captured_at": time.Now().Add(-time.Minute),
+				"expires_at":  time.Now().Add(time.Hour),
+				"attempts":    3,
+			},
+		},
+	}
+	got := AccountFromServiceShallow(src)
+	require.NotContains(t, got.Extra, "codex_turn_ticket:gpt-6-astra")
+	raw, err := json.Marshal(got)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), blob)
+	require.NotContains(t, string(raw), "legacy-proxy-secret")
+	require.NotContains(t, got.Extra, "codex_harvest_proxy_url")
+	require.Contains(t, src.Extra, "codex_harvest_proxy_url")
+}
+
+func TestAccountFromServiceShallow_OpenAIWebPreservesPlanMetadataAndRedactsSessionSecrets(t *testing.T) {
+	src := &service.Account{
+		ID:       43,
+		Name:     "openai web",
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeWeb,
+		Credentials: map[string]any{
+			"plan_type":               "plus",
+			"subscription_expires_at": "2030-01-01T00:00:00Z",
+			"access_token":            "at-secret",
+			"session": map[string]any{
+				"cookie_header": "__Secure-next-auth.session-token=cookie-secret; other=1",
+				"access_token":  "session-at-secret",
+				"plan_type":     "plus",
+			},
+		},
+	}
+
+	got := AccountFromServiceShallow(src)
+	require.NotNil(t, got)
+	require.Equal(t, "plus", got.Credentials["plan_type"])
+	require.Equal(t, "2030-01-01T00:00:00Z", got.Credentials["subscription_expires_at"])
+	require.NotContains(t, got.Credentials, "access_token")
+	require.NotContains(t, got.Credentials, "session")
+
+	raw, err := json.Marshal(got)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "at-secret")
+	require.NotContains(t, string(raw), "session-at-secret")
+	require.NotContains(t, string(raw), "cookie_header")
+	require.NotContains(t, string(raw), "cookie-secret")
+	require.Contains(t, string(raw), "plan_type")
+	require.Contains(t, string(raw), "subscription_expires_at")
 }
 
 func TestAccountFromServiceShallow_NilCredentialsOmitsStatus(t *testing.T) {

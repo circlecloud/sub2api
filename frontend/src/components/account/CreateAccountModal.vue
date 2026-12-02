@@ -84,7 +84,7 @@
       <!-- Platform Selection - Segmented Control Style -->
       <div>
         <label class="input-label">{{ t('admin.accounts.platform') }}</label>
-        <div class="mt-2 flex flex-wrap rounded-lg bg-gray-100 p-1 dark:bg-dark-700" data-tour="account-form-platform">
+        <div class="mt-2 flex min-w-0 max-w-full flex-nowrap overflow-x-auto rounded-lg bg-gray-100 p-1 dark:bg-dark-700 max-sm:[&>button]:flex-none [&>button]:whitespace-nowrap" data-tour="account-form-platform">
           <button
             type="button"
             @click="form.platform = 'anthropic'"
@@ -189,7 +189,7 @@
           </button>
         </div>
         <!-- 国产厂商：Kimi / Zhipu GLM / DeepSeek / MiniMax -->
-        <div class="mt-2 flex flex-wrap rounded-lg bg-gray-100 p-1 dark:bg-dark-700" data-testid="platform-row-cn">
+        <div class="mt-2 flex min-w-0 max-w-full flex-nowrap overflow-x-auto rounded-lg bg-gray-100 p-1 dark:bg-dark-700 max-sm:[&>button]:flex-none [&>button]:whitespace-nowrap" data-testid="platform-row-cn">
           <button
             type="button"
             @click="selectCNPlatform('kimi')"
@@ -245,7 +245,7 @@
         </div>
 
         <!-- 多模型聚合平台：OpenCode 与平台清单中登记的其他多协议供应商 -->
-        <div class="mt-2 flex flex-wrap rounded-lg bg-gray-100 p-1 dark:bg-dark-700" data-testid="platform-row-aggregators">
+        <div class="mt-2 flex min-w-0 max-w-full flex-nowrap overflow-x-auto rounded-lg bg-gray-100 p-1 dark:bg-dark-700 max-sm:[&>button]:flex-none [&>button]:whitespace-nowrap" data-testid="platform-row-aggregators">
           <button
             type="button"
             data-testid="platform-button-opencode_go"
@@ -3821,7 +3821,25 @@
 
     <!-- Step 2: OAuth Authorization -->
     <div v-else class="space-y-5">
-      <OAuthAuthorizationFlow
+      <OpenAISiwcAuthorizationPanel
+        v-if="isOpenAISiwcCreateFlow && siwcPendingAccount"
+        :account="siwcPendingAccount"
+        :proxies="props.proxies"
+        is-new
+        @updated="handleSIWCUpdated"
+        @authorized="handleSIWCAuthorized"
+      />
+      <template v-else-if="form.platform === 'kiro'">
+        <KiroOAuthPanel
+          v-model:credentials="form.credentials"
+          :proxy-id="form.proxy_id"
+          @authorized="handleKiroAuthorized"
+        />
+      </template>
+
+      <template v-else>
+        <OAuthAuthorizationFlow
+        :key="oauthFlowKey"
         ref="oauthFlowRef"
         :add-method="form.platform === 'anthropic' ? addMethod : 'oauth'"
         :auth-url="currentAuthUrl"
@@ -3854,7 +3872,228 @@
         @import-codex-pat="handleOpenAIImportCodexPAT"
         @import-sso="handleGrokImportSSO"
         @authorize-password="handleGrokAuthorizePassword"
-      />
+        @update:input-method="handleOAuthInputMethodUpdate"
+      >
+        <template #refresh-token-config>
+          <div v-if="isOpenAILoginCreateFlow" class="mb-4" data-testid="openai-web-rt-client-field">
+            <label class="input-label">{{ t('admin.accounts.openaiLogin.oauthClient.label') }}</label>
+            <Select v-model="openAIWebRTClientId" :options="openAIWebRTClientOptions" data-testid="openai-web-rt-client-select" />
+            <p class="input-hint">{{ t('admin.accounts.openaiLogin.oauthClient.refreshHint') }}</p>
+          </div>
+        </template>
+        <template #codex-session-config>
+          <div v-if="isOpenAILoginCreateFlow" class="mb-4">
+            <label class="input-label">{{ t('admin.accounts.openaiLogin.oauthClient.label') }}</label>
+            <Select v-model="openAIWebImportClientId" :options="openAIWebImportClientOptions" data-testid="openai-web-import-client-select" />
+            <p class="input-hint">{{ t('admin.accounts.openaiLogin.oauthClient.importHint') }}</p>
+          </div>
+        </template>
+        <template #manual-oauth>
+          <div
+            v-if="isOpenAILoginCreateFlow"
+            class="rounded-lg border border-blue-300 bg-white/80 p-4 dark:border-blue-600 dark:bg-gray-800/80"
+            data-testid="openai-web-oauth-client-field"
+          >
+            <div class="flex items-start gap-3">
+              <div
+                class="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-blue-600 text-xs font-bold text-white"
+              >
+                0
+              </div>
+              <div class="flex-1">
+                <label class="input-label">{{ t('admin.accounts.openaiLogin.oauthClient.label') }}</label>
+                <Select
+                  :model-value="openAIWebOAuthClientId"
+                  :options="openAIWebOAuthClientOptions"
+                  data-testid="openai-web-oauth-client-select"
+                  @update:model-value="setOpenAIWebOAuthClient"
+                />
+                <p class="input-hint">{{ openAIWebOAuthClientHint }}</p>
+              </div>
+            </div>
+          </div>
+        </template>
+        <template #email-otp-oauth>
+          <div
+            class="space-y-4 rounded-lg border border-blue-300 bg-white/80 p-4 dark:border-blue-600 dark:bg-gray-800/80"
+          >
+            <p class="text-sm text-blue-700 dark:text-blue-300">
+              {{ oauthInputMethod === 'password_totp' ? t('admin.accounts.openaiLogin.passwordTotp.method') : openAIEmailOtpDescription }}
+            </p>
+
+            <div
+              v-if="isOpenAILoginCreateFlow"
+              data-testid="openai-web-oauth-client-field"
+            >
+              <label class="input-label">{{ t('admin.accounts.openaiLogin.oauthClient.label') }}</label>
+              <Select
+                :model-value="openAIWebOAuthClientId"
+                :options="openAIWebOAuthClientOptions"
+                data-testid="openai-web-oauth-client-select"
+                @update:model-value="setOpenAIWebOAuthClient"
+              />
+              <p class="input-hint">{{ openAIWebOAuthClientHint }}</p>
+            </div>
+
+            <template v-if="oauthInputMethod === 'password_totp'">
+              <div
+                role="tablist"
+                :aria-label="t('admin.accounts.openaiLogin.batchCreate.modeLabel')"
+                class="flex w-full gap-1 rounded-lg bg-gray-100 p-1 dark:bg-dark-700"
+                data-testid="openai-password-login-mode"
+              >
+                <button
+                  id="openai-password-mode-single"
+                  type="button"
+                  role="tab"
+                  data-testid="openai-password-mode-single"
+                  :aria-selected="openAIPasswordLoginMode === 'single'"
+                  aria-controls="openai-password-single-panel"
+                  class="min-w-0 flex-1 rounded-md px-3 py-1.5 text-center text-sm font-medium transition-colors"
+                  :class="openAIPasswordLoginMode === 'single' ? 'bg-white text-primary-600 shadow-sm dark:bg-dark-600 dark:text-primary-300' : 'text-gray-600 dark:text-gray-300'"
+                  @click="openAIPasswordLoginMode = 'single'"
+                >
+                  {{ t('admin.accounts.openaiLogin.batchCreate.single') }}
+                </button>
+                <button
+                  id="openai-password-mode-batch"
+                  type="button"
+                  role="tab"
+                  data-testid="openai-password-mode-batch"
+                  :aria-selected="openAIPasswordLoginMode === 'batch'"
+                  aria-controls="openai-password-batch-panel"
+                  class="min-w-0 flex-1 rounded-md px-3 py-1.5 text-center text-sm font-medium transition-colors"
+                  :class="openAIPasswordLoginMode === 'batch' ? 'bg-white text-primary-600 shadow-sm dark:bg-dark-600 dark:text-primary-300' : 'text-gray-600 dark:text-gray-300'"
+                  @click="openAIPasswordLoginMode = 'batch'"
+                >
+                  {{ t('admin.accounts.openaiLogin.batchCreate.batch') }}
+                </button>
+              </div>
+              <div v-if="openAIPasswordLoginMode === 'single'" id="openai-password-single-panel" role="tabpanel" aria-labelledby="openai-password-mode-single">
+                <OpenAILoginCredentialFields v-model="openAIPasswordCredentials" />
+              </div>
+              <AccountBulkLoginCredentialForm
+                v-else
+                id="openai-password-batch-panel"
+                ref="openAIBatchCredentialForm"
+                v-model="openAIBatchCredentialText"
+                v-model:concurrency="openAIBatchConcurrency"
+                role="tabpanel"
+                aria-labelledby="openai-password-mode-batch"
+              />
+            </template>
+            <div
+              v-if="isOpenAILoginCreateFlow && oauthInputMethod === 'email_otp_oauth'"
+              role="tablist"
+              :aria-label="t('admin.accounts.openaiLogin.batchCreate.modeLabel')"
+              class="flex w-full gap-1 rounded-lg bg-gray-100 p-1 dark:bg-dark-700"
+              data-testid="openai-email-login-mode"
+              @keydown="handleOpenAIEmailLoginModeKeydown"
+            >
+              <button
+                id="openai-email-mode-single"
+                type="button"
+                role="tab"
+                data-testid="openai-email-mode-single"
+                :aria-selected="openAIEmailLoginMode === 'single'"
+                :tabindex="openAIEmailLoginMode === 'single' ? 0 : -1"
+                aria-controls="openai-email-single-panel"
+                class="min-w-0 flex-1 rounded-md px-3 py-1.5 text-center text-sm font-medium transition-colors"
+                :class="openAIEmailLoginMode === 'single' ? 'bg-white text-primary-600 shadow-sm dark:bg-dark-600 dark:text-primary-300' : 'text-gray-600 dark:text-gray-300'"
+                @click="openAIEmailLoginMode = 'single'"
+              >
+                {{ t('admin.accounts.openaiLogin.batchCreate.single') }}
+              </button>
+              <button
+                id="openai-email-mode-batch"
+                type="button"
+                role="tab"
+                data-testid="openai-email-mode-batch"
+                :aria-selected="openAIEmailLoginMode === 'batch'"
+                :tabindex="openAIEmailLoginMode === 'batch' ? 0 : -1"
+                aria-controls="openai-email-batch-panel"
+                class="min-w-0 flex-1 rounded-md px-3 py-1.5 text-center text-sm font-medium transition-colors"
+                :class="openAIEmailLoginMode === 'batch' ? 'bg-white text-primary-600 shadow-sm dark:bg-dark-600 dark:text-primary-300' : 'text-gray-600 dark:text-gray-300'"
+                @click="openAIEmailLoginMode = 'batch'"
+              >
+                {{ t('admin.accounts.openaiLogin.batchCreate.batch') }}
+              </button>
+            </div>
+            <div v-if="oauthInputMethod !== 'password_totp'">
+              <label class="input-label">{{ t('admin.accounts.openaiLogin.mailProvider') }}</label>
+              <select
+                v-model.number="openAILoginProviderId"
+                class="input"
+                data-testid="openai-email-otp-oauth-provider-select"
+                :disabled="openAILoginLoadingMail || openAILoginProviders.length === 0"
+              >
+                <option :value="null">{{ t('admin.accounts.openaiLogin.manualOtp.selectLabel') }}</option>
+                <option v-for="provider in openAILoginProviders" :key="provider.id" :value="provider.id">
+                  {{ provider.name }}
+                </option>
+              </select>
+              <p v-if="isOpenAIEmailBatchLogin" class="input-hint">
+                {{ t(openAILoginProviderId ? 'admin.accounts.openaiLogin.batchCreate.emailProviderHint' : 'admin.accounts.openaiLogin.batchCreate.emailManualHint') }}
+              </p>
+            </div>
+
+            <AccountBulkLoginCredentialForm
+              v-if="isOpenAIEmailBatchLogin"
+              id="openai-email-batch-panel"
+              ref="openAIBatchCredentialForm"
+              v-model="openAIBatchEmailText"
+              v-model:concurrency="openAIBatchConcurrency"
+              login-method="email_otp"
+              :mailboxes="openAILoginMailboxes"
+              :provider-type="selectedOpenAILoginProvider?.type"
+              :loading-mail="openAILoginLoadingMail"
+              role="tabpanel"
+              aria-labelledby="openai-email-mode-batch"
+            />
+            <div
+              v-else-if="oauthInputMethod !== 'password_totp'"
+              id="openai-email-single-panel"
+              :role="isOpenAILoginCreateFlow ? 'tabpanel' : undefined"
+              :aria-labelledby="isOpenAILoginCreateFlow ? 'openai-email-mode-single' : undefined"
+            >
+              <label class="input-label">{{ t('admin.accounts.openaiLogin.email') }}</label>
+              <OpenAILoginEmailCombobox
+                v-model="openAILoginEmailInput"
+                v-model:selected-mailbox-id="openAILoginMailboxId"
+                :mailboxes="openAILoginMailboxes"
+                :provider-type="selectedOpenAILoginProvider?.type"
+                :disabled="openAILoginLoadingMail"
+                input-test-id="openai-email-otp-oauth-email-input"
+                option-test-id-prefix="openai-email-otp-oauth-mailbox-option-"
+                @update:model-value="markOpenAILoginEmailManual"
+              />
+            </div>
+
+            <div>
+              <label class="input-label">{{ oauthInputMethod === 'password_totp' ? t('admin.accounts.bulkReauth.loginProxy') : isOpenAILoginCreateFlow ? t('admin.accounts.openaiLogin.emailOtpProxy') : t('admin.accounts.openaiLogin.oauthProxy') }}</label>
+              <ProxySelector
+                v-model="openAIEmailOtpProxyIdModel"
+                :proxies="props.proxies"
+                :null-label="t('admin.accounts.openaiLogin.useAccountProxy')"
+                data-testid="openai-email-otp-oauth-proxy-selector"
+              />
+              <p class="input-hint">{{ oauthInputMethod === 'password_totp' ? t('admin.accounts.openaiLogin.passwordTotp.proxyHint') : isOpenAILoginCreateFlow ? t('admin.accounts.openaiLogin.emailOtpProxyHint') : t('admin.accounts.openaiLogin.oauthProxyHint') }}</p>
+            </div>
+
+            <button
+              type="button"
+              class="btn btn-primary w-full"
+              data-testid="openai-email-otp-oauth-start"
+              :disabled="isOpenAIBatchLogin ? !canStartOpenAIBatchLogin : oauthInputMethod === 'password_totp' ? !openAIPasswordCredentials.email?.trim() || !openAIPasswordCredentials.password : openAILoginLoadingMail || !selectedOpenAILoginEmail"
+              @click="isOpenAIBatchLogin ? handleOpenAIBatchLogin() : isOpenAILoginCreateFlow ? handleOpenAILoginSubmit() : handleOpenAIEmailOtpOAuthSubmit()"
+            >
+              <Icon name="sparkles" size="sm" class="mr-2" />
+              {{ openAIEmailOtpStartLabel }}
+            </button>
+          </div>
+        </template>
+        </OAuthAuthorizationFlow>
+      </template>
 
     </div>
 
@@ -4236,6 +4475,9 @@ import { applyExplicitCacheUpstreamCredentials, isOfficialGeminiBaseUrl } from '
 import OpenCodeGoProtocolRulesEditor from '@/components/account/OpenCodeGoProtocolRulesEditor.vue'
 import HeaderOverrideEditor from '@/components/account/HeaderOverrideEditor.vue'
 import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
+import OpenAILoginEmailCombobox from '@/components/account/OpenAILoginEmailCombobox.vue'
+import OpenAILoginCredentialFields from '@/components/account/OpenAILoginCredentialFields.vue'
+import AccountBulkLoginCredentialForm from '@/components/admin/account/AccountBulkLoginCredentialForm.vue'
 import {
   applyAntigravityProjectID,
   applyHeaderOverride,
@@ -5009,6 +5251,14 @@ const mixedChannelWarningAction = ref<(() => Promise<void>) | null>(null)
 const antigravityMixedChannelConfirmed = ref(false)
 const showAdvancedOAuth = ref(false)
 const showGeminiHelpDialog = ref(false)
+const showOpenAILoginFlowLog = ref(false)
+watch(showOpenAILoginFlowLog, (show) => {
+  if (!show) {
+    resetOpenAIPasswordLoginDrafts()
+    openAILoginFlowPayload.value = null
+  }
+})
+const openAILoginFlowPayload = ref<Record<string, unknown> | null>(null)
 
 // Quota control state (Anthropic OAuth/SetupToken only)
 const windowCostEnabled = ref(false)
@@ -5214,6 +5464,7 @@ const canExchangeCode = computed(() => {
 })
 
 // Watchers
+watch([() => props.show, () => form.platform, accountCategory, oauthInputMethod], resetOpenAIPasswordLoginDrafts)
 watch(
   () => props.show,
   (newVal) => {
@@ -5694,7 +5945,10 @@ const ensureAntigravityMixedChannelConfirmed = async (onConfirm: () => Promise<v
 const submitCreateAccount = async (payload: CreateAccountRequest) => {
   submitting.value = true
   try {
-    const account = await adminAPI.accounts.create(withAntigravityConfirmFlag(payload))
+    const account = await adminAPI.accounts.create(withAntigravityConfirmFlag({
+      ...payload,
+      extra: withAccountExtra(payload.extra)
+    }))
     const modelMapping = payload.credentials.model_mapping
     const hasConcreteMappedTarget = payload.type === 'apikey' &&
       typeof modelMapping === 'object' &&
@@ -5787,13 +6041,30 @@ const resetForm = () => {
   modelMappings.value = []
   openAICompactModelMappings.value = []
   modelRestrictionMode.value = 'whitelist'
-  allowedModels.value = [...claudeModels] // Default fill related models
+  allowedModels.value = resolveDefaultAllowedModels('anthropic')
+  openAILoginProviders.value = []
+  openAILoginMailboxes.value = []
+  openAILoginProviderId.value = null
+  openAILoginMailboxId.value = null
+  openAILoginEmailInput.value = ''
+  openAILoginAutoFilledEmailInput.value = ''
+  openAILoginEmailInputSource.value = 'empty'
+  openAIEmailOtpOAuthProxyId.value = null
+  openAIWebOAuthClientId.value = OPENAI_WEB_EXCEL_CLIENT_ID
+  openAIWebRTClientId.value = ''
+  openAIWebImportClientId.value = ''
+  openAIWebPendingAccountId.value = null
+  openAILoginMailRequestSeq.value++
+  openAILoginLoadingMail.value = false
+  openAILoginAutoFilledAccountName.value = ''
+  oauthInputMethod.value = 'manual'
+  resetOpenAIPasswordLoginDrafts()
+  openAIWebOAuthFlowInitialized.value = false
+  openAILoginFlowMode.value = 'create-login'
+  showOpenAILoginFlowLog.value = false
+  openAILoginFlowPayload.value = null
 
-  antigravityModelRestrictionMode.value = 'mapping'
-  antigravityWhitelistModels.value = []
-  fetchAntigravityDefaultMappings().then(mappings => {
-    antigravityModelMappings.value = [...mappings]
-  })
+  antigravityModelDraft.reset()
   poolModeEnabled.value = false
   poolModeRetryCount.value = DEFAULT_POOL_MODE_RETRY_COUNT
   poolModeRetryStatusCodesInput.value = ''
@@ -6086,6 +6357,82 @@ const handleVertexServiceAccountDrop = async (event: DragEvent) => {
   const file = event.dataTransfer?.files?.[0]
   if (!file) return
   applyVertexServiceAccountJson(await file.text())
+}
+
+const snapshotOpenAILoginCreateSettings = (mode: OpenAILoginCreateMode): OpenAILoginCreateSettings => {
+  const name = form.name.trim()
+  const imageSizeTiers = openAIImageSizeTiersPayload(openAIImageSizeTiers.value)
+  return {
+    mode,
+    ...((imageSizeTiers || openAIImageSizeTiersEdited.value || intelligenceConfig.value)
+      ? { extra: withAccountExtra(imageSizeTiers || openAIImageSizeTiersEdited.value ? { [OPENAI_IMAGE_SIZE_TIERS_EXTRA_KEY]: imageSizeTiers ?? [] } : {}) }
+      : {}),
+    ...(name && name !== openAILoginAutoFilledAccountName.value ? { name } : {}),
+    ...(openAILoginProviderId.value ? { mail_provider_id: openAILoginProviderId.value } : {}),
+    proxy_id: form.proxy_id ?? undefined,
+    ...(openAIEmailOtpOAuthProxyId.value ? { oauth_proxy_id: openAIEmailOtpOAuthProxyId.value } : {}),
+    ...(mode === 'create-login' ? { client_id: openAIWebOAuthClientId.value } : {}),
+    concurrency: form.concurrency,
+    priority: form.priority,
+    group_ids: [...form.group_ids]
+  }
+}
+
+const handleOpenAIBatchLogin = () => {
+  if (!isOpenAIBatchLogin.value || !canStartOpenAIBatchLogin.value) return
+  const submission = openAIBatchCredentialForm.value?.getSubmission()
+  if (!submission) return
+  emit('batch-login',
+    snapshotOpenAILoginCreateSettings(isOpenAILoginCreateFlow.value ? 'create-login' : 'create-oauth'),
+    submission.rows,
+    submission.concurrency,
+    isOpenAIEmailBatchLogin.value ? 'email_otp' : 'password_totp'
+  )
+}
+
+const openOpenAIEmailOtpCreateFlow = async (mode: OpenAILoginCreateMode) => {
+  const passwordLogin = oauthInputMethod.value === 'password_totp'
+  const email = passwordLogin ? openAIPasswordCredentials.value.email?.trim() : selectedOpenAILoginEmail.value
+  if (!passwordLogin && requiresMailboxCredentials(selectedOpenAILoginProvider.value?.type) && !matchedOpenAILoginMailbox.value) {
+    appStore.showError(t('admin.accounts.openaiLogin.configuredMailboxRequired'))
+    return
+  }
+  const mailboxId = !passwordLogin && requiresMailboxCredentials(selectedOpenAILoginProvider.value?.type)
+    ? matchedOpenAILoginMailbox.value?.id : openAILoginMailboxId.value
+  if (!email) {
+    appStore.showError(t('admin.accounts.openaiLogin.emailRequired'))
+    return
+  }
+  applyOpenAIEmailAsAccountName(email)
+  if (!form.name.trim()) {
+    appStore.showError(t('admin.accounts.pleaseEnterAccountName'))
+    return
+  }
+
+  openAILoginFlowMode.value = mode
+  openAILoginFlowPayload.value = {
+    ...buildOpenAILoginCreatePayload(
+      { ...snapshotOpenAILoginCreateSettings(mode), name: form.name },
+      passwordLogin ? openAIPasswordCredentials.value : { email },
+      { loginMethod: passwordLogin ? 'password_totp' : 'email_otp', mailboxId }
+    )
+  }
+  showOpenAILoginFlowLog.value = true
+}
+
+const handleOpenAILoginSubmit = async () => {
+  await openOpenAIEmailOtpCreateFlow('create-login')
+}
+
+const handleOpenAIEmailOtpOAuthSubmit = async () => {
+  await openOpenAIEmailOtpCreateFlow('create-oauth')
+}
+
+const handleOpenAILoginFlowCompleted = () => {
+  appStore.showSuccess(t('admin.accounts.openaiLogin.accountAddedOrUpdated'))
+  emit('created')
+  showOpenAILoginFlowLog.value = false
+  handleClose()
 }
 
 const handleSubmit = async () => {

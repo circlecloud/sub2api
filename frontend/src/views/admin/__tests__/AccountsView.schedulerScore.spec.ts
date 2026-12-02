@@ -8,12 +8,14 @@ const {
   listWithEtag,
   getBatchTodayStats,
   getAllProxies,
+  getAllProxiesWithCount,
   getAllGroups
 } = vi.hoisted(() => ({
   listAccounts: vi.fn(),
   listWithEtag: vi.fn(),
   getBatchTodayStats: vi.fn(),
   getAllProxies: vi.fn(),
+  getAllProxiesWithCount: vi.fn(),
   getAllGroups: vi.fn()
 }))
 
@@ -30,7 +32,8 @@ vi.mock('@/api/admin', () => ({
       toggleSchedulable: vi.fn()
     },
     proxies: {
-      getAllWithCount: getAllProxies
+      getAll: getAllProxies,
+      getAllWithCount: getAllProxiesWithCount
     },
     groups: {
       getAll: getAllGroups
@@ -137,6 +140,7 @@ describe('admin AccountsView scheduler score column', () => {
     listWithEtag.mockReset()
     getBatchTodayStats.mockReset()
     getAllProxies.mockReset()
+    getAllProxiesWithCount.mockReset()
     getAllGroups.mockReset()
 
     listAccounts.mockResolvedValue({
@@ -190,6 +194,7 @@ describe('admin AccountsView scheduler score column', () => {
     })
     getBatchTodayStats.mockResolvedValue({ stats: {} })
     getAllProxies.mockResolvedValue([])
+    getAllProxiesWithCount.mockResolvedValue([])
     getAllGroups.mockResolvedValue([])
   })
 

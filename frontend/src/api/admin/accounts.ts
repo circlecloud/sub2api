@@ -28,13 +28,116 @@ import type {
   UpstreamBillingRatesResponse,
   OllamaCloudUsageSettings,
   OllamaCloudUsageState,
+  OpenCodeGoUsageSettings,
+  OpenCodeGoUsageState,
   GrokMediaEligibilityMode,
   GrokMediaEligibilityState,
   GrokModelDiagnostics,
-  OpenCodeGoUsageSettings,
-  OpenCodeGoUsageState
+  AccountPlatform,
+  AccountType
 } from '@/types'
+export interface BulkAccountFilters {
+  platform?: string
+  type?: string
+  status?: string
+  group?: string
+  group_exclude?: string
+  group_match?: string
+  search?: string
+  privacy_mode?: string
+  has_refresh_token?: string
+  last_used_filter?: string
+  last_used_start_date?: string
+  last_used_end_date?: string
+  timezone?: string
+  lite?: string
+  include_scheduler_score?: string
+  sort_by?: string
+  sort_order?: string
+  [key: string]: string | undefined
+}
 
+export interface BulkAccountTargetPreview {
+  count: number
+  platforms: string[]
+  types: string[]
+}
+
+export interface BulkAccountTargetRef {
+  id: number
+  platform: string
+  type: string
+}
+
+export interface BulkAccountTargetResolution {
+  items: BulkAccountTargetRef[]
+  total: number
+}
+
+export interface AccountBatchDeletePreviewAccount {
+  id: number
+  name: string
+  platform: string
+  type: string
+  parent_account_id?: number | null
+  is_shadow: boolean
+}
+
+export interface AccountBatchDeleteSummary {
+  direct_count: number
+  shadow_count: number
+  missing_count: number
+  platforms: string[]
+  types: string[]
+  group_count?: number
+  scheduled_count?: number
+  usage_count?: number
+  monitor_count?: number
+}
+
+export interface AccountBatchDeletePreview {
+  filters_hash: string
+  preview_token: string
+  confirmed_hash: string
+  confirmed_count: number
+  account_ids: number[]
+  accounts: AccountBatchDeletePreviewAccount[]
+  matched_count: number
+  summary: AccountBatchDeleteSummary
+  expires_at: string
+}
+
+export interface AccountBatchDeleteResult {
+  deleted_count: number
+  direct_deleted_count?: number
+  shadow_count?: number
+  missing_count?: number
+}
+
+export interface AccountBatchDeleteConfirmPayload {
+  filters: BulkAccountFilters
+  filters_hash: string
+  preview_token: string
+  confirmed_hash: string
+  confirmed_count: number
+}
+
+const successfulPrivacyModes = new Set(['training_off', 'privacy_set'])
+const failedPrivacyModes = new Set(['training_set_failed', 'training_set_cf_blocked', 'privacy_set_failed'])
+
+const getAccountPrivacyMode = (account: Account): string => {
+  const mode = account.extra?.privacy_mode
+  return typeof mode === 'string' ? mode.trim() : ''
+}
+
+const assertPrivacySetSuccessfully = (account: Account): void => {
+  const privacyMode = getAccountPrivacyMode(account)
+  if (successfulPrivacyModes.has(privacyMode)) return
+  if (failedPrivacyModes.has(privacyMode) || privacyMode === '') {
+    throw new Error('Privacy setting failed')
+  }
+  throw new Error(`Unexpected privacy mode: ${privacyMode}`)
+}
 /**
  * List all accounts with pagination
  * @param page - Page number (default: 1)
@@ -45,18 +148,7 @@ import type {
 export async function list(
   page: number = 1,
   pageSize: number = 20,
-  filters?: {
-    platform?: string
-    type?: string
-    status?: string
-    group?: string
-    search?: string
-    privacy_mode?: string
-    lite?: string
-    include_scheduler_score?: string
-    sort_by?: string
-    sort_order?: 'asc' | 'desc'
-  },
+  filters?: BulkAccountFilters,
   options?: {
     signal?: AbortSignal
   }
@@ -120,18 +212,7 @@ export async function getUpstreamBillingRatesWithEtag(
 export async function listWithEtag(
   page: number = 1,
   pageSize: number = 20,
-  filters?: {
-    platform?: string
-    type?: string
-    status?: string
-    group?: string
-    search?: string
-    privacy_mode?: string
-    lite?: string
-    include_scheduler_score?: string
-    sort_by?: string
-    sort_order?: 'asc' | 'desc'
-  },
+  filters?: BulkAccountFilters,
   options?: {
     signal?: AbortSignal
     etag?: string | null
@@ -319,7 +400,18 @@ export type RefreshCredentialsResult =
   | { account: Account; message: string; warning: 'missing_project_id_temporary' }
   | { account: Account; message?: never; warning?: never }
 
-export async function refreshCredentials(id: number): Promise<RefreshCredentialsResult> {
+export interface RefreshCredentialsOptions {
+  timeout?: number
+}
+
+export async function refreshCredentials(id: number, options?: RefreshCredentialsOptions): Promise<RefreshCredentialsResult> {
+  if (typeof options?.timeout === 'number') {
+    const { data } = await apiClient.post<Account | RefreshCredentialsResult>(`/admin/accounts/${id}/refresh`, undefined, {
+      timeout: options.timeout
+    })
+    return 'account' in data ? data : { account: data }
+  }
+
   const { data } = await apiClient.post<Account | RefreshCredentialsResult>(`/admin/accounts/${id}/refresh`)
   return 'account' in data ? data : { account: data }
 }
@@ -559,6 +651,20 @@ export async function bulkUpdate(
   return data
 }
 
+export async function previewBulkUpdateTargets(
+  filters: BulkAccountFilters
+): Promise<BulkAccountTargetPreview> {
+  const { data } = await apiClient.post<BulkAccountTargetPreview>('/admin/accounts/bulk-update/preview', {
+    filters
+  })
+  return data
+}
+
+export async function resolveBulkUpdateTargets(
+): Promise<BulkAccountTargetResolution> {
+  return data
+}
+
 /**
  * Get account today statistics
  * @param id - Account ID
@@ -662,6 +768,27 @@ export async function syncUpstreamModelsPreview(params: SyncUpstreamPreviewParam
   return data
 }
 
+export interface BatchAvailableModelsRepresentativeAccount {
+  id: number
+  name: string
+  platform: AccountPlatform
+  type: AccountType
+}
+
+export interface BatchAvailableModelsResponse {
+  count: number
+  signature_count: number
+  models: ClaudeModel[]
+  representative_accounts: BatchAvailableModelsRepresentativeAccount[]
+}
+
+export async function getBatchAvailableModels(accountIds: number[]): Promise<BatchAvailableModelsResponse> {
+  const { data } = await apiClient.post<BatchAvailableModelsResponse>('/admin/accounts/models/batch', {
+    account_ids: accountIds
+  })
+  return data
+}
+
 export interface CRSPreviewAccount {
   crs_account_id: string
   kind: string
@@ -723,29 +850,45 @@ export async function syncFromCrs(params: {
 
 export async function exportData(options?: {
   ids?: number[]
-  filters?: {
-    platform?: string
-    type?: string
-    status?: string
-    group?: string
-    privacy_mode?: string
-    search?: string
-    sort_by?: string
-    sort_order?: 'asc' | 'desc'
-  }
+  filters?: BulkAccountFilters
   includeProxies?: boolean
 }): Promise<AdminDataPayload> {
   const params: Record<string, string> = {}
   if (options?.ids && options.ids.length > 0) {
     params.ids = options.ids.join(',')
   } else if (options?.filters) {
-    const { platform, type, status, group, privacy_mode, search, sort_by, sort_order } = options.filters
+    const {
+      platform,
+      type,
+      status,
+      openai_plan_type,
+      shadow_type,
+      group,
+      group_exclude,
+      group_match,
+      privacy_mode,
+      has_refresh_token,
+      search,
+      last_used_filter,
+      last_used_start_date,
+      last_used_end_date,
+      timezone,
+      sort_by,
+      sort_order
+    } = options.filters
     if (platform) params.platform = platform
     if (type) params.type = type
     if (status) params.status = status
     if (group) params.group = group
+    if (group_exclude) params.group_exclude = group_exclude
+    if (group_match) params.group_match = group_match
     if (privacy_mode) params.privacy_mode = privacy_mode
+    if (has_refresh_token) params.has_refresh_token = has_refresh_token
     if (search) params.search = search
+    if (last_used_filter) params.last_used_filter = last_used_filter
+    if (last_used_start_date) params.last_used_start_date = last_used_start_date
+    if (last_used_end_date) params.last_used_end_date = last_used_end_date
+    if (timezone) params.timezone = timezone
     if (sort_by) params.sort_by = sort_by
     if (sort_order) params.sort_order = sort_order
   }
@@ -848,6 +991,20 @@ export async function batchDelete(accountIds: number[]): Promise<BatchOperationR
   return data
 }
 
+export async function previewBatchDelete(filters: BulkAccountFilters): Promise<AccountBatchDeletePreview> {
+  const { data } = await apiClient.post<AccountBatchDeletePreview>('/admin/accounts/batch-delete/preview', {
+    filters
+  })
+  return data
+}
+
+export async function confirmBatchDelete(
+  payload: AccountBatchDeleteConfirmPayload
+): Promise<AccountBatchDeleteResult> {
+  const { data } = await apiClient.post<AccountBatchDeleteResult>('/admin/accounts/batch-delete', payload)
+  return data
+}
+
 /**
  * Batch clear account errors
  * @param accountIds - Array of account IDs
@@ -866,11 +1023,11 @@ export async function batchClearError(accountIds: number[]): Promise<BatchOperat
  * @returns Batch operation result
  */
 export async function batchRefresh(accountIds: number[]): Promise<BatchOperationResult> {
-  const { data } = await apiClient.post<BatchOperationResult>('/admin/accounts/batch-refresh', {
-    account_ids: accountIds,
-  }, {
-    timeout: 120000  // 120s timeout for large batch refreshes
-  })
+  const { data } = await apiClient.post<BatchOperationResult>(
+    '/admin/accounts/batch-refresh',
+    { account_ids: accountIds },
+    { timeout: 120000 } // 120s timeout for large batch refreshes
+  )
   return data
 }
 
@@ -881,6 +1038,7 @@ export async function batchRefresh(accountIds: number[]): Promise<BatchOperation
  */
 export async function setPrivacy(id: number): Promise<Account> {
   const { data } = await apiClient.post<Account>(`/admin/accounts/${id}/set-privacy`)
+  assertPrivacySetSuccessfully(data)
   return data
 }
 
@@ -1127,10 +1285,7 @@ export async function getOpenCodeGoUsageSettings(): Promise<OpenCodeGoUsageSetti
 export async function updateOpenCodeGoUsageSettings(
   settings: OpenCodeGoUsageSettings
 ): Promise<OpenCodeGoUsageSettings> {
-  const { data } = await apiClient.put<OpenCodeGoUsageSettings>(
-    '/admin/accounts/opencode-go-usage/settings',
-    settings
-  )
+  const { data } = await apiClient.put<OpenCodeGoUsageSettings>('/admin/accounts/opencode-go-usage/settings', settings)
   return data
 }
 
@@ -1140,9 +1295,10 @@ export async function getOpenCodeGoUsage(id: number): Promise<OpenCodeGoUsageSta
 }
 
 export async function setOpenCodeGoUsageAutoRefresh(id: number, enabled: boolean): Promise<OpenCodeGoUsageState> {
-  const { data } = await apiClient.put<OpenCodeGoUsageState>(`/admin/accounts/${id}/opencode-go-usage/auto-refresh`, {
-    enabled
-  })
+  const { data } = await apiClient.put<OpenCodeGoUsageState>(
+    `/admin/accounts/${id}/opencode-go-usage/auto-refresh`,
+    { enabled }
+  )
   return data
 }
 
@@ -1188,6 +1344,8 @@ export const accountsAPI = {
   batchCreate,
   batchUpdateCredentials,
   bulkUpdate,
+  previewBulkUpdateTargets,
+  resolveBulkUpdateTargets,
   previewFromCrs,
   syncFromCrs,
   exportData,
@@ -1196,6 +1354,8 @@ export const accountsAPI = {
   createOpenAICodexPAT,
   getAntigravityDefaultModelMapping,
   batchDelete,
+  previewBatchDelete,
+  confirmBatchDelete,
   batchClearError,
   batchRefresh,
   setPrivacy,
@@ -1211,16 +1371,14 @@ export const accountsAPI = {
   probeUpstreamBillingBatch,
   getOllamaCloudUsageSettings,
   updateOllamaCloudUsageSettings,
+  refreshOpenCodeGoUsage,
   getOllamaCloudUsage,
   saveOllamaCloudUsageSession,
   deleteOllamaCloudUsageSession,
   setOllamaCloudUsageAutoRefresh,
   refreshOllamaCloudUsage,
-  getOpenCodeGoUsageSettings,
-  updateOpenCodeGoUsageSettings,
-  getOpenCodeGoUsage,
-  setOpenCodeGoUsageAutoRefresh,
-  refreshOpenCodeGoUsage
+  refreshOpenAIReferrals,
+  sendOpenAIReferralInvite
 }
 
 export default accountsAPI

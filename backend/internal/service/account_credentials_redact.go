@@ -3,15 +3,17 @@ package service
 // SensitiveCredentialKeys 列出 Account.Credentials JSON map 中绝不允许返回到前端的子键。
 // dto 层做响应脱敏、service 层做更新合并都引用此清单——新增凭证类型时务必同步。
 var SensitiveCredentialKeys = []string{
-	// OAuth
-	"access_token", "refresh_token", "id_token", "agent_private_key",
-	// API Key 类
-	"api_key", "session_key", "cookie",
-	// Grok Web SSO / password (must never persist or echo after Build OAuth)
-	"password", "sso_token", "sso", "sso-rw", "clearTextPassword",
-	// 云服务凭据
+	// OAuth / client 凭据
+	"access_token", "refresh_token", "id_token", "client_secret", OpenAISiwcCreationDraftKey,
+	// OpenAI Web、Kiro 与通用 API Key / session 凭据
+	"password", "totp_secret", "otp", "code", "session", "session_token",
+	"api_key", "session_key", "cookie", "cookie_header", "cookies",
+	// Grok Web SSO 凭据
+	"sso_token", "sso", "sso-rw", "clearTextPassword",
+	// 云服务与 Agent Identity 凭据
 	"aws_secret_access_key", "aws_session_token",
 	"service_account_json", "service_account", "private_key",
+	"agent_private_key",
 }
 
 var sensitiveCredentialKeySet = func() map[string]struct{} {

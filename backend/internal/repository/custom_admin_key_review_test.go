@@ -112,9 +112,11 @@ func TestScopedAdminReviewGroupPriorityAndStatus(t *testing.T) {
 		require.NoError(t, err)
 		deleteCtx := adminaccess.WithPrincipal(context.Background(), &adminaccess.Principal{Policy: adminaccess.Policy{Rules: []adminaccess.Rule{{Permissions: []string{"accounts.delete"}, GroupIDs: []int64{a.ID}, AccountTypes: []string{"apikey"}}}}})
 		for _, name := range []string{"删除回滚", "删除成功"} {
+			cache.beforeDelete = nil
 			created, err := admin.CreateAccount(context.Background(), &service.CreateAccountInput{Name: name, Platform: "openai", Type: "apikey", Credentials: map[string]any{"api_key": "test"}, GroupIDs: []int64{a.ID}, Concurrency: 1, Priority: 1})
 			require.NoError(t, err)
 			cache.accounts[created.ID] = created
+			deletions := len(cache.deleted)
 			cache.beforeDelete = func(id int64) {
 				var deleted bool
 				require.NoError(t, db.QueryRow(`SELECT deleted_at IS NOT NULL FROM accounts WHERE id=$1`, id).Scan(&deleted))
@@ -123,6 +125,7 @@ func TestScopedAdminReviewGroupPriorityAndStatus(t *testing.T) {
 			_, err = scoped.ScopedAdminWrite(deleteCtx, created.ID, "accounts.delete", nil, nil)
 			if name == "删除回滚" {
 				require.ErrorContains(t, err, "模拟提交失败")
+				require.Len(t, cache.deleted, deletions, "提交失败不能删除调度缓存")
 				require.Contains(t, cache.accounts, created.ID)
 				_, err = repo.GetByID(context.Background(), created.ID)
 				require.NoError(t, err)

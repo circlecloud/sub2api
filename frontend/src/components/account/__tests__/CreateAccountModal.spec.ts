@@ -369,6 +369,64 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(wrapper.find('[data-testid="create-openai-ws-mode"]').exists()).toBe(true)
   })
 
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('OpenAI defaults')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key')
+
+    for (const capability of ['chat_completions', 'embeddings', 'images_generations', 'images_edits']) {
+      expect(
+        wrapper.get<HTMLInputElement>(
+          `[data-testid="openai-endpoint-capability-${capability}"]`
+        ).element.checked
+      ).toBe(true)
+    }
+
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(createAccountMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('submits a non-empty OpenAI endpoint subset in fixed order', async () => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('OpenAI subset')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key')
+
+    await wrapper.get<HTMLInputElement>(
+      '[data-testid="openai-endpoint-capability-embeddings"]'
+    ).setValue(false)
+    await wrapper.get<HTMLInputElement>(
+    ).setValue(false)
+
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(createAccountMock.mock.calls[0]?.[0]?.credentials?.openai_capabilities).toEqual([
+      'chat_completions',
+    ])
+  })
+
+  it('keeps the last OpenAI endpoint capability selected', async () => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+
+    await wrapper.get('[data-testid="openai-endpoint-capability-seedance"]').setValue(true)
+    for (const capability of ['embeddings', 'images_generations', 'images_edits', 'seedance']) {
+      await wrapper.get<HTMLInputElement>(
+        `[data-testid="openai-endpoint-capability-${capability}"]`
+      ).setValue(false)
+    }
+    const chat = wrapper.get<HTMLInputElement>(
+      '[data-testid="openai-endpoint-capability-chat_completions"]'
+    )
+    await chat.setValue(false)
+
+    expect(chat.element.checked).toBe(true)
   it('clears proxy pool config when switching from pool proxy to non-pool proxy', async () => {
     const wrapper = mountModal([], [
       { id: 9, name: 'pool', protocol: 'pool' },

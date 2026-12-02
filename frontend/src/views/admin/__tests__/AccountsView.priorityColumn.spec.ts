@@ -19,7 +19,10 @@ vi.mock('@/api/admin', () => ({
       batchRefresh: vi.fn(),
       toggleSchedulable: vi.fn()
     },
-    proxies: { getAllWithCount: vi.fn().mockResolvedValue([]) },
+    proxies: {
+      getAll: vi.fn().mockResolvedValue([]),
+      getAllWithCount: vi.fn().mockResolvedValue([])
+    },
     groups: { getAll: vi.fn().mockResolvedValue([]) }
   }
 }))
@@ -41,14 +44,17 @@ vi.mock('vue-i18n', async () => {
 })
 
 const DataTableStub = {
-  props: ['columns'],
-  emits: ['sort'],
+  props: ['columns', 'defaultSorts'],
+  emits: ['sort-state-change'],
   template: `
     <div data-test="data-table">
       <span v-for="column in columns" :key="column.key" :data-column="column.key">
         {{ column.sortable ? 'sortable' : 'fixed' }}
       </span>
-      <button data-test="sort-priority" @click="$emit('sort', 'priority', 'desc')" />
+      <button
+        data-test="sort-priority"
+        @click="$emit('sort-state-change', [{ key: 'priority', order: 'desc' }])"
+      />
     </div>
   `
 }
@@ -111,6 +117,15 @@ describe('admin AccountsView priority column preferences', () => {
     await flushPromises()
 
     expect(wrapper.get('[data-column="priority"]').text()).toBe('sortable')
+    expect(wrapper.getComponent(DataTableStub).props('defaultSorts')).toEqual([
+      { key: 'id', order: 'desc' }
+    ])
+    expect(listAccounts).toHaveBeenLastCalledWith(
+      1,
+      20,
+      expect.objectContaining({ sort_by: 'id', sort_order: 'desc' }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    )
 
     await wrapper.get('[data-test="sort-priority"]').trigger('click')
     await flushPromises()

@@ -210,6 +210,14 @@ type AdminGroup struct {
 	SortOrder int `json:"sort_order"`
 }
 
+type CurrentBillingGroup struct {
+	GroupID          int64  `json:"group_id"`
+	GroupName        string `json:"group_name"`
+	SubscriptionType string `json:"subscription_type"`
+	BillingMode      string `json:"billing_mode"`
+	SortOrder        int    `json:"sort_order"`
+	SubscriptionID   *int64 `json:"subscription_id,omitempty"`
+}
 type Account struct {
 	ID       int64   `json:"id"`
 	Name     string  `json:"name"`
@@ -551,8 +559,8 @@ type RedeemCode struct {
 	GroupID      *int64 `json:"group_id"`
 	ValidityDays int    `json:"validity_days"`
 
-	// Notes is only populated for admin_balance/admin_concurrency types
-	// so users can see why they were charged or credited
+	// Notes is only populated for admin/system adjustment and subscription-related
+	// types so users can see why balance/concurrency changed or how subscription days were adjusted.
 	Notes *string `json:"notes,omitempty"`
 
 	User  *User  `json:"user,omitempty"`

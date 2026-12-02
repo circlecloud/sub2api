@@ -2,17 +2,26 @@
   <div v-if="groups && groups.length > 0" class="relative max-w-56">
     <!-- 限制列宽但不裁切行高，完整显示分组名称和 +N 按钮 -->
     <div class="flex flex-wrap gap-1">
-      <GroupBadge
+      <component
+        :is="editable ? 'button' : 'span'"
         v-for="group in displayGroups"
         :key="group.id"
-        :name="group.name"
-        :platform="group.platform"
-        :subscription-type="group.subscription_type"
-        :rate-multiplier="group.rate_multiplier"
-        :show-rate="false"
-        :truncate="false"
-        class="min-w-0 max-w-full"
-      />
+        :type="editable ? 'button' : undefined"
+        :aria-label="editable ? t('admin.accounts.editGroups') : undefined"
+        :title="editable ? t('admin.accounts.editGroups') : undefined"
+        :class="editable ? editButtonClass : 'inline-flex min-w-0 max-w-full'"
+        @click="handleEdit"
+      >
+        <GroupBadge
+          :name="group.name"
+          :platform="group.platform"
+          :subscription-type="group.subscription_type"
+          :rate-multiplier="group.rate_multiplier"
+          :show-rate="false"
+          :truncate="false"
+          class="min-w-0 max-w-full"
+        />
+      </component>
       <!-- 更多数量徽章 -->
       <button
         v-if="hiddenCount > 0"
@@ -54,17 +63,26 @@
             </button>
           </div>
           <div class="flex flex-wrap gap-1.5 max-h-64 overflow-y-auto">
-            <GroupBadge
+            <component
+              :is="editable ? 'button' : 'span'"
               v-for="group in groups"
               :key="group.id"
-              :name="group.name"
-              :platform="group.platform"
-              :subscription-type="group.subscription_type"
-              :rate-multiplier="group.rate_multiplier"
-              :show-rate="false"
-              :truncate="false"
-              class="min-w-0 max-w-full"
-            />
+              :type="editable ? 'button' : undefined"
+              :aria-label="editable ? t('admin.accounts.editGroups') : undefined"
+              :title="editable ? t('admin.accounts.editGroups') : undefined"
+              :class="editable ? editButtonClass : 'inline-flex min-w-0 max-w-full'"
+              @click="handleEdit"
+            >
+              <GroupBadge
+                :name="group.name"
+                :platform="group.platform"
+                :subscription-type="group.subscription_type"
+                :rate-multiplier="group.rate_multiplier"
+                :show-rate="false"
+                :truncate="false"
+                class="min-w-0 max-w-full"
+              />
+            </component>
           </div>
         </div>
       </Transition>
@@ -77,6 +95,14 @@
       @click="showPopover = false"
     />
   </div>
+  <button
+    v-else-if="editable"
+    type="button"
+    :aria-label="t('admin.accounts.editGroups')"
+    :title="t('admin.accounts.editGroups')"
+    :class="[editButtonClass, 'px-2 py-1 text-sm text-gray-400 dark:text-dark-500']"
+    @click="handleEdit"
+  >-</button>
   <span v-else class="text-sm text-gray-400 dark:text-dark-500">-</span>
 </template>
 
@@ -89,11 +115,22 @@ import type { Group } from '@/types'
 interface Props {
   groups: Group[] | null | undefined
   maxDisplay?: number
+  editable?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
-  maxDisplay: 4
+  maxDisplay: 4,
+  editable: false
 })
+const emit = defineEmits<{ edit: [] }>()
+const editButtonClass = 'inline-flex min-w-0 max-w-full rounded-md cursor-pointer transition-colors hover:bg-gray-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 focus-visible:ring-offset-2 dark:hover:bg-dark-700 dark:focus-visible:ring-offset-dark-800'
+
+const handleEdit = (event: MouseEvent) => {
+  if (!props.editable) return
+  event.stopPropagation()
+  showPopover.value = false
+  emit('edit')
+}
 
 const { t } = useI18n()
 

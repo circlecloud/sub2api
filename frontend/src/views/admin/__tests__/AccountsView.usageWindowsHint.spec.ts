@@ -8,12 +8,14 @@ const {
   listWithEtag,
   getBatchTodayStats,
   getAllProxies,
+  getAllProxiesWithCount,
   getAllGroups
 } = vi.hoisted(() => ({
   listAccounts: vi.fn(),
   listWithEtag: vi.fn(),
   getBatchTodayStats: vi.fn(),
   getAllProxies: vi.fn(),
+  getAllProxiesWithCount: vi.fn(),
   getAllGroups: vi.fn()
 }))
 
@@ -30,7 +32,8 @@ vi.mock('@/api/admin', () => ({
       toggleSchedulable: vi.fn()
     },
     proxies: {
-      getAllWithCount: getAllProxies
+      getAll: getAllProxies,
+      getAllWithCount: getAllProxiesWithCount
     },
     groups: {
       getAll: getAllGroups
@@ -68,7 +71,7 @@ const DataTableStub = {
   template: `
     <div data-test="data-table">
       <template v-for="column in columns" :key="column.key">
-        <div v-if="column.key === 'usage'" data-test="usage-header">
+        <div v-if="column.key === 'usage_7d_remaining'" data-test="usage-header">
           <slot :name="'header-' + column.key" :column="column" />
         </div>
         <div v-if="column.key === 'upstream_billing_rate'" data-test="upstream-billing-header">
@@ -139,6 +142,7 @@ describe('admin AccountsView usage windows hint', () => {
     listWithEtag.mockReset()
     getBatchTodayStats.mockReset()
     getAllProxies.mockReset()
+    getAllProxiesWithCount.mockReset()
     getAllGroups.mockReset()
 
     listAccounts.mockResolvedValue({
@@ -155,16 +159,18 @@ describe('admin AccountsView usage windows hint', () => {
     })
     getBatchTodayStats.mockResolvedValue({ stats: {} })
     getAllProxies.mockResolvedValue([])
+    getAllProxiesWithCount.mockResolvedValue([])
     getAllGroups.mockResolvedValue([])
   })
 
   it('keeps groups available when loading proxies fails', async () => {
-    getAllProxies.mockRejectedValue(new Error('proxy service unavailable'))
+    getAllProxiesWithCount.mockRejectedValue(new Error('proxy service unavailable'))
     getAllGroups.mockResolvedValue([{ id: 7, name: 'production' }])
 
     const wrapper = mountView()
     await flushPromises()
 
+    expect(getAllProxiesWithCount).toHaveBeenCalledTimes(1)
     expect(wrapper.get('[data-test="account-filters"]').attributes('data-group-count')).toBe('1')
   })
 
@@ -188,7 +194,7 @@ describe('admin AccountsView usage windows hint', () => {
     await flushPromises()
 
     const columns = wrapper.getComponent(DataTableStub).props('columns') as Array<{ key: string }>
-    expect(columns.filter(column => column.key === 'usage')).toHaveLength(1)
+    expect(columns.filter(column => column.key === 'usage_7d_remaining')).toHaveLength(1)
     expect(columns.some(column => column.key === 'ollama_cloud_usage')).toBe(false)
   })
 

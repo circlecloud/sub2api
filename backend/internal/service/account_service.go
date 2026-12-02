@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -17,6 +20,10 @@ var (
 )
 
 const AccountListGroupUngrouped int64 = -1
+const AccountListGroupUngroupedQueryValue = "ungrouped"
+const AccountListGroupMatchContainsQueryValue = "contains"
+const AccountListGroupMatchAnyQueryValue = "any"
+const AccountListGroupMatchExactQueryValue = "exact"
 const AccountPrivacyModeUnsetFilter = "__unset__"
 
 // OAuthRefreshPageOptions describes one bounded, cursor-stable scan of OAuth
@@ -48,6 +55,127 @@ type OAuthRefreshCandidatePager interface {
 	ListOAuthRefreshCandidatePage(ctx context.Context, options OAuthRefreshPageOptions) (*OAuthRefreshCandidatePage, error)
 }
 
+func parseAccountGroupIDList(raw, errorCode, errorMessage string) ([]int64, bool, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, false, nil
+	}
+	parts := strings.Split(raw, ",")
+	seen := make(map[int64]struct{}, len(parts))
+	groupIDs := make([]int64, 0, len(parts))
+	ungrouped := false
+	for _, part := range parts {
+		value := strings.TrimSpace(part)
+		if value == "" {
+			return nil, false, infraerrors.BadRequest(errorCode, errorMessage)
+		}
+		if strings.EqualFold(value, AccountListGroupUngroupedQueryValue) {
+			ungrouped = true
+			continue
+		}
+		groupID, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || groupID <= 0 {
+			return nil, false, infraerrors.BadRequest(errorCode, errorMessage)
+		}
+		if _, exists := seen[groupID]; exists {
+			continue
+		}
+		seen[groupID] = struct{}{}
+		groupIDs = append(groupIDs, groupID)
+	}
+	if ungrouped && len(groupIDs) > 0 {
+		return nil, false, infraerrors.BadRequest(errorCode, errorMessage)
+	}
+	sort.Slice(groupIDs, func(i, j int) bool { return groupIDs[i] < groupIDs[j] })
+	return groupIDs, ungrouped, nil
+}
+
+func formatAccountGroupFilter(groupIDs []int64, ungrouped bool) string {
+	if ungrouped {
+		return AccountListGroupUngroupedQueryValue
+	}
+	if len(groupIDs) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(groupIDs))
+	for _, groupID := range groupIDs {
+		parts = append(parts, strconv.FormatInt(groupID, 10))
+	}
+	return strings.Join(parts, ",")
+}
+
+func ParseAccountGroupFilter(raw string) (bool, []int64, error) {
+	groupIDs, ungrouped, err := parseAccountGroupIDList(raw, "INVALID_GROUP_FILTER", "invalid group filter")
+	if err != nil {
+		return false, nil, err
+	}
+	return ungrouped, groupIDs, nil
+}
+
+func NormalizeAccountGroupFilter(raw string) (string, error) {
+	ungrouped, groupIDs, err := ParseAccountGroupFilter(raw)
+	if err != nil {
+		return "", err
+	}
+	return formatAccountGroupFilter(groupIDs, ungrouped), nil
+}
+
+func ParseAccountGroupExcludeFilter(raw string) (bool, []int64, error) {
+	groupIDs, ungrouped, err := parseAccountGroupIDList(raw, "INVALID_GROUP_EXCLUDE_FILTER", "invalid group exclude filter")
+	if err != nil {
+		return false, nil, err
+	}
+	return ungrouped, groupIDs, nil
+}
+
+func NormalizeAccountGroupExcludeFilter(raw string) (string, error) {
+	ungrouped, groupIDs, err := ParseAccountGroupExcludeFilter(raw)
+	if err != nil {
+		return "", err
+	}
+	return formatAccountGroupFilter(groupIDs, ungrouped), nil
+}
+
+func ParseAccountGroupMatch(raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", AccountListGroupMatchAnyQueryValue, AccountListGroupMatchContainsQueryValue:
+		return false, nil
+	case AccountListGroupMatchExactQueryValue:
+		return true, nil
+	default:
+		return false, infraerrors.BadRequest("INVALID_GROUP_MATCH", "invalid group match")
+	}
+}
+
+type AccountListFilters struct {
+	ShadowType      string
+	Platform        string
+	AccountType     string
+	Status          string
+	Search          string
+	OpenAIPlanType  string
+	GroupIDs        string
+	GroupExcludeIDs string
+	GroupExact      bool
+	PrivacyMode     string
+	HasRefreshToken string
+	LastUsedFilter  string
+	LastUsedStart   *time.Time
+	LastUsedEnd     *time.Time
+}
+
+type AccountBulkFilter = AccountListFilters
+
+
+type BulkAccountTargetRef struct {
+	ID               int64  `json:"id"`
+	Platform         string `json:"platform"`
+	Type             string `json:"type"`
+	ParentAccountID  *int64 `json:"parent_account_id"`
+	QuotaDimension   string `json:"quota_dimension"`
+	UpstreamProtocol string `json:"upstream_protocol"`
+}
+
 type AccountRepository interface {
 	Create(ctx context.Context, account *Account) error
 	GetByID(ctx context.Context, id int64) (*Account, error)
@@ -57,21 +185,21 @@ type AccountRepository interface {
 	// ExistsByID 检查账号是否存在，仅返回布尔值，用于删除前的轻量级存在性检查
 	ExistsByID(ctx context.Context, id int64) (bool, error)
 	// GetByCRSAccountID finds an account previously synced from CRS.
-	// Returns (nil, nil) if not found.
+	// Returns nil, nil when no local account has the given CRS ID.
 	GetByCRSAccountID(ctx context.Context, crsAccountID string) (*Account, error)
+	// ListCRSAccountIDs returns a map of crs_account_id -> local account ID
+	// for all accounts that were imported from CRS.
+	ListCRSAccountIDs(ctx context.Context) (map[string]int64, error)
 	// FindByExtraField 根据 extra 字段中的键值对查找账号
 	FindByExtraField(ctx context.Context, key string, value any) ([]Account, error)
-	// ListCRSAccountIDs returns a map of crs_account_id -> local account ID
-	// for all accounts that have been synced from CRS.
-	ListCRSAccountIDs(ctx context.Context) (map[string]int64, error)
 	Update(ctx context.Context, account *Account) error
 	Delete(ctx context.Context, id int64) error
 
 	List(ctx context.Context, params pagination.PaginationParams) ([]Account, *pagination.PaginationResult, error)
-	ListWithFilters(ctx context.Context, params pagination.PaginationParams, platform, accountType, status, search string, groupID int64, privacyMode string) ([]Account, *pagination.PaginationResult, error)
+	ListWithFilters(ctx context.Context, params pagination.PaginationParams, filters AccountListFilters) ([]Account, *pagination.PaginationResult, error)
 	// ListAllWithFilters 返回符合过滤条件的全部账号（不分页），用于账号列表页
 	// 计算 OpenAI 调度分数的过滤范围池。
-	ListAllWithFilters(ctx context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]Account, error)
+	ListAllWithFilters(ctx context.Context, filters AccountListFilters) ([]Account, error)
 	ListByGroup(ctx context.Context, groupID int64) ([]Account, error)
 	ListActive(ctx context.Context) ([]Account, error)
 	ListByPlatform(ctx context.Context, platform string) ([]Account, error)
@@ -273,7 +401,7 @@ func (s *AccountService) Create(ctx context.Context, req CreateAccountRequest) (
 			if err != nil {
 				return nil, err
 			}
-			if g.RequireOAuthOnly && (g.Platform == PlatformOpenAI || g.Platform == PlatformAntigravity || g.Platform == PlatformAnthropic || g.Platform == PlatformGemini || g.Platform == PlatformGrok) {
+			if g.RequireOAuthOnly && (g.Platform == PlatformOpenAI || g.Platform == PlatformAntigravity || g.Platform == PlatformAnthropic || g.Platform == PlatformGemini || g.Platform == PlatformGrok || g.Platform == PlatformKiro) {
 				return nil, fmt.Errorf("分组 [%s] 仅允许 OAuth 账号，apikey 类型账号无法加入", g.Name)
 			}
 		}
@@ -398,7 +526,7 @@ func (s *AccountService) Update(ctx context.Context, id int64, req UpdateAccount
 			if err != nil {
 				return nil, err
 			}
-			if g.RequireOAuthOnly && (g.Platform == PlatformOpenAI || g.Platform == PlatformAntigravity || g.Platform == PlatformAnthropic || g.Platform == PlatformGemini || g.Platform == PlatformGrok) {
+			if g.RequireOAuthOnly && (g.Platform == PlatformOpenAI || g.Platform == PlatformAntigravity || g.Platform == PlatformAnthropic || g.Platform == PlatformGemini || g.Platform == PlatformGrok || g.Platform == PlatformKiro) {
 				return nil, fmt.Errorf("分组 [%s] 仅允许 OAuth 账号，apikey 类型账号无法加入", g.Name)
 			}
 		}

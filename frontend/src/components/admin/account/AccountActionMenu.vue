@@ -27,17 +27,32 @@
               <Icon name="copy" size="sm" class="text-sky-500" />
               {{ t('admin.accounts.duplicateAccount') }}
             </button>
-            <!-- 影子账号不持凭据:重授权/刷新 token 对其无效(后端拒绝),故隐藏(外审 G4)。 -->
-            <template v-if="(account.type === 'oauth' || account.type === 'setup-token') && !isShadow">
-              <button @click="$emit('reauth', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm text-blue-600 hover:bg-gray-100 dark:hover:bg-dark-700">
-                <Icon name="link" size="sm" />
-                {{ t('admin.accounts.reAuthorize') }}
-              </button>
-              <button @click="$emit('refresh-token', account); $emit('close')" :title="t('admin.accounts.refreshTokenHint')" class="flex w-full items-center gap-2 px-4 py-2 text-sm text-purple-600 hover:bg-gray-100 dark:hover:bg-dark-700">
-                <Icon name="refresh" size="sm" />
-                {{ t('admin.accounts.refreshToken') }}
-              </button>
-            </template>
+            <button v-if="supportsReauth && (!isShadow || isExcelShadow)" @click="$emit('reauth', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm text-blue-600 hover:bg-gray-100 dark:hover:bg-dark-700">
+              <Icon name="link" size="sm" />
+              {{ t('admin.accounts.reAuthorize') }}
+            </button>
+            <button
+              v-if="supportsTokenRefresh && (!isShadow || isExcelShadow)"
+              @click="$emit('refresh-token', account)"
+              :title="t('admin.accounts.refreshTokenHint')"
+              :disabled="isRefreshTokenDisabled"
+              class="flex w-full items-center gap-2 px-4 py-2 text-sm text-purple-600 hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-60 dark:hover:bg-dark-700"
+            >
+              <Icon name="refresh" size="sm" :class="isRefreshingToken ? 'animate-spin' : ''" />
+              {{ isRefreshingToken ? t('common.loading') : t('admin.accounts.refreshToken') }}
+            </button>
+            <button v-if="isSIWC" @click="$emit('revoke', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm text-red-600 hover:bg-gray-100 dark:hover:bg-dark-700">
+              <Icon name="link" size="sm" />{{ t('admin.accounts.siwc.revoke') }}
+            </button>
+            <button
+              v-if="supportsUsageRefresh"
+              @click="$emit('refresh-usage-window', account)"
+              :disabled="isRefreshUsageWindowDisabled"
+              class="flex w-full items-center gap-2 px-4 py-2 text-sm text-sky-600 hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-60 dark:hover:bg-dark-700"
+            >
+              <Icon name="refresh" size="sm" :class="isRefreshingUsageWindow ? 'animate-spin' : ''" />
+              {{ isRefreshingUsageWindow ? t('common.loading') : t('admin.accounts.refreshUsageWindow') }}
+            </button>
             <button v-if="isOpenAIOAuthParent" @click="$emit('create-spark-shadow', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm text-amber-600 hover:bg-gray-100 dark:hover:bg-dark-700">
               <Icon name="sparkles" size="sm" />
               {{ t('admin.accounts.createSparkShadow') }}
@@ -70,8 +85,17 @@ import { Icon } from '@/components/icons'
 import type { Account } from '@/types'
 import { supportsAccountQuota } from '@/utils/accountQuota'
 
-const props = defineProps<{ show: boolean; account: Account | null; anchorRect: DOMRect | null }>()
-const emit = defineEmits(['close', 'test', 'stats', 'schedule', 'duplicate', 'reauth', 'refresh-token', 'recover-state', 'reset-quota', 'set-privacy', 'create-spark-shadow'])
+const props = defineProps<{
+  show: boolean
+  account: Account | null
+  anchorRect: DOMRect | null
+  refreshingAccountId?: number | null
+  refreshingUsageWindowAccountId?: number | null
+  bulkRefreshingToken?: boolean
+  bulkRefreshingUsageWindow?: boolean
+  bulkOperationRunning?: boolean
+}>()
+const emit = defineEmits(['close', 'test', 'stats', 'schedule', 'duplicate', 'reauth', 'refresh-token', 'refresh-usage-window', 'recover-state', 'reset-quota', 'set-privacy', 'create-spark-shadow', 'create-excel-shadow', 'revoke'])
 const { t } = useI18n()
 const menuRef = ref<HTMLElement | null>(null)
 const { width: viewportWidth, height: viewportHeight } = useWindowSize()
@@ -134,7 +158,30 @@ const isOpenAIOAuth = computed(() => props.account?.platform === 'openai' && pro
 const isShadow = computed(() => props.account?.parent_account_id != null)
 // A "parent" OpenAI OAuth account is one that is NOT itself a shadow (parent_account_id == null)
 const isOpenAIOAuthParent = computed(() => isOpenAIOAuth.value && !isShadow.value)
-const supportsPrivacy = computed(() => (isAntigravityOAuth.value || isOpenAIOAuth.value) && !isShadow.value)
+const supportsPrivacy = computed(() => (isAntigravityOAuth.value || isOpenAIOAuth.value || isOpenAIWebAccount(props.account)) && !isShadow.value)
+const supportsUsageRefresh = computed(() => {
+  if (!props.account || isSIWC.value) return false
+  if (props.account.platform === 'anthropic') {
+    return props.account.type === 'oauth' || props.account.type === 'setup-token'
+  }
+  if (props.account.platform === 'gemini') {
+    return true
+  }
+  if (props.account.platform === 'antigravity') {
+    return props.account.type === 'oauth'
+  }
+  if (props.account.platform === 'openai') {
+    return props.account.type === 'oauth' || isOpenAIWebAccount(props.account)
+  }
+  if (props.account.platform === 'kiro') {
+    return true
+  }
+  return false
+})
+const isRefreshingToken = computed(() => props.account != null && props.refreshingAccountId != null && props.account.id === props.refreshingAccountId)
+const isRefreshTokenDisabled = computed(() => isRefreshingToken.value || props.bulkRefreshingToken === true || props.bulkOperationRunning === true)
+const isRefreshingUsageWindow = computed(() => props.account != null && props.refreshingUsageWindowAccountId != null && props.account.id === props.refreshingUsageWindowAccountId)
+const isRefreshUsageWindowDisabled = computed(() => isRefreshingUsageWindow.value || props.bulkRefreshingUsageWindow === true || props.bulkOperationRunning === true)
 const hasQuotaLimit = computed(() => {
   return supportsAccountQuota(props.account?.type) && (
     (props.account?.quota_limit ?? 0) > 0 ||

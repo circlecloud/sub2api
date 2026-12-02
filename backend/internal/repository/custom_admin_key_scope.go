@@ -36,7 +36,20 @@ func (r *accountRepository) ScopedAdminList(ctx context.Context, p pagination.Pa
 	if len(alternatives) == 0 {
 		return []service.Account{}, 0, nil
 	}
-	q := r.accountListFilteredQuery(platform, kind, status, "", groupID, "").Where(dbaccount.Or(alternatives...))
+	q, err := r.buildAccountFilterQuery(service.AccountListFilters{
+		Platform:    platform,
+		AccountType: kind,
+		Status:      status,
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	q = q.Where(dbaccount.Or(alternatives...))
+	if groupID == service.AccountListGroupUngrouped {
+		q.Where(dbaccount.Not(dbaccount.HasAccountGroups()))
+	} else if groupID > 0 {
+		q.Where(dbaccount.HasAccountGroupsWith(dbaccountgroup.GroupIDEQ(groupID)))
+	}
 	if search != "" {
 		matches := []dbpredicate.Account{dbaccount.NameContainsFold(search)}
 		identityScope := scopedAdminAccountPredicates(principal.Policy, "accounts.identity.read")
@@ -269,8 +282,14 @@ func (r *accountRepository) ScopedAdminCodexCandidates(ctx context.Context, iden
 			ID          int64
 			Credentials json.RawMessage
 		}
-		err := r.accountListFilteredQuery(service.PlatformOpenAI, service.AccountTypeOAuth, "", "", 0, "").
-			Where(dbaccount.Or(scope...), match).Order(dbaccount.ByID(entsql.OrderDesc())).Limit(1).
+		q, err := r.buildAccountFilterQuery(service.AccountListFilters{
+			Platform:    service.PlatformOpenAI,
+			AccountType: service.AccountTypeOAuth,
+		})
+		if err != nil {
+			return nil, err
+		}
+		err = q.Where(dbaccount.Or(scope...), match).Order(dbaccount.ByID(entsql.OrderDesc())).Limit(1).
 			Select(dbaccount.FieldID).Aggregate(func(s *entsql.Selector) string {
 			c := s.C(dbaccount.FieldCredentials)
 			return "jsonb_build_object('chatgpt_account_id', " + c + "->'chatgpt_account_id', 'chatgpt_user_id', " + c + "->'chatgpt_user_id', 'email', " + c + "->'email', 'access_token', " + c + "->'access_token') AS credentials"

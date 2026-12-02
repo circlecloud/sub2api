@@ -74,6 +74,7 @@ export default {
       dataExported: '数据导出成功',
       dataExportFailed: '数据导出失败',
       poolLinks: '代理池成员',
+      poolLinksPlaceholder: "socks5://user:pass{'@'}192.168.1.1:1080\nhttp://192.168.1.1:8080",
       poolLinksHint: '每行一个代理，代理池会按策略选择成员。',
       poolLinksRequired: '请输入至少一个代理池成员',
       poolStrategy: '代理池策略',
@@ -327,6 +328,7 @@ export default {
         direct: 'DIRECT（直连）',
         pool: '代理池'
       },
+      directAddress: '直连',
       name: '名称',
       protocol: '协议',
       host: '主机',

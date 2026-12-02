@@ -1946,8 +1946,10 @@
         :platform="account.platform"
         :type="account.type"
       />
-
-      <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
+      <div
+        class="grid grid-cols-2 gap-4 lg:grid-cols-4"
+        data-testid="account-billing-input-grid"
+      >
         <div>
           <label class="input-label">{{ t('admin.accounts.concurrency') }}</label>
           <input v-model.number="form.concurrency" type="number" min="1" class="input"
@@ -1991,26 +1993,31 @@
               )
             }}
           </p>
-          <div
-            v-if="account?.type === 'apikey'"
-            class="mt-3 flex items-center justify-between gap-3"
-          >
-            <div class="min-w-0">
-              <p class="text-xs font-medium text-gray-700 dark:text-gray-200">
-                {{ t('admin.accounts.upstreamBilling.syncRate') }}
-              </p>
-              <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                {{ t('admin.accounts.upstreamBilling.syncRateHint') }}
-              </p>
-            </div>
-            <Toggle
-              :model-value="upstreamBillingRateSyncEnabled"
-              data-testid="upstream-billing-rate-sync"
-              :aria-label="t('admin.accounts.upstreamBilling.syncRate')"
-              @update:model-value="handleUpstreamBillingRateSyncChange"
-            />
-          </div>
         </div>
+      </div>
+      <div
+        v-if="!isExcelShadow && account?.type === 'apikey'"
+        data-testid="upstream-billing-rate-sync-section"
+        class="mt-3 flex w-full items-center justify-between gap-4"
+      >
+        <div class="min-w-0 flex-1">
+          <p class="text-xs font-medium text-gray-700 dark:text-gray-200">
+            {{ t('admin.accounts.upstreamBilling.syncRate') }}
+          </p>
+          <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+            {{ t('admin.accounts.upstreamBilling.syncRateHint') }}
+          </p>
+          <p v-if="upstreamBillingRateSyncEnabled" class="input-hint" data-testid="upstream-billing-rate-managed-hint">
+            {{ t('admin.accounts.upstreamBilling.syncRateManagedHint') }}
+          </p>
+        </div>
+        <Toggle
+          class="shrink-0"
+          :model-value="upstreamBillingRateSyncEnabled"
+          data-testid="upstream-billing-rate-sync"
+          :aria-label="t('admin.accounts.upstreamBilling.syncRate')"
+          @update:model-value="handleUpstreamBillingRateSyncChange"
+        />
       </div>
       <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <label class="input-label">{{ t('admin.accounts.expiresAt') }}</label>
@@ -2167,11 +2174,11 @@
 
       <!-- OpenAI WS Mode 三态（off/ctx_pool/passthrough） -->
       <div
-        v-if="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token' || account?.type === 'apikey')"
+        v-if="showOpenAICompatibilityControls"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
-        <div class="flex items-center justify-between">
-          <div>
+        <div class="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div class="min-w-0">
             <label class="input-label mb-0">{{ t('admin.accounts.openai.wsMode') }}</label>
             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
               {{ t('admin.accounts.openai.wsModeDesc') }}
@@ -2180,7 +2187,7 @@
               {{ t(openAIWSModeHintKey) }}
             </p>
           </div>
-          <div class="w-52">
+          <div class="w-full min-w-0 sm:w-52 sm:shrink-0">
             <Select v-model="openaiResponsesWebSocketV2Mode" data-testid="edit-openai-ws-mode-select" :options="openAIWSModeOptions" />
           </div>
         </div>
@@ -4734,6 +4741,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   mixedScheduling.value = false
   allowOverages.value = false
 	const extra = newAccount.extra as Record<string, unknown> | undefined
+  upstreamRequestIdHeader.value = readUpstreamRequestIdHeader(extra)
+  openAIImagesEditsTextAsImage.value = extra?.openai_images_edits_text_as_image === true
+  openAIImagesUrlToB64JsonEnabled.value = extra?.images_url_to_b64_json === true
 	mixedScheduling.value = extra?.mixed_scheduling === true
 	allowOverages.value = extra?.allow_overages === true
 	upstreamRequestIdHeader.value = readUpstreamRequestIdHeader(extra)
@@ -6508,15 +6518,34 @@ const handleSubmit = async () => {
       updatePayload.extra = newExtra
     }
 
-    // 上游ID头名只在改动时写回 extra，避免用弹窗打开时的快照覆盖运行态键。
-    const nextUpstreamRequestIdHeader = upstreamRequestIdHeader.value.trim()
-    if (nextUpstreamRequestIdHeader !== readUpstreamRequestIdHeader(props.account.extra)) {
-      const currentExtra = (updatePayload.extra as Record<string, unknown>) || (props.account.extra as Record<string, unknown>) || {}
-      const newExtra: Record<string, unknown> = { ...currentExtra }
-      if (nextUpstreamRequestIdHeader) {
-        newExtra.upstream_request_id_header = nextUpstreamRequestIdHeader
+    // 上游ID头名和图像响应配置只在改动时写回 extra，避免用弹窗打开时的快照覆盖运行态键。
+    if (props.account.platform === 'openai' && props.account.type === 'apikey') {
+      const extra: Record<string, unknown> = {
+        ...(updatePayload.extra || props.account.extra || {})
+      }
+      if (openAITextAsImageEligible.value && openAIImagesEditsTextAsImage.value) {
+        extra.openai_images_edits_text_as_image = true
       } else {
-        delete newExtra.upstream_request_id_header
+        delete extra.openai_images_edits_text_as_image
+      }
+      updatePayload.extra = extra
+    }
+
+    const nextUpstreamRequestIdHeader = upstreamRequestIdHeader.value.trim()
+    const headerChanged = nextUpstreamRequestIdHeader !== readUpstreamRequestIdHeader(props.account.extra)
+    const imagesChanged = props.account.platform === 'openai' && props.account.type === 'apikey' &&
+      openAIImagesUrlToB64JsonEnabled.value !== (props.account.extra?.images_url_to_b64_json === true)
+    if (headerChanged || imagesChanged) {
+      const newExtra: Record<string, unknown> = {
+        ...((updatePayload.extra as Record<string, unknown>) || (props.account.extra as Record<string, unknown>) || {})
+      }
+      if (headerChanged) {
+        if (nextUpstreamRequestIdHeader) newExtra.upstream_request_id_header = nextUpstreamRequestIdHeader
+        else delete newExtra.upstream_request_id_header
+      }
+      if (imagesChanged) {
+        if (openAIImagesUrlToB64JsonEnabled.value) newExtra.images_url_to_b64_json = true
+        else delete newExtra.images_url_to_b64_json
       }
       updatePayload.extra = newExtra
     }

@@ -74,6 +74,7 @@ export default {
       dataExported: 'Data exported successfully',
       dataExportFailed: 'Failed to export data',
       poolLinks: 'Pool members',
+      poolLinksPlaceholder: "socks5://user:pass{'@'}192.168.1.1:1080\nhttp://192.168.1.1:8080",
       poolLinksHint: 'Enter one proxy per line. Pool members are selected by the pool strategy.',
       poolLinksRequired: 'Please enter at least one pool member',
       poolStrategy: 'Pool strategy',
@@ -293,6 +294,7 @@ export default {
         direct: 'DIRECT',
         pool: 'Proxy Pool'
       },
+      directAddress: 'Direct connection',
       columns: {
         name: 'Name',
         protocol: 'Protocol',

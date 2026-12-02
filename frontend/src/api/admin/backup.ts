@@ -8,6 +8,7 @@ export interface BackupS3Config {
   secret_access_key?: string
   prefix: string
   force_path_style: boolean
+  proxy_id?: number | null
 }
 
 export interface BackupScheduleConfig {

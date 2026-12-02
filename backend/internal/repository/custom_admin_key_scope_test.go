@@ -63,7 +63,7 @@ func TestScopedAdminAccountListScopesCountAndPageInSQL(t *testing.T) {
 		{Permissions: []string{"accounts.read"}, GroupIDs: []int64{1}, AccountTypes: []string{"oauth"}},
 		{Permissions: []string{"accounts.read"}, GroupIDs: []int64{2}, AccountTypes: []string{"apikey"}},
 	}}}
-	_, total, err := repo.ScopedAdminList(adminaccess.WithPrincipal(context.Background(), principal), pagination.PaginationParams{Page: 1, PageSize: 20}, "", "", "", "", 0)
+	_, total, err := repo.ScopedAdminList(adminaccess.WithPrincipal(context.Background(), principal), pagination.PaginationParams{Page: 2, PageSize: 20}, service.PlatformOpenAI, service.AccountTypeOAuth, "disabled", "scoped", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,6 +152,12 @@ func TestScopedAdminCodexCandidatesQueryIsBounded(t *testing.T) {
 		where := actual[strings.Index(actual, " WHERE "):]
 		if !strings.Contains(where, "credentials") || !strings.Contains(actual, " LIMIT ") {
 			return fmt.Errorf("导入候选未按身份筛选并限制数量: %s", actual)
+		}
+		if !strings.Contains(where, `"platform"`) || !strings.Contains(where, `"type"`) || !strings.Contains(where, `"deleted_at" IS NULL`) {
+			return fmt.Errorf("导入候选缺少平台、类型或软删除过滤: %s", actual)
+		}
+		if !strings.Contains(actual, " ORDER BY ") || !strings.Contains(actual, " DESC ") {
+			return fmt.Errorf("导入候选未按最新账号排序: %s", actual)
 		}
 		return nil
 	})

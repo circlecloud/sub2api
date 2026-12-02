@@ -25,13 +25,14 @@ type stubAdminService struct {
 	boundAuthIdentityFor                int64
 	createdAccounts                     []*service.CreateAccountInput
 	createdGroups                       []*service.CreateGroupInput
-	updatedGroups                       []*service.UpdateGroupInput
 	deletedGroupIDs                     []int64
 	guardedDeletedGroupIDs              []int64
 	deleteGroupIfEmptyErr               error
 	advancedGroupOperationCalls         int
 	lastListGroupsIsExclusive           *bool
 	createdProxies                      []*service.CreateProxyInput
+	updatedGroupIDs                     []int64
+	updatedGroups                       []*service.UpdateGroupInput
 	updatedProxyIDs                     []int64
 	updatedProxies                      []*service.UpdateProxyInput
 	testedProxyIDs                      []int64
@@ -51,16 +52,14 @@ type stubAdminService struct {
 		platform  string
 		groupIDs  []int64
 	}
-	lastListAccounts struct {
-		platform    string
-		accountType string
-		status      string
-		search      string
-		groupID     int64
-		privacyMode string
-		sortBy      string
-		sortOrder   string
-		calls       int
+	paginateListAccounts bool
+	lastListAccounts     struct {
+		page      int
+		pageSize  int
+		filters   service.AccountListFilters
+		sortBy    string
+		sortOrder string
+		calls     int
 	}
 	lastListUsers struct {
 		page      int
@@ -86,7 +85,10 @@ type stubAdminService struct {
 		sortOrder string
 		calls     int
 	}
-	mu sync.Mutex
+	lastUserListFilters   service.UserListFilters
+	lastUserListSortBy    string
+	lastUserListSortOrder string
+	mu                    sync.Mutex
 }
 
 func newStubAdminService() *stubAdminService {
@@ -161,6 +163,9 @@ func (s *stubAdminService) ListUsers(ctx context.Context, page, pageSize int, fi
 	s.lastListUsers.sortBy = sortBy
 	s.lastListUsers.sortOrder = sortOrder
 	s.lastListUsers.calls++
+	s.lastUserListFilters = filters
+	s.lastUserListSortBy = sortBy
+	s.lastUserListSortOrder = sortOrder
 	return s.users, int64(len(s.users)), nil
 }
 
@@ -432,36 +437,31 @@ func (s *stubAdminService) BatchSetGroupRPMOverrides(_ context.Context, _ int64,
 	return nil
 }
 
-func (s *stubAdminService) ListAccounts(ctx context.Context, page, pageSize int, platform, accountType, status, search string, groupID int64, privacyMode string, sortBy, sortOrder string) ([]service.Account, int64, error) {
-	s.lastListAccounts.platform = platform
-	s.lastListAccounts.accountType = accountType
-	s.lastListAccounts.status = status
-	s.lastListAccounts.search = search
-	s.lastListAccounts.groupID = groupID
-	s.lastListAccounts.privacyMode = privacyMode
+func (s *stubAdminService) ListAccounts(ctx context.Context, page, pageSize int, filters service.AccountListFilters, sortBy, sortOrder string) ([]service.Account, int64, error) {
+	s.lastListAccounts.page = page
+	s.lastListAccounts.pageSize = pageSize
+	s.lastListAccounts.filters = filters
 	s.lastListAccounts.sortBy = sortBy
 	s.lastListAccounts.sortOrder = sortOrder
 	s.lastListAccounts.calls++
-	accounts := s.accounts
-	total := len(accounts)
-	if page < 1 {
-		page = 1
-	}
-	if pageSize < 1 {
-		pageSize = total
+	if !s.paginateListAccounts || pageSize <= 0 {
+		return s.accounts, int64(len(s.accounts)), nil
 	}
 	start := (page - 1) * pageSize
-	if start >= total {
-		return []service.Account{}, int64(total), nil
+	if start < 0 {
+		start = 0
+	}
+	if start >= len(s.accounts) {
+		return []service.Account{}, int64(len(s.accounts)), nil
 	}
 	end := start + pageSize
-	if end > total {
-		end = total
+	if end > len(s.accounts) {
+		end = len(s.accounts)
 	}
-	return accounts[start:end], int64(total), nil
+	return s.accounts[start:end], int64(len(s.accounts)), nil
 }
 
-func (s *stubAdminService) ListAccountsForSchedulerScoreFilter(_ context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]service.Account, error) {
+func (s *stubAdminService) ListAccountsForSchedulerScoreFilter(_ context.Context, filters service.AccountListFilters) ([]service.Account, error) {
 	s.schedulerScoreFilterCalls++
 	if s.accountSchedulerScoreFilterAccounts != nil {
 		return s.accountSchedulerScoreFilterAccounts, nil
@@ -520,7 +520,7 @@ func (s *stubAdminService) CreateAccount(ctx context.Context, input *service.Cre
 	if s.createAccountErr != nil {
 		return nil, s.createAccountErr
 	}
-	account := service.Account{ID: 300, Name: input.Name, Status: service.StatusActive}
+	account := service.Account{ID: 300, Name: input.Name, Platform: input.Platform, Type: input.Type, Credentials: input.Credentials, Extra: input.Extra, ProxyID: input.ProxyID, Status: service.StatusActive}
 	return &account, nil
 }
 
@@ -536,12 +536,13 @@ func (s *stubAdminService) RecoverDuplicateAccount(ctx context.Context, id int64
 }
 
 func (s *stubAdminService) UpdateAccount(ctx context.Context, id int64, input *service.UpdateAccountInput) (*service.Account, error) {
+	s.mu.Lock()
 	s.updateAccountCalls++
 	s.lastUpdateAccountInput = input
 	if s.updateAccountErr != nil {
 		return nil, s.updateAccountErr
 	}
-	account := service.Account{ID: id, Name: input.Name, Status: service.StatusActive}
+	account := service.Account{ID: id, Name: input.Name, Type: input.Type, Credentials: input.Credentials, ProxyID: input.ProxyID, Status: service.StatusActive}
 	return &account, nil
 }
 
@@ -757,7 +758,7 @@ func (s *stubAdminService) UpdateGroupSortOrders(ctx context.Context, updates []
 	return nil
 }
 
-func (s *stubAdminService) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID int64, groupID *int64) (*service.AdminUpdateAPIKeyGroupIDResult, error) {
+func (s *stubAdminService) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID int64, groupID *int64, multiGroupRoutingEnabled *bool, billingGroupIDs *[]int64) (*service.AdminUpdateAPIKeyGroupIDResult, error) {
 	for i := range s.apiKeys {
 		if s.apiKeys[i].ID == keyID {
 			k := s.apiKeys[i]
