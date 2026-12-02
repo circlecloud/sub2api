@@ -761,6 +761,24 @@ describe('BulkEditAccountModal', () => {
     expect(oauth.find('#bulk-edit-openai-responses-mode-enabled').exists()).toBe(false)
   })
 
+  it.each(['on', 'off'])('文本转图片批量开关：%s 显式提交布尔值', async (value) => {
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['apikey'] })
+    const apply = wrapper.get('[data-testid="bulk-edit-text-as-image-apply"]')
+    const toggle = wrapper.get('[data-testid="bulk-edit-text-as-image"]')
+    expect(apply.attributes('role')).toBe('switch')
+    expect(toggle.attributes('role')).toBe('switch')
+    expect(toggle.element.parentElement?.lastElementChild).toBe(toggle.element)
+    expect(apply.attributes('aria-checked')).toBe('false')
+    expect(toggle.attributes('disabled')).toBeDefined()
+    await apply.trigger('click')
+    if (value === 'on') await toggle.trigger('click')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenLastCalledWith([1, 2], {
+      extra: { openai_images_edits_text_as_image: value === 'on' }
+    })
+  })
+
   it.each([
     { caps: ['images_edits'], mode: 'force_chat_completions', supported: false, eligible: true },
     { caps: ['chat_completions'], mode: 'auto', supported: undefined, eligible: true },
@@ -893,6 +911,47 @@ describe('BulkEditAccountModal', () => {
     await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-chat_completions"]').setValue(false)
     expect(wrapper.get('[data-testid="bulk-edit-text-as-image"]').attributes('aria-checked')).toBe('true')
     expect(wrapper.get('[data-testid="bulk-edit-text-as-image"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('文本转图片保持不变与重开默认不触发保存', async () => {
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['apikey'] })
+    const selector = '[data-testid="bulk-edit-text-as-image"]'
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="bulk-edit-text-as-image-apply"]').trigger('click')
+    await wrapper.get(selector).trigger('click')
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true })
+    expect(wrapper.get('[data-testid="bulk-edit-text-as-image-apply"]').attributes('aria-checked')).toBe('false')
+    expect(wrapper.get(selector).attributes('aria-checked')).toBe('false')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { selectedPlatforms: ['openai'], selectedTypes: ['oauth'] },
+    { selectedPlatforms: ['openai'], selectedTypes: ['apikey', 'oauth'] },
+    { selectedPlatforms: ['openai', 'anthropic'], selectedTypes: ['apikey'] },
+  ])('切换不适用目标后隐藏文本转图片且不提交残留设置：%j', async (targets) => {
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['apikey'] })
+    const selector = '[data-testid="bulk-edit-text-as-image"]'
+    await wrapper.get('[data-testid="bulk-edit-text-as-image-apply"]').trigger('click')
+    await wrapper.get(selector).trigger('click')
+    await wrapper.setProps(targets)
+    expect(wrapper.find(selector).exists()).toBe(false)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+
+    // Other edits may still be saved, but must not carry the hidden opt-in.
+    await wrapper.get('#bulk-edit-rate-multiplier-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    const payload = vi.mocked(adminAPI.accounts.bulkUpdate).mock.calls[0]?.[1]
+    expect(payload?.extra ?? {}).not.toHaveProperty('openai_images_edits_text_as_image')
   })
 
   it('长上下文设置独立启用并提交布尔值', async () => {

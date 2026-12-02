@@ -673,8 +673,16 @@ func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *Ope
 		}
 	}
 
-	if len(req.Uploads) == 0 && req.IsEdits() {
-		return fmt.Errorf("image file is required")
+	if req.IsEdits() && !hasOpenAIImagesImageReferenceInput(req) {
+		// Local text-only attachments are routed after account selection: text
+		// capable providers consume them, other Images routes use generations.
+		images, files, err := classifyOpenAIResponsesImagesReferencesWithImagePolicy(&OpenAIImageTask{referenceInputs: req.referenceInputs, Uploads: req.Uploads}, unlimitedImages)
+		if err != nil {
+			return err
+		}
+		if len(images) == 0 && len(files) == 0 {
+			return fmt.Errorf("image input is required")
+		}
 	}
 	return nil
 }

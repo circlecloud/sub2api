@@ -440,39 +440,63 @@ func (s *AntigravityGatewayService) TestConnectionWithPrompt(ctx context.Context
 	// 构建请求体
 	var requestBody []byte
 	if shouldUseAntigravityGeminiTestRequest(modelID, mappedModel) {
-		requestBody, err = s.buildGeminiTestRequestWithPrompt(projectID, mappedModel, prompt)
+		requestBody, err = s.buildGeminiTestRequestWithPrompt(projectID, mappedModel, prompt, options)
 	} else {
-		requestBody, err = s.buildClaudeTestRequest(projectID, mappedModel, prompt)
+		requestBody, err = s.buildClaudeTestRequestWithPrompt(projectID, mappedModel, prompt, options)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("构建请求失败: %w", err)
 	}
 
-	// 代理 URL
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := s.ResolveAccountProxyURL(ctx, account, resolveAntigravityForwardBaseURL(account))
+	if err != nil {
+		return nil, fmt.Errorf("resolve proxy: %w", err)
+	}
+
+	var testUpstream HTTPUpstream = s.httpUpstream
+	if len(input.Images) > 0 || len(input.TextFiles) > 0 {
+		ctx = context.WithValue(ctx, antigravityTestAttachmentsKey{}, true)
+		testUpstream = antigravityTestAttachmentTransport{HTTPUpstream: testUpstream}
+	}
+
+	var errorBodyForLog func([]byte, int) string
+	if ctx.Value(antigravityTestAttachmentsKey{}) == true {
+		errorBodyForLog = func([]byte, int) string { return antigravityTestAttachmentErrorSummary }
 	}
 
 	// 复用 antigravityRetryLoop：完整的重试 / credits overages / 智能重试
 	prefix := fmt.Sprintf("[antigravity-Test] account=%d(%s)", account.ID, account.Name)
 	p := antigravityRetryLoopParams{
-		ctx:            ctx,
-		prefix:         prefix,
-		account:        account,
-		proxyURL:       proxyURL,
-		accessToken:    accessToken,
-		action:         "streamGenerateContent",
-		body:           requestBody,
-		c:              nil, // 无 gin.Context → 跳过 ops 追踪
-		httpUpstream:   s.httpUpstream,
-		settingService: s.settingService,
-		accountRepo:    s.accountRepo,
-		requestedModel: modelID,
-		handleError:    testConnectionHandleError,
+		ctx:             ctx,
+		prefix:          prefix,
+		account:         account,
+		proxyURL:        proxyURL,
+		accessToken:     accessToken,
+		action:          "streamGenerateContent",
+		body:            requestBody,
+		c:               nil, // 无 gin.Context → 跳过 ops 追踪
+		httpUpstream:    accountTestAuditTransport{testUpstream},
+		settingService:  s.settingService,
+		accountRepo:     s.accountRepo,
+		requestedModel:  modelID,
+		handleError:     testConnectionHandleError,
+		errorBodyForLog: errorBodyForLog,
 	}
 
-	result, err := s.antigravityRetryLoop(p)
+	var result *antigravityRetryLoopResult
+	if proberequest.Enabled(ctx) {
+		// Sampling owns all status retries. Reuse the normal request builder
+		// and response parser with one send, without gateway smart retries.
+		var req *http.Request
+		req, err = antigravity.NewAPIRequestWithURL(ctx, resolveAntigravityForwardBaseURL(account), p.action, accessToken, requestBody)
+		if err == nil {
+			var resp *http.Response
+			resp, err = p.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
+			result = &antigravityRetryLoopResult{resp: resp}
+		}
+	} else {
+		result, err = s.antigravityRetryLoop(p)
+	}
 	if err != nil {
 		// AccountSwitchError → 测试时不切换账号，返回友好提示
 		var switchErr *AntigravityAccountSwitchError
@@ -489,27 +513,60 @@ func (s *AntigravityGatewayService) TestConnectionWithPrompt(ctx context.Context
 
 	respBody, err := io.ReadAll(io.LimitReader(result.resp.Body, s.upstreamErrorBodyReadLimit()))
 	if err != nil {
+		if ctx.Value(antigravityTestAttachmentsKey{}) == true && !errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
+			return nil, fmt.Errorf("读取响应失败: %s", antigravityTestAttachmentErrorSummary)
+		}
 		return nil, fmt.Errorf("读取响应失败: %w", err)
 	}
 
 	if result.resp.StatusCode >= 400 {
+		if ctx.Value(antigravityTestAttachmentsKey{}) == true {
+			return nil, fmt.Errorf("API 返回 %d: %s", result.resp.StatusCode, antigravityTestAttachmentErrorSummary)
+		}
 		return nil, fmt.Errorf("API 返回 %d: %s", result.resp.StatusCode, string(respBody))
 	}
 
-	text, images := extractContentFromSSEResponse(respBody)
-	return &TestConnectionResult{Text: text, Images: images, MappedModel: mappedModel}, nil
+	testResult, err := extractAntigravityTestResult(respBody, mappedModel, options)
+	if err != nil {
+		return nil, fmt.Errorf("解析响应失败: %w", err)
+	}
+	return testResult, nil
 }
+
+type antigravityTestAttachmentsKey struct{}
+
+const antigravityTestAttachmentErrorSummary = "attachment test upstream error"
+
+// The test transport preserves response bytes for retry classification and protects transport error summaries.
+type antigravityTestAttachmentTransport struct{ HTTPUpstream }
+
+func (t antigravityTestAttachmentTransport) Do(req *http.Request, proxy string, id int64, concurrency int) (*http.Response, error) {
+	resp, err := t.HTTPUpstream.Do(req, proxy, id, concurrency)
+	if err != nil {
+		return resp, &antigravityTestAttachmentError{cause: err}
+	}
+	return resp, nil
+}
+
+type antigravityTestAttachmentError struct{ cause error }
+
+func (e *antigravityTestAttachmentError) Error() string { return antigravityTestAttachmentErrorSummary }
+func (e *antigravityTestAttachmentError) Unwrap() error { return e.cause }
 
 // testConnectionHandleError 是 TestConnection 使用的轻量 handleError 回调。
 // 仅记录日志，不做 ops 错误追踪或粘性会话清除。
 func testConnectionHandleError(
-	_ context.Context, prefix string, account *Account,
+	ctx context.Context, prefix string, account *Account,
 	statusCode int, _ http.Header, body []byte,
 	requestedModel string, _ int64, _ string, _ bool,
 ) *handleModelRateLimitResult {
+	summary := truncateForLog(body, 200)
+	if ctx != nil && ctx.Value(antigravityTestAttachmentsKey{}) == true {
+		summary = antigravityTestAttachmentErrorSummary
+	}
 	logger.LegacyPrintf("service.antigravity_gateway",
 		"%s test_handle_error status=%d model=%s account=%d body=%s",
-		prefix, statusCode, requestedModel, account.ID, truncateForLog(body, 200))
+		prefix, statusCode, requestedModel, account.ID, summary)
 	return nil
 }
 
@@ -549,10 +606,8 @@ func (s *AntigravityGatewayService) buildGeminiTestRequestWithPrompt(projectID, 
 	payload := map[string]any{
 		"contents": []map[string]any{
 			{
-				"role": "user",
-				"parts": []map[string]any{
-					{"text": antigravityTestPrompt(prompt)},
-				},
+				"role":  "user",
+				"parts": input.GeminiParts(antigravityTestPrompt(prompt)),
 			},
 		},
 		// Antigravity 上游要求必须包含身份提示词
@@ -570,14 +625,36 @@ func (s *AntigravityGatewayService) buildGeminiTestRequestWithPrompt(projectID, 
 			},
 		},
 	}
-	payloadBytes, _ := json.Marshal(payload)
-	return s.wrapV1InternalRequest(projectID, model, payloadBytes)
+	return json.Marshal(payload)
 }
 
-// buildClaudeTestRequest 构建 Claude 格式测试请求并转换为 Gemini 格式
-// 与其他平台一致：发送管理员输入的提示词（默认 "hi"），留出足够的输出 token 以便模型回答。
-func (s *AntigravityGatewayService) buildClaudeTestRequest(projectID, mappedModel, prompt string) ([]byte, error) {
-	content, err := json.Marshal(antigravityTestPrompt(prompt))
+// buildClaudeTestRequest 构建 Claude 连接探测请求，支持默认或显式提示词。
+func (s *AntigravityGatewayService) buildClaudeTestRequest(projectID, mappedModel string, prompts ...string) ([]byte, error) {
+	prompt := ""
+	if len(prompts) > 0 {
+		prompt = prompts[0]
+	}
+	return s.buildClaudeTestRequestWithPrompt(projectID, mappedModel, prompt)
+}
+
+// buildClaudeTestRequestWithPrompt 构建带测试消息和附件的 Claude 请求，复用 Gemini 转换链。
+func (s *AntigravityGatewayService) buildClaudeTestRequestWithPrompt(projectID, mappedModel, prompt string, opts ...AccountTestOptions) ([]byte, error) {
+	prepared, err := prepareAntigravityTestRequest(mappedModel, prompt, firstAccountTestOptions(opts), false)
+	if err != nil {
+		return nil, err
+	}
+	return s.wrapV1InternalRequest(projectID, mappedModel, prepared.request)
+}
+
+func prepareAntigravityClaudeTestRequest(mappedModel, prompt string, options AccountTestOptions) ([]byte, error) {
+	if options.hasGeminiImageOptions() {
+		return nil, errors.New("Gemini image options require the Gemini image test route")
+	}
+	input, err := prepareAccountTestTextInput(prompt, options)
+	if err != nil {
+		return nil, err
+	}
+	content, err := json.Marshal(input.AnthropicContent(antigravityTestPrompt(prompt)))
 	if err != nil {
 		return nil, err
 	}

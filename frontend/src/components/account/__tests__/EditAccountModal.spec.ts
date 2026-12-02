@@ -1414,8 +1414,117 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_long_context_billing_enabled).toBe(false)
   })
 
+  it.each([true, 'true', undefined])('loads text image config %s and preserves unrelated extra when disabling', async (value) => {
+    const account = buildAccount()
+    account.type = 'apikey'
+    account.extra = { openai_images_edits_text_as_image: value, custom_setting: 'keep' }
+    updateAccountMock.mockReset()
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    const toggle = wrapper.get('[data-testid="openai-images-edits-text-as-image"]')
+    expect(toggle.attributes('role')).toBe('switch')
+    expect(toggle.attributes('aria-checked')).toBe(String(value === true))
+    expect(toggle.element.parentElement?.lastElementChild).toBe(toggle.element)
+    expect(toggle.element.previousElementSibling?.textContent).toContain('admin.accounts.openai.imagesEditsTextAsImageDesc')
+    if (value === true) await toggle.trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).toMatchObject({ custom_setting: 'keep' })
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('openai_images_edits_text_as_image')
+  })
+
+  it.each([
+    { caps: ['images_edits'], mode: 'force_chat_completions', supported: false, eligible: true },
+    { caps: ['chat_completions'], mode: 'auto', supported: undefined, eligible: true },
+    { caps: ['chat_completions', 'images_edits'], mode: 'auto', supported: false, eligible: true },
+    { caps: ['embeddings'], mode: 'auto', supported: true, eligible: false },
+    { caps: ['chat_completions'], mode: 'auto', supported: false, eligible: false },
+    { caps: ['chat_completions'], mode: 'force_chat_completions', supported: true, eligible: false },
+    { caps: ['chat_completions'], mode: 'force_responses', supported: false, eligible: true },
+    { caps: { chat_completions: false, images_edits: false }, mode: 'force_responses', supported: true, eligible: false },
+    { caps: null, mode: 'force_chat_completions', supported: false, eligible: true },
+    { caps: {}, mode: 'auto', supported: false, eligible: true },
+    { caps: [' IMAGES_EDITS '], mode: 'auto', supported: false, eligible: true },
+  ])('matches effective backend capabilities for text conversion: %j', async ({ caps, mode, supported, eligible }) => {
+    const account = buildAccount()
+    account.type = 'apikey'
+    account.credentials = { ...account.credentials, openai_capabilities: caps }
+    account.extra = { openai_responses_mode: mode, openai_responses_supported: supported, openai_images_edits_text_as_image: true, custom_setting: 'keep' }
+    updateAccountMock.mockReset()
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
     await flushPromises()
+    const toggle = wrapper.get('[data-testid="openai-images-edits-text-as-image"]')
+    expect(toggle.attributes('role')).toBe('switch')
+    expect(toggle.attributes('disabled') !== undefined).toBe(!eligible)
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    expect(wrapper.find('[data-testid="text-as-image-unavailable"]').exists()).toBe(!eligible)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const extra = updateAccountMock.mock.calls[0]?.[1]?.extra
+    expect(extra).toMatchObject({ custom_setting: 'keep' })
+    expect(extra?.openai_images_edits_text_as_image).toBe(eligible ? true : undefined)
     wrapper.unmount()
+  })
+
+  it('preserves conversion while the last route is unavailable and after it returns', async () => {
+    const account = buildAccount()
+    account.type = 'apikey'
+    account.credentials.openai_capabilities = ['chat_completions', 'embeddings']
+    account.extra = { openai_images_edits_text_as_image: true }
+    updateAccountMock.mockReset()
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    const toggle = wrapper.get('[data-testid="openai-images-edits-text-as-image"]')
+    await getOpenAICapabilityCheckbox(wrapper, 'seedance').setValue(true)
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await wrapper.get('[data-testid="openai-responses-mode-select"]').setValue('force_chat_completions')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    expect(toggle.attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="openai-responses-mode-select"]').setValue('force_responses')
+    expect(toggle.attributes('disabled')).toBeUndefined()
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).toMatchObject({
+      openai_images_edits_text_as_image: true, openai_responses_mode: 'force_responses'
+    })
+    wrapper.unmount()
+  })
+
+  it('reloads text image opt-in on reopen instead of retaining unsaved changes', async () => {
+    const account = buildAccount()
+    account.type = 'apikey'
+    account.extra = {}
+    const wrapper = mountModal(account)
+    const selector = '[data-testid="openai-images-edits-text-as-image"]'
+    expect(wrapper.get(selector).attributes('aria-checked')).toBe('false')
+    await wrapper.get(selector).trigger('click')
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true })
+    expect(wrapper.get(selector).attributes('aria-checked')).toBe('false')
+  })
+
+  it.each([
+    ['openai', 'oauth'],
+    ['anthropic', 'apikey'],
+  ] as const)('hides and does not add text image config when switching to %s %s', async (platform, type) => {
+    const account = buildAccount()
+    account.type = 'apikey'
+    account.extra = {}
+    updateAccountMock.mockReset()
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    const selector = '[data-testid="openai-images-edits-text-as-image"]'
+    await wrapper.get(selector).trigger('click')
+    await wrapper.setProps({ account: { ...account, id: 99, platform, type } })
+    await flushPromises()
+    expect(wrapper.find(selector).exists()).toBe(false)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra ?? {}).not.toHaveProperty('openai_images_edits_text_as_image')
+  })
+
   it('fails closed for malformed OpenAI long-context billing values', async () => {
     const account = buildAccount()
     account.extra = {

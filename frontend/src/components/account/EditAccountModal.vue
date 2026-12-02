@@ -2277,6 +2277,14 @@
             </label>
           </div>
           <p class="input-hint">{{ t('admin.accounts.openai.endpointCapabilitiesDesc') }}</p>
+          <div class="mt-3 flex items-center justify-between gap-4 text-sm">
+            <div class="min-w-0 flex-1">
+              <p>{{ t('admin.accounts.openai.imagesEditsTextAsImage') }}</p>
+              <p class="input-hint">{{ t('admin.accounts.openai.imagesEditsTextAsImageDesc') }}</p>
+              <p v-if="!openAITextAsImageEligible" class="input-hint" data-testid="text-as-image-unavailable">{{ t('admin.accounts.openai.textAsImageUnavailable') }}</p>
+            </div>
+            <Toggle v-model="openAIImagesEditsTextAsImage" class="shrink-0" :disabled="!openAITextAsImageEligible" :aria-label="t('admin.accounts.openai.imagesEditsTextAsImage')" data-testid="openai-images-edits-text-as-image" />
+          </div>
         </div>
       </div>
 
@@ -3517,6 +3525,7 @@ import {
   resolveOpenCodeAccountMode,
   isCustomGrokBaseUrl,
   isHeaderOverrideCapable,
+  isOpenAITextAsImageEligible,
   defaultOpenAIEndpointCapabilities,
   visibleOpenAIEndpointCapabilities,
   normalizeOpenAIEndpointCapabilities,
@@ -4251,6 +4260,7 @@ const openaiPassthroughEnabled = ref(false)
 const openaiPassthroughModelFilterEnabled = ref(false)
 // OpenAI Codex namespace 工具摊平兼容开关（仅 OAuth），缺省关闭即原样保留
 const openaiFlattenNamespacesEnabled = ref(false)
+const openAIImagesEditsTextAsImage = ref(false)
 const openAILongContextBillingEnabled = ref(false)
 // OpenAI 八档订阅手动覆盖值，展示标签由 buildPlanTypeOptions 统一生成。
 // 存于 credentials.plan_type；'' 表示清空/自动识别
@@ -4454,6 +4464,11 @@ const buildOpenAIEndpointCapabilities = () => {
     : []
   return serializeOpenAIEndpointCapabilities([...selected, ...hidden])
 }
+const openAITextAsImageEligible = computed(() => isOpenAITextAsImageEligible(
+  props.account?.platform ?? '', props.account?.type ?? '',
+  buildOpenAIEndpointCapabilities(),
+  { ...props.account?.extra, openai_responses_mode: openAIResponsesMode.value }
+))
 
 const toggleOpenAIEndpointCapability = (capability: OpenAIEndpointCapability, event?: Event) => {
   if (openAIEndpointCapabilities.value.includes(capability)) {
@@ -6583,6 +6598,11 @@ const handleSubmit = async () => {
           delete newExtra.web_search_emulation
         } else {
           newExtra.web_search_emulation = webSearchEmulationMode.value
+        }
+        if (openAITextAsImageEligible.value && openAIImagesEditsTextAsImage.value) {
+          newExtra.openai_images_edits_text_as_image = true
+        } else {
+          delete newExtra.openai_images_edits_text_as_image
         }
 		}
 		applyOpenAIImageSizeTiersToExtra(newExtra, openAIImageSizeTiers.value)
