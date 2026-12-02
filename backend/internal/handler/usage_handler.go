@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
@@ -44,6 +45,16 @@ type userGroupStat struct {
 	ActualCost  float64 `json:"actual_cost"`
 }
 
+// modelTokenPricing contains standard base prices in USD per token.
+type modelTokenPricing struct {
+	InputPrice         float64  `json:"input_price"`
+	OutputPrice        float64  `json:"output_price"`
+	CacheWritePrice    float64  `json:"cache_write_price"`
+	CacheReadPrice     float64  `json:"cache_read_price"`
+	CacheWrite1hPrice  *float64 `json:"cache_write_1h_price"`
+	CacheWrite12hPrice *float64 `json:"cache_write_12h_price"`
+}
+
 // UsageHandler handles usage-related requests
 type UsageHandler struct {
 	usageService         *service.UsageService
@@ -63,6 +74,7 @@ func NewUsageHandler(
 	opsService *service.OpsService,
 	settingService *service.SettingService,
 	channelService *service.ChannelService,
+	billingService *service.BillingService,
 ) *UsageHandler {
 	return &UsageHandler{
 		usageService:         usageService,
@@ -107,6 +119,64 @@ func (h *UsageHandler) userUsageLogs(c *gin.Context, records []service.UsageLog)
 		out = append(out, *item)
 	}
 	return out
+}
+
+// ModelPricing returns current standard token prices for the requested models.
+func (h *UsageHandler) ModelPricing(c *gin.Context) {
+	if _, ok := middleware2.GetAuthSubjectFromContext(c); !ok {
+		response.Unauthorized(c, "User not authenticated")
+		return
+	}
+	// This POST only reads prices and does not represent an audited mutation.
+	middleware2.SkipAudit(c)
+
+	var req struct {
+		Models []string `json:"models" binding:"required,max=100"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "models must be an array of at most 100 model names")
+		return
+	}
+
+	prices := make(map[string]*modelTokenPricing, len(req.Models))
+	for _, rawModel := range req.Models {
+		model := strings.TrimSpace(rawModel)
+		if model == "" || utf8.RuneCountInString(model) > 256 {
+			response.BadRequest(c, "model names must contain between 1 and 256 characters")
+			return
+		}
+		prices[model] = nil
+	}
+
+	if len(prices) == 0 {
+		response.Success(c, prices)
+		return
+	}
+	if h.billingService == nil {
+		response.InternalError(c, "Billing service not available")
+		return
+	}
+	for model := range prices {
+		pricing, err := h.billingService.GetModelPricing(model)
+		if err != nil || pricing == nil {
+			continue
+		}
+		price := &modelTokenPricing{
+			InputPrice:         pricing.InputPricePerToken,
+			OutputPrice:        pricing.OutputPricePerToken,
+			CacheWritePrice:    pricing.CacheCreationPricePerToken,
+			CacheReadPrice:     pricing.CacheReadPricePerToken,
+			CacheWrite12hPrice: pricing.CacheCreation12hPricePerToken,
+		}
+		if pricing.SupportsCacheBreakdown {
+			if pricing.CacheCreation5mPrice > 0 {
+				price.CacheWritePrice = pricing.CacheCreation5mPrice
+			}
+			price.CacheWrite1hPrice = &pricing.CacheCreation1hPrice
+		}
+		prices[model] = price
+	}
+	response.Success(c, prices)
 }
 
 func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) (*userUsageFilters, bool) {

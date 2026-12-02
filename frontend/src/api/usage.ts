@@ -4,6 +4,7 @@
  */
 
 import { apiClient } from './client'
+import type { UsageModelPricing } from '@/utils/usagePricing'
 import type {
   UsageLog,
   UsageQueryParams,
@@ -149,6 +150,18 @@ export interface UsageDashboardSnapshotV2Response {
   trend?: TrendDataPoint[]
   models?: ModelStat[]
   groups?: GroupStat[]
+}
+
+export async function getModelPricing(
+  models: string[],
+  config: { signal?: AbortSignal } = {},
+): Promise<Record<string, UsageModelPricing | null>> {
+  const normalizedModels = [...new Set(models.map(model => model.trim()).filter(Boolean))].slice(0, 100)
+  if (normalizedModels.length === 0) return {}
+  const { data } = await apiClient.post<Record<string, UsageModelPricing | null>>(
+    '/usage/model-pricing', { models: normalizedModels }, config,
+  )
+  return data
 }
 
 /**
@@ -426,6 +439,7 @@ export async function getMyErrorDetail(id: number): Promise<UserErrorRequestDeta
 }
 
 export const usageAPI = {
+  getModelPricing,
   list,
   query,
   getStats,

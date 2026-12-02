@@ -8,6 +8,10 @@ const ipGeoMocks = vi.hoisted(() => ({
   fetchBatch: vi.fn(),
 }))
 
+const pricingMocks = vi.hoisted(() => ({ getModelPricing: vi.fn() }))
+vi.mock('@/api/usage', () => pricingMocks)
+beforeEach(() => pricingMocks.getModelPricing.mockReset().mockResolvedValue({}))
+
 const appStoreMocks = vi.hoisted(() => ({
   showSuccess: vi.fn(),
   showError: vi.fn(),
@@ -1038,7 +1042,338 @@ describe('admin UsageTable request type, token cells and tooltip', () => {
     }
   })
 
-  it('shows service tier and billing breakdown in cost tooltip', async () => {
+  it('prefers display actual cost, including zero, and falls back to actual cost', async () => {
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [
+          {
+            ...baseImageRow,
+            request_id: 'req-display-zero',
+            actual_cost: 0.4,
+            display_actual_cost: 0,
+            account_rate_multiplier: null,
+          },
+          {
+            ...baseImageRow,
+            request_id: 'req-display-fallback',
+            actual_cost: 0.25,
+            account_rate_multiplier: null,
+          },
+        ],
+        loading: false,
+        columns: [{ key: 'cost', label: 'Cost' }],
+      },
+      global: {
+        stubs: {
+          DataTable: DataTableStub,
+          EmptyState: true,
+          Icon: true,
+          Teleport: true,
+        },
+      },
+    })
+
+    const costCells = wrapper.findAll('[data-testid="usage-cost-cell"]')
+    expect(costCells).toHaveLength(2)
+    expect(costCells[0].text()).toBe('$0.000000')
+    expect(costCells[1].text()).toBe('$0.250000')
+
+    const tooltipTriggers = wrapper.findAll('[data-testid="usage-cost-tooltip-trigger"]')
+    await tooltipTriggers[0].trigger('mouseenter')
+    await nextTick()
+    expect(wrapper.text()).toContain('User billed$0.000000')
+
+    await tooltipTriggers[1].trigger('mouseenter')
+    await nextTick()
+    expect(wrapper.text()).toContain('User billed$0.250000')
+  })
+
+  describe('ultrafast current model pricing', () => {
+    const tokenPricing = { input_price: 2e-6, output_price: 10e-6, cache_write_price: 4e-6, cache_read_price: 0.5e-6 }
+    const model = 'custom-priced-model'
+    function mountUltrafastRows(rows: Record<string, unknown>[] = [{}]) {
+      return mount(UsageTable, {
+        props: {
+          data: rows.map((row, index) => ({ ...baseImageRow, request_id: `ultrafast-${index}`, model,
+            billing_mode: 'token', image_count: 0, service_tier: 'ultrafast', rate_multiplier: 1.75,
+            input_tokens: 1000, output_tokens: 200, input_cost: 0.006, output_cost: 0.006,
+            cache_creation_tokens: 100, cache_read_tokens: 400, cache_creation_cost: 0.0024, cache_read_cost: 0.0016,
+            ...row })),
+          loading: false,
+          columns: [{ key: 'billing_mode', label: 'Mode' }, { key: 'cost', label: 'Cost' }],
+        },
+        global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+      })
+    }
+
+    it.each([
+      { input: 3, output: 3, longContext: false },
+      { input: 6, output: 4.5, longContext: true },
+      { input: 8, output: 2, longContext: false },
+    ])('compares recorded costs against arbitrary model prices: $input / $output', async ({ input, output, longContext }) => {
+      pricingMocks.getModelPricing.mockResolvedValue({ [model]: tokenPricing })
+      const wrapper = mountUltrafastRows([{ input_cost: input * 0.002, output_cost: output * 0.002,
+        long_context_billing_applied: longContext, display_actual_cost: 0.123456 }])
+      await flushPromises()
+      expect(wrapper.get('[data-testid="usage-billing-multiplier"]').text()).toBe(`x${input}`)
+      expect(wrapper.get('[data-testid="usage-cost-cell"] span.text-green-600').text()).toBe('$0.123456')
+      expect(wrapper.get('[data-testid="usage-service-tier-tag"]').classes()).toContain('bg-violet-100')
+      await wrapper.get('[data-testid="usage-cost-tooltip-trigger"]').trigger('mouseenter')
+      const details = wrapper.get('[data-testid="usage-model-billing-details"]')
+      expect(wrapper.get('[data-testid="usage-input-billing-multiplier"]').text()).toBe(`${input}x`)
+      expect(wrapper.get('[data-testid="usage-output-billing-multiplier"]').text()).toBe(`${output}x`)
+      expect(wrapper.get('[data-testid="usage-cache-creation-billing-multiplier"]').text()).toBe('6x')
+      expect(wrapper.get('[data-testid="usage-cache-read-billing-multiplier"]').text()).toBe('8x')
+      expect(details.text()).toContain('Model input price$2.0000 / 1M tokens')
+      expect(details.text()).toContain('Model output price$10.0000 / 1M tokens')
+      expect(details.text()).toContain('Model cache creation base price$4.0000 / 1M tokens')
+      expect(details.text()).toContain('Model cache read base price$0.5000 / 1M tokens')
+      expect(wrapper.text()).toContain(`Input price$${(input * 2).toFixed(4)} / 1M tokens`)
+      expect(wrapper.text()).toContain('Rate1.75x')
+      expect(wrapper.text()).toContain('Original$0.40000000')
+      expect(wrapper.find('[data-testid="usage-billing-multiplier-estimate"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="usage-service-tier-tooltip"]').classes()).toContain('text-violet-300')
+      wrapper.unmount()
+    })
+
+    it.each(['en', 'zh'] as const)('keeps zero cost and a unit multiplier distinct in %s', async language => {
+      locale = language
+      pricingMocks.getModelPricing.mockResolvedValue({ [model]: tokenPricing })
+      const wrapper = mountUltrafastRows([{ input_cost: 0 }, { input_cost: 0.002 }])
+      await flushPromises()
+      const costs = wrapper.findAll('[data-testid="usage-cost-cell"]')
+      expect(costs[0].get('[data-testid="usage-billing-multiplier"]').text()).toBe('x0')
+      expect(costs[1].find('[data-testid="usage-billing-multiplier"]').exists()).toBe(false)
+      await wrapper.findAll('[data-testid="usage-cost-tooltip-trigger"]')[0].trigger('mouseenter')
+      expect(wrapper.get('[data-testid="usage-input-billing-multiplier"]').text()).toBe('0x')
+      expect(wrapper.find('[data-testid="usage-billing-multiplier-estimate"]').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('usage.billingMultiplierEstimate')
+      expect(wrapper.text()).not.toContain('按记录费用与当前模型基准价估算')
+      expect(wrapper.text()).not.toContain('Estimated from recorded costs and current model base prices')
+      wrapper.unmount()
+    })
+
+    it('formats all four tooltip ratios and hides a badge rounded to one', async () => {
+      pricingMocks.getModelPricing.mockResolvedValue({ [model]: tokenPricing })
+      const wrapper = mountUltrafastRows([
+        { input_tokens: 100, output_tokens: 100, cache_read_tokens: 100, input_cost: 0.000600000000006,
+          output_cost: 0.00300000000003, cache_creation_cost: 0.001200000000012, cache_read_cost: 0.0001500000000015 },
+        { input_tokens: 100, input_cost: 0.000200000000006 },
+      ])
+      await flushPromises()
+      const costs = wrapper.findAll('[data-testid="usage-cost-cell"]')
+      expect(costs[0].get('[data-testid="usage-billing-multiplier"]').text()).toBe('x3')
+      expect(costs[1].find('[data-testid="usage-billing-multiplier"]').exists()).toBe(false)
+      const triggers = wrapper.findAll('[data-testid="usage-cost-tooltip-trigger"]')
+      await triggers[0].trigger('mouseenter')
+      for (const direction of ['input', 'output', 'cache-creation', 'cache-read']) {
+        expect(wrapper.get(`[data-testid="usage-${direction}-billing-multiplier"]`).text()).toBe('3x')
+      }
+      expect(wrapper.get('[data-testid="usage-model-billing-details"]').text()).toContain('Model input price$2.0000 / 1M tokens')
+      await triggers[1].trigger('mouseenter')
+      expect(wrapper.get('[data-testid="usage-input-billing-multiplier"]').text()).toBe('1x')
+      wrapper.unmount()
+    })
+
+    it('omits the cache-read comparison for recorded image-cache tokens while preserving text directions', async () => {
+      pricingMocks.getModelPricing.mockResolvedValue({ [model]: tokenPricing })
+      const wrapper = mountUltrafastRows([{ image_input_tokens: 0, image_input_count: 0,
+        image_size_breakdown: { image_cache_read_tokens: 50 }, cache_read_tokens: 100, cache_read_cost: 0.000225 }])
+      await flushPromises()
+      await wrapper.get('[data-testid="usage-cost-tooltip-trigger"]').trigger('mouseenter')
+      expect(wrapper.get('[data-testid="usage-input-billing-multiplier"]').text()).toBe('3x')
+      expect(wrapper.get('[data-testid="usage-output-billing-multiplier"]').text()).toBe('3x')
+      expect(wrapper.find('[data-testid="usage-cache-read-billing-multiplier"]').exists()).toBe(false)
+      wrapper.unmount()
+    })
+
+    it('shows only evidenced directions and keeps the recorded prices when the input baseline is missing', async () => {
+      pricingMocks.getModelPricing.mockResolvedValue({ [model]: { ...tokenPricing, input_price: 0, cache_write_price: 0 } })
+      const wrapper = mountUltrafastRows([{ long_context_billing_applied: true }])
+      await flushPromises()
+      expect(wrapper.find('[data-testid="usage-billing-multiplier"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="usage-cost-tooltip-trigger"]').trigger('mouseenter')
+      expect(wrapper.find('[data-testid="usage-input-billing-multiplier"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="usage-cache-creation-billing-multiplier"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="usage-output-billing-multiplier"]').text()).toBe('3x')
+      expect(wrapper.get('[data-testid="usage-cache-read-billing-multiplier"]').text()).toBe('8x')
+      expect(wrapper.text()).toContain('Input price$6.0000 / 1M tokens')
+      wrapper.unmount()
+    })
+
+    it('uses complete cache TTL prices and omits a cache direction with an unknown TTL price', async () => {
+      pricingMocks.getModelPricing.mockResolvedValue({ [model]: { ...tokenPricing, cache_write_12h_price: 12e-6 } })
+      const wrapper = mountUltrafastRows([
+        { cache_creation_tokens: 0, cache_creation_30m_tokens: 100, cache_creation_12h_tokens: 100, cache_creation_cost: 0.0096 },
+        { cache_creation_1h_tokens: 100 },
+      ])
+      await flushPromises()
+      const triggers = wrapper.findAll('[data-testid="usage-cost-tooltip-trigger"]')
+      await triggers[0].trigger('mouseenter')
+      expect(wrapper.get('[data-testid="usage-cache-creation-billing-multiplier"]').text()).toBe('6x')
+      expect(wrapper.get('[data-testid="usage-model-billing-details"]').text()).toContain('Model cache creation base price$8.0000 / 1M tokens')
+      await triggers[1].trigger('mouseenter')
+      expect(wrapper.find('[data-testid="usage-cache-creation-billing-multiplier"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="usage-input-billing-multiplier"]').text()).toBe('3x')
+      wrapper.unmount()
+    })
+
+    it('skips pricing for fast, image, and per-request rows', async () => {
+      const wrapper = mountUltrafastRows([{ service_tier: 'priority' }, { image_count: 1, billing_mode: 'image' }, { billing_mode: 'per_request' }])
+      await flushPromises()
+      expect(pricingMocks.getModelPricing).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+
+    it('batches distinct trimmed models and refreshes their prices when page data is replaced', async () => {
+      pricingMocks.getModelPricing.mockResolvedValueOnce({ [model]: tokenPricing })
+        .mockResolvedValueOnce({ [model]: { ...tokenPricing, input_price: 1e-6 } })
+      const wrapper = mountUltrafastRows([{ model: ` ${model} ` }, { model }, { model: 'another-model' }])
+      await flushPromises()
+      expect(pricingMocks.getModelPricing).toHaveBeenCalledTimes(1)
+      expect(pricingMocks.getModelPricing.mock.calls[0][0]).toEqual([model, 'another-model'])
+      expect(wrapper.findAll('[data-testid="usage-billing-multiplier"]').map(tag => tag.text())).toEqual(['x3', 'x3'])
+      await wrapper.setProps({ data: wrapper.props('data').map(row => ({ ...row })) })
+      await flushPromises()
+      expect(pricingMocks.getModelPricing).toHaveBeenCalledTimes(2)
+      expect(pricingMocks.getModelPricing.mock.calls[0][1].signal.aborted).toBe(true)
+      expect(wrapper.findAll('[data-testid="usage-billing-multiplier"]').map(tag => tag.text())).toEqual(['x6', 'x6'])
+      wrapper.unmount()
+      expect(pricingMocks.getModelPricing.mock.calls[1][1].signal.aborted).toBe(true)
+    })
+
+    it('discards older responses after a page switch and aborts pending requests on unmount', async () => {
+      let resolveFirst!: (value: unknown) => void
+      let resolveLast!: (value: unknown) => void
+      pricingMocks.getModelPricing.mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve }))
+        .mockResolvedValueOnce({ second: { ...tokenPricing, input_price: 0.75e-6 } })
+        .mockImplementationOnce(() => new Promise(resolve => { resolveLast = resolve }))
+      const wrapper = mountUltrafastRows()
+      await wrapper.setProps({ data: wrapper.props('data').map(row => ({ ...row, model: 'second' })) })
+      await flushPromises()
+      expect(wrapper.get('[data-testid="usage-billing-multiplier"]').text()).toBe('x8')
+      resolveFirst({ second: tokenPricing })
+      await flushPromises()
+      expect(wrapper.get('[data-testid="usage-billing-multiplier"]').text()).toBe('x8')
+      await wrapper.setProps({ data: wrapper.props('data').map(row => ({ ...row, model: 'third' })) })
+      expect(wrapper.find('[data-testid="usage-billing-multiplier"]').exists()).toBe(false)
+      wrapper.unmount()
+      expect(pricingMocks.getModelPricing.mock.calls[2][1].signal.aborted).toBe(true)
+      resolveLast({ third: tokenPricing })
+      await flushPromises()
+    })
+
+    it('quietly omits estimates on missing prices or request failure and retries on refresh', async () => {
+      pricingMocks.getModelPricing.mockResolvedValueOnce({ [model]: null }).mockRejectedValueOnce(new Error('unavailable'))
+        .mockResolvedValueOnce({ [model]: tokenPricing })
+      const wrapper = mountUltrafastRows([{ long_context_billing_applied: true }])
+      await flushPromises()
+      expect(wrapper.find('[data-testid="usage-billing-multiplier"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="usage-cost-tooltip-trigger"]').trigger('mouseenter')
+      expect(wrapper.find('[data-testid="usage-model-billing-details"]').exists()).toBe(false)
+      expect(wrapper.text()).toContain('Input price$6.0000 / 1M tokens')
+      await wrapper.setProps({ data: wrapper.props('data').map(row => ({ ...row })) })
+      await flushPromises()
+      expect(wrapper.find('[data-testid="usage-billing-multiplier"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="usage-cost-cell"] span.text-green-600').text()).toBe('$0.400000')
+      expect(appStoreMocks.showError).not.toHaveBeenCalled()
+      await wrapper.setProps({ data: wrapper.props('data').map(row => ({ ...row })) })
+      await flushPromises()
+      expect(wrapper.get('[data-testid="usage-billing-multiplier"]').text()).toBe('x3')
+      wrapper.unmount()
+    })
+  })
+
+  it('renders service tier tags after the billing mode with matching tooltip colors', async () => {
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [
+          {
+            ...baseImageRow,
+            request_id: 'req-priority',
+            service_tier: 'priority',
+            long_context_billing_applied: true,
+          },
+          {
+            ...baseImageRow,
+            request_id: 'req-priority-alias',
+            service_tier: ' fast ',
+          },
+          {
+            ...baseImageRow,
+            request_id: 'req-ultrafast',
+            service_tier: 'ultrafast',
+          },
+          {
+            ...baseImageRow,
+            request_id: 'req-ultrafast-normalized',
+            service_tier: ' ULTRAFAST ',
+          },
+          {
+            ...baseImageRow,
+            request_id: 'req-flex',
+            service_tier: 'flex',
+          },
+          {
+            ...baseImageRow,
+            request_id: 'req-future-tier',
+            service_tier: 'future-tier',
+          },
+        ],
+        loading: false,
+        columns: [{ key: 'billing_mode', label: 'Billing mode' }, { key: 'cost', label: 'Cost' }],
+      },
+      global: {
+        stubs: {
+          DataTable: DataTableStub,
+          EmptyState: true,
+          Icon: true,
+          Teleport: true,
+        },
+      },
+    })
+
+    const billingModeCells = wrapper.findAll('[data-testid="usage-billing-mode-cell"]')
+    expect(billingModeCells).toHaveLength(6)
+
+    const expectedLabels = ['Fast', 'Fast', 'Ultrafast', 'Ultrafast', 'Flex', 'future-tier']
+    const expectedColors = ['cyan', 'cyan', 'violet', 'violet', 'cyan', 'cyan']
+    const tooltipTriggers = wrapper.findAll('[data-testid="usage-cost-tooltip-trigger"]')
+    for (const [index, cell] of billingModeCells.entries()) {
+      const billingModeLabel = cell.get('[data-testid="usage-billing-mode-label"]')
+      const serviceTierTag = cell.get('[data-testid="usage-service-tier-tag"]')
+
+      expect(billingModeLabel.text()).toBe('Image')
+      expect(serviceTierTag.text()).toBe(expectedLabels[index])
+      expect(serviceTierTag.classes()).toEqual(expect.arrayContaining([
+        `bg-${expectedColors[index]}-100`,
+        `text-${expectedColors[index]}-800`,
+        `dark:bg-${expectedColors[index]}-900/30`,
+        `dark:text-${expectedColors[index]}-300`,
+      ]))
+      expect(serviceTierTag.element.previousElementSibling).toBe(billingModeLabel.element)
+
+      await tooltipTriggers[index].trigger('mouseenter')
+      await nextTick()
+      const tooltipTier = wrapper.get('[data-testid="usage-service-tier-tooltip"]')
+      expect(tooltipTier.text()).toBe(expectedLabels[index])
+      expect(tooltipTier.classes()).toContain(`text-${expectedColors[index]}-300`)
+    }
+
+    const longContextTags = wrapper.findAll('[data-testid="usage-long-context-tag"]')
+    expect(longContextTags).toHaveLength(1)
+    expect(longContextTags[0].text()).toBe('Long context')
+    expect(longContextTags[0].element.previousElementSibling).toBe(
+      billingModeCells[0].get('[data-testid="usage-service-tier-tag"]').element,
+    )
+    wrapper.unmount()
+  })
+
+  it.each([
+    { serviceTier: 'priority', tierLabel: 'Fast', costMultiplier: 'x4', inputMultiplier: '4x', outputMultiplier: '3x', inputPrice: '$1.2500', outputPrice: '$10.0000' },
+    { serviceTier: 'fast', tierLabel: 'Fast', costMultiplier: 'x4', inputMultiplier: '4x', outputMultiplier: '3x', inputPrice: '$1.2500', outputPrice: '$10.0000' },
+    { serviceTier: 'standard', tierLabel: 'Standard', costMultiplier: 'x2', inputMultiplier: '2x', outputMultiplier: '1.5x', inputPrice: '$2.5000', outputPrice: '$20.0000' },
+  ])('keeps direction-specific billing details for long-context $serviceTier usage', async ({ serviceTier, tierLabel, costMultiplier, inputMultiplier, outputMultiplier, inputPrice, outputPrice }) => {
     const row = {
       request_id: 'req-admin-1',
       actual_cost: 0.092883,

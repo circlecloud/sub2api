@@ -557,7 +557,11 @@
           <!-- Rate and Summary -->
           <div class="flex items-center justify-between gap-6">
             <span class="text-gray-400">{{ t('usage.serviceTier') }}</span>
-            <span class="font-semibold text-cyan-300">{{ getUsageServiceTierLabel(tooltipData?.service_tier, t) }}</span>
+            <span
+              data-testid="usage-service-tier-tooltip"
+              class="font-semibold"
+              :class="normalizeUsageServiceTier(tooltipData?.service_tier) === 'ultrafast' ? 'text-violet-300' : 'text-cyan-300'"
+            >{{ getUsageServiceTierLabel(tooltipData?.service_tier, t) }}</span>
           </div>
           <div class="flex items-center justify-between gap-6">
             <span class="text-gray-400">{{ t('usage.rate') }}</span>
@@ -603,7 +607,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, ref, type Ref } from 'vue'
+import { isLikelyModelVariant as classifyModelVariant } from '@/utils/modelAudit'
+import { computed, nextTick, ref, watch, type Ref } from 'vue'
+import { getModelPricing } from '@/api/usage'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { formatDateTime, formatReasoningEffort, reasoningEffortValuesEqual } from '@/utils/format'
@@ -995,6 +1001,44 @@ const formatUpstreamUsageSource = (row: AdminUsageLog | null): string => {
   return translateWithFallback(`usage.upstreamUsageSources.${source}`, source)
 }
 
+const currentModelPricing = ref<Record<string, UsageModelPricing | null>>({})
+let modelPricingRequest = 0
+
+const isUltrafastTokenUsage = (row: AdminUsageLog): boolean =>
+  normalizeUsageServiceTier(row.service_tier) === 'ultrafast'
+  && !isImageUsage(row)
+  && (!row.billing_mode || row.billing_mode === BILLING_MODE_TOKEN)
+
+const getDisplayBillingMultipliers = (row: AdminUsageLog | null) =>
+  getUsageBillingMultipliers(row ?? {}, row && isUltrafastTokenUsage(row)
+    ? currentModelPricing.value[row.model?.trim()] : null)
+
+const getDisplayBillingMultiplier = (row: AdminUsageLog): number | null => {
+  if (normalizeUsageServiceTier(row.service_tier) !== 'ultrafast') {
+    return getUsageBillingMultiplier(row.service_tier, row.long_context_billing_applied)
+  }
+  const input = getDisplayBillingMultipliers(row).input
+  return input != null && formatUsageBillingMultiplier(input) === '1' ? null : input
+}
+
+const tooltipMultipliers = computed(() => getDisplayBillingMultipliers(tooltipData.value))
+const tooltipIsUltrafast = computed(() => normalizeUsageServiceTier(tooltipData.value?.service_tier) === 'ultrafast')
+
+watch(() => props.data, async (rows, _previous, onCleanup) => {
+  const request = ++modelPricingRequest
+  currentModelPricing.value = {}
+  const models = [...new Set(rows.filter(isUltrafastTokenUsage).map(row => row.model?.trim()).filter(Boolean))].slice(0, 100)
+  if (models.length === 0) return
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  try {
+    const pricing = await getModelPricing(models, { signal: controller.signal })
+    if (request === modelPricingRequest && !controller.signal.aborted) currentModelPricing.value = pricing ?? {}
+  } catch {
+    // Missing reference prices leave the recorded costs unchanged.
+  }
+}, { immediate: true })
+
 const getCacheCreationPriceTokens = (row: AdminUsageLog): number => {
   if (normalizeUsageServiceTier(row.service_tier) === 'ultrafast') return getUsageCacheCreationTokens(row) ?? 0
   if (Number.isFinite(row.cache_creation_tokens) && row.cache_creation_tokens > 0) {
@@ -1004,10 +1048,15 @@ const getCacheCreationPriceTokens = (row: AdminUsageLog): number => {
     .reduce((total, tokens) => total + (Number.isFinite(tokens) && tokens > 0 ? tokens : 0), 0)
 }
 
+const formatBaseTokenPricePerMillion = (cost: number, tokens: number, multiplier: number | null): string =>
+  multiplier != null && multiplier > 0 ? formatTokenPricePerMillion(cost / multiplier, tokens) : '-'
 
 const showModelBillingDetails = (row: AdminUsageLog | null): boolean => {
   if (!row || isImageUsage(row)) return false
   if (row.billing_mode && row.billing_mode !== BILLING_MODE_TOKEN) return false
+  if (normalizeUsageServiceTier(row.service_tier) === 'ultrafast') {
+    return Object.values(getDisplayBillingMultipliers(row)).some(multiplier => multiplier != null)
+  }
   return getUsageBillingMultiplier(row.service_tier, row.long_context_billing_applied) != null
 }
 
