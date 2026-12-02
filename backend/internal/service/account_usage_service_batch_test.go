@@ -12,12 +12,18 @@ import (
 	"testing"
 	"time"
 
+	httppool "github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/imroc/req/v3"
 	"github.com/stretchr/testify/require"
 )
 
+type usagePredictionRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f usagePredictionRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
 
 func TestAccountUsageBatchExcelParentPreservesQuerySemantics(t *testing.T) {
 	for _, ids := range [][]int64{{100, 200}, {200, 100}} {
@@ -38,6 +44,180 @@ func TestAccountUsageBatchExcelParentPreservesQuerySemantics(t *testing.T) {
 			require.Equal(t, 37.0, result[200].FiveHour.Utilization)
 		}
 	}
+}
+
+func TestAccountUsageBatchExcelForceRefreshPreservesParentPath(t *testing.T) {
+	for _, ids := range [][]int64{{100, 200}, {200, 100}} {
+		t.Run(fmt.Sprint(ids), func(t *testing.T) {
+			var calls atomic.Int32
+			body := fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":25,"limit_window_seconds":18000,"reset_at":%d},"secondary_window":{"used_percent":50,"limit_window_seconds":604800,"reset_at":%d}}}`, time.Now().Add(time.Hour).Unix(), time.Now().Add(24*time.Hour).Unix())
+			svc, repo, parent, _ := newExcelInitialUsageFixture(t, excelInitialQuotaHandler(t, &calls, body))
+			parent.Type = AccountTypeOAuth
+			result, failures, err := svc.GetUsageBatch(context.Background(), ids, true)
+			require.NoError(t, err)
+			require.Empty(t, failures)
+			require.Empty(t, result[100].Error)
+			require.EqualValues(t, 2, calls.Load(), "each explicit row refresh retains its original query path")
+			require.NotEmpty(t, repo.writes, "the accepted current observation is persisted")
+			for _, ownerID := range repo.writes {
+				require.Equal(t, parent.ID, ownerID, "each accepted observation targets the shared parent")
+			}
+			require.NotNil(t, result[100].FiveHour, "the explicit parent refresh returns its usage window")
+			require.NotNil(t, result[200].FiveHour, "the explicit Excel refresh returns its usage window")
+			require.Equal(t, 25.0, result[100].FiveHour.Utilization)
+			require.Equal(t, 25.0, result[200].FiveHour.Utilization)
+		})
+	}
+}
+
+func TestAccountUsageService_PredictionSingleBatchAndForceRefresh(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	account := usagePredictionTestAccount(now)
+	account.CreatedAt = now.Add(-90 * 24 * time.Hour)
+	account.Credentials = map[string]any{"access_token": "prediction-test-token", "chatgpt_account_id": "prediction-test-account"}
+	// Isolate the pooled client by proxy key; no real upstream request is made.
+	account.Proxy = &Proxy{ID: 8701, Protocol: "http", Host: "prediction-test.invalid", Port: 18701}
+	client, err := httppool.GetClient(httppool.Options{
+		ProxyURL: account.Proxy.URL(), Timeout: 15 * time.Second, ResponseHeaderTimeout: 10 * time.Second,
+	})
+	require.NoError(t, err)
+	originalTransport := client.Transport
+	t.Cleanup(func() { client.Transport = originalTransport })
+	end := now.Add(24 * time.Hour)
+	duration := usagePredictionWindow
+	probeCalls := 0
+	client.Transport = usagePredictionRoundTripper(func(req *http.Request) (*http.Response, error) {
+		probeCalls++
+		if req.URL.String() != chatgptWhamUsageURL {
+			return nil, fmt.Errorf("unexpected prediction probe URL: %s", req.URL)
+		}
+		body := fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000,"reset_at":%d},"secondary_window":{"used_percent":3,"limit_window_seconds":%d,"reset_at":%d}}}`, now.Add(time.Hour).Unix(), int64(duration/time.Second), end.Unix())
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+	})
+
+	accounts := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{account}}}
+	logs := &usagePredictionLogRepoStub{history: usablePredictionTestHistory()}
+	svc := &AccountUsageService{accountRepo: accounts, usageLogRepo: logs, cache: NewUsageCache()}
+	for _, tc := range []struct {
+		name  string
+		batch bool
+		force bool
+	}{
+		{"single", false, false}, {"batch", true, false},
+		{"single force", false, true}, {"batch 30d", true, false}, {"batch force", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.force {
+				end = end.Add(time.Hour)
+				if tc.batch {
+					duration = usagePredictionWindow
+				} else {
+					duration = 30 * 24 * time.Hour
+				}
+			}
+			before := logs.historyCalls
+			var usage *UsageInfo
+			if tc.batch {
+				result, failures, err := svc.GetUsageBatch(context.Background(), []int64{account.ID, account.ID}, tc.force)
+				require.NoError(t, err)
+				require.Empty(t, failures)
+				require.Len(t, result, 1)
+				usage = result[account.ID]
+			} else {
+				var err error
+				usage, err = svc.GetUsage(context.Background(), account.ID, tc.force)
+				require.NoError(t, err)
+			}
+			require.Empty(t, usage.Error)
+			require.Empty(t, usage.ErrorCode)
+			require.LessOrEqual(t, logs.historyCalls-before, 1)
+			prediction := usage.SevenDay.Prediction
+			if tc.force {
+				require.Equal(t, before+1, logs.historyCalls)
+				require.NotNil(t, prediction)
+				require.NotNil(t, prediction.Current)
+				require.Equal(t, account.ID, logs.accountID)
+				require.Equal(t, "estimate", prediction.Current.Kind)
+				require.Equal(t, 3.0, usage.SevenDay.Utilization)
+				require.Equal(t, 3.0, prediction.Current.UsedPercent)
+				require.Equal(t, int64(2333), prediction.Current.Requests)
+				require.True(t, prediction.CurrentStart.Equal(end.Add(-duration)))
+				require.True(t, prediction.CurrentEnd.Equal(end))
+				require.True(t, logs.start.Equal(end.Add(-duration)))
+				require.True(t, prediction.Current.SampleStart.Equal(logs.start))
+				require.True(t, prediction.Current.SampleEnd.Equal(logs.end))
+				require.False(t, logs.end.After(time.Now()))
+				require.Empty(t, prediction.RecentResets)
+				require.NotNil(t, usage.SevenDay.WindowMinutes)
+				require.Equal(t, int(duration/time.Minute), *usage.SevenDay.WindowMinutes)
+				require.Equal(t, int(duration/time.Minute), prediction.Current.WindowMinutes)
+			}
+			require.True(t, logs.windowStarts[len(logs.windowStarts)-1].Equal(end.Add(-duration)))
+			require.Equal(t, int64(408), usage.SevenDay.WindowStats.Requests)
+			require.Nil(t, usage.FiveHour.Prediction)
+		})
+	}
+	require.Equal(t, 2, probeCalls)
+
+	logs.historyErr = fmt.Errorf("history query failed")
+	before := logs.historyCalls
+	result, failures, err := svc.GetUsageBatch(context.Background(), []int64{account.ID}, false)
+	require.NoError(t, err)
+	require.Empty(t, failures)
+	require.Empty(t, result[account.ID].Error)
+	require.Equal(t, before+1, logs.historyCalls)
+	require.Nil(t, result[account.ID].SevenDay.Prediction)
+	require.Equal(t, int64(408), result[account.ID].SevenDay.WindowStats.Requests)
+}
+
+func TestAccountUsageService_PredictionBatchMixedWindows(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	var accounts []Account
+	for i, minutes := range []int{10080, 43200, 1500, 0} {
+		account := usagePredictionTestAccount(now)
+		account.ID += int64(i)
+		account.CreatedAt = now.Add(-90 * 24 * time.Hour)
+		account.Extra["codex_7d_window_minutes"] = minutes
+		markOpenAIQuotaPredictionSample(account.Extra)
+		accounts = append(accounts, account)
+	}
+	repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: accounts}}
+	logs := &usagePredictionLogRepoStub{history: usablePredictionTestHistory()}
+	svc := &AccountUsageService{accountRepo: repo, usageLogRepo: logs, cache: NewUsageCache(), quotaPredictionService: NewQuotaPredictionService(&predictionConcurrentCache{}, logs)}
+	result, failures, err := svc.GetUsageBatch(context.Background(), []int64{8701, 8702, 8703, 8704}, false)
+	require.NoError(t, err)
+	require.Empty(t, failures)
+	require.Len(t, result, 4)
+	for _, account := range accounts {
+		require.NotNil(t, result[account.ID])
+		progress := result[account.ID].SevenDay
+		require.NotNil(t, progress)
+		require.NotNil(t, progress.WindowMinutes)
+		minutes := account.Extra["codex_7d_window_minutes"].(int)
+		require.Equal(t, minutes, *progress.WindowMinutes)
+		if minutes == 0 {
+			require.Nil(t, progress.Prediction)
+			require.Nil(t, progress.WindowStats)
+			continue
+		}
+		require.NotNil(t, progress.WindowStats)
+		require.NotNil(t, progress.Prediction)
+		require.NotNil(t, progress.Prediction.Current)
+		duration := time.Duration(minutes) * time.Minute
+		end := now.Add(24 * time.Hour)
+		require.Equal(t, 3.0, progress.Utilization)
+		require.Equal(t, duration, progress.Prediction.CurrentEnd.Sub(progress.Prediction.CurrentStart))
+		require.True(t, progress.Prediction.CurrentStart.Equal(end.Add(-duration)))
+		require.True(t, progress.Prediction.CurrentEnd.Equal(end))
+		require.True(t, progress.Prediction.Current.SampleStart.Equal(end.Add(-duration)))
+		require.True(t, progress.Prediction.Current.SampleEnd.Equal(now))
+		require.Equal(t, minutes, progress.Prediction.Current.WindowMinutes)
+		require.Equal(t, "estimate", progress.Prediction.Current.Kind)
+		require.Equal(t, 3.0, progress.Prediction.Current.UsedPercent)
+		require.Equal(t, int64(2333), progress.Prediction.Current.Requests)
+		require.Empty(t, progress.Prediction.RecentResets)
+	}
+	require.Equal(t, 3, logs.historyCalls)
 }
 
 // Minimal UsageLogRepository stub for batch usage tests (HEAD lacks geminiUsageLogRepoStub).
@@ -333,6 +513,137 @@ func TestAccountUsageService_GetUsageBatch_AllStatusesReusePassiveSnapshotsWithA
 	}
 }
 
+func TestAccountUsageService_GetUsageBatch_StatusBoundaryMatchesGetUsage(t *testing.T) {
+	stubWebCodexProbe(t)
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(chatgptInitSampleBody))
+	}))
+	defer server.Close()
+	restore := openAIChatGPTConversationInitURLForTest(server.URL)
+	defer restore()
+
+	for _, status := range []string{"", StatusActive, StatusError, StatusDisabled, "unknown"} {
+		for _, force := range []bool{false, true} {
+			for _, batch := range []bool{false, true} {
+				// Use fresh caches to prove query eligibility, not a prior request's cached result.
+				repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+					ID: 7248, Platform: PlatformOpenAI, Type: AccountTypeWeb,
+					Status: status, Schedulable: false,
+					Credentials: map[string]any{"access_token": "token"},
+					Extra:       map[string]any{"openai_device_id": "device-1", "openai_session_id": "session-1"},
+				}}}}
+				svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache()}
+				before := requests
+				var usage *UsageInfo
+				var err error
+				if batch {
+					var results map[int64]*UsageInfo
+					var accountErrors map[int64]string
+					results, accountErrors, err = svc.GetUsageBatch(context.Background(), []int64{7248}, force)
+					if len(accountErrors) != 0 {
+						t.Fatalf("status=%q force=%v: account errors=%v", status, force, accountErrors)
+					}
+					usage = results[7248]
+				} else {
+					usage, err = svc.GetUsage(context.Background(), 7248, force)
+				}
+				if err != nil || usage == nil || usage.Error != "" {
+					t.Fatalf("status=%q force=%v batch=%v: usage=%#v err=%v", status, force, batch, usage, err)
+				}
+				wantRequests := 0
+				if status == "" || status == StatusActive {
+					wantRequests = 1
+				}
+				if got := requests - before; got != wantRequests {
+					t.Fatalf("status=%q force=%v batch=%v: requests=%d, want %d", status, force, batch, got, wantRequests)
+				}
+				if (usage.OpenAIChatGPTInitUpdatedAt != nil) != (wantRequests == 1) {
+					t.Fatalf("status=%q force=%v batch=%v: unexpected usage timestamp %v", status, force, batch, usage.OpenAIChatGPTInitUpdatedAt)
+				}
+			}
+		}
+	}
+}
+
+func TestAccountUsageService_AbnormalUsageExpiredCacheReturnsDefault(t *testing.T) {
+	repo := &stubOpenAIAccountRepo{accounts: []Account{{ID: 7249, Platform: PlatformAntigravity, Type: AccountTypeOAuth, Status: StatusError}}}
+	svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache()}
+	svc.cache.antigravityCache.Store(int64(7249), &antigravityUsageCache{
+		usageInfo: &UsageInfo{FiveHour: &UsageProgress{Utilization: 89}},
+		timestamp: time.Now().Add(-apiCacheTTL - time.Second),
+	})
+	usage, err := svc.GetUsage(context.Background(), 7249)
+	if err != nil || usage == nil || usage.FiveHour != nil || usage.Error != "" {
+		t.Fatalf("expired cache must return default usage, got %#v %v", usage, err)
+	}
+}
+
+func TestAccountUsageService_AbnormalOpenAIWebNeverQueriesUpstream(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	restore := openAIChatGPTConversationInitURLForTest(server.URL)
+	defer restore()
+	repo := &stubOpenAIAccountRepo{accounts: []Account{{ID: 7250, Platform: PlatformOpenAI, Type: AccountTypeWeb, Status: StatusError, Credentials: map[string]any{"access_token": "token"}}}}
+	svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache()}
+	for _, force := range []bool{false, true} {
+		usage, err := svc.GetUsage(context.Background(), 7250, force)
+		if err != nil || usage == nil || usage.Error != "" {
+			t.Fatalf("unexpected single usage: %#v %v", usage, err)
+		}
+		batch, errs, err := svc.GetUsageBatch(context.Background(), []int64{7250}, force)
+		if err != nil || len(errs) != 0 || batch[7250] == nil {
+			t.Fatalf("unexpected batch: %#v %#v %v", batch, errs, err)
+		}
+	}
+	if requests != 0 {
+		t.Fatalf("abnormal account sent %d upstream requests", requests)
+	}
+}
+
+func TestAccountUsageService_AbnormalUsageCacheNeverProbes(t *testing.T) {
+	for _, platform := range []string{PlatformAntigravity, PlatformOpenAI} {
+		for _, cached := range []bool{false, true} {
+			for _, force := range []bool{false, true} {
+				account := Account{ID: 7251, Platform: platform, Type: AccountTypeOAuth, Status: StatusError, Schedulable: true}
+				repo := &stubOpenAIAccountRepo{accounts: []Account{account}}
+				svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache()}
+				if cached {
+					if platform == PlatformAntigravity {
+						svc.cache.antigravityCache.Store(account.ID, &antigravityUsageCache{usageInfo: &UsageInfo{FiveHour: &UsageProgress{Utilization: 47}}, timestamp: time.Now()})
+					} else {
+						repo.accounts[0].Extra = map[string]any{"codex_5h_used_percent": 47.0}
+					}
+				}
+				check := func(usage *UsageInfo, err error) {
+					t.Helper()
+					if err != nil || usage == nil || usage.Error != "" {
+						t.Fatalf("platform=%s cached=%v force=%v: usage=%#v err=%v", platform, cached, force, usage, err)
+					}
+					if cached && (usage.FiveHour == nil || usage.FiveHour.Utilization != 47) {
+						t.Fatalf("expected backend cached utilization, got %#v", usage)
+					}
+					if !cached && usage.FiveHour != nil && usage.FiveHour.Utilization != 0 {
+						t.Fatalf("expected default zero, got %#v", usage)
+					}
+				}
+				usage, err := svc.GetUsage(context.Background(), account.ID, force)
+				check(usage, err)
+				batch, errorsByAccount, err := svc.GetUsageBatch(context.Background(), []int64{account.ID, account.ID}, force)
+				if len(errorsByAccount) != 0 || len(batch) != 1 {
+					t.Fatalf("unexpected batch result: %#v %#v", batch, errorsByAccount)
+				}
+				check(batch[account.ID], err)
+			}
+		}
+	}
+}
 
 func TestAccountUsageService_GetUsageBatch_BestEffortByAccount(t *testing.T) {
 	t.Parallel()

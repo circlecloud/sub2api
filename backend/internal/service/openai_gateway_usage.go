@@ -4,7 +4,9 @@ package service
 // Codex 用量快照。仅做代码搬迁，无任何行为变更。
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -1284,6 +1286,23 @@ func ParseCodexRateLimitHeaders(headers http.Header) *OpenAICodexUsageSnapshot {
 		hasData = true
 	}
 
+	// Absolute reset timestamps take precedence over relative countdowns.
+	parseResetAt := func(key string) *time.Time {
+		if value, err := strconv.ParseInt(headers.Get(key), 10, 64); err == nil && value >= 0 {
+			reset := time.Unix(value, 0)
+			return &reset
+		}
+		return nil
+	}
+	if reset := parseResetAt("x-codex-primary-reset-at"); reset != nil {
+		snapshot.PrimaryResetAt = reset
+		hasData = true
+	}
+	if reset := parseResetAt("x-codex-secondary-reset-at"); reset != nil {
+		snapshot.SecondaryResetAt = reset
+		hasData = true
+	}
+
 	// Overflow ratio
 	if v := parseFloat("x-codex-primary-over-secondary-limit-percent"); v != nil {
 		snapshot.PrimaryOverSecondaryPercent = v
@@ -1294,7 +1313,7 @@ func ParseCodexRateLimitHeaders(headers http.Header) *OpenAICodexUsageSnapshot {
 		return nil
 	}
 
-	snapshot.UpdatedAt = time.Now().Format(time.RFC3339)
+	snapshot.UpdatedAt = time.Now().Format(time.RFC3339Nano)
 	return snapshot
 }
 
@@ -1402,6 +1421,21 @@ func codexObservationRateLimitResetAt(account *Account, resetAt *time.Time) *tim
 	return resetAt
 }
 
+func openAIWhamUsageObservedAt(usage *OpenAIQuotaUsage) time.Time {
+	if usage == nil {
+		return time.Time{}
+	}
+	if nano, err := strconv.ParseInt(usage.ObservedAtUnixNano, 10, 64); err == nil && nano > 0 {
+		return time.Unix(0, nano)
+	}
+	if !usage.predictionSampleAt.IsZero() {
+		return usage.predictionSampleAt
+	}
+	if usage.FetchedAt > 0 {
+		return time.Unix(usage.FetchedAt, 0)
+	}
+	return time.Time{}
+}
 
 func projectOpenAIWhamUsage(ctx context.Context, repo AccountRepository, account *Account, usage *OpenAIQuotaUsage, updates map[string]any) (bool, error) {
 	if usage == nil || account == nil {
@@ -1496,7 +1530,7 @@ func buildCodexUsageExtraUpdates(snapshot *OpenAICodexUsageSnapshot, fallbackNow
 	if snapshot.PrimaryOverSecondaryPercent != nil {
 		updates["codex_primary_over_secondary_percent"] = *snapshot.PrimaryOverSecondaryPercent
 	}
-	updates["codex_usage_updated_at"] = baseTime.Format(time.RFC3339)
+	updates["codex_usage_updated_at"] = baseTime.Format(time.RFC3339Nano)
 
 	// 归一化到 5h/7d 规范字段
 	if normalized := snapshot.Normalize(); normalized != nil {
@@ -1518,11 +1552,19 @@ func buildCodexUsageExtraUpdates(snapshot *OpenAICodexUsageSnapshot, fallbackNow
 		if normalized.Window7dMinutes != nil {
 			updates["codex_7d_window_minutes"] = *normalized.Window7dMinutes
 		}
-		if reset5hAt := codexResetAtRFC3339(baseTime, normalized.Reset5hSeconds); reset5hAt != nil {
+		if normalized.Reset5hAt != nil {
+			updates["codex_5h_reset_at"] = normalized.Reset5hAt.UTC().Format(time.RFC3339)
+			updates["codex_5h_reset_at_relative"] = false
+		} else if reset5hAt := codexResetAtRFC3339(baseTime, normalized.Reset5hSeconds); reset5hAt != nil {
 			updates["codex_5h_reset_at"] = *reset5hAt
+			updates["codex_5h_reset_at_relative"] = true
 		}
-		if reset7dAt := codexResetAtRFC3339(baseTime, normalized.Reset7dSeconds); reset7dAt != nil {
+		if normalized.Reset7dAt != nil {
+			updates["codex_7d_reset_at"] = normalized.Reset7dAt.UTC().Format(time.RFC3339)
+			updates["codex_7d_reset_at_relative"] = false
+		} else if reset7dAt := codexResetAtRFC3339(baseTime, normalized.Reset7dSeconds); reset7dAt != nil {
 			updates["codex_7d_reset_at"] = *reset7dAt
+			updates["codex_7d_reset_at_relative"] = true
 		}
 	}
 
@@ -1568,7 +1610,6 @@ func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, acc
 	if !s.getCodexSnapshotThrottle().AllowWithKey(accountID, now, openAICodexCreditsScope(owner)+":"+codexSnapshotUsageThrottleKey(snapshot)) {
 		return
 	}
-
 	go func() {
 		updateCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -1578,7 +1619,7 @@ func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, acc
 	}()
 }
 
-func (s *OpenAIGatewayService) UpdateCodexUsageSnapshotFromHeaders(ctx context.Context, accountID int64, headers http.Header) {
+func (s *OpenAIGatewayService) UpdateCodexUsageSnapshotFromHeaders(ctx context.Context, accountID int64, headers http.Header, observed ...*Account) {
 	if accountID <= 0 || headers == nil {
 		return
 	}
@@ -1652,6 +1693,7 @@ func (s *OpenAIGatewayService) observeCodexQuotaEvent(ctx context.Context, accou
 			snapshot.SecondaryResetAt = &reset
 		}
 	}
+	s.updateCodexUsageSnapshot(ctx, account.ID, snapshot, account)
 }
 
 func cloneImageSizeBreakdown(input map[string]int) map[string]int {

@@ -20,6 +20,12 @@
       color="emerald"
       data-testid="ollama-cloud-seven-day"
     />
+    <div
+      v-if="refreshError"
+      data-testid="ollama-cloud-usage-error"
+      class="max-w-[200px] truncate text-xs text-red-600 dark:text-red-400"
+      :title="refreshError"
+    >{{ refreshError }}</div>
     <div v-if="state.configured" class="flex items-center pt-0.5">
       <button
         type="button"
@@ -53,6 +59,7 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
+import { extractI18nErrorMessage, extractUsageErrorMessage } from '@/utils/apiError'
 import type { Account, OllamaCloudUsageState } from '@/types'
 import UsageProgressBar from './UsageProgressBar.vue'
 
@@ -61,6 +68,7 @@ const emit = defineEmits<{ updated: [state: OllamaCloudUsageState] }>()
 const { t } = useI18n()
 const state = ref(props.account.ollama_cloud_usage)
 const refreshing = ref(false)
+const refreshError = ref<string | null>(null)
 const snapshot = computed(() => state.value?.snapshot)
 
 watch(() => props.account.ollama_cloud_usage, (next) => {
@@ -70,12 +78,17 @@ watch(() => props.account.ollama_cloud_usage, (next) => {
 const refreshUsage = async () => {
   if (refreshing.value) return
   refreshing.value = true
+  refreshError.value = null
   try {
     const next = await adminAPI.accounts.refreshOllamaCloudUsage(props.account.id)
     state.value = next
     emit('updated', next)
   } catch (error) {
-    console.error('Failed to refresh Ollama Cloud usage:', error)
+    const fallback = t('admin.accounts.ollamaCloud.refreshFailed')
+    refreshError.value = extractUsageErrorMessage(
+      extractI18nErrorMessage(error, t, 'admin.accounts.ollamaCloud.errors', fallback),
+      fallback
+    )
   } finally {
     refreshing.value = false
   }

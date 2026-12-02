@@ -85,6 +85,7 @@ type openAIWSAcquireRequest struct {
 }
 
 type openAIWSHandshakeCompatibilityKey struct {
+	quotaIdentityScope  string
 	betaFeatures        string
 	codexInstallationID string
 	sessionIDHyphen     string
@@ -182,6 +183,15 @@ func (l *openAIWSConnLease) HandshakeHeaders() http.Header {
 		return nil
 	}
 	return cloneHeader(l.conn.handshakeHeaders)
+}
+
+// ConsumeQuotaHandshakeHeaders observes each physical connection's quota headers
+// once, including connections established by background preconnect.
+func (l *openAIWSConnLease) ConsumeQuotaHandshakeHeaders() http.Header {
+	if l == nil || l.conn == nil || !l.conn.quotaHandshakeConsumed.CompareAndSwap(false, true) {
+		return nil
+	}
+	return l.HandshakeHeaders()
 }
 
 func (l *openAIWSConnLease) IsPrewarmed() bool {
@@ -313,9 +323,13 @@ type openAIWSConn struct {
 	id string
 	ws openAIWSClientConn
 
-	handshakeHeaders       http.Header
-	handshakeCompatibility openAIWSHandshakeCompatibilityKey
-	routingAffinity        string
+	quotaHandshakeConsumed  atomic.Bool
+	handshakeHeaders        http.Header
+	quotaObservationAccount *Account // Actual authentication identity of this connection, including reused leases.
+	handshakeCompatibility  openAIWSHandshakeCompatibilityKey
+	routingAffinity         string
+	wsURL                   string
+	proxyURL                string
 
 	leaseCh   chan struct{}
 	closedCh  chan struct{}
@@ -2219,10 +2233,11 @@ func (p *openAIWSConnPool) dialConn(ctx context.Context, req openAIWSAcquireRequ
 	}
 	id := p.nextConnID(req.Account.ID)
 	pooledConn := newOpenAIWSConn(id, req.Account.ID, conn, handshakeHeaders)
+	pooledConn.quotaObservationAccount = codexQuotaAccountForRequest(req.Account, headers)
 	accountID := req.Account.ID
 	evict := func() { p.evictConn(accountID, id) }
 	pooledConn.onPeerClosed.Store(&evict)
-	pooledConn.handshakeCompatibility = normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
+	pooledConn.handshakeCompatibility = normalizeOpenAIWSHandshakeCompatibility(req.Account, headers)
 	pooledConn.routingAffinity = normalizeOpenAIWSRoutingAffinity(req.Headers)
 	pooledConn.wsURL = stringsTrim(req.WSURL)
 	pooledConn.proxyURL = stringsTrim(req.ProxyURL)

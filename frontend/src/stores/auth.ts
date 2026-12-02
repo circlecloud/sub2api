@@ -4,6 +4,7 @@
  */
 
 import { defineStore } from 'pinia'
+import { clearAccountBatchUsageCache } from '@/utils/accountBatchUsageCache'
 import { ref, computed, readonly } from 'vue'
 import { authAPI, isTotp2FARequired, passkeyAPI, type LoginResponse } from '@/api'
 import type {
@@ -115,8 +116,10 @@ export const useAuthStore = defineStore('auth', () => {
 
     if (savedToken && savedUser) {
       try {
+        const savedUserData: User = JSON.parse(savedUser)
+        if (token.value !== savedToken || user.value?.id !== savedUserData.id) clearAccountBatchUsageCache()
         token.value = savedToken
-        user.value = JSON.parse(savedUser)
+        user.value = savedUserData
         refreshTokenValue.value = savedRefreshToken
         tokenExpiresAt.value = savedExpiresAt ? parseInt(savedExpiresAt, 10) : null
 
@@ -297,6 +300,7 @@ export const useAuthStore = defineStore('auth', () => {
    * Internal helper function
    */
   function setAuthFromResponse(response: AuthResponse): void {
+    clearAccountBatchUsageCache()
     // Store token and user
     token.value = response.access_token
 
@@ -355,6 +359,7 @@ export const useAuthStore = defineStore('auth', () => {
    * @param newToken - 后端签发的 JWT access token
    */
   async function setToken(newToken: string): Promise<User> {
+    clearAccountBatchUsageCache()
     // Clear any previous state first (avoid mixing sessions)
     // Note: Don't clear localStorage here as OAuth callback may have set refresh_token
     stopAutoRefresh()
@@ -443,6 +448,7 @@ export const useAuthStore = defineStore('auth', () => {
         runMode.value = response.data.run_mode
       }
       const { run_mode: _run_mode, ...userData } = response.data
+      if (user.value && user.value.id !== userData.id) clearAccountBatchUsageCache()
       user.value = userData
 
       // Update localStorage
@@ -463,6 +469,7 @@ export const useAuthStore = defineStore('auth', () => {
    * Internal helper function
    */
   function clearAuth(options?: { preservePendingAuthSession?: boolean }): void {
+    clearAccountBatchUsageCache()
     // Stop auto-refresh
     stopAutoRefresh()
     // Stop token refresh

@@ -2,26 +2,14 @@
   <div class="flex flex-wrap items-center gap-1.5">
     <button
       type="button"
-      data-testid="referral-count"
-      class="rounded px-1.5 py-0.5 text-[10px] font-medium text-violet-600 hover:bg-violet-50 disabled:opacity-50 dark:text-violet-400 dark:hover:bg-violet-900/30"
-      :disabled="loading || sending"
-      :title="countTitle"
-      @click="refresh()"
-    >
-      {{ t('admin.accounts.openaiReferral.available') }} {{ countDisplay }}
-    </button>
-    <button
-      type="button"
       data-testid="referral-open"
-      class="rounded px-1.5 py-0.5 text-[10px] font-medium text-blue-600 hover:bg-blue-50 disabled:opacity-50 dark:text-blue-400 dark:hover:bg-blue-900/30"
+      class="rounded px-1.5 py-0.5 text-[10px] font-medium text-violet-600 hover:bg-violet-50 disabled:opacity-50 dark:text-violet-400 dark:hover:bg-violet-900/30"
       :disabled="sending || isShadow"
       :title="isShadow ? t('admin.accounts.openaiReferral.shadowHint') : undefined"
       @click="openDialog"
     >
-      {{ t('admin.accounts.openaiReferral.invite') }}
+      {{ t('admin.accounts.openaiReferral.inviteShort') }}
     </button>
-    <span v-if="error && !show" class="max-w-48 truncate text-[10px] text-red-600" :title="error">{{ error }}</span>
-    <span v-if="warning && !show" class="max-w-48 truncate text-[10px] text-amber-700 dark:text-amber-400" :title="warning">{{ warning }}</span>
     <BaseDialog
       v-if="show"
       :show="show"
@@ -52,7 +40,7 @@
             <p class="font-medium text-violet-800 dark:text-violet-300">{{ programLabel }}</p>
             <p class="mt-1 text-gray-600 dark:text-gray-300">{{ t('admin.accounts.openaiReferral.available') }} {{ countDisplay }}</p>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" :disabled="loading || sending" @click="refresh()">
+          <button type="button" data-testid="referral-refresh" class="btn btn-secondary btn-sm" :disabled="loading || sending" @click="refresh()">
             {{ loading ? t('common.loading') : t('common.refresh') }}
           </button>
         </div>
@@ -102,15 +90,18 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { Account } from '@/types'
 import { readOpenAIOAuthResourceSnapshot } from '@/utils/openaiWebAccount'
 import type { OpenAIReferralEligibility } from '@/types/openaiReferrals'
-import { refreshOpenAIReferrals, sendOpenAIReferralInvite } from '@/api/admin/accounts'
+import { refreshOpenAIQuota, refreshOpenAIReferrals, sendOpenAIReferralInvite, type OpenAIQuotaUsage } from '@/api/admin/accounts'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 
 const props = defineProps<{ account: Account }>()
+let quotaGeneration = 0
+let hasLiveCredits = false
+onBeforeUnmount(() => { ++quotaGeneration })
 const { t } = useI18n()
 const eligibility = ref<OpenAIReferralEligibility | null>(readOpenAIOAuthResourceSnapshot(props.account, 'codex_referral_snapshot') ?? null)
 const show = ref(false)
@@ -122,6 +113,8 @@ const confirmed = ref(false)
 const error = ref('')
 const warning = ref('')
 const sentEmail = ref('')
+const quotaLoading = ref(false)
+const creditsData = ref<{ credits: NonNullable<OpenAIQuotaUsage['credits']>; fetched_at: number } | null>(null)
 let generation = 0
 let hasLiveEligibility = false
 
@@ -176,10 +169,6 @@ const count = computed(() => {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
 })
 const countDisplay = computed(() => count.value ?? '—')
-const countTitle = computed(() => {
-  const time = eligibility.value?.fetched_at
-  return time ? t('admin.accounts.openaiReferral.checkedAt', { time: new Date(time * 1000).toLocaleString() }) : t('admin.accounts.openaiReferral.queryHint')
-})
 const programLabel = computed(() => t(eligibility.value?.program_id === 'codex_referral_workspace'
   ? 'admin.accounts.openaiReferral.workspace' : 'admin.accounts.openaiReferral.personal'))
 const needsConsent = computed(() => eligibility.value?.requires_explicit_confirmation !== false)
@@ -232,7 +221,6 @@ function openDialog() {
   email.value = ''
   confirmed.value = false
   sentEmail.value = ''
-  void refresh()
 }
 
 function closeDialog() {
@@ -297,5 +285,7 @@ watch(() => props.account.id, () => {
   error.value = ''
   warning.value = ''
   sentEmail.value = ''
+  creditsData.value = readCachedCredits(props.account)
+  quotaLoading.value = false
 })
 </script>

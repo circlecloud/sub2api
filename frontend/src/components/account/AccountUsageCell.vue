@@ -139,19 +139,19 @@
       <div v-if="loading && !usageInfo" class="space-y-1.5">
         <!-- OAuth: 3 rows, Setup Token: 1 row -->
         <div class="flex items-center gap-1">
-          <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
-          <div class="h-1.5 w-8 animate-pulse rounded-full bg-gray-200 dark:bg-gray-700"></div>
+          <div class="h-3 w-[44px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
+          <div class="h-1.5 w-16 animate-pulse rounded-full bg-gray-200 dark:bg-gray-700"></div>
           <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
         </div>
         <template v-if="account.type === 'oauth'">
           <div class="flex items-center gap-1">
-            <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
-            <div class="h-1.5 w-8 animate-pulse rounded-full bg-gray-200 dark:bg-gray-700"></div>
+            <div class="h-3 w-[44px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
+            <div class="h-1.5 w-16 animate-pulse rounded-full bg-gray-200 dark:bg-gray-700"></div>
             <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
           </div>
           <div class="flex items-center gap-1">
-            <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
-            <div class="h-1.5 w-8 animate-pulse rounded-full bg-gray-200 dark:bg-gray-700"></div>
+            <div class="h-3 w-[44px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
+            <div class="h-1.5 w-16 animate-pulse rounded-full bg-gray-200 dark:bg-gray-700"></div>
             <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
           </div>
         </template>
@@ -159,32 +159,44 @@
 
 
       <!-- Usage data -->
-      <div v-else-if="usageInfo" class="space-y-1">
+      <div v-else-if="usageInfo" class="max-w-[calc(100vw-3rem)] space-y-1 overflow-x-auto md:max-w-none md:overflow-visible">
         <!-- API error (degraded response) -->
         <div v-if="usageInfo.error" class="text-xs text-amber-600 dark:text-amber-400 truncate max-w-[200px]" :title="usageInfo.error">
           {{ usageInfo.error }}
         </div>
-        <!-- 5h Window -->
-        <UsageProgressBar
-          v-if="usageInfo.five_hour"
-          label="5h"
-          :utilization="usageInfo.five_hour.utilization"
-          :resets-at="usageInfo.five_hour.resets_at"
-          :window-stats="usageInfo.five_hour.window_stats"
-          :estimated-total-cost="estimateWindowTotalCost(usageInfo.five_hour)"
-          color="indigo"
-        />
+        <!-- Shared windows keep separate cumulative statistics; 7d includes prediction and cycle history. -->
+        <div v-if="usageInfo.five_hour" data-testid="claude-five-hour-window" class="space-y-1">
+          <UsageProgressBar
+            label="5h"
+            :utilization="usageInfo.five_hour.utilization"
+            :resets-at="usageInfo.five_hour.resets_at"
+            :window-stats="usageInfo.five_hour.window_stats"
+            :estimated-total-cost="estimateWindowTotalCost(usageInfo.five_hour)"
+            :show-empty-stats="Boolean(usageInfo.five_hour.window_stats)"
+            color="indigo"
+          />
+        </div>
 
-        <!-- 7d Window (OAuth or Setup Token with passive samples) -->
-        <UsageProgressBar
-          v-if="usageInfo.seven_day"
-          label="7d"
-          :utilization="usageInfo.seven_day.utilization"
-          :resets-at="usageInfo.seven_day.resets_at"
-          :window-stats="usageInfo.seven_day.window_stats"
-          :estimated-total-cost="estimateWindowTotalCost(usageInfo.seven_day)"
-          color="emerald"
-        />
+        <div v-if="usageInfo.seven_day" data-testid="claude-seven-day-window" class="space-y-1">
+          <UsageProgressBar
+            label="7d"
+            :utilization="usageInfo.seven_day.utilization"
+            :resets-at="usageInfo.seven_day.resets_at"
+            :window-stats="usageInfo.seven_day.window_stats"
+            :estimated-total-cost="estimateWindowTotalCost(usageInfo.seven_day)"
+            :show-empty-stats="Boolean(usageInfo.seven_day.window_stats)"
+            color="emerald"
+          />
+          <QuotaWindowPrediction
+            :progress="usageInfo.seven_day"
+            :fallback-window-minutes="10080"
+            :sample-max-age-ms="300000"
+            :reset-key="claudePredictionResetKey"
+            :history-id="`quota-prediction-history-${account.id}-anthropic-7d`"
+            current-test-id="claude-seven-day-prediction"
+            history-test-id="claude-seven-day-prediction-history"
+          />
+        </div>
 
         <!-- 7d Sonnet Window (OAuth only) -->
         <UsageProgressBar
@@ -249,8 +261,8 @@
       </ClaudeResetCreditsCell>
     </template>
 
-    <!-- OpenAI OAuth accounts: single source from /usage API -->
-    <template v-else-if="account.platform === 'openai' && account.type === 'oauth'">
+    <!-- OpenAI Codex accounts: usage querying remains OAuth-only. -->
+    <template v-else-if="account.platform === 'openai' && (account.type === 'oauth' || account.type === 'setup-token')">
       <div
         v-if="error || refreshError || usageInfo?.error || usageInfo?.error_code"
         role="alert"
@@ -260,10 +272,11 @@
           ? 'admin.accounts.usageWindow.quotaRefreshFailedCached'
           : 'admin.accounts.usageWindow.quotaRefreshFailedUnknown') }}
       </div>
-      <div v-if="hasOpenAIUsageFallback" class="space-y-1">
+      <div v-if="hasOpenAIUsageFallback" class="max-w-[calc(100vw-3rem)] space-y-1 overflow-x-auto md:max-w-none md:overflow-visible">
         <UsageProgressBar
           v-if="usageInfo?.five_hour"
-          label="5h"
+          :label="openAIWindowLabel(usageInfo.five_hour.window_minutes, '5h')"
+          :show-empty-stats="Boolean(usageInfo.five_hour.window_stats)"
           :utilization="usageInfo.five_hour.utilization"
           :utilization-unknown="usageInfo.five_hour.utilization_unknown"
           :resets-at="usageInfo.five_hour.resets_at"
@@ -272,8 +285,17 @@
           color="indigo"
         />
         <UsageProgressBar
+          v-else-if="account.quota_dimension !== 'spark' && (account.parent_account_id == null || account.upstream_protocol === 'excel')"
+          label="5h"
+          :utilization="0"
+          :utilization-unknown="usageInfo?.seven_day?.utilization_unknown"
+          :show-now-when-idle="true"
+          color="indigo"
+        />
+        <UsageProgressBar
           v-if="usageInfo?.seven_day"
-          label="7d"
+          :label="openAIWindowLabel(usageInfo.seven_day.window_minutes, '7d')"
+          :show-empty-stats="Boolean(usageInfo.seven_day.window_stats)"
           :utilization="usageInfo.seven_day.utilization"
           :utilization-unknown="usageInfo.seven_day.utilization_unknown"
           :resets-at="usageInfo.seven_day.resets_at"
@@ -305,13 +327,13 @@
       </div>
       <div v-else-if="loading" class="space-y-1.5">
         <div class="flex items-center gap-1">
-          <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
-          <div class="h-1.5 w-8 animate-pulse rounded-full bg-gray-200 dark:bg-gray-700"></div>
+          <div class="h-3 w-[44px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
+          <div class="h-1.5 w-16 animate-pulse rounded-full bg-gray-200 dark:bg-gray-700"></div>
           <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
         </div>
         <div class="flex items-center gap-1">
-          <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
-          <div class="h-1.5 w-8 animate-pulse rounded-full bg-gray-200 dark:bg-gray-700"></div>
+          <div class="h-3 w-[44px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
+          <div class="h-1.5 w-16 animate-pulse rounded-full bg-gray-200 dark:bg-gray-700"></div>
           <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
         </div>
       </div>
@@ -559,8 +581,8 @@
     <template v-else-if="account.platform === 'grok' && account.type === 'oauth'">
       <div v-if="loading && !usageInfo" class="space-y-1.5">
         <div class="flex items-center gap-1">
-          <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
-          <div class="h-1.5 w-8 animate-pulse rounded-full bg-gray-200 dark:bg-gray-700"></div>
+          <div class="h-3 w-[44px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
+          <div class="h-1.5 w-16 animate-pulse rounded-full bg-gray-200 dark:bg-gray-700"></div>
           <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
         </div>
       </div>
@@ -789,8 +811,8 @@
         </template>
         <div v-if="loading && !usageInfo" class="space-y-1">
           <div class="flex items-center gap-1">
-            <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
-            <div class="h-1.5 w-8 animate-pulse rounded-full bg-gray-200 dark:bg-gray-700"></div>
+            <div class="h-3 w-[44px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
+            <div class="h-1.5 w-16 animate-pulse rounded-full bg-gray-200 dark:bg-gray-700"></div>
             <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
           </div>
         </div>
@@ -890,6 +912,7 @@
       {{ truncatedRefreshError }}
     </div>
     <button
+      v-if="!isFireFlyAdobeAccount && !isOpenAILoginAccount && !hasOpenAIOAuthUsageQuery && (usageInfo?.error || error || refreshError)"
       type="button"
       data-testid="account-usage-retry-button"
       class="text-[10px] text-blue-600 disabled:opacity-50 dark:text-blue-400"
@@ -1060,7 +1083,7 @@ const props = withDefaults(
     batchedUsage?: AccountUsageInfo | null
     batchedUsageError?: string | null
     batchedUsageLoading?: boolean
-    requestBatchedUsage?: ((account: Account, options?: { force?: boolean }) => void) | null
+    requestBatchedUsage?: ((account: Account, options?: { force?: boolean; bypassCache?: boolean }) => void) | null
   }>(),
   {
     todayStats: null,
@@ -1129,6 +1152,10 @@ const isGeminiVertex = computed(() => {
 // Show usage windows for OAuth and Setup Token accounts
 const isOpenAILoginAccount = computed(() => isOpenAIWebAccount(props.account))
 const isFireFlyAdobeAccount = computed(() => props.account.platform === 'openai' && props.account.type === 'firefly' && props.account.credentials?.auth_mode === 'adobe')
+const hasOpenAIOAuthUsageQuery = computed(() =>
+  props.account.platform === 'openai' && props.account.type === 'oauth' && !isOpenAISiwcAccount(props.account) &&
+  !isFireFlyAdobeAccount.value && !isOpenAILoginAccount.value
+)
 
 const fireflyUsageVersion = computed(() => isFireFlyAdobeAccount.value ? JSON.stringify([props.account.updated_at, props.account.proxy_id, props.account.credentials?.auth_checked_at]) : undefined)
 
@@ -1332,6 +1359,40 @@ const openAILoginFreeQuotaRows = computed<OpenAILoginFreeQuotaRow[]>(() => {
 
 // ChatGPT Login（免费账号）：有额度数据或 init 已确认没有 image_gen 限制时展示
 const hasOpenAILoginFreeQuota = computed(() => openAILoginFreeQuotaRows.value.length > 0)
+
+const openAIUsageRefreshKey = computed(() => (isOpenAILoginAccount.value ? '' : buildOpenAIUsageRefreshKey(props.account)))
+
+// Only absent metadata retains the legacy duration; explicit invalid values do not.
+const openAIWindowMinutes = (minutes: number | undefined, fallback: number): number | null => {
+  const value = minutes === undefined ? fallback : minutes
+  return Number.isSafeInteger(value) && value > 0 && Number.isSafeInteger(value * 60000) ? value : null
+}
+const openAIWindowLabel = (minutes: number | undefined, fallback: '5h' | '7d'): string => {
+  const value = openAIWindowMinutes(minutes, 0)
+  if (value === null) return fallback
+  if (value % 1440 === 0) return `${value / 1440}d`
+  if (value % 60 === 0) return `${value / 60}h`
+  return `${value}m`
+}
+const predictionUsageRefreshKey = ref('')
+const claudePredictionResetKey = computed(() => [props.account.id, props.manualRefreshToken, usageInfo.value])
+
+watch(usageInfo, () => {
+  predictionUsageRefreshKey.value = openAIUsageRefreshKey.value
+}, { flush: 'sync' })
+
+// Account PUT responses do not contain usage. Carry an already valid usage
+// binding across metadata edits; keep runtime changes invalid until usage loads.
+// This also works when the independent batch cache returns the same object.
+watch(
+  [openAIUsageRefreshKey, () => buildOpenAIUsageRefreshKey({ ...props.account, updated_at: '' })],
+  ([nextKey, nextInputs], [previousKey, previousInputs]) => {
+    if (previousKey && previousInputs === nextInputs && predictionUsageRefreshKey.value === previousKey) {
+      predictionUsageRefreshKey.value = nextKey
+    }
+  },
+  { flush: 'sync' }
+)
 
 const shouldAutoLoadUsageOnMount = computed(() => {
   return shouldAutoFetchUsage.value
@@ -1937,7 +1998,7 @@ const isAnthropicOAuthOrSetupToken = computed(() => {
   return props.account.platform === 'anthropic' && (props.account.type === 'oauth' || props.account.type === 'setup-token')
 })
 
-const requestParentBatchUsage = (options?: { force?: boolean }) => {
+const requestParentBatchUsage = (options?: { force?: boolean; bypassCache?: boolean }) => {
   if (!isBatchManaged.value || !shouldFetchUsage.value) return
   props.requestBatchedUsage?.(props.account, options)
 }
@@ -1991,7 +2052,9 @@ const loadUsage = async (options?: LoadUsageOptions) => {
   if (errorTarget === 'refresh') refreshError.value = null
 
   if (isBatchManaged.value) {
-    requestParentBatchUsage({ force: options?.bypassCache === true })
+    requestParentBatchUsage(options?.force
+      ? { force: true }
+      : { force: false, bypassCache: options?.bypassCache === true })
     return
   }
 
@@ -2448,9 +2511,12 @@ watch(
   { flush: 'post' }
 )
 
-watch(usageRefreshKey, (nextKey, prevKey) => {
-  if (!prevKey || nextKey === prevKey) return
-  if (!shouldFetchUsage.value) return
+watch(
+  [() => props.account.id, usageRefreshKey, shouldAutoFetchUsage],
+  ([nextAccountId, nextKey, isEligible], [prevAccountId, prevKey, wasEligible]) => {
+    if (nextAccountId !== prevAccountId) return
+    if (!prevKey || nextKey === prevKey) return
+    if (!isEligible || !wasEligible) return
 
     if (isBatchManaged.value) {
       requestParentBatchUsage(props.account.platform === 'openai'

@@ -282,6 +282,7 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamErrorOutcomeWithImageI
 		}
 		return outcome
 	}
+	ctx = withOpenAICodex429BalanceState(ctx, nil)
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
 	if account != nil && account.Platform == PlatformOpenAI && isOpenAIHTTPUpstreamAccessStateError(statusCode, "", responseBody) {
@@ -492,15 +493,11 @@ func (s *OpenAIGatewayService) shouldRetryOpenAIOAuth429OnSameAccountWithRespons
 
 // ShouldRetryOpenAIOAuth429 lets RateLimitService defer persistent account
 // cooldown until the gateway's same-account retry window is exhausted.
-func (s *OpenAIGatewayService) ShouldRetryOpenAIOAuth429(account *Account, headers http.Header, responseBody []byte) bool {
-	if s == nil || !isOpenAIOAuthAccount(account) || account.IsShadow() || s.isOpenAIAccountRuntimeBlocked(account) {
+func (s *OpenAIGatewayService) ShouldRetryOpenAIOAuth429(account *Account, headers http.Header, responseBody []byte, requestCtx ...context.Context) bool {
+	if s == nil {
 		return false
 	}
-	disposition, _ := classifyOpenAIOAuth429(headers, responseBody)
-	if disposition != openAIOAuth429Transient {
-		return false
-	}
-	return s.openAIOAuth429RetryWindowActive(account)
+	return s.shouldRetryOpenAIOAuth429OnSameAccountWithResponse(account, http.StatusTooManyRequests, false, headers, responseBody, requestCtx...)
 }
 
 func (s *OpenAIGatewayService) openAIOAuth429RetryWindowActive(account *Account) bool {

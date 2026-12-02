@@ -482,10 +482,22 @@ export async function clearError(id: number): Promise<Account> {
  * @param id - Account ID
  * @returns Account usage info
  */
-export async function getUsage(id: number, source?: 'passive' | 'active', force?: boolean): Promise<AccountUsageInfo> {
-  const params: Record<string, string> = {}
-  if (source) params.source = source
-  if (force) params.force = 'true'
+export async function getUsage(
+  id: number,
+  source?: 'passive' | 'active',
+  options?: boolean | {
+    force?: boolean
+  }
+): Promise<AccountUsageInfo> {
+  const params: Record<string, string | boolean> = {}
+  if (source) {
+    params.source = source
+  }
+  const force = typeof options === 'boolean' ? options : options?.force
+  if (force) {
+    params.force = true
+  }
+
   const { data } = await apiClient.get<AccountUsageInfo>(`/admin/accounts/${id}/usage`, {
     params: Object.keys(params).length > 0 ? params : undefined
   })

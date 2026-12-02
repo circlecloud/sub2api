@@ -286,6 +286,8 @@ export function formatReasoningEffort(effort: string | null | undefined): string
       return 'XHigh'
     case 'max':
       return 'Max'
+    case 'hd':
+      return 'HD'
     case 'none':
     case 'minimal':
       return '-'
@@ -318,6 +320,53 @@ export function formatReasoningEffortMapping(
   }
   if (forwardedLabel === '-') return requestedLabel
   return `${requestedLabel} → ${forwardedLabel}`
+}
+
+export interface ImageExecutionBadgeMeta {
+  text: 'API' | 'Responses' | 'Backend'
+  title: 'API' | 'Responses' | 'Backend'
+  icon: 'sparkles'
+  className: string
+}
+
+export function getImageExecutionBadgeMeta(
+  upstreamEndpoint: string | null | undefined,
+  imageCount: number | null | undefined,
+  _billingMode?: string | null | undefined
+): ImageExecutionBadgeMeta | null {
+  if ((imageCount ?? 0) <= 0) return null
+
+  const endpoint = (upstreamEndpoint ?? '').toString().trim().toLowerCase()
+  if (!endpoint) return null
+
+  if (endpoint.startsWith('/v1/images/')) {
+    return {
+      text: 'API',
+      title: 'API',
+      icon: 'sparkles',
+      className: 'text-indigo-600 dark:text-indigo-300',
+    }
+  }
+
+  if (endpoint.startsWith('/v1/responses')) {
+    return {
+      text: 'Responses',
+      title: 'Responses',
+      icon: 'sparkles',
+      className: 'text-cyan-600 dark:text-cyan-300',
+    }
+  }
+
+  if (endpoint.startsWith('/backend-api/')) {
+    return {
+      text: 'Backend',
+      title: 'Backend',
+      icon: 'sparkles',
+      className: 'text-amber-600 dark:text-amber-300',
+    }
+  }
+
+  return null
 }
 
 /**

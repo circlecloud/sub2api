@@ -3,7 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import OpenAIReferralCell from '../OpenAIReferralCell.vue'
 import type { Account } from '@/types'
 import type { OpenAIReferralEligibility, OpenAIReferralRefreshResult } from '@/types/openaiReferrals'
-import { refreshOpenAIReferrals, sendOpenAIReferralInvite } from '@/api/admin/accounts'
+import { refreshOpenAIQuota, refreshOpenAIReferrals, sendOpenAIReferralInvite } from '@/api/admin/accounts'
 
 vi.mock('@/api/admin/accounts', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/api/admin/accounts')>(),
@@ -26,8 +26,13 @@ const account = (overrides: Partial<Account> = {}) => ({
 const mountCell = (value = account()) => mount(OpenAIReferralCell, {
   props: { account: value }, global: { stubs: { teleport: true } },
 })
-const open = async (wrapper: ReturnType<typeof mountCell>) => {
+const openWithoutRefresh = async (wrapper: ReturnType<typeof mountCell>) => {
   await wrapper.get('[data-testid="referral-open"]').trigger('click')
+  await flushPromises()
+}
+const open = async (wrapper: ReturnType<typeof mountCell>) => {
+  await openWithoutRefresh(wrapper)
+  await wrapper.get('[data-testid="referral-refresh"]').trigger('click')
   await flushPromises()
 }
 const completeForm = async (wrapper: ReturnType<typeof mountCell>) => {
@@ -36,6 +41,7 @@ const completeForm = async (wrapper: ReturnType<typeof mountCell>) => {
 }
 
 beforeEach(() => {
+  vi.mocked(refreshOpenAIQuota).mockReset()
   vi.mocked(refreshOpenAIReferrals).mockReset().mockResolvedValue({ eligibility: { ...eligibility }, cache_persisted: true })
   vi.mocked(sendOpenAIReferralInvite).mockReset()
 })
@@ -255,7 +261,7 @@ describe('OpenAIReferralCell', () => {
     expect(sendOpenAIReferralInvite).toHaveBeenCalledTimes(1)
     expect(sendOpenAIReferralInvite).toHaveBeenCalledWith(1, { email: 'friend@example.com', program_id: 'codex_referral_consumer', confirmed: true })
     expect(wrapper.text()).toContain('admin.accounts.openaiReferral.sent:friend@example.com')
-    expect(wrapper.get('[data-testid="referral-count"]').text()).toContain('1')
+    expect(wrapper.text()).toContain('admin.accounts.openaiReferral.available 1')
     expect((wrapper.get('[data-testid="referral-email"]').element as HTMLInputElement).value).toBe('')
     wrapper.unmount()
   })
@@ -269,7 +275,7 @@ describe('OpenAIReferralCell', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('admin.accounts.openaiReferral.sent:friend@example.com')
     expect(wrapper.text()).toContain('admin.accounts.openaiReferral.refreshFailed')
-    expect(wrapper.get('[data-testid="referral-count"]').text()).toContain('—')
+    expect(wrapper.text()).toContain('admin.accounts.openaiReferral.available —')
     await completeForm(wrapper)
     expect(wrapper.get('[data-testid="referral-send"]').attributes('disabled')).toBeDefined()
     wrapper.unmount()
@@ -299,11 +305,12 @@ describe('OpenAIReferralCell', () => {
     let resolve!: (value: OpenAIReferralRefreshResult) => void
     vi.mocked(refreshOpenAIReferrals).mockReturnValue(new Promise((done) => { resolve = done }))
     const wrapper = mountCell()
-    await wrapper.get('[data-testid="referral-count"]').trigger('click')
+    await wrapper.get('[data-testid="referral-open"]').trigger('click')
     await wrapper.setProps({ account: account({ id: 2 }) })
     resolve({ eligibility, cache_persisted: true })
     await flushPromises()
-    expect(wrapper.get('[data-testid="referral-count"]').text()).toContain('—')
+    expect(wrapper.find('[data-testid="referral-count"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="referral-open"]').exists()).toBe(true)
     wrapper.unmount()
   })
 })

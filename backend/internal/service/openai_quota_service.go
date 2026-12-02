@@ -137,7 +137,10 @@ type OpenAIQuotaUsage struct {
 	RateLimitResetCredits *OpenAIRateLimitResetCredits `json:"rate_limit_reset_credits,omitempty"`
 	Credits               *OpenAICredits               `json:"credits,omitempty"`
 	FetchedAt             int64                        `json:"fetched_at"`
+	ObservedAtUnixNano    string                       `json:"observed_at_unix_nano,omitempty"`
 	autoResetCandidates   []openAIAutoResetCreditCandidate
+	predictionSampleAt    time.Time
+	creditsScope          string // request-time owner/auth binding; never accepted from upstream JSON
 }
 
 // OpenAIQuotaResetCredit captures the redeemed credit metadata returned by the
@@ -165,13 +168,15 @@ type OpenAIQuotaResetResult struct {
 // for OpenAI OAuth accounts. It reuses the privacy client factory so all calls
 // flow through the impersonated HTTP client (Cloudflare-friendly TLS fingerprint).
 type OpenAIQuotaService struct {
-	accountRepo          AccountRepository
-	proxyRepo            ProxyRepository
-	tokenProvider        *OpenAITokenProvider
-	privacyClientFactory PrivacyClientFactory
-	referralClient       OpenAIReferralClient
-	agentIdentityTaskMu  sync.Mutex
-	agentIdentityWS      agentIdentityWSConnectionInvalidator
+	quotaPredictionService *QuotaPredictionService
+	accountRepo            AccountRepository
+	proxyRepo              ProxyRepository
+	proxyResolver          *ProxyResolver
+	tokenProvider          *OpenAITokenProvider
+	privacyClientFactory   PrivacyClientFactory
+	referralClient         OpenAIReferralClient
+	agentIdentityTaskMu    sync.Mutex
+	agentIdentityWS        agentIdentityWSConnectionInvalidator
 }
 
 // NewOpenAIQuotaService constructs a quota service. token provider is required —
@@ -192,6 +197,8 @@ func NewOpenAIQuotaService(
 	}
 	for _, arg := range args {
 		switch dependency := arg.(type) {
+		case *QuotaPredictionService:
+			service.quotaPredictionService = dependency
 		case *ProxyResolver:
 			service.proxyResolver = dependency
 		case OpenAIReferralClient:
@@ -220,6 +227,10 @@ func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*
 	defer cancel()
 	agentIdentity := s.isAgentIdentityAccount(ctx, accountID)
 
+	ownerID, err := s.quotaSnapshotAccountID(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
 	var payload OpenAIQuotaUsage
 	payload.creditsScope = openAICodexCreditsScopeForIdentity(ownerID, chatGPTAccountID, accessToken)
 	for recovered := false; ; {
@@ -227,6 +238,9 @@ func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*
 		if headerErr != nil {
 			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_AUTH_FAILED", "failed to build upstream authentication: %v", headerErr)
 		}
+		// Order quota observations by request start, not response arrival: an
+		// in-flight pre-reset response must not revive the ended cycle.
+		payload.predictionSampleAt = time.Now().UTC()
 		resp, err := client.R().
 			SetContext(callCtx).
 			SetHeaders(quotaHeaders).
@@ -255,7 +269,10 @@ func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*
 		break
 	}
 
-	payload.FetchedAt = time.Now().Unix()
+	observedAt := time.Now().UTC()
+	payload.FetchedAt = observedAt.Unix()
+	payload.ObservedAtUnixNano = fmt.Sprint(payload.predictionSampleAt.UnixNano())
+	s.observeQuotaPrediction(ctx, accountID, &payload, observedAt)
 	details := s.queryResetCreditDetails(callCtx, client, accessToken, chatGPTAccountID, fedRAMP, accountID)
 	if details != nil {
 		payload.autoResetCandidates = details.AutoResetCandidates
@@ -516,6 +533,7 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 			}
 			accountID, acc = parent.ID, parent
 		}
+		predictionEligible = acc != nil && acc.IsOpenAIOAuth() && !IsOpenAIWebAccount(acc)
 	}
 
 	accessToken, chatGPTAccountID, proxyURL, fedRAMP, releaseProxy, err := s.prepareUpstreamCallWithLease(ctx, accountID)
@@ -529,6 +547,36 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_CLIENT_ERROR", "failed to build upstream client: %v", err)
 	}
 
+	var prepared *QuotaPredictionResetPreparation
+	if predictionEligible && s.quotaPredictionService != nil {
+		sample, _ := ctx.Value(quotaResetSampleKey{}).(quotaResetSample)
+		fresh := false
+		if sample.accountID == accountID && sample.usage != nil {
+			at := time.Unix(sample.usage.FetchedAt, 0)
+			p := openAIQuotaLongProgress(sample.usage.RateLimit, at)
+			now := time.Now()
+			duration, valid := codexWindowDuration(p, usagePredictionWindow)
+			fresh = p != nil && valid && p.ResetsAt != nil && !at.After(now) && now.Sub(at) <= 5*time.Minute && at.Before(*p.ResetsAt) && !p.ResetsAt.Add(-duration).After(at)
+			if fresh {
+				s.observeQuotaPrediction(ctx, accountID, sample.usage, at)
+			}
+		}
+		if !fresh {
+			sample.usage, _ = s.QueryUsage(ctx, accountID)
+		}
+		var fallback *QuotaPredictionCycle
+		if sample.usage != nil {
+			at := time.Unix(sample.usage.FetchedAt, 0)
+			p := openAIQuotaLongProgress(sample.usage.RateLimit, at)
+			duration, valid := codexWindowDuration(p, usagePredictionWindow)
+			now := time.Now()
+			if p != nil && valid && p.ResetsAt != nil && !at.After(now) && now.Sub(at) <= 5*time.Minute && at.Before(*p.ResetsAt) && !p.ResetsAt.Add(-duration).After(at) {
+				start := p.ResetsAt.Add(-duration)
+				fallback = &QuotaPredictionCycle{CycleID: fmt.Sprintf("%d:%d:%d", *p.WindowMinutes, p.ResetsAt.UnixNano(), start.UnixNano()), Start: start, ResetAt: *p.ResetsAt, WindowMinutes: *p.WindowMinutes, MaxUsedPercent: p.Utilization, Latest: QuotaPredictionObservation{Time: at, Percent: p.Utilization}}
+			}
+		}
+		prepared = s.quotaPredictionService.PrepareResetCycle(ctx, accountID, time.Now(), fallback)
+	}
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 	defer cancel()
 	agentIdentity := s.isAgentIdentityAccount(ctx, accountID)
@@ -577,6 +625,9 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 		break
 	}
 
+	if quotaPredictionLongWindowReset(&payload) {
+		s.quotaPredictionService.CompleteReset(ctx, accountID, prepared, time.Now().UTC())
+	}
 	slog.Info("openai_quota_reset_success",
 		"account_id", accountID,
 		"code", payload.Code,
@@ -867,6 +918,10 @@ func buildCodexSparkWindowExtraUpdates(usage *OpenAIQuotaUsage, now time.Time) m
 		snap.PrimaryUsedPercent = &p
 		ra := int(w.ResetAfterSeconds)
 		snap.PrimaryResetAfterSeconds = &ra
+		if w.ResetAt > 0 {
+			reset := time.Unix(w.ResetAt, 0).UTC()
+			snap.PrimaryResetAt = &reset
+		}
 		wm := int(w.LimitWindowSeconds / 60)
 		snap.PrimaryWindowMinutes = &wm
 	}
@@ -875,6 +930,10 @@ func buildCodexSparkWindowExtraUpdates(usage *OpenAIQuotaUsage, now time.Time) m
 		snap.SecondaryUsedPercent = &p
 		ra := int(w.ResetAfterSeconds)
 		snap.SecondaryResetAfterSeconds = &ra
+		if w.ResetAt > 0 {
+			reset := time.Unix(w.ResetAt, 0).UTC()
+			snap.SecondaryResetAt = &reset
+		}
 		wm := int(w.LimitWindowSeconds / 60)
 		snap.SecondaryWindowMinutes = &wm
 	}
@@ -903,11 +962,19 @@ func buildCodexSparkWindowExtraUpdates(usage *OpenAIQuotaUsage, now time.Time) m
 	if normalized.Window7dMinutes != nil {
 		updates["codex_7d_window_minutes"] = *normalized.Window7dMinutes
 	}
-	if r := codexResetAtRFC3339(now, normalized.Reset5hSeconds); r != nil {
+	if normalized.Reset5hAt != nil {
+		updates["codex_5h_reset_at"] = normalized.Reset5hAt.UTC().Format(time.RFC3339)
+		updates["codex_5h_reset_at_relative"] = false
+	} else if r := codexResetAtRFC3339(now, normalized.Reset5hSeconds); r != nil {
 		updates["codex_5h_reset_at"] = *r
+		updates["codex_5h_reset_at_relative"] = true
 	}
-	if r := codexResetAtRFC3339(now, normalized.Reset7dSeconds); r != nil {
+	if normalized.Reset7dAt != nil {
+		updates["codex_7d_reset_at"] = normalized.Reset7dAt.UTC().Format(time.RFC3339)
+		updates["codex_7d_reset_at_relative"] = false
+	} else if r := codexResetAtRFC3339(now, normalized.Reset7dSeconds); r != nil {
 		updates["codex_7d_reset_at"] = *r
+		updates["codex_7d_reset_at_relative"] = true
 	}
 	if len(updates) == 0 {
 		return nil

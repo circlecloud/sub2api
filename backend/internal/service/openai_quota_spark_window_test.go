@@ -145,6 +145,25 @@ func TestBuildCodexSparkWindowExtraUpdates_ContainsCodexKeys(t *testing.T) {
 	// 数值验证（primary=5h, secondary=7d）
 	require.InDelta(t, 0.42, updates["codex_5h_used_percent"], 1e-9)
 	require.InDelta(t, 0.15, updates["codex_7d_used_percent"], 1e-9)
+	for _, window := range []string{"5h", "7d"} {
+		require.Equal(t, true, updates["codex_"+window+"_reset_at_relative"])
+	}
+
+	// Absolute reset timestamps take precedence even with conflicting countdowns.
+	rate := usage.AdditionalRateLimits[0].RateLimit
+	rate.PrimaryWindow.ResetAt = now.Add(2 * time.Hour).Unix()
+	rate.SecondaryWindow.ResetAt = now.Add(48 * time.Hour).Unix()
+	for _, swapped := range []bool{false, true} {
+		if swapped {
+			rate.PrimaryWindow, rate.SecondaryWindow = rate.SecondaryWindow, rate.PrimaryWindow
+		}
+		updates = buildCodexSparkWindowExtraUpdates(usage, now)
+		require.Equal(t, now.Add(2*time.Hour).Format(time.RFC3339), updates["codex_5h_reset_at"])
+		require.Equal(t, now.Add(48*time.Hour).Format(time.RFC3339), updates["codex_7d_reset_at"])
+		for _, window := range []string{"5h", "7d"} {
+			require.Equal(t, false, updates["codex_"+window+"_reset_at_relative"])
+		}
+	}
 }
 
 // TestBuildCodexSparkWindowExtraUpdates_NilUsage 验证 nil usage 返回 nil。

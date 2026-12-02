@@ -57,6 +57,7 @@ func openAIWSPendingImage429Body() []byte {
 
 type openAICodexSnapshotAsyncRepo struct {
 	stubOpenAIAccountRepo
+	account       *Account
 	updateExtraCh chan map[string]any
 	rateLimitCh   chan time.Time
 }
@@ -670,10 +671,11 @@ func TestOpenAIGatewayService_WSHTTPBridgeImage429ReturnsPendingWithoutWritingCl
 func TestOpenAIGatewayService_UpdateCodexUsageSnapshot_ExhaustedSnapshotBlocksAdmission(t *testing.T) {
 	account := codexAdmissionTestAccount(t, 601)
 	repo := &openAICodexSnapshotAsyncRepo{
+		account:       account,
 		updateExtraCh: make(chan map[string]any, 1),
 		rateLimitCh:   make(chan time.Time, 1),
 	}
-	svc := &OpenAIGatewayService{accountRepo: repo}
+	svc := &OpenAIGatewayService{accountRepo: repo, codexSnapshotThrottle: newAccountWriteThrottle(0)}
 	snapshot := &OpenAICodexUsageSnapshot{
 		PrimaryUsedPercent:         ptrFloat64WS(100),
 		PrimaryResetAfterSeconds:   ptrIntWS(3600),
@@ -683,6 +685,7 @@ func TestOpenAIGatewayService_UpdateCodexUsageSnapshot_ExhaustedSnapshotBlocksAd
 		SecondaryWindowMinutes:     ptrIntWS(300),
 	}
 	svc.updateCodexUsageSnapshot(context.Background(), 601, snapshot)
+	require.Nil(t, account.RateLimitResetAt, "shared observation account is not mutated")
 
 	select {
 	case updates := <-repo.updateExtraCh:
@@ -693,8 +696,9 @@ func TestOpenAIGatewayService_UpdateCodexUsageSnapshot_ExhaustedSnapshotBlocksAd
 
 	select {
 	case resetAt := <-repo.rateLimitCh:
-		t.Fatalf("不应因仅写入快照而生成运行时限流时间: %v", resetAt)
+		require.WithinDuration(t, time.Now().Add(time.Hour), resetAt, 2*time.Second)
 	case <-time.After(2 * time.Second):
+		t.Fatal("等待普通账号限流写入超时")
 	}
 }
 
@@ -703,7 +707,7 @@ func TestOpenAIGatewayService_UpdateCodexUsageSnapshot_NonExhaustedSnapshotDoesN
 		updateExtraCh: make(chan map[string]any, 1),
 		rateLimitCh:   make(chan time.Time, 1),
 	}
-	svc := &OpenAIGatewayService{accountRepo: repo}
+	svc := &OpenAIGatewayService{accountRepo: repo, codexSnapshotThrottle: newAccountWriteThrottle(0)}
 	snapshot := &OpenAICodexUsageSnapshot{
 		PrimaryUsedPercent:         ptrFloat64WS(94),
 		PrimaryResetAfterSeconds:   ptrIntWS(3600),

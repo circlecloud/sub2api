@@ -334,6 +334,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		}
 	}
 
+	quotaObservationAccount := lease.conn.quotaObservationAccount
+	if headers := lease.ConsumeQuotaHandshakeHeaders(); headers != nil {
+		s.ObserveCodexUsageHeaders(ctx, quotaObservationAccount, headers)
+	}
 	handshakeTurnState := strings.TrimSpace(lease.HandshakeHeader(openAIWSTurnStateHeader))
 	logOpenAIWSModeDebug(
 		"handshake account_id=%d conn_id=%s has_turn_state=%v turn_state_len=%d",
@@ -653,6 +657,7 @@ readLoop:
 			message = normalized
 		}
 
+		s.observeCodexQuotaEvent(ctx, quotaObservationAccount, message)
 		eventType, eventResponseID, responseField := parseOpenAIWSEventEnvelope(message)
 		if responseID != "" && eventResponseID != "" && responseID != eventResponseID {
 			continue

@@ -4,6 +4,7 @@ package repository
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,142 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
+
+func TestUsageLog_PredictionHalfOpenIntervalAndCostSemantics(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	client := tx.Client()
+	repo := newUsageLogRepositoryWithSQL(client, tx)
+	user := mustCreateUser(t, client, &service.User{Email: "prediction-cost@test.com"})
+	key := mustCreateApiKey(t, client, &service.APIKey{UserID: user.ID, Key: "sk-prediction-cost", Name: "prediction"})
+	account := mustCreateAccount(t, client, &service.Account{Name: "prediction-cost"})
+	other := mustCreateAccount(t, client, &service.Account{Name: "prediction-other"})
+	makeGroup := func(name, extra string) *service.Group {
+		g := mustCreateGroup(t, client, &service.Group{Name: name, SubscriptionType: service.SubscriptionTypeSubscription})
+		_, err := tx.ExecContext(ctx, `UPDATE groups SET extra = $1::jsonb WHERE id = $2`, extra, g.ID)
+		require.NoError(t, err)
+		return g
+	}
+	normal := makeGroup("prediction-normal", `{"subscription":{"actual_cost_multiplier":1.5}}`)
+	missing := makeGroup("prediction-missing", `{}`)
+	deleted := makeGroup("prediction-deleted", `{"subscription":{"actual_cost_multiplier":9}}`)
+	invalid := makeGroup("prediction-invalid", `{"subscription":{"actual_cost_multiplier":"1.5"}}`)
+	zero := makeGroup("prediction-zero", `{"subscription":{"actual_cost_multiplier":0}}`)
+	_, err := tx.ExecContext(ctx, `UPDATE groups SET deleted_at = NOW() WHERE id = $1`, deleted.ID)
+	require.NoError(t, err)
+	// Deliberately cross a DST transition in the SQL session and use a non-midnight,
+	// non-UTC start. The interval spans exactly seven elapsed 24-hour periods.
+	_, err = tx.ExecContext(ctx, `SET LOCAL TIME ZONE 'America/New_York'`)
+	require.NoError(t, err)
+	start := time.Date(2026, 3, 5, 13, 17, 31, 0, time.FixedZone("UTC+0530", 19800))
+	end := start.Add(7 * 24 * time.Hour)
+	accountCost, multiplier := 3.0, 2.0
+	groups := []*service.Group{normal, normal, missing, deleted, invalid, zero, normal}
+	for bucket, group := range groups {
+		log := &service.UsageLog{
+			UserID: user.ID, APIKeyID: key.ID, AccountID: account.ID,
+			RequestID: fmt.Sprintf("prediction-bucket-%d", bucket), Model: "prediction-model",
+			GroupID: &group.ID, BillingType: service.BillingTypeSubscription,
+			InputTokens: 1, OutputTokens: 2, CacheCreationTokens: 3, CacheReadTokens: 4,
+			TotalCost: 2, ActualCost: 0.75, AccountStatsCost: &accountCost, AccountRateMultiplier: &multiplier,
+			CreatedAt: start.Add(time.Duration(bucket) * 24 * time.Hour),
+		}
+		if bucket == 1 {
+			log.BillingType = service.BillingTypeBalance
+		}
+		if bucket == 6 {
+			log.AccountStatsCost, log.AccountRateMultiplier = nil, nil
+		}
+		inserted, err := repo.Create(ctx, log)
+		require.NoError(t, err)
+		require.True(t, inserted)
+	}
+	for i, row := range []struct {
+		at        time.Time
+		accountID int64
+	}{
+		{start.Add(-time.Microsecond), account.ID},
+		{end.Add(-time.Microsecond), account.ID},
+		{end, account.ID},
+		{end.Add(time.Hour), account.ID},
+		{start, other.ID},
+	} {
+		inserted, err := repo.Create(ctx, &service.UsageLog{
+			UserID: user.ID, APIKeyID: key.ID, AccountID: row.accountID,
+			RequestID: fmt.Sprintf("prediction-boundary-%d", i), Model: "prediction-model",
+			InputTokens: 1, OutputTokens: 2, CacheCreationTokens: 3, CacheReadTokens: 4,
+			TotalCost: 2, ActualCost: 0.75, CreatedAt: row.at,
+		})
+		require.NoError(t, err)
+		require.True(t, inserted)
+	}
+
+	interval, err := repo.GetAccountUsagePredictionInterval(ctx, account.ID, start, end)
+	require.NoError(t, err)
+	require.Equal(t, int64(8), interval.Requests)
+	require.Equal(t, int64(80), interval.Tokens)
+	require.InDelta(t, 40, interval.Cost, 1e-9)
+	require.InDelta(t, 16, interval.StandardCost, 1e-9)
+	require.InDelta(t, 9.75, interval.UserCost, 1e-9)
+	partial, err := repo.GetAccountUsagePredictionInterval(ctx, account.ID, start.Add(time.Microsecond), end.Add(-time.Microsecond))
+	require.NoError(t, err)
+	require.Equal(t, int64(6), partial.Requests)
+	require.Equal(t, int64(60), partial.Tokens)
+
+	// U intentionally follows the current group display multiplier, not a frozen bill.
+	_, err = tx.ExecContext(ctx, `UPDATE groups SET extra = '{"subscription":{"actual_cost_multiplier":2}}'::jsonb WHERE id = $1`, normal.ID)
+	require.NoError(t, err)
+	interval, err = repo.GetAccountUsagePredictionInterval(ctx, account.ID, start, end)
+	require.NoError(t, err)
+	require.InDelta(t, 11.75, interval.UserCost, 1e-9)
+	require.InDelta(t, 40, interval.Cost, 1e-9)
+}
+
+func TestUsageLog_PredictionActualWindowInterval(t *testing.T) {
+	for _, duration := range []time.Duration{7 * 24 * time.Hour, 30 * 24 * time.Hour, 25 * time.Hour, time.Minute} {
+		t.Run(duration.String(), func(t *testing.T) {
+			ctx := context.Background()
+			tx := testEntTx(t)
+			client := tx.Client()
+			repo := newUsageLogRepositoryWithSQL(client, tx)
+			user := mustCreateUser(t, client, &service.User{Email: "prediction-duration@test.com"})
+			key := mustCreateApiKey(t, client, &service.APIKey{UserID: user.ID, Key: "sk-prediction-duration", Name: "prediction"})
+			account := mustCreateAccount(t, client, &service.Account{Name: "prediction-duration"})
+			_, err := tx.ExecContext(ctx, `SET LOCAL TIME ZONE 'America/New_York'`)
+			require.NoError(t, err)
+			start := time.Date(2026, 3, 5, 13, 17, 31, 0, time.FixedZone("UTC+0530", 19800))
+			end := start.Add(duration)
+			buckets := int((duration-1)/(24*time.Hour)) + 1
+			sequence := 0
+			insert := func(at time.Time) {
+				sequence++
+				created, err := repo.Create(ctx, &service.UsageLog{
+					UserID: user.ID, APIKeyID: key.ID, AccountID: account.ID,
+					RequestID: fmt.Sprintf("prediction-duration-%d", sequence), Model: "prediction-model",
+					CreatedAt: at, TotalCost: 2, ActualCost: 1,
+				})
+				require.NoError(t, err)
+				require.True(t, created)
+			}
+			insert(start.Add(-time.Microsecond))
+			insert(end) // Exact end must not create an extra bucket or cost.
+			for bucket := 0; bucket < buckets-1; bucket++ {
+				insert(start.Add(time.Duration(bucket) * 24 * time.Hour))
+			}
+			interval, err := repo.GetAccountUsagePredictionInterval(ctx, account.ID, start, end)
+			require.NoError(t, err)
+			require.Equal(t, int64(buckets-1), interval.Requests)
+			insert(start.Add(time.Duration(buckets-1) * 24 * time.Hour))
+			insert(end.Add(-time.Microsecond))
+			interval, err = repo.GetAccountUsagePredictionInterval(ctx, account.ID, start, end)
+			require.NoError(t, err)
+			require.Equal(t, int64(buckets+1), interval.Requests)
+			require.InDelta(t, 2*(buckets+1), interval.Cost, 1e-9)
+			require.InDelta(t, 2*(buckets+1), interval.StandardCost, 1e-9)
+			require.InDelta(t, buckets+1, interval.UserCost, 1e-9)
+		})
+	}
+}
 
 func TestUsageLog_UpstreamModelMismatchFilterAndPartialIndex(t *testing.T) {
 	ctx := context.Background()

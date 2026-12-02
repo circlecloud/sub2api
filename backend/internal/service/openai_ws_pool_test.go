@@ -840,6 +840,7 @@ func TestOpenAIWSConnPool_AcquireReusesSameStableIdentityWithDifferentTurnMetada
 	account := activeCodexFingerprintPoolAccountForTest(132)
 	headers := stableOpenAIWSIdentityHeadersForTest()
 	headers.Set("Authorization", "Bearer token-a")
+	headers.Set("ChatGPT-Account-ID", "workspace-a")
 	headers.Set("x-codex-turn-metadata", `{"turn_id":"turn-a"}`)
 
 	first, err := pool.Acquire(context.Background(), openAIWSAcquireRequest{
@@ -853,6 +854,7 @@ func TestOpenAIWSConnPool_AcquireReusesSameStableIdentityWithDifferentTurnMetada
 
 	nextHeaders := stableOpenAIWSIdentityHeadersForTest()
 	nextHeaders.Set("Authorization", "Bearer token-b")
+	nextHeaders.Set("ChatGPT-Account-ID", "workspace-a")
 	nextHeaders.Set("x-codex-turn-metadata", `{"turn_id":"turn-b"}`)
 	nextHeaders.Set(openAICodexRoutingHintHeader, "model=gpt-5.6-codex;tier=priority")
 	second, err := pool.Acquire(context.Background(), openAIWSAcquireRequest{
@@ -864,7 +866,7 @@ func TestOpenAIWSConnPool_AcquireReusesSameStableIdentityWithDifferentTurnMetada
 	require.True(t, second.Reused())
 	require.Equal(t, firstConnID, second.ConnID())
 	second.Release()
-	require.Equal(t, 1, dialer.DialCount(), "stable identity match should ignore auth, turn metadata, and soft routing hints")
+	require.Equal(t, 1, dialer.DialCount(), "same-workspace token refresh preserves connection reuse across turn metadata and routing hints")
 }
 
 func TestOpenAIWSConnPool_AcquireDoesNotReuseDifferentStableIdentity(t *testing.T) {

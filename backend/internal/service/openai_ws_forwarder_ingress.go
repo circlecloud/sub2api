@@ -142,6 +142,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketFromClient(
 	if err := validateOpenAIWSClientRequestPayload(ctx, firstClientMessage); err != nil {
 		return err
 	}
+	ctx = withOpenAICodex429BalanceState(ctx, c)
 	// A handler may reuse the same gin context across account failover attempts.
 	// Never let an OAuth attempt's response aliases leak into the next account.
 	setCodexToolNameReverse(c, nil)

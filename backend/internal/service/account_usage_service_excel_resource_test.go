@@ -35,6 +35,17 @@ func (r *excelWindowStatsRepo) GetAccountWindowStats(_ context.Context, id int64
 	return &usagestats.AccountStats{Requests: 31, Tokens: 700, Cost: 2.5, StandardCost: 3, UserCost: 1.25}, nil
 }
 
+func requireUnknownCodexWindowStats(t *testing.T, progress *UsageProgress) {
+	t.Helper()
+	require.NotNil(t, progress)
+	require.True(t, progress.UtilizationUnknown, "local statistics cannot establish upstream quota utilization")
+	require.Equal(t, &WindowStats{Requests: 31, Tokens: 700, Cost: 2.5, StandardCost: 3, UserCost: 1.25}, progress.WindowStats)
+	require.Nil(t, progress.ResetsAt)
+	require.Nil(t, progress.WindowMinutes)
+	require.Nil(t, progress.UtilizationSampledAt)
+	require.Nil(t, progress.Prediction)
+}
+
 func TestOpenAICodexUsageMissingWindowsDoNotUseStatsFallback(t *testing.T) {
 	for _, parentType := range []string{AccountTypeOAuth, AccountTypeWeb} {
 		t.Run(parentType, func(t *testing.T) {

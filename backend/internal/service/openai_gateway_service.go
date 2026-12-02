@@ -125,23 +125,27 @@ var codexCLIOnlyDebugHeaderWhitelist = []string{
 
 // OpenAICodexUsageSnapshot represents Codex API usage limits from response headers
 type OpenAICodexUsageSnapshot struct {
-	PrimaryUsedPercent          *float64 `json:"primary_used_percent,omitempty"`
-	PrimaryResetAfterSeconds    *int     `json:"primary_reset_after_seconds,omitempty"`
-	PrimaryWindowMinutes        *int     `json:"primary_window_minutes,omitempty"`
-	SecondaryUsedPercent        *float64 `json:"secondary_used_percent,omitempty"`
-	SecondaryResetAfterSeconds  *int     `json:"secondary_reset_after_seconds,omitempty"`
-	SecondaryWindowMinutes      *int     `json:"secondary_window_minutes,omitempty"`
-	PrimaryOverSecondaryPercent *float64 `json:"primary_over_secondary_percent,omitempty"`
-	UpdatedAt                   string   `json:"updated_at,omitempty"`
+	PrimaryUsedPercent          *float64   `json:"primary_used_percent,omitempty"`
+	PrimaryResetAfterSeconds    *int       `json:"primary_reset_after_seconds,omitempty"`
+	PrimaryResetAt              *time.Time `json:"primary_reset_at,omitempty"`
+	PrimaryWindowMinutes        *int       `json:"primary_window_minutes,omitempty"`
+	SecondaryUsedPercent        *float64   `json:"secondary_used_percent,omitempty"`
+	SecondaryResetAfterSeconds  *int       `json:"secondary_reset_after_seconds,omitempty"`
+	SecondaryResetAt            *time.Time `json:"secondary_reset_at,omitempty"`
+	SecondaryWindowMinutes      *int       `json:"secondary_window_minutes,omitempty"`
+	PrimaryOverSecondaryPercent *float64   `json:"primary_over_secondary_percent,omitempty"`
+	UpdatedAt                   string     `json:"updated_at,omitempty"`
 }
 
 // NormalizedCodexLimits contains normalized 5h/7d rate limit data
 type NormalizedCodexLimits struct {
 	Used5hPercent   *float64
 	Reset5hSeconds  *int
+	Reset5hAt       *time.Time
 	Window5hMinutes *int
 	Used7dPercent   *float64
 	Reset7dSeconds  *int
+	Reset7dAt       *time.Time
 	Window7dMinutes *int
 }
 
@@ -205,16 +209,20 @@ func (s *OpenAICodexUsageSnapshot) Normalize() *NormalizedCodexLimits {
 	if use5hFromPrimary {
 		result.Used5hPercent = s.PrimaryUsedPercent
 		result.Reset5hSeconds = s.PrimaryResetAfterSeconds
+		result.Reset5hAt = s.PrimaryResetAt
 		result.Window5hMinutes = s.PrimaryWindowMinutes
 		result.Used7dPercent = s.SecondaryUsedPercent
 		result.Reset7dSeconds = s.SecondaryResetAfterSeconds
+		result.Reset7dAt = s.SecondaryResetAt
 		result.Window7dMinutes = s.SecondaryWindowMinutes
 	} else if use7dFromPrimary {
 		result.Used7dPercent = s.PrimaryUsedPercent
 		result.Reset7dSeconds = s.PrimaryResetAfterSeconds
+		result.Reset7dAt = s.PrimaryResetAt
 		result.Window7dMinutes = s.PrimaryWindowMinutes
 		result.Used5hPercent = s.SecondaryUsedPercent
 		result.Reset5hSeconds = s.SecondaryResetAfterSeconds
+		result.Reset5hAt = s.SecondaryResetAt
 		result.Window5hMinutes = s.SecondaryWindowMinutes
 	}
 

@@ -58,20 +58,25 @@ func RunOpenAIQuotaResetPostProcess(
 	} else if _, err := recoverer.RecoverAccountState(ctx, recoveryID, AccountRecoveryOptions{InvalidateToken: true, PreserveIntelligenceCooldown: true}); err != nil {
 		slog.Warn("openai_quota_reset_account_recovery_failed", "account_id", accountID, "error_code", infraerrors.Reason(err))
 		result.WarningCode = OpenAIQuotaResetWarningAccountRecoveryFailed
-		return result
+	} else {
+		result.AccountStateRecovered = true
 	}
-	result.AccountStateRecovered = true
 
 	if quota != nil {
-		usage, usageErr := quota.QueryUsage(ctx, accountID)
+		postCtx := context.WithValue(ctx, quotaResetPostObservationKey{}, true)
+		usage, usageErr := quota.QueryUsage(postCtx, accountID)
 		switch {
 		case usageErr != nil || usage == nil:
 			slog.Warn("openai_quota_reset_cache_refresh_failed", "account_id", accountID, "error_code", infraerrors.Reason(usageErr))
-			result.WarningCode = OpenAIQuotaResetWarningCacheRefreshFailed
+			if result.WarningCode == "" {
+				result.WarningCode = OpenAIQuotaResetWarningCacheRefreshFailed
+			}
 		default:
 			if err := quota.CachePostResetSnapshot(ctx, accountID, usage); err != nil {
 				slog.Warn("openai_quota_reset_cache_refresh_failed", "account_id", accountID, "error_code", infraerrors.Reason(err))
-				result.WarningCode = OpenAIQuotaResetWarningCacheRefreshFailed
+				if result.WarningCode == "" {
+					result.WarningCode = OpenAIQuotaResetWarningCacheRefreshFailed
+				}
 			} else {
 				result.Quota = usage
 				result.CacheRefreshed = true

@@ -186,16 +186,26 @@ func TestOpenAIQuotaAutoResetService_AssessesIndependentWindows(t *testing.T) {
 
 type autoResetTestAccountRepo struct {
 	AccountRepository
-	mu      sync.Mutex
-	account *Account
+	mu       sync.Mutex
+	account  *Account
+	getCalls atomic.Int32
 }
 
 func (r *autoResetTestAccountRepo) GetByID(_ context.Context, id int64) (*Account, error) {
+	r.getCalls.Add(1)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	copy := *r.account
 	copy.Extra = cloneOpenAIAutoResetExtra(r.account.Extra)
 	return &copy, nil
+}
+
+func (r *autoResetTestAccountRepo) SetRateLimited(_ context.Context, _ int64, resetAt time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	r.account.RateLimitedAt, r.account.RateLimitResetAt, r.account.UpdatedAt = &now, &resetAt, now
+	return nil
 }
 
 func (r *autoResetTestAccountRepo) UpdateExtra(_ context.Context, id int64, updates map[string]any) error {
@@ -221,10 +231,14 @@ type autoResetTestQuota struct {
 	failFirst    bool
 	queryCalls   atomic.Int32
 	queryErr     error
+	onQuery      func()
 }
 
 func (q *autoResetTestQuota) QueryUsage(context.Context, int64) (*OpenAIQuotaUsage, error) {
 	q.queryCalls.Add(1)
+	if q.onQuery != nil {
+		q.onQuery()
+	}
 	if q.queryErr != nil {
 		return nil, q.queryErr
 	}
@@ -451,6 +465,42 @@ func TestOpenAIQuotaAutoResetService_ResetThresholdStillQueriesWhenCreditAvailab
 
 	require.NoError(t, service.evaluateAccount(context.Background(), 501))
 	require.Equal(t, int32(1), quota.queryCalls.Load(), "有卡时到达用卡阈值必须立即查询并进入用卡流程")
+}
+
+func TestOpenAIQuotaAutoResetService_SharesPostQueryAccountRead(t *testing.T) {
+	for _, disabledDuringQuery := range []bool{false, true} {
+		name := "enabled"
+		if disabledDuringQuery {
+			name = "disabled during query"
+		}
+		t.Run(name, func(t *testing.T) {
+			available := 0
+			if disabledDuringQuery {
+				available = 1
+			}
+			service, repo, quota := newResetThresholdTestFixture(t, nil, available)
+			quota.usage.RateLimit.SecondaryWindow.UsedPercent = 100
+			var readsAtQuery int32
+			quota.onQuery = func() {
+				readsAtQuery = repo.getCalls.Load()
+				if disabledDuringQuery {
+					repo.setExtraForTest(OpenAIAutoResetCreditEnabledExtraKey, false)
+				}
+			}
+			require.NoError(t, service.evaluateAccount(context.Background(), 501))
+			require.Equal(t, int32(1), quota.queryCalls.Load())
+			require.Equal(t, int32(1), readsAtQuery)
+			require.Equal(t, int32(1), repo.getCalls.Load()-readsAtQuery, "WHAM binding and configuration checks share the post-query account")
+			require.Equal(t, 100.0, repo.account.Extra["codex_7d_used_percent"], "the fresh snapshot is persisted before configuration evaluation")
+			require.Zero(t, quota.resetCalls.Load())
+			if disabledDuringQuery {
+				require.False(t, ResolveOpenAIAutoResetCreditConfig(repo.account).Enabled)
+				require.Equal(t, OpenAIAutoResetStatusChecking, repo.stateForTest().Status)
+			} else {
+				require.Equal(t, OpenAIAutoResetStatusNoCredit, repo.stateForTest().Status)
+			}
+		})
+	}
 }
 
 func TestOpenAIQuotaAutoResetService_QueryFailureBacksOffBeforeRetry(t *testing.T) {

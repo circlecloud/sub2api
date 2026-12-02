@@ -22,6 +22,7 @@ import {
   createExcelShadow,
   update,
   getById,
+  getUsage,
   bulkUpdate,
   confirmBatchDelete,
   exchangeOpenAIWebOAuthCode,
@@ -72,6 +73,30 @@ describe('admin accounts api', () => {
     get.mockReset()
     post.mockReset()
     put.mockReset()
+  })
+
+  it.each([true, { force: true }])('preserves legacy and options usage force requests (%j)', async options => {
+    const response = { five_hour: { utilization: 25 } }
+    get.mockResolvedValue({ data: response })
+
+    expect(await getUsage(42, 'active', options)).toBe(response)
+    expect(get).toHaveBeenLastCalledWith('/admin/accounts/42/usage', {
+      params: { source: 'active', force: true },
+    })
+    expect(await getUsage(42, undefined, options)).toBe(response)
+    expect(get).toHaveBeenLastCalledWith('/admin/accounts/42/usage', { params: { force: true } })
+    expect(get).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([undefined, false, {}, { force: false }])('keeps usage cache reads unforced (%j)', async options => {
+    const response = { five_hour: { utilization: 25 } }
+    get.mockResolvedValue({ data: response })
+
+    expect(await getUsage(42, 'passive', options)).toBe(response)
+    expect(get).toHaveBeenLastCalledWith('/admin/accounts/42/usage', { params: { source: 'passive' } })
+    expect(await getUsage(42, undefined, options)).toBe(response)
+    expect(get).toHaveBeenLastCalledWith('/admin/accounts/42/usage', { params: undefined })
+    expect(get).toHaveBeenCalledTimes(2)
   })
 
   it('sends a referral invitation once with a 90-second timeout and returns its data', async () => {

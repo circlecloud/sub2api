@@ -85,6 +85,14 @@ func (r *excelInitialUsageRepo) SetRateLimited(_ context.Context, id int64, rese
 	return nil
 }
 
+func (r *excelInitialUsageRepo) ClearRateLimit(_ context.Context, id int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.accounts[id].RateLimitedAt, r.accounts[id].RateLimitResetAt = nil, nil
+	r.clearCalls++
+	return nil
+}
+
 func (r *excelInitialUsageRepo) UpdateSessionWindowEnd(_ context.Context, id int64, resetAt time.Time) error {
 	return nil
 }
