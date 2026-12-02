@@ -559,6 +559,7 @@ export default {
         }
       },
       usageWindow: {
+        recentUsageLoadFailed: '最近用量加载失败',
         statsTitle: '5小时窗口用量统计',
         statsTitleDaily: '每日用量统计',
         geminiProDaily: 'Pro',

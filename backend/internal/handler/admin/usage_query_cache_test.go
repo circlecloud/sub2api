@@ -18,6 +18,12 @@ func TestUsageStatsCacheKey_StableAndDistinct(t *testing.T) {
 	require.NotEmpty(t, k1)
 	require.Equal(t, k1, k2, "same filters must produce same key")
 
+	withDisplayCost := base
+	withDisplayCost.AdminDisplayCost = true
+	require.NotEqual(t, k1, usageStatsCacheKey(withDisplayCost), "display and raw costs must not share a cache key")
+	withDisplayCost.AdminDisplayCost = false
+	require.Equal(t, k1, usageStatsCacheKey(withDisplayCost), "explicit false preserves default cost scope")
+
 	other := base
 	other.Model = "gpt-4o"
 	require.NotEqual(t, k1, usageStatsCacheKey(other), "different model must change key")

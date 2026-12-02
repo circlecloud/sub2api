@@ -191,11 +191,11 @@ func (s *DashboardService) GetModelStatsWithUsageFiltersBySource(ctx context.Con
 }
 
 func (s *DashboardService) GetGroupStatsWithFilters(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, requestType *int16, stream *bool, billingType *int8) ([]usagestats.GroupStat, error) {
-	stats, err := s.usageRepo.GetGroupStatsWithFilters(ctx, startTime, endTime, userID, apiKeyID, accountID, groupID, requestType, stream, billingType)
-	if err != nil {
-		return nil, fmt.Errorf("get group stats with filters: %w", err)
-	}
-	return stats, nil
+	return s.GetGroupStatsWithUsageFilters(ctx, startTime, endTime, usagestats.UsageLogFilters{
+		AdminDisplayCost: true,
+		UserID:           userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
+		RequestType: requestType, Stream: stream, BillingType: billingType,
+	})
 }
 
 func (s *DashboardService) GetGroupStatsWithUsageFilters(ctx context.Context, startTime, endTime time.Time, filters usagestats.UsageLogFilters) ([]usagestats.GroupStat, error) {
@@ -209,7 +209,11 @@ func (s *DashboardService) GetGroupStatsWithUsageFilters(ctx context.Context, st
 		}
 		return stats, nil
 	}
-	return s.GetGroupStatsWithFilters(ctx, startTime, endTime, filters.UserID, filters.APIKeyID, filters.AccountID, filters.GroupID, filters.RequestType, filters.Stream, filters.BillingType)
+	stats, err := s.usageRepo.GetGroupStatsWithFilters(ctx, startTime, endTime, filters.UserID, filters.APIKeyID, filters.AccountID, filters.GroupID, filters.RequestType, filters.Stream, filters.BillingType)
+	if err != nil {
+		return nil, fmt.Errorf("get group stats with filters: %w", err)
+	}
+	return stats, nil
 }
 
 // GetGroupUsageSummary returns today's, yesterday's, and cumulative cost for all groups.

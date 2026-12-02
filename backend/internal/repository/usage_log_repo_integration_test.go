@@ -984,6 +984,48 @@ func (s *UsageLogRepoSuite) TestAccountUpstreamErrorCounts() {
 	s.Require().Equal(int64(1), daily[yesterday.Format("2006-01-02")])
 }
 
+func (s *UsageLogRepoSuite) TestAccountDailyUpstreamErrorsUseApplicationTimezone() {
+	useGroupUsageRepositoryTestTimezone(s.T(), "Asia/Shanghai")
+	_, err := s.tx.ExecContext(s.ctx, "SET LOCAL TIME ZONE 'UTC'")
+	s.Require().NoError(err)
+
+	user := mustCreateUser(s.T(), s.client, &service.User{Email: "upstream-error-timezone@test.com"})
+	key := mustCreateApiKey(s.T(), s.client, &service.APIKey{UserID: user.ID, Key: "sk-upstream-error-timezone", Name: "k"})
+	account := mustCreateAccount(s.T(), s.client, &service.Account{Name: "upstream-error-timezone"})
+	start := time.Date(2026, 11, 29, 0, 0, 0, 0, timezone.Location())
+	midnight := start.AddDate(0, 0, 1)
+	end := start.AddDate(0, 0, 2)
+
+	// These instants share a UTC date but belong to different application days.
+	for _, createdAt := range []time.Time{midnight.Add(-time.Second), midnight} {
+		s.createUsageLog(user, key, account, 10, 20, 0.5, createdAt)
+	}
+	for _, createdAt := range []time.Time{start.Add(-time.Second), midnight.Add(-time.Second), midnight, end} {
+		_, err := s.tx.ExecContext(s.ctx, `
+			INSERT INTO ops_error_logs (
+				account_id, error_phase, error_type, severity, status_code, error_owner, is_business_limited, created_at
+			) VALUES ($1, 'upstream', 'upstream_error', 'P2', 502, 'provider', false, $2)`,
+			account.ID, createdAt,
+		)
+		s.Require().NoError(err)
+	}
+
+	usage, err := s.repo.GetAccountUsageStats(s.ctx, account.ID, start, end)
+	s.Require().NoError(err)
+	s.Require().Len(usage.History, 2)
+	s.Require().Equal(start.Format("2006-01-02"), usage.History[0].Date)
+	s.Require().Equal(midnight.Format("2006-01-02"), usage.History[1].Date)
+	s.Require().Equal(int64(1), usage.History[0].Requests)
+	s.Require().Equal(int64(1), usage.History[1].Requests)
+
+	daily, err := s.repo.GetAccountDailyUpstreamErrorCounts(s.ctx, account.ID, start, end)
+	s.Require().NoError(err)
+	s.Require().Equal(map[string]int64{
+		usage.History[0].Date: 1,
+		usage.History[1].Date: 1,
+	}, daily, "error history must share usage day boundaries and exclude both out-of-range rows")
+}
+
 func (s *UsageLogRepoSuite) TestDashboardAggregationConsistency() {
 	now := time.Now().UTC().Truncate(time.Second)
 	// 使用固定的时间偏移确保 hour1 和 hour2 在同一天且都在过去
@@ -1617,6 +1659,11 @@ func (s *UsageLogRepoSuite) TestGetAccountUsageStats() {
 	s.Require().Equal(int64(2), resp.Summary.TotalRequests)
 	s.Require().Equal(int64(450), resp.Summary.TotalTokens)
 	s.Require().Len(resp.Models, 2)
+	s.Require().Len(resp.Groups, 1)
+	s.Require().Equal(int64(0), resp.Groups[0].GroupID)
+	s.Require().Empty(resp.Groups[0].GroupName)
+	s.Require().Equal(int64(2), resp.Groups[0].Requests)
+	s.Require().Equal(int64(450), resp.Groups[0].TotalTokens)
 }
 
 func (s *UsageLogRepoSuite) TestGetAccountUsageStats_EmptyRange() {
@@ -1631,6 +1678,8 @@ func (s *UsageLogRepoSuite) TestGetAccountUsageStats_EmptyRange() {
 
 	s.Require().Len(resp.History, 0)
 	s.Require().Equal(int64(0), resp.Summary.TotalRequests)
+	s.Require().NotNil(resp.Groups)
+	s.Require().Empty(resp.Groups)
 }
 
 // --- GetUserUsageTrend ---

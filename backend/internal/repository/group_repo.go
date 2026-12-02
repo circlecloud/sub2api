@@ -204,11 +204,26 @@ func mergeGroupManagedExtra(ctx context.Context, executor sqlExecutor, item *ser
 		return nil
 	}
 	item.NormalizeExtra()
+	actualCostMultiplier := item.SubscriptionActualCostMultiplier()
 	_, err := executor.ExecContext(ctx, `
 		UPDATE groups
 		SET extra = jsonb_set(
 			COALESCE(extra, '{}'::jsonb),
 			'{subscription}',
+			CASE
+				WHEN $4::boolean THEN
+					(CASE WHEN jsonb_typeof(extra->'subscription') = 'object' THEN extra->'subscription' ELSE '{}'::jsonb END)
+					|| jsonb_build_object(
+						'reset_type', $2::text,
+						'concurrency', $3::integer,
+						'actual_cost_multiplier', $5::double precision
+					)
+				ELSE
+					(
+						(CASE WHEN jsonb_typeof(extra->'subscription') = 'object' THEN extra->'subscription' ELSE '{}'::jsonb END)
+						|| jsonb_build_object('reset_type', $2::text, 'concurrency', $3::integer)
+					) - 'actual_cost_multiplier'
+			END,
 			true
 		WHERE id = $1
 	`, item.ID, string(item.SubscriptionResetType()), item.SubscriptionConcurrencyValue(), actualCostMultiplier != nil, actualCostMultiplier, item.Extra.ImageTokenBillingEnabled)

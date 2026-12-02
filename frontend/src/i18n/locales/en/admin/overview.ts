@@ -1078,6 +1078,10 @@ export default {
         subscription: 'Subscription (Quota)',
         concurrency: 'Subscription Concurrency',
         concurrencyShort: '{count} concurrent',
+        actualCostMultiplier: 'Admin Display Revenue/Cost Multiplier',
+        actualCostMultiplierDefault: 'Leave blank to display the actual cost',
+        actualCostMultiplierHint:
+          'Only adjusts values shown in admin usage lists and exports. It does not affect balance or subscription quota deductions, or rewrite database actual_cost.',
         resetType: 'Quota Reset Schedule',
         resetRequest: 'Rolling from request time',
         resetCalendar: 'Natural calendar period',

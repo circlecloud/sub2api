@@ -44,6 +44,68 @@ func newUserBreakdownRouter(repo *userBreakdownRepoCapture) *gin.Engine {
 	return router
 }
 
+func TestGetUserBreakdown_CostScope(t *testing.T) {
+	for _, tc := range []struct {
+		query  string
+		status int
+		scope  string
+	}{
+		{"account_id=12&group_id=42", 200, ""},
+		{"account_id=12&group_id=42&cost_scope=account", 200, "account"},
+		{"account_id=12&cost_scope=invalid", 400, ""},
+		{"cost_scope=account", 400, ""},
+		{"account_id=0&cost_scope=account", 400, ""},
+		{"account_id=-1&cost_scope=account", 400, ""},
+		{"account_id=bad&cost_scope=account", 400, ""},
+		{"account_id=999999999999999999999&cost_scope=account", 400, ""},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			repo := &userBreakdownRepoCapture{}
+			w := httptest.NewRecorder()
+			newUserBreakdownRouter(repo).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/admin/dashboard/user-breakdown?"+tc.query, nil))
+			require.Equal(t, tc.status, w.Code)
+			if tc.status == 200 {
+				require.Equal(t, tc.scope, repo.capturedDim.CostScope)
+				require.Equal(t, int64(12), repo.capturedDim.AccountID)
+				require.Equal(t, int64(42), repo.capturedDim.GroupID)
+			} else {
+				require.Zero(t, repo.capturedLimit)
+			}
+		})
+	}
+}
+
+func TestParseTimeRange_CalendarDayBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		date, next string
+		hours      time.Duration
+	}{
+		{"2026-02-10", "2026-02-11", 24},
+		{"2026-03-08", "2026-03-09", 23},
+		{"2026-11-01", "2026-11-02", 25},
+	} {
+		t.Run(tc.date, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodGet, "/admin/dashboard/user-breakdown?timezone=America/New_York&start_date="+tc.date+"&end_date="+tc.date, nil)
+			start, end := parseTimeRange(c)
+			require.Equal(t, tc.hours*time.Hour, end.Sub(start))
+			require.Equal(t, tc.next, end.Format("2006-01-02"))
+			require.Zero(t, start.Hour())
+			require.Zero(t, end.Hour())
+			require.Equal(t, "America/New_York", start.Location().String())
+			newUserBreakdownRouter(&userBreakdownRepoCapture{}).ServeHTTP(w, c.Request)
+			var resp struct {
+				Data struct {
+					EndDate string `json:"end_date"`
+				} `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			require.Equal(t, tc.date, resp.Data.EndDate)
+		})
+	}
+}
+
 // --- tests ---
 
 func TestGetUserBreakdown_GroupIDFilter(t *testing.T) {

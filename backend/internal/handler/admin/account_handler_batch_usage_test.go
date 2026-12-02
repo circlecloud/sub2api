@@ -54,6 +54,40 @@ type accountStatsRangeRepo struct {
 	start, end time.Time
 }
 
+func (r *accountStatsRangeRepo) GetAccountUsageStats(_ context.Context, id int64, start, end time.Time) (*usagestats.AccountUsageStatsResponse, error) {
+	r.accountID, r.start, r.end = id, start, end
+	return &usagestats.AccountUsageStatsResponse{}, nil // Empty history must still carry the actual range.
+}
+
+func TestAccountHandlerGetStats_QueryRangeMetadata(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		query string
+		days  int
+	}{{"", 30}, {"?days=1", 1}, {"?days=90", 90}, {"?days=invalid", 30}} {
+		t.Run(tc.query, func(t *testing.T) {
+			repo := &accountStatsRangeRepo{}
+			svc := service.NewAccountUsageService(nil, repo, nil, nil, nil, nil, service.NewUsageCache())
+			h := &AccountHandler{accountUsageService: svc}
+			router := gin.New()
+			router.GET("/accounts/:id/stats", h.GetStats)
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/accounts/42/stats"+tc.query, nil))
+			require.Equal(t, http.StatusOK, w.Code)
+			var resp struct {
+				Data usagestats.AccountUsageStatsResponse `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			require.Equal(t, int64(42), repo.accountID)
+			require.Equal(t, repo.start.AddDate(0, 0, tc.days), repo.end)
+			require.Equal(t, repo.start.Format("2006-01-02"), resp.Data.StartDate)
+			require.Equal(t, repo.end.AddDate(0, 0, -1).Format("2006-01-02"), resp.Data.EndDate)
+			require.Equal(t, repo.start.Location().String(), resp.Data.Timezone)
+			require.Empty(t, resp.Data.History)
+		})
+	}
+}
+
 func TestAccountHandlerGetBatchUsage_PreservesAutomaticAndForcedSemantics(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

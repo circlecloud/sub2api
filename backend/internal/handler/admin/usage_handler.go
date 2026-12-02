@@ -345,6 +345,7 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 
 	// Build filters and call GetStatsWithFilters
 	filters := usagestats.UsageLogFilters{
+		AdminDisplayCost:      true,
 		UserID:                userID,
 		APIKeyID:              apiKeyID,
 		AccountID:             accountID,

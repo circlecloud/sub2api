@@ -447,6 +447,15 @@
         <!-- Model Distribution -->
         <ModelDistributionChart :model-stats="stats.models" :loading="false" />
 
+        <GroupDistributionChart
+          :group-stats="stats.groups || []"
+          :loading="false"
+          :enable-breakdown="canBreakdown"
+          :start-date="stats.start_date"
+          :end-date="stats.end_date"
+          :filters="breakdownFilters"
+        />
+
         <EndpointDistributionChart
           :endpoint-stats="stats.endpoints || []"
           :loading="false"
@@ -501,6 +510,7 @@ import { Line } from 'vue-chartjs'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
 import ModelDistributionChart from '@/components/charts/ModelDistributionChart.vue'
+import GroupDistributionChart from '@/components/charts/GroupDistributionChart.vue'
 import EndpointDistributionChart from '@/components/charts/EndpointDistributionChart.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { adminAPI } from '@/api/admin'
@@ -530,6 +540,16 @@ const emit = defineEmits<{
 
 const loading = ref(false)
 const stats = ref<AccountUsageStatsResponse | null>(null)
+const canBreakdown = computed(() => Boolean(
+  props.account && props.account.id > 0 && stats.value?.start_date &&
+  stats.value?.end_date && stats.value?.timezone
+))
+const breakdownFilters = computed(() => ({
+  account_id: props.account?.id,
+  timezone: stats.value?.timezone,
+  cost_scope: 'account' as const
+}))
+let statsRequestSeq = 0
 
 // Dark mode detection
 const isDarkMode = computed(() => {
@@ -678,31 +698,27 @@ const lineChartOptions = computed(() => ({
   }
 }))
 
-// Load stats when modal opens
-watch(
-  () => props.show,
-  async (newVal) => {
-    if (newVal && props.account) {
-      await loadStats()
-    } else {
-      stats.value = null
-    }
-  }
-)
-
 const loadStats = async () => {
-  if (!props.account) return
+  const requestSeq = ++statsRequestSeq
+  stats.value = null
+  loading.value = false
+  if (!props.show || !props.account) return
 
   loading.value = true
   try {
-    stats.value = await adminAPI.accounts.getStats(props.account.id, 30)
+    const result = await adminAPI.accounts.getStats(props.account.id, 30)
+    if (requestSeq !== statsRequestSeq) return
+    stats.value = result
   } catch (error) {
+    if (requestSeq !== statsRequestSeq) return
     console.error('Failed to load account stats:', error)
-    stats.value = null
   } finally {
-    loading.value = false
+    if (requestSeq === statsRequestSeq) loading.value = false
   }
 }
+
+// Clear the chart on reload so its existing breakdown state cannot be reused.
+watch(() => [props.show, props.account?.id], loadStats, { immediate: true })
 
 const handleClose = () => {
   emit('close')

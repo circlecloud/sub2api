@@ -25,6 +25,29 @@ describe('usageServiceTier utils', () => {
     expect(formatUsageServiceTier('custom-tier')).toBe('custom-tier')
   })
 
+  it('calculates direction-specific and compact display multipliers', () => {
+    expect(getUsageServiceTierInputBillingMultiplier(null)).toBe(1)
+    expect(getUsageServiceTierOutputBillingMultiplier(null)).toBe(1)
+    expect(getUsageServiceTierInputBillingMultiplier('fast')).toBe(2)
+    expect(getUsageServiceTierOutputBillingMultiplier('priority')).toBe(2)
+    expect(getUsageLongContextInputBillingMultiplier(false)).toBe(1)
+    expect(getUsageLongContextOutputBillingMultiplier(false)).toBe(1)
+    expect(getUsageLongContextInputBillingMultiplier(true)).toBe(2)
+    expect(getUsageLongContextOutputBillingMultiplier(true)).toBe(1.5)
+
+    expect([getUsageInputBillingMultiplier(null, false), getUsageOutputBillingMultiplier(null, false)]).toEqual([1, 1])
+    expect([getUsageInputBillingMultiplier('fast', false), getUsageOutputBillingMultiplier('fast', false)]).toEqual([2, 2])
+    expect([getUsageInputBillingMultiplier(null, true), getUsageOutputBillingMultiplier(null, true)]).toEqual([2, 1.5])
+    expect([getUsageInputBillingMultiplier('fast', true), getUsageOutputBillingMultiplier('fast', true)]).toEqual([4, 3])
+
+    expect(getUsageBillingMultiplier(null, false)).toBeNull()
+    expect(getUsageBillingMultiplier('fast', false)).toBe(2)
+    expect(getUsageBillingMultiplier(null, true)).toBe(2)
+    expect(getUsageBillingMultiplier('fast', true)).toBe(4)
+    expect(getUsageBillingMultiplier('flex', false)).toBeNull()
+    expect(getUsageBillingMultiplier('flex', true)).toBe(2)
+  })
+
   it('maps tiers to translated labels', () => {
     const translate = (key: string) => ({
       'usage.serviceTierPriority': 'Fast',

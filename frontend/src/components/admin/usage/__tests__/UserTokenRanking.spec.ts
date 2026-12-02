@@ -52,6 +52,7 @@ describe('UserTokenRanking', () => {
     await flushPromises()
 
     expect(getUserBreakdown).toHaveBeenCalledWith(expect.objectContaining({
+      admin_display_cost: true,
       group_id: 3,
       model: 'claude-fable-5',
       start_date: '2026-07-01',

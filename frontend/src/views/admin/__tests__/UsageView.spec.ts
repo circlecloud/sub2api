@@ -392,6 +392,7 @@ describe('admin UsageView distribution metric toggles', () => {
     vi.advanceTimersByTime(120)
     await flushPromises()
     expect((wrapper.vm as any).requestedModelStats).toEqual([{ model: 'A', total_tokens: 10 }])
+    expect(wrapper.findComponent(GroupDistributionChartStub).props('compactZeroGroupCost')).toBe(true)
 
     // 刷新:让第二次 getModelStats 处于 pending,断言旧数据 A 仍在(不被清空成 [])
     let resolveSecond: (v: any) => void = () => {}
@@ -440,6 +441,7 @@ describe('admin UsageView distribution metric toggles', () => {
       end_date: formatLocalDate(now),
       granularity: 'hour'
     }))
+    expect(getModelStats).toHaveBeenCalledWith(expect.objectContaining({ admin_display_cost: true }))
 
     const modelChart = wrapper.find('[data-test="model-chart"]')
     const groupChart = wrapper.find('[data-test="group-chart"]')
@@ -460,6 +462,61 @@ describe('admin UsageView distribution metric toggles', () => {
     expect(modelChart.find('.metric').text()).toBe('actual_cost')
     expect(groupChart.find('.metric').text()).toBe('actual_cost')
     expect(getSnapshotV2).toHaveBeenCalledTimes(1)
+  })
+
+  it('exports display actual cost first, including zero, and falls back to actual cost', async () => {
+    const makeLog = (requestId: string, actualCost: number, displayActualCost?: number) => ({
+      created_at: '2026-06-05T00:00:00Z',
+      user: { email: 'user@example.com' },
+      api_key: { name: 'key' },
+      account: { name: 'account' },
+      model: 'gpt-5.4',
+      request_type: 'sync',
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      image_count: 0,
+      image_input_count: 0,
+      file_input_count: 0,
+      input_cost: 0,
+      output_cost: 0,
+      cache_read_cost: 0,
+      cache_creation_cost: 0,
+      rate_multiplier: 1,
+      account_rate_multiplier: 1,
+      total_cost: actualCost,
+      actual_cost: actualCost,
+      ...(displayActualCost === undefined ? {} : { display_actual_cost: displayActualCost }),
+      account_stats_cost: actualCost,
+      duration_ms: 10,
+      request_id: requestId,
+    })
+    adminUsageList.mockResolvedValueOnce({
+      items: [
+        makeLog('req-display-nonzero', 0.4, 0.1),
+        makeLog('req-display-zero', 0.4, 0),
+        makeLog('req-display-fallback', 0.25),
+      ],
+      total: 3,
+      pages: 1,
+    })
+
+    const wrapper = mountUsageView()
+    await flushPromises()
+
+    const setupState = (wrapper.vm as any).$?.setupState
+    await setupState.exportToExcel()
+    await flushPromises()
+
+    const headers = (aoaToSheet.mock.calls[0][0] as unknown[][])[0]
+    const rows = sheetAddAoa.mock.calls[0][1] as unknown[][]
+    const userBilledIndex = headers.indexOf('usage.userBilled')
+    expect(rows.map((row) => row[userBilledIndex])).toEqual([
+      '0.100000',
+      '0.000000',
+      '0.250000',
+    ])
   })
 })
 

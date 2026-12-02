@@ -144,6 +144,7 @@ const load = async () => {
   try {
     const params: UserBreakdownParams = {
       ...props.filters,
+      admin_display_cost: true,
       start_date: props.startDate,
       end_date: props.endDate,
       sort_by: sortBy.value,

@@ -326,8 +326,22 @@ func TestCalculateStatsCost_TokenBilling_WithImageOutput(t *testing.T) {
 	}
 	result := calculateStatsCost(pricing, tokens, 1)
 	require.NotNil(t, result)
-	// 100*0.001 + 50*0.002 + 10*0.01 = 0.1 + 0.1 + 0.1 = 0.3
-	require.InDelta(t, 0.3, *result, 1e-12)
+	// OutputTokens is aggregate; bill only 40 text output tokens plus 10 image output tokens.
+	// 100*0.001 + 40*0.002 + 10*0.01 = 0.1 + 0.08 + 0.1 = 0.28
+	require.InDelta(t, 0.28, *result, 1e-12)
+}
+
+func TestCalculateStatsCost_TokenBilling_ImageOutputFallsBackToOutputPrice(t *testing.T) {
+	pricing := &ChannelModelPricing{
+		BillingMode: BillingModeToken,
+		InputPrice:  testPtrFloat64(0.001),
+		OutputPrice: testPtrFloat64(0.002),
+	}
+	tokens := UsageTokens{InputTokens: 100, OutputTokens: 50, ImageOutputTokens: 10}
+	result := calculateStatsCost(pricing, tokens, 1)
+	require.NotNil(t, result)
+	// 100*0.001 + 40*0.002 + 10*0.002 = 0.2
+	require.InDelta(t, 0.2, *result, 1e-12)
 }
 
 func TestCalculateStatsCost_TokenBilling_PartialPricesNil(t *testing.T) {
@@ -693,6 +707,21 @@ func TestTryModelFilePricing_WithImageOutput(t *testing.T) {
 	// ImageOutputTokens 是 OutputTokens 的子集，先扣除再按图片单价计。
 	// 100*0.001 + (50-10)*0.002 + 10*0.01 = 0.1 + 0.08 + 0.1 = 0.28
 	require.InDelta(t, 0.28, *result, 1e-12)
+}
+
+func TestTryModelFilePricing_ImageOutputFallsBackToOutputPrice(t *testing.T) {
+	bs := newTestBillingServiceWithPrices(map[string]*ModelPricing{
+		"claude-sonnet-4": {
+			InputPricePerToken:  0.001,
+			OutputPricePerToken: 0.002,
+		},
+	})
+	tokens := UsageTokens{InputTokens: 100, OutputTokens: 50, ImageOutputTokens: 10}
+	result := tryModelFilePricing(bs, "claude-sonnet-4", tokens, "", time.Time{}, true)
+	require.NotNil(t, result)
+	// 图片输出未单独配置价格时回退到文本输出价。
+	// 100*0.001 + 40*0.002 + 10*0.002 = 0.2
+	require.InDelta(t, 0.2, *result, 1e-12)
 }
 
 func TestTryModelFilePricing_WithCacheTokens(t *testing.T) {

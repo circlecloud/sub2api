@@ -19,6 +19,7 @@ type GroupExtra struct {
 type GroupSubscriptionExtra struct {
 	ResetType               SubscriptionResetType `json:"reset_type,omitempty"`
 	Concurrency             *int                  `json:"concurrency,omitempty"`
+	ActualCostMultiplier    *float64              `json:"actual_cost_multiplier,omitempty"`
 	actualCostMultiplierSet bool
 	unknown                 map[string]json.RawMessage
 }
@@ -60,6 +61,8 @@ func (e GroupExtra) MarshalJSON() ([]byte, error) {
 func (e *GroupSubscriptionExtra) UnmarshalJSON(data []byte) error {
 	e.ResetType = ""
 	e.Concurrency = nil
+	e.ActualCostMultiplier = nil
+	e.actualCostMultiplierSet = false
 	e.unknown = nil
 	var raw map[string]json.RawMessage
 	if len(data) == 0 || string(data) == "null" {
@@ -85,6 +88,17 @@ func (e *GroupSubscriptionExtra) UnmarshalJSON(data []byte) error {
 		}
 		delete(e.unknown, "concurrency")
 	}
+	if value, ok := raw["actual_cost_multiplier"]; ok {
+		e.actualCostMultiplierSet = true
+		if string(value) != "null" {
+			var multiplier float64
+			if err := json.Unmarshal(value, &multiplier); err != nil {
+				return err
+			}
+			e.ActualCostMultiplier = &multiplier
+		}
+		delete(e.unknown, "actual_cost_multiplier")
+	}
 	return nil
 }
 
@@ -97,6 +111,10 @@ func (e GroupSubscriptionExtra) MarshalJSON() ([]byte, error) {
 	if e.Concurrency != nil {
 		value, _ := json.Marshal(*e.Concurrency)
 		raw["concurrency"] = value
+	}
+	if e.ActualCostMultiplier != nil {
+		value, _ := json.Marshal(*e.ActualCostMultiplier)
+		raw["actual_cost_multiplier"] = value
 	}
 	return json.Marshal(raw)
 }
@@ -117,6 +135,10 @@ func (e GroupExtra) Clone() GroupExtra {
 		if e.Subscription.Concurrency != nil {
 			value := *e.Subscription.Concurrency
 			subscription.Concurrency = &value
+		}
+		if e.Subscription.ActualCostMultiplier != nil {
+			value := *e.Subscription.ActualCostMultiplier
+			subscription.ActualCostMultiplier = &value
 		}
 		out.Subscription = &subscription
 	}
@@ -146,6 +168,13 @@ func (e GroupExtra) ValidateManagedPatch() error {
 	return e.Validate()
 }
 
+func (e GroupExtra) SubscriptionActualCostMultiplier() (*float64, bool) {
+	if e.Subscription == nil {
+		return nil, false
+	}
+	return e.Subscription.ActualCostMultiplier, e.Subscription.actualCostMultiplierSet || e.Subscription.ActualCostMultiplier != nil
+}
+
 func (e GroupExtra) Validate() error {
 	if e.Subscription == nil {
 		return nil
@@ -155,6 +184,12 @@ func (e GroupExtra) Validate() error {
 	}
 	if e.Subscription.Concurrency != nil && *e.Subscription.Concurrency < 0 {
 		return errors.New("subscription.concurrency must be >= 0")
+	}
+	if e.Subscription.ActualCostMultiplier != nil {
+		value := *e.Subscription.ActualCostMultiplier
+		if value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+			return errors.New("subscription.actual_cost_multiplier must be finite and >= 0")
+		}
 	}
 	return nil
 }
@@ -174,6 +209,14 @@ func (e GroupExtra) MergeManaged(patch GroupExtra) GroupExtra {
 	if patch.Subscription.Concurrency != nil {
 		value := *patch.Subscription.Concurrency
 		out.Subscription.Concurrency = &value
+	}
+	if patch.Subscription.actualCostMultiplierSet || patch.Subscription.ActualCostMultiplier != nil {
+		out.Subscription.actualCostMultiplierSet = true
+		out.Subscription.ActualCostMultiplier = nil
+		if patch.Subscription.ActualCostMultiplier != nil {
+			value := *patch.Subscription.ActualCostMultiplier
+			out.Subscription.ActualCostMultiplier = &value
+		}
 	}
 	return out
 }

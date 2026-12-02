@@ -38,6 +38,8 @@
           />
           <GroupDistributionChart
             v-model:metric="groupDistributionMetric"
+            :show-source-toggle="true"
+            compact-zero-group-cost
             :group-stats="groupStats"
             :loading="chartsLoading"
             :show-metric-toggle="true"
@@ -457,7 +459,7 @@ const loadModelStats = async (source: ModelDistributionSource, force = false) =>
 	  upstream_model_mismatch: filters.value.upstream_model_mismatch,
     }
 
-    const response = await adminAPI.dashboard.getModelStats({ ...baseParams, model_source: source })
+    const response = await adminAPI.dashboard.getModelStats({ ...baseParams, model_source: source, admin_display_cost: true })
 
     if (seq !== modelStatsReqSeq) return
 

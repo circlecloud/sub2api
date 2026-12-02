@@ -8,6 +8,120 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+
+func TestUsageLogFromServiceAdmin_DisplayActualCostSemantics(t *testing.T) {
+	t.Parallel()
+
+	groupWithMultiplier := func(multiplier float64) *service.Group {
+		return &service.Group{Extra: domain.GroupExtra{Subscription: &domain.GroupSubscriptionExtra{
+			ActualCostMultiplier: &multiplier,
+		}}}
+	}
+
+	const originalActualCost = 17.25
+	cases := []struct {
+		name     string
+		log      *service.UsageLog
+		expected *float64
+	}{
+		{
+			name: "subscription multiplier without subscription ID",
+			log: &service.UsageLog{
+				BillingType: service.BillingTypeSubscription,
+				Group:       groupWithMultiplier(1.5),
+				TotalCost:   2,
+				ActualCost:  originalActualCost,
+			},
+			expected: f64Ptr(3),
+		},
+		{
+			name: "explicit zero multiplier",
+			log: &service.UsageLog{
+				BillingType: service.BillingTypeSubscription,
+				Group:       groupWithMultiplier(0),
+				TotalCost:   2,
+				ActualCost:  originalActualCost,
+			},
+			expected: f64Ptr(0),
+		},
+		{
+			name: "balance billing",
+			log: &service.UsageLog{
+				BillingType: service.BillingTypeBalance,
+				Group:       groupWithMultiplier(1.5),
+				TotalCost:   2,
+				ActualCost:  originalActualCost,
+			},
+		},
+		{
+			name: "missing group",
+			log: &service.UsageLog{
+				BillingType: service.BillingTypeSubscription,
+				TotalCost:   2,
+				ActualCost:  originalActualCost,
+			},
+		},
+		{
+			name: "missing multiplier",
+			log: &service.UsageLog{
+				BillingType: service.BillingTypeSubscription,
+				Group:       &service.Group{},
+				TotalCost:   2,
+				ActualCost:  originalActualCost,
+			},
+		},
+		{
+			name: "negative multiplier",
+			log: &service.UsageLog{
+				BillingType: service.BillingTypeSubscription,
+				Group:       groupWithMultiplier(-0.5),
+				TotalCost:   2,
+				ActualCost:  originalActualCost,
+			},
+		},
+		{
+			name: "NaN multiplier",
+			log: &service.UsageLog{
+				BillingType: service.BillingTypeSubscription,
+				Group:       groupWithMultiplier(math.NaN()),
+				TotalCost:   2,
+				ActualCost:  originalActualCost,
+			},
+		},
+		{
+			name: "positive infinity multiplier",
+			log: &service.UsageLog{
+				BillingType: service.BillingTypeSubscription,
+				Group:       groupWithMultiplier(math.Inf(1)),
+				TotalCost:   2,
+				ActualCost:  originalActualCost,
+			},
+		},
+		{
+			name: "negative infinity multiplier",
+			log: &service.UsageLog{
+				BillingType: service.BillingTypeSubscription,
+				Group:       groupWithMultiplier(math.Inf(-1)),
+				TotalCost:   2,
+				ActualCost:  originalActualCost,
+			},
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			dto := UsageLogFromServiceAdmin(tt.log)
+			require.Equal(t, originalActualCost, tt.log.ActualCost, "mapping display cost must not mutate the service log")
+			require.Equal(t, originalActualCost, dto.ActualCost)
+
+			if tt.expected == nil {
+				require.Nil(t, dto.DisplayActualCost)
+				return
+			}
+			require.NotNil(t, dto.DisplayActualCost)
+			require.InDelta(t, *tt.expected, *dto.DisplayActualCost, 1e-12)
+		})
+	}
+}
 func TestUsageLogFromService_IncludesOpenAIWSMode(t *testing.T) {
 	t.Parallel()
 

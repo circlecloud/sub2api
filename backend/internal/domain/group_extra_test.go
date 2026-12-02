@@ -1,6 +1,9 @@
 package domain
 
 import (
+	"encoding/json"
+	"math"
+	"testing"
 
 	"github.com/stretchr/testify/require"
 )
@@ -65,4 +68,20 @@ func TestGroupExtraManagedPatchAndValidation(t *testing.T) {
 		invalidMultiplier := GroupExtra{Subscription: &GroupSubscriptionExtra{ActualCostMultiplier: &invalid}}
 		require.ErrorContains(t, invalidMultiplier.ValidateManagedPatch(), "actual_cost_multiplier")
 	}
+}
+
+func TestGroupExtraActualCostMultiplierExplicitNullClearsValue(t *testing.T) {
+	var base GroupExtra
+	require.NoError(t, json.Unmarshal([]byte(`{"subscription":{"actual_cost_multiplier":2}}`), &base))
+	var patch GroupExtra
+	require.NoError(t, json.Unmarshal([]byte(`{"subscription":{"actual_cost_multiplier":null}}`), &patch))
+
+	merged := base.MergeManaged(patch)
+	multiplier, configured := merged.SubscriptionActualCostMultiplier()
+	require.True(t, configured)
+	require.Nil(t, multiplier)
+
+	raw, err := json.Marshal(merged)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"subscription":{}}`, string(raw))
 }

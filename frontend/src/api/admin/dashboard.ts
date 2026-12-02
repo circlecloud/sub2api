@@ -78,6 +78,7 @@ export async function getUsageTrend(params?: TrendParams): Promise<TrendResponse
 }
 
 export interface ModelStatsParams {
+  admin_display_cost?: boolean
   start_date?: string
   end_date?: string
   user_id?: number
@@ -130,6 +131,7 @@ export interface GroupStatsResponse {
 }
 
 export interface DashboardSnapshotV2Params extends TrendParams {
+  admin_display_cost?: boolean
   include_stats?: boolean
   include_trend?: boolean
   include_model_stats?: boolean
@@ -165,6 +167,9 @@ export async function getGroupStats(params?: GroupStatsParams): Promise<GroupSta
 }
 
 export interface UserBreakdownParams {
+  admin_display_cost?: boolean
+  cost_scope?: 'account'
+  timezone?: string
   start_date?: string
   end_date?: string
   group_id?: number

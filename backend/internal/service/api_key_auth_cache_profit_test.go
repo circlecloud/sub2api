@@ -37,17 +37,31 @@ func profitAuthTestAPIKey() *APIKey {
 			Concurrency: 5,
 		},
 		Group: &Group{
-			ID:                   groupID,
-			Name:                 "VIP-roundtrip",
-			Platform:             PlatformOpenAI,
-			Status:               StatusActive,
-			Hydrated:             true,
-			RateMultiplier:       0.06,
-			SubscriptionType:     SubscriptionTypeStandard,
-			PeakRateEnabled:      false,
-			ProfitControlEnabled: true,
-			ProfitMinMargin:      0.2,
-			ProfitSafetyBuffer:   0.05,
+			ID:               groupID,
+			Name:             "VIP-roundtrip",
+			Platform:         PlatformOpenAI,
+			Status:           StatusActive,
+			Hydrated:         true,
+			RateMultiplier:   0.06,
+			SubscriptionType: SubscriptionTypeSubscription,
+			Extra: domain.GroupExtra{Subscription: &domain.GroupSubscriptionExtra{
+				ResetType:            domain.SubscriptionResetTypeCalendar,
+				Concurrency:          &subscriptionConcurrency,
+				ActualCostMultiplier: &subscriptionActualCostMultiplier,
+			}},
+			SubscriptionConcurrency:     7,
+			DailyLimitUSD:               &dailyLimit,
+			WeeklyLimitUSD:              &weeklyLimit,
+			MonthlyLimitUSD:             &monthlyLimit,
+			ForceOpenAIFast:             true,
+			FreeOpenAIFast:              true,
+			MaxReasoningEffort:          "high",
+			MaxReasoningEffortOverLimit: "deny",
+			ReasoningEffortMappings:     []ReasoningEffortMapping{{From: "xhigh", To: "high", MatchType: "prefix", Model: "gpt-5"}},
+			PeakRateEnabled:             false,
+			ProfitControlEnabled:        true,
+			ProfitMinMargin:             0.2,
+			ProfitSafetyBuffer:          0.05,
 		},
 	}
 }
@@ -118,6 +132,8 @@ func TestAPIKeyAuthSnapshotProfitControlRoundtrip(t *testing.T) {
 	require.Equal(t, "high", restored.Snapshot.Group.MaxReasoningEffort)
 	require.Equal(t, "deny", restored.Snapshot.Group.MaxReasoningEffortOverLimit)
 	require.Equal(t, []ReasoningEffortMapping{{From: "xhigh", To: "high", MatchType: "prefix", Model: "gpt-5"}}, restored.Snapshot.Group.ReasoningEffortMappings)
+	require.NotNil(t, restored.Snapshot.Group.SubscriptionActualCostMultiplier)
+	require.InDelta(t, 0.4, *restored.Snapshot.Group.SubscriptionActualCostMultiplier, 1e-12)
 
 	materialized, used, err := svc.applyAuthCacheEntry(apiKey.Key, &restored)
 	require.NoError(t, err)
@@ -140,6 +156,10 @@ func TestAPIKeyAuthSnapshotProfitControlRoundtrip(t *testing.T) {
 	require.Equal(t, 7, materialized.Group.SubscriptionConcurrencyValue())
 	require.NotNil(t, materialized.Group.Extra.Subscription.Concurrency)
 	require.Equal(t, 7, *materialized.Group.Extra.Subscription.Concurrency)
+	require.NotNil(t, materialized.Group.SubscriptionActualCostMultiplier())
+	require.InDelta(t, 0.4, *materialized.Group.SubscriptionActualCostMultiplier(), 1e-12)
+	require.NotNil(t, materialized.Group.Extra.Subscription.ActualCostMultiplier)
+	require.InDelta(t, 0.4, *materialized.Group.Extra.Subscription.ActualCostMultiplier, 1e-12)
 	require.NotNil(t, materialized.Group.DailyLimitUSD)
 	require.InDelta(t, 12.5, *materialized.Group.DailyLimitUSD, 1e-12)
 	require.NotNil(t, materialized.Group.WeeklyLimitUSD)

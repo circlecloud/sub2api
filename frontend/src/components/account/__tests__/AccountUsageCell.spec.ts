@@ -10,7 +10,8 @@ const { getUsage } = vi.hoisted(() => ({
 vi.mock('@/api/admin', () => ({
   adminAPI: {
     accounts: {
-      getUsage
+      getUsage,
+      getStats
     }
   }
 }))
@@ -314,7 +315,9 @@ describe('AccountUsageCell', () => {
     wrapper.unmount()
   })
 
-  it('renders eligible Ollama Cloud state and forwards query updates', async () => {
+  it.each(['anthropic', 'openai', 'gemini', 'kiro', 'kimi', 'grok', 'deepseek', 'opencode_go'] as const)('toggles ten-day history from the existing %s APIKey usage summary', async (platform) => {
+    getUsage.mockResolvedValue({ updated_at: '2026-01-03T00:00:00Z' })
+    getStats.mockResolvedValue({ start_date: '2026-01-01', end_date: '2026-01-03', history: [] })
     const wrapper = mount(AccountUsageCell, {
       props: {
         account: makeAccount({
@@ -339,17 +342,34 @@ describe('AccountUsageCell', () => {
           }
         })
       },
-      global: {
-        stubs: {
-          OllamaCloudUsageCell: {
-            props: ['account'],
-            emits: ['updated'],
-            template: '<button data-test="embedded-ollama" @click="$emit(\'updated\', { ...account.ollama_cloud_usage, auto_refresh_enabled: false })">{{ account.ollama_cloud_usage.snapshot.data.five_hour.used_percent }}</button>'
-          },
-          UsageProgressBar: true,
-          AccountQuotaInfo: true
-        }
-      }
+      global: { stubs: { AccountQuotaInfo: true, CNProviderQuotaCell: true, CNProviderBalanceCell: true } }
+    })
+    const summary = wrapper.get('[data-testid="apikey-today-usage"]')
+    expect(wrapper.findAll('[data-testid="apikey-recent-usage"]')).toHaveLength(1)
+    expect(wrapper.text().match(/12.5K req/g)).toHaveLength(1)
+    expect(summary.attributes('aria-expanded')).toBe('false')
+    expect(summary.element.tagName).toBe('BUTTON')
+    expect(getStats).not.toHaveBeenCalled()
+    await summary.get('span').trigger('click')
+    await flushPromises()
+    expect(summary.attributes('aria-expanded')).toBe('true')
+    expect(getStats).toHaveBeenCalledWith(1, 11)
+    expect(wrapper.findAll('[data-testid="recent-usage-day"]')).toHaveLength(2)
+    expect(wrapper.find('time[datetime="2026-01-03"]').exists()).toBe(false)
+    await summary.trigger('click')
+    expect(summary.attributes('aria-expanded')).toBe('false')
+    expect(wrapper.findAll('[data-testid="recent-usage-day"]')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('keeps quota actions and links independent from the daily-usage disclosure', async () => {
+    const action = vi.fn()
+    const wrapper = mount(AccountUsageCell, {
+      props: { account: makeAccount({ platform: 'kimi', type: 'apikey' }) },
+      global: { stubs: { CNProviderBalanceCell: true, CNProviderQuotaCell: {
+        setup: () => ({ action }),
+        template: '<div><button data-test="quota-action" @click="action">Refresh</button><a href="#quota" data-test="quota-link">Quota</a></div>'
+      } } }
     })
 
     expect(wrapper.get('[data-test="embedded-ollama"]').text()).toBe('12')

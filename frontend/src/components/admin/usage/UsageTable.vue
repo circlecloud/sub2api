@@ -91,14 +91,6 @@
               :title="modelAuditTitle(row)"
             >
               <span class="mr-1">↳ {{ t('usage.upstreamResponseModel') }}:</span>{{ row.upstream_response_model }}
-              <span
-                class="ml-1 inline-flex rounded px-1 py-px text-[10px] font-medium ring-1 ring-inset"
-                :class="isLikelyModelVariant(row)
-                  ? 'bg-amber-50 text-amber-700 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-500/30'
-                  : 'bg-orange-50 text-orange-700 ring-orange-200 dark:bg-orange-500/10 dark:text-orange-300 dark:ring-orange-500/30'"
-              >
-                {{ isLikelyModelVariant(row) ? t('usage.modelVariant') : t('usage.modelMismatch') }}
-              </span>
             </div>
           </div>
         </template>
@@ -435,7 +427,44 @@
         <div class="space-y-1.5">
           <!-- Cost Breakdown -->
           <div class="mb-2 border-b border-gray-700 pb-1.5">
-            <div class="text-xs font-semibold text-gray-300 mb-1">{{ t('usage.costDetails') }}</div>
+            <div class="mb-1 text-xs font-semibold text-gray-300">{{ t('usage.costDetails') }}</div>
+            <template v-if="showModelBillingDetails(tooltipData)">
+              <div data-testid="usage-model-billing-details">
+                <div v-if="tooltipData && tooltipData.input_cost > 0 && textInputTokens(tooltipData) > 0 && tooltipMultipliers.input != null" class="flex items-center justify-between gap-4">
+                  <span class="text-gray-400">{{ t('usage.modelInputTokenPrice') }}</span>
+                  <span class="font-medium text-sky-300">{{ formatBaseTokenPricePerMillion(tooltipData.input_cost, textInputTokens(tooltipData), tooltipMultipliers.input) }} {{ t('usage.perMillionTokens') }}</span>
+                </div>
+                <div v-if="tooltipData && tooltipData.output_cost > 0 && textOutputTokens(tooltipData) > 0 && tooltipMultipliers.output != null" class="flex items-center justify-between gap-4">
+                  <span class="text-gray-400">{{ t('usage.modelOutputTokenPrice') }}</span>
+                  <span class="font-medium text-violet-300">{{ formatBaseTokenPricePerMillion(tooltipData.output_cost, textOutputTokens(tooltipData), tooltipMultipliers.output) }} {{ t('usage.perMillionTokens') }}</span>
+                </div>
+                <div v-if="tooltipData && tooltipData.cache_creation_cost > 0 && tooltipMultipliers.cacheCreation != null" class="flex items-center justify-between gap-4">
+                  <span class="text-gray-400">{{ t('usage.modelCacheCreationPrice') }}</span>
+                  <span class="font-medium text-amber-300">{{ formatBaseTokenPricePerMillion(tooltipData.cache_creation_cost, getCacheCreationPriceTokens(tooltipData), tooltipMultipliers.cacheCreation) }} {{ t('usage.perMillionTokens') }}</span>
+                </div>
+                <div v-if="tooltipData && tooltipData.cache_read_cost > 0 && tooltipMultipliers.cacheRead != null" class="flex items-center justify-between gap-4">
+                  <span class="text-gray-400">{{ t('usage.modelCacheReadPrice') }}</span>
+                  <span class="font-medium text-sky-300">{{ formatBaseTokenPricePerMillion(tooltipData.cache_read_cost, tooltipData.cache_read_tokens, tooltipMultipliers.cacheRead) }} {{ t('usage.perMillionTokens') }}</span>
+                </div>
+                <div v-if="tooltipMultipliers.input != null" class="flex items-center justify-between gap-4">
+                  <span class="text-gray-400">{{ t('usage.inputBillingMultiplier') }}</span>
+                  <span data-testid="usage-input-billing-multiplier" class="font-medium text-blue-400">{{ formatUsageBillingMultiplier(tooltipMultipliers.input) }}x</span>
+                </div>
+                <div v-if="tooltipMultipliers.output != null" class="flex items-center justify-between gap-4">
+                  <span class="text-gray-400">{{ t('usage.outputBillingMultiplier') }}</span>
+                  <span data-testid="usage-output-billing-multiplier" class="font-medium text-blue-400">{{ formatUsageBillingMultiplier(tooltipMultipliers.output) }}x</span>
+                </div>
+                <div v-if="tooltipMultipliers.cacheCreation != null && (tooltipIsUltrafast || (tooltipData?.cache_creation_cost ?? 0) > 0)" class="flex items-center justify-between gap-4">
+                  <span class="text-gray-400">{{ t('usage.cacheCreationBillingMultiplier') }}</span>
+                  <span data-testid="usage-cache-creation-billing-multiplier" class="font-medium text-blue-400">{{ formatUsageBillingMultiplier(tooltipMultipliers.cacheCreation) }}x</span>
+                </div>
+                <div v-if="tooltipMultipliers.cacheRead != null && (tooltipIsUltrafast || (tooltipData?.cache_read_cost ?? 0) > 0)" class="flex items-center justify-between gap-4">
+                  <span class="text-gray-400">{{ t('usage.cacheReadBillingMultiplier') }}</span>
+                  <span data-testid="usage-cache-read-billing-multiplier" class="font-medium text-blue-400">{{ formatUsageBillingMultiplier(tooltipMultipliers.cacheRead) }}x</span>
+                </div>
+              </div>
+              <div data-testid="usage-model-billing-divider" class="my-1.5 border-t border-gray-700"></div>
+            </template>
             <div v-if="tooltipData && tooltipData.input_cost > 0" class="flex items-center justify-between gap-4">
               <span class="text-gray-400">{{ t('admin.usage.inputCost') }}</span>
               <span class="font-medium text-white">${{ tooltipData.input_cost.toFixed(8) }}</span>
@@ -513,9 +542,17 @@
               <span class="text-gray-400">{{ t('admin.usage.cacheCreationCost') }}</span>
               <span class="font-medium text-white">${{ tooltipData.cache_creation_cost.toFixed(8) }}</span>
             </div>
+            <div v-if="tooltipData && tooltipData.cache_creation_cost > 0 && tooltipData.cache_creation_tokens > 0" class="flex items-center justify-between gap-4">
+              <span class="text-gray-400">{{ t('usage.cacheCreationPrice') }}</span>
+              <span class="font-medium text-amber-300">{{ formatTokenPricePerMillion(tooltipData.cache_creation_cost, tooltipData.cache_creation_tokens) }} {{ t('usage.perMillionTokens') }}</span>
+            </div>
             <div v-if="tooltipData && tooltipData.cache_read_cost > 0" class="flex items-center justify-between gap-4">
               <span class="text-gray-400">{{ t('admin.usage.cacheReadCost') }}</span>
               <span class="font-medium text-white">${{ tooltipData.cache_read_cost.toFixed(8) }}</span>
+            </div>
+            <div v-if="tooltipData && tooltipData.cache_read_cost > 0 && tooltipData.cache_read_tokens > 0" class="flex items-center justify-between gap-4">
+              <span class="text-gray-400">{{ t('usage.cacheReadPrice') }}</span>
+              <span class="font-medium text-sky-300">{{ formatTokenPricePerMillion(tooltipData.cache_read_cost, tooltipData.cache_read_tokens) }} {{ t('usage.perMillionTokens') }}</span>
             </div>
           </div>
           <!-- Rate and Summary -->
@@ -533,7 +570,7 @@
           </div>
           <div class="flex items-center justify-between gap-6">
             <span class="text-gray-400">{{ t('usage.userBilled') }}</span>
-            <span class="font-semibold text-green-400">${{ tooltipData?.actual_cost?.toFixed(8) || '0.00000000' }}</span>
+            <span class="font-semibold text-green-400">${{ tooltipData ? effectiveActualCost(tooltipData).toFixed(8) : '0.00000000' }}</span>
           </div>
           <!-- Account billing (separated from user billing) -->
           <template v-if="showAccountBilling">
@@ -565,10 +602,16 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { formatDateTime, formatReasoningEffort, reasoningEffortValuesEqual } from '@/utils/format'
 import { getTooltipPosition } from '@/utils/floatingPanel'
-import { formatCacheTokens, formatMultiplier } from '@/utils/formatters'
-import { formatTokenPricePerMillion } from '@/utils/usagePricing'
-import { getUsageServiceTierLabel } from '@/utils/usageServiceTier'
-import { resolveUsageRequestType } from '@/utils/usageRequestType'
+import { formatMultiplier } from '@/utils/formatters'
+import { formatTokenPricePerMillion, formatUsageBillingMultiplier, getUsageCacheCreationTokens, type UsageModelPricing } from '@/utils/usagePricing'
+import {
+  getUsageBillingMultiplier,
+  getUsageBillingMultipliers,
+  getUsageServiceTierLabel,
+  getUsageServiceTierTagLabel,
+  normalizeUsageServiceTier,
+} from '@/utils/usageServiceTier'
+import { getUsageRequestTypeBadgeParts, resolveUsageRequestType } from '@/utils/usageRequestType'
 import {
   LATENCY_BAR_CLASSES,
   LATENCY_BAR_FROM_CLASSES,
@@ -714,9 +757,9 @@ const copyIdentifier = async (value: string, copiedMessage: string) => {
   }
 }
 
-const copyRequestId = (requestId: string) => copyIdentifier(requestId, t('admin.usage.requestIdCopied'))
-const copyUpstreamRequestId = (upstreamRequestId: string) =>
-  copyIdentifier(upstreamRequestId, t('admin.usage.upstreamRequestIdCopied'))
+const handleSort = (key: string, order: 'asc' | 'desc') => {
+  emit('sort', key, order)
+}
 
 // Tooltip state - cost
 const tooltipVisible = ref(false)
@@ -785,6 +828,21 @@ const placeTooltip = async (
     'right'
   )
   position.value = { x: left, y: top }
+const effectiveActualCost = (row: Pick<AdminUsageLog, 'actual_cost' | 'display_actual_cost'>): number => {
+  const value = row.display_actual_cost ?? row.actual_cost ?? 0
+  return Number.isFinite(value) ? value : 0
+}
+
+const getCacheCreationPriceTokens = (row: AdminUsageLog): number => {
+  if (normalizeUsageServiceTier(row.service_tier) === 'ultrafast') return getUsageCacheCreationTokens(row) ?? 0
+  if (Number.isFinite(row.cache_creation_tokens) && row.cache_creation_tokens > 0) {
+    return row.cache_creation_tokens
+  }
+  return [row.cache_creation_5m_tokens, row.cache_creation_1h_tokens]
+    .reduce((total, tokens) => total + (Number.isFinite(tokens) && tokens > 0 ? tokens : 0), 0)
+}
+
+  return getUsageBillingMultiplier(row.service_tier, row.long_context_billing_applied) != null
 }
 
 // Cost tooltip functions

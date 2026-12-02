@@ -737,6 +737,10 @@ type UsageLog struct {
 type AdminUsageLog struct {
 	UsageLog
 
+	// DisplayActualCost is the administrator-facing effective revenue.
+	// Nil means the caller should fall back to UsageLog.ActualCost.
+	DisplayActualCost *float64 `json:"display_actual_cost,omitempty"`
+
 	// UpstreamModel is the actual model sent to the upstream provider after mapping.
 	// Omitted when no mapping was applied (requested model was used as-is).
 	UpstreamModel *string `json:"upstream_model,omitempty"`

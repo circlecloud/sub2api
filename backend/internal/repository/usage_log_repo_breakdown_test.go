@@ -14,6 +14,34 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestGetUserBreakdownStatsCostScope(t *testing.T) {
+	for _, scope := range []string{"", "account"} {
+		for _, sortBy := range []string{"", "actual_cost", "requests", "invalid"} {
+			t.Run(scope+"/"+sortBy, func(t *testing.T) {
+				db, mock := newSQLMock(t)
+				repo := &usageLogRepository{sql: db}
+				start := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+				end := start.AddDate(0, 0, 1)
+				costExpr := "ul.actual_cost"
+				join := ""
+				if scope == "account" {
+					costExpr = accountStatsDisplayCostSQL
+					join = accountStatsDisplayCostJoinSQL
+				}
+				order := "actual_cost"
+				if sortBy == "requests" {
+					order = sortBy
+				}
+				pattern := `(?s)` + regexp.QuoteMeta("COALESCE(SUM("+costExpr+"), 0) as actual_cost") + `.*` + regexp.QuoteMeta("LEFT JOIN users u ON u.id = ul.user_id") + `\s*` + regexp.QuoteMeta(join) + `\s*` + regexp.QuoteMeta("WHERE ul.created_at >= $1 AND ul.created_at < $2 AND ul.group_id = $3 AND "+resolveModelDimensionExpressionWithAlias("requested", "ul")+" = $4 AND ul.account_id = $5") + `.*` + regexp.QuoteMeta("ORDER BY "+order+" DESC LIMIT 50")
+				mock.ExpectQuery(pattern).WithArgs(start, end, int64(42), "test-model", int64(12)).WillReturnRows(sqlmock.NewRows([]string{"user_id", "email", "requests", "input_tokens", "output_tokens", "cache_tokens", "total_tokens", "cost", "actual_cost", "account_cost"}))
+				_, err := repo.GetUserBreakdownStats(context.Background(), start, end, usagestats.UserBreakdownDimension{CostScope: scope, AccountID: 12, GroupID: 42, Model: "test-model", SortBy: sortBy}, 50)
+				require.NoError(t, err)
+				require.NoError(t, mock.ExpectationsWereMet())
+			})
+		}
+	}
+}
+
 func TestResolveEndpointColumn(t *testing.T) {
 	tests := []struct {
 		endpointType string
