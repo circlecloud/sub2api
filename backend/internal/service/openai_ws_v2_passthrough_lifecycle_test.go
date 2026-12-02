@@ -534,6 +534,20 @@ func TestPassthroughLifecycle_ResponsesLiteFirstFramePinsParallelToolCalls(t *te
 	}
 }
 
+func TestOpenAIWSPassthroughTurnOutputState_ScopesWritesToActiveTurn(t *testing.T) {
+	state := newOpenAIWSPassthroughTurnOutputState(true)
+	state.markWroteDownstream()
+	require.True(t, state.wroteForFailure(false))
+
+	state.finishTurn()
+	require.True(t, state.wroteForFailure(true), "inter-turn relay failures must retain cumulative output semantics")
+
+	state.beginTurn()
+	require.False(t, state.wroteForFailure(true), "a new turn must not inherit completed-turn output")
+	state.markWroteDownstream()
+	require.True(t, state.wroteForFailure(false), "current-turn output must make the turn irreversible")
+}
+
 func TestOpenAIWSPassthroughTurnLifecycle_SerializesTerminalCommitAndNextTurn(t *testing.T) {
 	clientFrameConn := &openAIWSClientFrameConn{interTurnStarted: make(chan struct{}, 1)}
 	clientFrameConn.markTurnCompleted()
@@ -618,7 +632,10 @@ func TestPassthroughLifecycle_CompletedTurnStartsInterTurnIdle(t *testing.T) {
 	require.Equal(t, coderws.StatusNormalClosure, closeErr.Code)
 	require.Equal(t, "websocket idle timeout", closeErr.Reason)
 	select {
-	case <-serverErr:
+	case err := <-serverErr:
+		var failoverErr *UpstreamFailoverError
+		require.NotErrorAs(t, err, &failoverErr, "an inter-turn session error must not replay the completed turn")
+		require.True(t, OpenAIWSIngressTurnWroteDownstream(err), "without an active turn, completed output remains irreversible")
 	case <-time.After(3 * time.Second):
 		t.Fatal("passthrough idle reader did not exit")
 	}

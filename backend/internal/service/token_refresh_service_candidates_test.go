@@ -283,3 +283,12 @@ func TestTokenRefreshService_RefreshFailureDoesNotCallPrivacy(t *testing.T) {
 		})
 	}
 }
+
+func TestTokenRefreshService_SetProxyResolverNilSafe(t *testing.T) {
+	var nilService *TokenRefreshService
+	require.NotPanics(t, func() { nilService.SetProxyResolver(nil) })
+
+	svc := NewTokenRefreshService(nil, nil, nil, nil, nil, nil, nil, nil, &config.Config{}, nil, nil, nil)
+	require.NotPanics(t, func() { svc.SetProxyResolver(nil) })
+	require.Nil(t, svc.proxyResolver)
+}

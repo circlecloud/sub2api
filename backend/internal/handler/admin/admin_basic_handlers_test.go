@@ -69,6 +69,7 @@ func setupAdminRouter() (*gin.Engine, *stubAdminService) {
 	return router, adminSvc
 }
 
+
 func TestUserHandlerEndpoints(t *testing.T) {
 	router, _ := setupAdminRouter()
 
@@ -264,6 +265,28 @@ func TestGroupHandlerEndpoints(t *testing.T) {
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/admin/groups/2/api-keys", nil)
 	router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code)
+}
+
+func TestProxyHandlerUpdateAcceptsBackupProxy(t *testing.T) {
+	router, adminSvc := setupAdminRouter()
+
+	body, _ := json.Marshal(map[string]any{
+		"name":            "proxy-with-backup",
+		"fallback_mode":   "proxy",
+		"backup_proxy_id": 9,
+	})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/proxies/4", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	adminSvc.mu.Lock()
+	defer adminSvc.mu.Unlock()
+	require.Len(t, adminSvc.updatedProxies, 1)
+	require.Equal(t, service.FallbackModeProxy, adminSvc.updatedProxies[0].FallbackMode)
+	require.NotNil(t, adminSvc.updatedProxies[0].BackupProxyID)
+	require.Equal(t, int64(9), *adminSvc.updatedProxies[0].BackupProxyID)
 }
 
 func TestProxyHandlerEndpoints(t *testing.T) {

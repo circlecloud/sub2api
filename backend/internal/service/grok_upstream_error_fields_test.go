@@ -67,6 +67,8 @@ func TestSharedUpstreamErrorExtractorsIgnoreXAIFlatShape(t *testing.T) {
 
 	require.Empty(t, extractUpstreamErrorCode([]byte(`{"object":"error","message":"m","code":400}`)))
 	require.Empty(t, extractUpstreamErrorCode([]byte(`{"error":{"message":"m"},"code":"token_revoked"}`)))
+	require.Equal(t, "deactivated_workspace", extractUpstreamErrorCode([]byte(`{"detail":{"code":"deactivated_workspace"},"code":"token_revoked"}`)))
+	require.Equal(t, "nested", extractUpstreamErrorCode([]byte(`{"error":{"code":"nested"},"detail":{"code":"deactivated_workspace"},"code":"token_revoked"}`)))
 }
 
 func TestOpenAICompatibleModelNotFoundIgnoresTopLevelCode(t *testing.T) {

@@ -983,6 +983,17 @@ export interface Proxy {
   username: string | null
   password?: string | null
   status: 'active' | 'inactive' | 'expired'
+  pool_links?: string | null
+  pool_member_count?: number | null
+  pool_strategy?: 'sticky_account' | 'round_robin' | 'random' | string | null
+  pool_engine?: 'native' | 'glider' | string | null
+  pool_health_check_url?: string | null
+  pool_check_interval_seconds?: number | null
+  pool_fail_threshold?: number | null
+  pool_recovery_seconds?: number | null
+  pool_switch_on_status?: boolean | null
+  pool_auto_disable_on_failure?: boolean | null
+  pool_switch_status_codes?: number[] | null
   account_count?: number // Number of accounts using this proxy
   latency_ms?: number
   latency_status?: 'success' | 'failed'
@@ -1695,7 +1706,21 @@ export interface CheckMixedChannelResponse {
   details?: MixedChannelWarningDetails
 }
 
-export interface CreateProxyRequest {
+export interface ProxyPoolConfig {
+  pool_links?: string | null
+  pool_strategy?: 'sticky_account' | 'round_robin' | 'random' | string | null
+  pool_engine?: 'native' | 'glider' | string | null
+  pool_health_check_url?: string | null
+  pool_check_interval_seconds?: number | null
+  pool_fail_threshold?: number | null
+  pool_recovery_seconds?: number | null
+  pool_switch_on_status?: boolean | null
+  pool_auto_disable_on_failure?: boolean | null
+  pool_switch_status_codes?: number[] | null
+  pool_config?: ProxyPoolJSONConfig | null
+}
+
+export interface CreateProxyRequest extends ProxyPoolConfig {
   name: string
   protocol: ProxyProtocol
   host: string
@@ -1708,7 +1733,7 @@ export interface CreateProxyRequest {
   expiry_warn_days?: number
 }
 
-export interface UpdateProxyRequest {
+export interface UpdateProxyRequest extends ProxyPoolConfig {
   name?: string
   protocol?: ProxyProtocol
   host?: string
@@ -1732,7 +1757,7 @@ export interface AdminDataPayload {
   skipped_shadows?: number
 }
 
-export interface AdminDataProxy {
+export interface AdminDataProxy extends ProxyPoolConfig {
   proxy_key: string
   name: string
   protocol: ProxyProtocol

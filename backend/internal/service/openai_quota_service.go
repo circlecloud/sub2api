@@ -150,15 +150,23 @@ func NewOpenAIQuotaService(
 	proxyRepo ProxyRepository,
 	tokenProvider *OpenAITokenProvider,
 	privacyClientFactory PrivacyClientFactory,
-	referralClient OpenAIReferralClient,
+	args ...any,
 ) *OpenAIQuotaService {
-	return &OpenAIQuotaService{
+	service := &OpenAIQuotaService{
 		accountRepo:          accountRepo,
 		proxyRepo:            proxyRepo,
 		tokenProvider:        tokenProvider,
 		privacyClientFactory: privacyClientFactory,
-		referralClient:       referralClient,
 	}
+	for _, arg := range args {
+		switch dependency := arg.(type) {
+		case *ProxyResolver:
+			service.proxyResolver = dependency
+		case OpenAIReferralClient:
+			service.referralClient = dependency
+		}
+	}
+	return service
 }
 
 // QueryUsage fetches the latest rate-limit/usage snapshot for the given OpenAI
@@ -520,20 +528,19 @@ func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID 
 	}
 	fedRAMP = account.IsChatGPTAccountFedRAMP()
 
-	// account.Proxy is eager-loaded by accountRepo.GetByID (see
-	// repository.accountsToService), so we can read the proxy URL directly
-	// instead of round-tripping the DB again. Fall back to proxyRepo only
-	// when Proxy isn't pre-populated (defensive — e.g. callers that built
-	// the Account by hand).
-	if account.ProxyID != nil {
-		switch {
-		case account.Proxy != nil:
-			proxyURL = account.Proxy.URL()
-		case s.proxyRepo != nil:
-			if proxy, perr := s.proxyRepo.GetByID(ctx, *account.ProxyID); perr == nil && proxy != nil {
-				proxyURL = proxy.URL()
-			}
+	proxyAccount := account
+	if account.ProxyID != nil && account.Proxy == nil && s.proxyRepo != nil {
+		proxy, proxyErr := s.proxyRepo.GetByID(ctx, *account.ProxyID)
+		if proxyErr != nil {
+			return "", "", "", false, func() {}, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_PROXY_UNAVAILABLE", "failed to load quota proxy: %v", proxyErr)
 		}
+		if proxy != nil {
+			accountCopy := *account
+			accountCopy.Proxy = proxy
+			proxyAccount = &accountCopy
+		}
+	}
+	if err != nil {
 	}
 
 	return accessToken, chatGPTAccountID, proxyURL, fedRAMP, nil

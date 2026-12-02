@@ -349,6 +349,10 @@ func TestOpenAIGatewayService_Forward_TextResponsesSetsBillingModelToMappedModel
 	require.Equal(t, "gpt-5.5", result.UpstreamModel)
 	require.Equal(t, "gpt-5.5", gjson.GetBytes(upstream.lastBody, "model").String())
 	require.Equal(t, 0, result.ImageCount)
+	require.Empty(t, result.ImageSize)
+	cached, known := getOpenAIImageIntentHint(c)
+	require.False(t, known)
+	require.False(t, cached)
 }
 
 func TestOpenAIGatewayService_Forward_TextResponsesWithoutMappingKeepsRequestedBillingModel(t *testing.T) {
@@ -1040,6 +1044,64 @@ func TestExtractOpenAIReasoningEffortFromBody(t *testing.T) {
 			}
 			require.NotNil(t, got)
 			require.Equal(t, tt.wantValue, *got)
+		})
+	}
+}
+
+func TestExtractOpenAIReasoningEffortExplicitNoneAndMinimal(t *testing.T) {
+	for _, effort := range []string{"none", "minimal"} {
+		t.Run(effort, func(t *testing.T) {
+			for _, raw := range []string{effort, " " + strings.ToUpper(effort) + " "} {
+				for _, bodyText := range []string{
+					`{"reasoning":{"effort":"` + raw + `"},"reasoning_effort":"high"}`,
+					`{"reasoning_effort":"` + raw + `"}`,
+				} {
+					body := []byte(bodyText)
+					var reqBody map[string]any
+					require.NoError(t, json.Unmarshal(body, &reqBody))
+					for _, got := range []*string{
+						extractOpenAIReasoningEffortFromBody(body, "gpt-5.4-high"),
+						extractOpenAIReasoningEffort(reqBody, "gpt-5.4-high"),
+						extractCCReasoningEffortFromBody(body, "gpt-5.4-high"),
+					} {
+						require.NotNil(t, got)
+						require.Equal(t, effort, *got)
+					}
+					if gjson.GetBytes(body, "reasoning.effort").Exists() {
+						got := ExtractResponsesReasoningEffortFromBody(body, "gpt-5.4-high")
+						require.NotNil(t, got)
+						require.Equal(t, effort, *got)
+					}
+					require.Equal(t, bodyText, string(body))
+					mapBody, err := json.Marshal(reqBody)
+					require.NoError(t, err)
+					require.JSONEq(t, bodyText, string(mapBody))
+				}
+			}
+		})
+	}
+}
+
+func TestExtractOpenAIReasoningEffortNoneAndMinimalSuffixRequiresBody(t *testing.T) {
+	for _, model := range []string{
+		"gpt-5.4-none", "gpt-5.4-minimal",
+		"vendor/gpt-5.4-NONE", "vendor/gpt-5.4-MINIMAL",
+		"gpt-5.4_none", "gpt-5.4_minimal",
+	} {
+		t.Run(model, func(t *testing.T) {
+			require.Empty(t, deriveOpenAIReasoningEffortFromModel(model))
+			for _, candidates := range [][]string{{model}, {"gpt-5.4", "", model}} {
+				for _, bodyText := range []string{`{"model":"` + model + `","input":"hi"}`, `{}`} {
+					body := []byte(bodyText)
+					var reqBody map[string]any
+					require.NoError(t, json.Unmarshal(body, &reqBody))
+					require.Nil(t, extractOpenAIReasoningEffortFromBody(body, candidates...))
+					require.Nil(t, extractOpenAIReasoningEffort(reqBody, candidates...))
+					require.Nil(t, extractCCReasoningEffortFromBody(body, candidates...))
+					require.Nil(t, ExtractResponsesReasoningEffortFromBody(body, candidates...))
+				}
+			}
+			require.Equal(t, "high", deriveOpenAIReasoningEffortFromModelCandidates([]string{model, "gpt-5.4-high"}))
 		})
 	}
 }

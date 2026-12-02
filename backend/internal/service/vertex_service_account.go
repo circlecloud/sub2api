@@ -156,6 +156,13 @@ func parseVertexServiceAccountJSON(raw []byte) (*vertexServiceAccountKey, error)
 	return &key, nil
 }
 
+func vertexServiceAccountProxyURL(account *Account) string {
+	if account == nil || account.ProxyID == nil || account.Proxy == nil {
+		return ""
+	}
+	return account.Proxy.URL()
+}
+
 func vertexServiceAccountCacheKey(account *Account, key *vertexServiceAccountKey) string {
 	fingerprint := ""
 	if key != nil {
@@ -170,7 +177,7 @@ func vertexServiceAccountCacheKey(account *Account, key *vertexServiceAccountKey
 
 // getVertexServiceAccountAccessToken obtains an access token for a Vertex service account,
 // using the shared cache and distributed lock to avoid redundant exchanges.
-func getVertexServiceAccountAccessToken(ctx context.Context, cache GeminiTokenCache, account *Account) (string, error) {
+func getVertexServiceAccountAccessToken(ctx context.Context, cache GeminiTokenCache, account *Account, resolvers ...*ProxyResolver) (string, error) {
 	key, err := parseVertexServiceAccountKey(account)
 	if err != nil {
 		return "", err
@@ -199,7 +206,15 @@ func getVertexServiceAccountAccessToken(ctx context.Context, cache GeminiTokenCa
 		}
 	}
 
-	accessToken, ttl, err := exchangeVertexServiceAccountToken(ctx, key, vertexServiceAccountProxyURL(account))
+	var resolver *ProxyResolver
+	if len(resolvers) > 0 {
+		resolver = resolvers[0]
+	}
+	proxyURL, err := ResolveAccountProxyURL(ctx, resolver, account, "https://oauth2.googleapis.com/token")
+	if err != nil {
+		return "", fmt.Errorf("resolve Vertex token proxy: %w", err)
+	}
+	accessToken, ttl, err := exchangeVertexServiceAccountToken(ctx, key, proxyURL)
 	if err != nil {
 		return "", err
 	}
@@ -207,13 +222,6 @@ func getVertexServiceAccountAccessToken(ctx context.Context, cache GeminiTokenCa
 		_ = cache.SetAccessToken(ctx, cacheKey, accessToken, ttl)
 	}
 	return accessToken, nil
-}
-
-func vertexServiceAccountProxyURL(account *Account) string {
-	if account == nil || account.ProxyID == nil || account.Proxy == nil {
-		return ""
-	}
-	return account.Proxy.URL()
 }
 
 func newVertexServiceAccountHTTPClient(proxyURL string) (*http.Client, error) {

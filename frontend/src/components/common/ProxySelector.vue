@@ -107,7 +107,7 @@
                 </template>
               </div>
               <div class="truncate text-xs text-gray-500 dark:text-gray-400">
-                {{ proxy.protocol }}://{{ proxy.host }}:{{ proxy.port }}
+                {{ proxyAddressLabel(proxy) }}
               </div>
             </div>
 
@@ -218,12 +218,32 @@ const selectedProxy = computed(() => {
   return props.proxies.find((p) => p.id === props.modelValue) || null
 })
 
+const isDirectProxy = (proxy: Proxy) => proxy.protocol === 'direct'
+const isPoolProxy = (proxy: Proxy) => proxy.protocol === 'pool'
+
+const poolLinkCount = (poolLinks?: string | null) => (poolLinks || '')
+  .split('\n')
+  .map((line) => line.trim())
+  .filter(Boolean)
+  .length
+
+const proxyPoolMemberCount = (proxy: Proxy) => {
+  if (typeof proxy.pool_member_count === 'number') return proxy.pool_member_count
+  return poolLinkCount(proxy.pool_links)
+}
+
+const proxyAddressLabel = (proxy: Proxy) => {
+  if (isDirectProxy(proxy)) return t('admin.proxies.directAddress')
+  if (isPoolProxy(proxy)) return t('admin.proxies.poolAddress', { count: proxyPoolMemberCount(proxy) })
+  return `${proxy.protocol}://${proxy.host}:${proxy.port}`
+}
+
 const selectedLabel = computed(() => {
   if (!selectedProxy.value) {
     return t('admin.accounts.noProxy')
   }
   const proxy = selectedProxy.value
-  return `${proxy.name} (${proxy.protocol}://${proxy.host}:${proxy.port})`
+  return `${proxy.name} (${proxyAddressLabel(proxy)})`
 })
 
 const filteredProxies = computed(() => {
@@ -234,7 +254,8 @@ const filteredProxies = computed(() => {
   return props.proxies.filter((proxy) => {
     const name = proxy.name.toLowerCase()
     const host = proxy.host.toLowerCase()
-    return name.includes(query) || host.includes(query)
+    const poolLinks = (proxy.pool_links || '').toLowerCase()
+    return name.includes(query) || host.includes(query) || poolLinks.includes(query)
   })
 })
 

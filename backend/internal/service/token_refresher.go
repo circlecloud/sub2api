@@ -2,6 +2,9 @@ package service
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net"
 	"strings"
 	"time"
 )
@@ -78,10 +81,21 @@ type OpenAITokenRefresher struct {
 }
 
 // NewOpenAITokenRefresher 创建 OpenAI token刷新器
-func NewOpenAITokenRefresher(openaiOAuthService *OpenAIOAuthService, accountRepo AccountRepository) *OpenAITokenRefresher {
+func NewOpenAITokenRefresher(openaiOAuthService *OpenAIOAuthService, accountRepo AccountRepository, proxyResolvers ...*ProxyResolver) *OpenAITokenRefresher {
+	var proxyResolver *ProxyResolver
+	if len(proxyResolvers) > 0 {
+		proxyResolver = proxyResolvers[0]
+	}
 	return &OpenAITokenRefresher{
 		openaiOAuthService: openaiOAuthService,
 		accountRepo:        accountRepo,
+		proxyResolver:      proxyResolver,
+	}
+}
+
+func (r *OpenAITokenRefresher) SetProxyResolver(proxyResolver *ProxyResolver) {
+	if r != nil {
+		r.proxyResolver = proxyResolver
 	}
 }
 
@@ -118,8 +132,58 @@ func (r *OpenAITokenRefresher) NeedsRefresh(account *Account, refreshWindow time
 // Refresh 执行token刷新
 // 保留原有credentials中的所有字段，只更新token相关字段
 func (r *OpenAITokenRefresher) Refresh(ctx context.Context, account *Account) (map[string]any, error) {
-	tokenInfo, err := r.openaiOAuthService.RefreshAccountToken(ctx, account)
+	if r == nil || r.openaiOAuthService == nil {
+		return nil, errors.New("openai oauth service is not configured")
+	}
+	if account == nil {
+		return nil, errors.New("openai account is required")
+	}
+
+	if _, err := NormalizeOpenAIOAuthFlow(account.GetCredential("oauth_flow")); err != nil {
+		return nil, err
+	}
+	if account.IsOpenAISiwc() {
+		return r.openaiOAuthService.refreshSIWCCredentials(ctx, account)
+	}
+	targetURL := openai.TokenURL
+	if account.IsOpenAIPersonalAccessToken() {
+		targetURL = openAICodexPATWhoamiURL
+	}
+	resolvedProxy, err := ResolveAccountProxy(ctx, r.proxyResolver, account, targetURL)
 	if err != nil {
+		return nil, fmt.Errorf("resolve openai oauth proxy: %w", err)
+	}
+	proxyURL := ""
+	if resolvedProxy != nil {
+		proxyURL = resolvedProxy.URL()
+	}
+
+	var tokenInfo *OpenAITokenInfo
+	if account.IsOpenAIPersonalAccessToken() {
+		// PAT refresh is validation/enrichment, not an OAuth token exchange. It must
+		// remain usable when the OAuth client dependency is intentionally absent.
+		tokenInfo, err = r.openaiOAuthService.ValidateCodexPersonalAccessToken(ctx, account.GetCredential("access_token"), proxyURL)
+	} else {
+		refreshToken := account.GetOpenAIRefreshToken()
+		clientID := account.GetCredential("client_id")
+		if IsOpenAIWebAccount(account) {
+			refreshToken = OpenAIWebRefreshTokenFromAccount(account)
+			clientID = OpenAIWebClientIDFromAccount(account)
+			if !openai.WebOAuthClientAllowsRefresh(clientID) {
+				return nil, OpenAIChatGPTWebOAuthReauthRequiredError()
+			}
+		}
+		tokenInfo, err = r.openaiOAuthService.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
+	}
+	if err != nil {
+		if r.proxyResolver != nil {
+			var networkErr net.Error
+			if errors.As(err, &networkErr) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				r.proxyResolver.ReportTransportFailureForContext(ctx, account, targetURL, err)
+			} else {
+				r.proxyResolver.ReportResolvedUpstreamError(account, resolvedProxy, targetURL, err)
+			}
+		}
 		return nil, err
 	}
 

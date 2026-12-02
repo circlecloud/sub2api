@@ -557,10 +557,18 @@ func TestSyncUpstreamModelCatalogEnrichesOpenCodeIDOnlyListAndPersistsSnapshot(t
 		httpUpstream: upstream,
 		cfg:          upstreamModelSyncTestConfig(),
 	}
+	proxyID := int64(19)
 	account := &Account{
 		ID:       91,
 		Platform: PlatformOpenAI,
 		Type:     AccountTypeAPIKey,
+		ProxyID:  &proxyID,
+		Proxy: &Proxy{
+			ID:       proxyID,
+			Protocol: "http",
+			Host:     "proxy.example.com",
+			Port:     8080,
+		},
 		Credentials: map[string]any{
 			"api_key":                 "opencode-key",
 			"base_url":                "https://opencode.ai/zen/v1",
@@ -577,7 +585,9 @@ func TestSyncUpstreamModelCatalogEnrichesOpenCodeIDOnlyListAndPersistsSnapshot(t
 	require.Len(t, upstream.requests, 2)
 	require.Equal(t, "https://opencode.ai/zen/v1/models", upstream.requests[0].URL.String())
 	require.Equal(t, []string{"account-secret"}, headerValuesEqualFold(upstream.requests[0].Header, "X-Custom-Account-Header"))
+	require.Equal(t, "http://proxy.example.com:8080", upstream.proxyURLs[0])
 	require.Equal(t, modelsDevRegistryURL, upstream.requests[1].URL.String())
+	require.Equal(t, "http://proxy.example.com:8080", upstream.proxyURLs[1])
 	require.Empty(t, upstream.requests[1].Header.Get("Authorization"))
 	require.Empty(t, upstream.requests[1].Header.Get("x-api-key"))
 	require.Empty(t, headerValuesEqualFold(upstream.requests[1].Header, "X-Custom-Account-Header"))

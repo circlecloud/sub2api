@@ -331,7 +331,38 @@ func TestFilterOpenAIResponsesNoneReasoningEffortForAccount(t *testing.T) {
 	}
 }
 
-func TestFilterOpenAIResponsesNoneReasoningEffortForAccount_APIKeyAutomaticPassthroughPreservesRequest(t *testing.T) {
+func TestFilterOpenAIResponsesNoneReasoningEffortForAccount_SuffixDoesNotRestoreEffort(t *testing.T) {
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://compat.example/v1"}}
+	for _, model := range []string{"gpt-5.4-none", "gpt-5.4-minimal"} {
+		t.Run(model, func(t *testing.T) {
+			for _, fields := range []string{
+				`"reasoning":{"effort":"none","summary":"auto"}`,
+				`"reasoning_effort":"none"`,
+				`"reasoning":{"effort":"none"},"reasoning_effort":"NONE"`,
+			} {
+				body := []byte(`{"model":"` + model + `","input":"hi",` + fields + `}`)
+				filtered, err := filterOpenAIResponsesNoneReasoningEffortForAccount(account, body)
+				require.NoError(t, err)
+				require.False(t, gjson.GetBytes(filtered, "reasoning.effort").Exists())
+				require.False(t, gjson.GetBytes(filtered, "reasoning_effort").Exists())
+				require.Equal(t, model, gjson.GetBytes(filtered, "model").String())
+				require.Equal(t, "hi", gjson.GetBytes(filtered, "input").String())
+				require.Equal(t, gjson.GetBytes(body, "reasoning.summary").Raw, gjson.GetBytes(filtered, "reasoning.summary").Raw)
+				reqBody, err := getOpenAIRequestBodyMap(nil, body)
+				require.NoError(t, err)
+				deleteOpenAIResponsesNoneReasoningEffortFromObject(account, reqBody)
+				for _, candidates := range [][]string{{model}, {"gpt-5.4", model}} {
+					require.Nil(t, extractOpenAIReasoningEffortFromBody(filtered, candidates...))
+					require.Nil(t, extractOpenAIReasoningEffort(reqBody, candidates...))
+					require.Nil(t, extractCCReasoningEffortFromBody(filtered, candidates...))
+					require.Nil(t, ExtractResponsesReasoningEffortFromBody(filtered, candidates...))
+				}
+			}
+		})
+	}
+}
+
+func TestFilterOpenAIResponsesNoneReasoningEffortForAccount_APIKeyAutomaticPassthroughStripsNonePreservesOtherFields(t *testing.T) {
 	body := []byte(`{"model":"qwen3.8-27b","input":"hi","max_output_tokens":20,"reasoning":{"effort":"none"},"presence_penalty":1.5}`)
 	account := &Account{
 		Platform: PlatformOpenAI,

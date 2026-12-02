@@ -111,11 +111,14 @@ func TestAccountHandlerListLiteStaysBelowResponseBudget(t *testing.T) {
 	require.Less(t, compressed.Len(), 15*1024)
 }
 
-func setupAccountListRouter() (*gin.Engine, *stubAdminService) {
+func setupAccountListRouter(resolvers ...*service.ProxyResolver) (*gin.Engine, *stubAdminService) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	adminSvc := newStubAdminService()
 	handler := NewAccountHandler(adminSvc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	if len(resolvers) > 0 {
+		handler.proxyResolver = resolvers[0]
+	}
 	router.GET("/api/v1/admin/accounts", handler.List)
 	return router, adminSvc
 }

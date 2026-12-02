@@ -126,6 +126,10 @@ func newTestFailoverErr(statusCode int, retryable, forceBilling bool) *service.U
 	}
 }
 
+type modelCooldownRecorder struct {
+	finalized atomic.Int32
+	discarded atomic.Int32
+}
 // ---------------------------------------------------------------------------
 // NewFailoverState 测试
 // ---------------------------------------------------------------------------

@@ -14,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/util/httputil"
 )
 
+
 // Proxy management implementations
 func (s *adminServiceImpl) ListProxies(ctx context.Context, page, pageSize int, protocol, status, search string, sortBy, sortOrder string) ([]Proxy, int64, error) {
 	params := pagination.PaginationParams{Page: page, PageSize: pageSize, SortBy: sortBy, SortOrder: sortOrder}
@@ -48,7 +49,22 @@ func (s *adminServiceImpl) GetAllProxiesWithAccountCount(ctx context.Context) ([
 }
 
 func (s *adminServiceImpl) GetProxy(ctx context.Context, id int64) (*Proxy, error) {
-	return s.proxyRepo.GetByID(ctx, id)
+	proxy, err := s.proxyRepo.GetByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if proxy != nil && proxy.IsPool() && s.proxyPoolMemberRepo != nil {
+		members, err := s.proxyPoolMemberRepo.ListMembersByProxyID(ctx, proxy.ID)
+		if err != nil {
+			return nil, err
+		}
+		links := make([]string, 0, len(members))
+		for _, member := range members {
+			links = append(links, member.RawURL)
+		}
+		proxy.PoolLinks = strings.Join(links, "\n")
+	}
+	return proxy, nil
 }
 
 func (s *adminServiceImpl) GetProxiesByIDs(ctx context.Context, ids []int64) ([]Proxy, error) {
@@ -88,8 +104,21 @@ func (s *adminServiceImpl) CreateProxy(ctx context.Context, input *CreateProxyIn
 	if err := s.proxyRepo.Create(ctx, proxy); err != nil {
 		return nil, err
 	}
-	// Probe latency asynchronously so creation isn't blocked by network timeout.
-	go s.probeProxyLatency(context.Background(), proxy)
+	proxy.NormalizeSpecialProtocol()
+	if err := validateShadowsocksProxy(proxy); err != nil {
+		return nil, err
+	}
+	if proxy.IsPool() {
+		if err := s.proxyRepo.CreateWithPoolMembers(ctx, proxy, members); err != nil {
+			return nil, err
+		}
+	} else if err := s.proxyRepo.Create(ctx, proxy); err != nil {
+		return nil, err
+	}
+	if !proxy.IsPool() {
+		// Probe latency asynchronously so creation isn't blocked by network timeout.
+		go s.probeProxyLatency(context.Background(), proxy)
+	}
 	return proxy, nil
 }
 
@@ -138,7 +167,7 @@ func (s *adminServiceImpl) UpdateProxy(ctx context.Context, id int64, input *Upd
 		proxy.Username = *input.Username
 	}
 	if input.Password != nil {
-		proxy.Password = *input.Password
+		proxy.Password = NormalizeProxyPassword(proxy.Protocol, *input.Password)
 	}
 	if input.Status != "" {
 		proxy.Status = input.Status
@@ -151,8 +180,49 @@ func (s *adminServiceImpl) UpdateProxy(ctx context.Context, id int64, input *Upd
 	if input.ExpiryWarnDays != nil {
 		proxy.ExpiryWarnDays = *input.ExpiryWarnDays
 	}
-
-	if err := s.proxyRepo.Update(ctx, proxy); err != nil {
+	proxy.PoolLinks = input.PoolLinks
+	if input.PoolStrategy != "" {
+		proxy.PoolStrategy = input.PoolStrategy
+	}
+	if input.PoolEngine != "" {
+		proxy.PoolEngine = input.PoolEngine
+	}
+	proxy.PoolHealthCheckURL = input.PoolHealthCheckURL
+	proxy.PoolCheckIntervalSeconds = input.PoolCheckIntervalSeconds
+	proxy.PoolFailThreshold = input.PoolFailThreshold
+	proxy.PoolRecoverySeconds = input.PoolRecoverySeconds
+	proxy.PoolSwitchOnStatus = input.PoolSwitchOnStatus
+	proxy.PoolAutoDisableOnFailure = input.PoolAutoDisableOnFailure
+	proxy.PoolSwitchStatusCodes = input.PoolSwitchStatusCodes
+	proxy.PoolCandidateSize = input.PoolCandidateSize
+	proxy.PoolCandidateRefillBelow = input.PoolCandidateRefillBelow
+	proxy.PoolCandidateEntryTTLSeconds = input.PoolCandidateEntryTTLSeconds
+	proxy.PoolCandidateProbeIntervalSeconds = input.PoolCandidateProbeIntervalSeconds
+	proxy.PoolCandidateProbeTimeoutSeconds = input.PoolCandidateProbeTimeoutSeconds
+	proxy.PoolCandidateProbeConcurrency = input.PoolCandidateProbeConcurrency
+	proxy.PoolCandidateFailureCooldownSeconds = input.PoolCandidateFailureCooldownSeconds
+	proxy.PoolCandidateScanBatchSize = input.PoolCandidateScanBatchSize
+	if input.PoolCandidateEnabled != nil {
+		proxy.PoolCandidateEnabled = *input.PoolCandidateEnabled
+		proxy.PoolCandidateEnabledSet = true
+	}
+	if input.PoolConfig != nil && input.PoolConfig.AccountIPBinding != nil {
+		proxy.PoolAllowSharedAccounts = input.PoolConfig.AccountIPBinding.AllowSharedAccounts
+		proxy.PoolAllowSharedAccountsSet = true
+	}
+	members, err := buildProxyPoolMembersForInput(proxy, input.PoolLinks)
+	if err != nil {
+		return nil, err
+	}
+	proxy.NormalizeSpecialProtocol()
+	if err := validateShadowsocksProxy(proxy); err != nil {
+		return nil, err
+	}
+	if proxy.IsPool() {
+		if err := s.proxyRepo.UpdateWithPoolMembers(ctx, proxy, members); err != nil {
+			return nil, err
+		}
+	} else if err := s.proxyRepo.Update(ctx, proxy); err != nil {
 		return nil, err
 	}
 	return proxy, nil
@@ -218,8 +288,19 @@ func (s *adminServiceImpl) TestProxy(ctx context.Context, id int64) (*ProxyTestR
 		return nil, err
 	}
 
-	proxyURL := proxy.URL()
-	exitInfo, latencyMs, err := s.proxyProber.ProbeProxy(ctx, proxyURL)
+	proxyURL, err := s.resolveProxyProbeURL(ctx, proxy)
+	var exitInfo *ProxyExitInfo
+	var latencyMs int64
+	if err == nil {
+		if s.proxyProber == nil {
+			err = fmt.Errorf("proxy probe service is not configured")
+		} else {
+			exitInfo, latencyMs, err = s.proxyProber.ProbeProxy(ctx, proxyURL)
+			if err != nil || exitInfo == nil {
+				err = fmt.Errorf("proxy connectivity probe failed")
+			}
+		}
+	}
 	if err != nil {
 		s.saveProxyLatency(ctx, id, &ProxyLatencyInfo{
 			Success:   false,
@@ -261,39 +342,47 @@ func (s *adminServiceImpl) CheckProxyQuality(ctx context.Context, id int64) (*Pr
 	if err != nil {
 		return nil, err
 	}
+	proxyURL, resolveErr := s.resolveProxyProbeURL(ctx, proxy)
+	var result *ProxyQualityCheckResult
+	var exitInfo *ProxyExitInfo
+	if resolveErr != nil {
+		result = &ProxyQualityCheckResult{
+			ProxyID: id, CheckedAt: time.Now().Unix(), FailedCount: 1,
+			Items: []ProxyQualityCheckItem{{Target: "base_connectivity", Status: "fail", Message: resolveErr.Error()}},
+		}
+		finalizeProxyQualityResult(result)
+	} else {
+		targets := s.proxyQualityProbeTargets
+		if targets == nil {
+			targets = proxyQualityTargets
+		}
+		result, exitInfo = runProxyQualityCheckWithTargets(ctx, id, proxyURL, s.proxyProber, targets)
+	}
+	s.saveProxyQualitySnapshot(ctx, id, result, exitInfo)
+	return result, nil
+}
 
+
+func runProxyQualityCheckWithTargets(ctx context.Context, proxyID int64, proxyURL string, prober ProxyExitInfoProber, targets []proxyQualityTarget) (*ProxyQualityCheckResult, *ProxyExitInfo) {
 	result := &ProxyQualityCheckResult{
-		ProxyID:   id,
+		ProxyID:   proxyID,
 		Score:     100,
 		Grade:     "A",
 		CheckedAt: time.Now().Unix(),
-		Items:     make([]ProxyQualityCheckItem, 0, len(proxyQualityTargets)+1),
+		Items:     make([]ProxyQualityCheckItem, 0, len(targets)+1),
 	}
-
-	proxyURL := proxy.URL()
-	if s.proxyProber == nil {
-		result.Items = append(result.Items, ProxyQualityCheckItem{
-			Target:  "base_connectivity",
-			Status:  "fail",
-			Message: "代理探测服务未配置",
-		})
+	if prober == nil {
+		result.Items = append(result.Items, ProxyQualityCheckItem{Target: "base_connectivity", Status: "fail", Message: "代理探测服务未配置"})
 		result.FailedCount++
 		finalizeProxyQualityResult(result)
-		s.saveProxyQualitySnapshot(ctx, id, result, nil)
 		return result, nil
 	}
 
-	exitInfo, latencyMs, err := s.proxyProber.ProbeProxy(ctx, proxyURL)
+	exitInfo, latencyMs, err := prober.ProbeProxy(ctx, proxyURL)
 	if err != nil {
-		result.Items = append(result.Items, ProxyQualityCheckItem{
-			Target:    "base_connectivity",
-			Status:    "fail",
-			LatencyMs: latencyMs,
-			Message:   err.Error(),
-		})
+		result.Items = append(result.Items, ProxyQualityCheckItem{Target: "base_connectivity", Status: "fail", LatencyMs: latencyMs, Message: "代理出口连通检测失败"})
 		result.FailedCount++
 		finalizeProxyQualityResult(result)
-		s.saveProxyQualitySnapshot(ctx, id, result, nil)
 		return result, nil
 	}
 
@@ -303,12 +392,7 @@ func (s *adminServiceImpl) CheckProxyQuality(ctx context.Context, id int64) (*Pr
 	result.Region = exitInfo.Region
 	result.City = exitInfo.City
 	result.BaseLatencyMs = latencyMs
-	result.Items = append(result.Items, ProxyQualityCheckItem{
-		Target:    "base_connectivity",
-		Status:    "pass",
-		LatencyMs: latencyMs,
-		Message:   "代理出口连通正常",
-	})
+	result.Items = append(result.Items, ProxyQualityCheckItem{Target: "base_connectivity", Status: "pass", LatencyMs: latencyMs, Message: "代理出口连通正常"})
 	result.PassedCount++
 
 	client, err := httpclient.GetClient(httpclient.Options{
@@ -317,18 +401,12 @@ func (s *adminServiceImpl) CheckProxyQuality(ctx context.Context, id int64) (*Pr
 		ResponseHeaderTimeout: proxyQualityResponseHeaderTimeout,
 	})
 	if err != nil {
-		result.Items = append(result.Items, ProxyQualityCheckItem{
-			Target:  "http_client",
-			Status:  "fail",
-			Message: fmt.Sprintf("创建检测客户端失败: %v", err),
-		})
+		result.Items = append(result.Items, ProxyQualityCheckItem{Target: "http_client", Status: "fail", Message: "创建检测客户端失败：代理配置无效"})
 		result.FailedCount++
 		finalizeProxyQualityResult(result)
-		s.saveProxyQualitySnapshot(ctx, id, result, exitInfo)
-		return result, nil
+		return result, exitInfo
 	}
-
-	for _, target := range proxyQualityTargets {
+	for _, target := range targets {
 		item := runProxyQualityTarget(ctx, client, target)
 		result.Items = append(result.Items, item)
 		switch item.Status {
@@ -342,10 +420,8 @@ func (s *adminServiceImpl) CheckProxyQuality(ctx context.Context, id int64) (*Pr
 			result.FailedCount++
 		}
 	}
-
 	finalizeProxyQualityResult(result)
-	s.saveProxyQualitySnapshot(ctx, id, result, exitInfo)
-	return result, nil
+	return result, exitInfo
 }
 
 func runProxyQualityTarget(ctx context.Context, client *http.Client, target proxyQualityTarget) ProxyQualityCheckItem {
@@ -360,14 +436,23 @@ func runProxyQualityTarget(ctx context.Context, client *http.Client, target prox
 		return item
 	}
 	req.Header.Set("Accept", "application/json,text/html,*/*")
-	req.Header.Set("User-Agent", proxyQualityClientUserAgent)
+	for key, values := range target.Headers {
+		for _, value := range values {
+			req.Header.Add(key, value)
+		}
+	}
+	userAgent := strings.TrimSpace(target.UserAgent)
+	if userAgent == "" {
+		userAgent = proxyQualityClientUserAgent
+	}
+	req.Header.Set("User-Agent", userAgent)
 
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
 		item.Status = "fail"
 		item.LatencyMs = time.Since(start).Milliseconds()
-		item.Message = fmt.Sprintf("请求失败: %v", err)
+		item.Message = "请求失败：代理连接或目标不可用"
 		return item
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -528,10 +613,10 @@ func (s *adminServiceImpl) probeProxyLatency(ctx context.Context, proxy *Proxy) 
 		return
 	}
 	exitInfo, latencyMs, err := s.proxyProber.ProbeProxy(ctx, proxy.URL())
-	if err != nil {
+	if err != nil || exitInfo == nil {
 		s.saveProxyLatency(ctx, proxy.ID, &ProxyLatencyInfo{
 			Success:   false,
-			Message:   err.Error(),
+			Message:   "proxy connectivity probe failed",
 			UpdatedAt: time.Now(),
 		})
 		return
@@ -604,7 +689,7 @@ func (s *adminServiceImpl) saveProxyLatency(ctx context.Context, proxyID int64, 
 	merged := *info
 	if latencies, err := s.proxyLatencyCache.GetProxyLatencies(ctx, []int64{proxyID}); err == nil {
 		if existing := latencies[proxyID]; existing != nil {
-			if merged.QualityCheckedAt == nil &&
+			if merged.Success && merged.QualityCheckedAt == nil &&
 				merged.QualityScore == nil &&
 				merged.QualityGrade == "" &&
 				merged.QualityStatus == "" &&

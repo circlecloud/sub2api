@@ -271,6 +271,28 @@ func (m *mockObjectStore) HeadBucket(_ context.Context) error {
 	return nil
 }
 
+type backupProxyRepoSetter interface {
+	SetProxyRepository(ProxyRepository)
+}
+
+type backupProxyResolverSetter interface {
+	SetProxyResolver(*ProxyResolver)
+}
+
+func setBackupServiceProxyRepo(t *testing.T, svc *BackupService, repo ProxyRepository) {
+	t.Helper()
+	setter, ok := any(svc).(backupProxyRepoSetter)
+	require.True(t, ok, "BackupService should implement SetProxyRepository")
+	setter.SetProxyRepository(repo)
+}
+
+func setBackupServiceProxyResolver(t *testing.T, svc *BackupService, resolver *ProxyResolver) {
+	t.Helper()
+	setter, ok := any(svc).(backupProxyResolverSetter)
+	require.True(t, ok, "BackupService should implement SetProxyResolver")
+	setter.SetProxyResolver(resolver)
+}
+
 func newTestBackupService(repo *mockSettingRepo, dumper DBDumper, store *mockObjectStore) *BackupService {
 	cfg := &config.Config{
 		Database: config.DatabaseConfig{
@@ -370,6 +392,243 @@ func TestBackupService_S3ConfigKeepExistingSecret(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "original-secret", internal.SecretAccessKey)
 	require.Equal(t, "AKID-NEW", internal.AccessKeyID)
+
+	raw, err := repo.GetValue(context.Background(), settingKeyBackupS3Config)
+	require.NoError(t, err)
+	var stored BackupS3Config
+	require.NoError(t, json.Unmarshal([]byte(raw), &stored))
+	require.Equal(t, "ENC:original-secret", stored.SecretAccessKey)
+}
+
+func TestBackupService_UpdateS3Config_PersistsProxyIDWithoutProxyURL(t *testing.T) {
+	repo := newMockSettingRepo()
+	svc := newTestBackupService(repo, &mockDumper{}, newMockObjectStore())
+	proxyID := int64(42)
+
+	updated, err := svc.UpdateS3Config(context.Background(), BackupS3Config{
+		Bucket:          "my-bucket",
+		AccessKeyID:     "AKID",
+		SecretAccessKey: "my-secret",
+		Prefix:          "backups",
+		ProxyID:         &proxyID,
+		ProxyURL:        "http://should-not-persist:8080",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, updated.ProxyID)
+	require.Equal(t, proxyID, *updated.ProxyID)
+	require.Empty(t, updated.ProxyURL)
+
+	raw, err := repo.GetValue(context.Background(), settingKeyBackupS3Config)
+	require.NoError(t, err)
+
+	var stored BackupS3Config
+	require.NoError(t, json.Unmarshal([]byte(raw), &stored))
+	require.NotNil(t, stored.ProxyID)
+	require.Equal(t, proxyID, *stored.ProxyID)
+	require.Equal(t, "ENC:my-secret", stored.SecretAccessKey)
+	require.Empty(t, stored.ProxyURL)
+
+	var storedMap map[string]any
+	require.NoError(t, json.Unmarshal([]byte(raw), &storedMap))
+	require.EqualValues(t, proxyID, storedMap["proxy_id"])
+	_, hasProxyURL := storedMap["proxy_url"]
+	require.False(t, hasProxyURL)
+}
+
+func TestBackupService_UpdateS3Config_NormalizesInvalidProxyID(t *testing.T) {
+	for _, proxyID := range []int64{0, -1} {
+		t.Run(fmt.Sprintf("proxy_id=%d", proxyID), func(t *testing.T) {
+			repo := newMockSettingRepo()
+			svc := newTestBackupService(repo, &mockDumper{}, newMockObjectStore())
+
+			updated, err := svc.UpdateS3Config(context.Background(), BackupS3Config{
+				Bucket:          "my-bucket",
+				AccessKeyID:     "AKID",
+				SecretAccessKey: "my-secret",
+				ProxyID:         &proxyID,
+			})
+			require.NoError(t, err)
+			require.Nil(t, updated.ProxyID)
+			require.Empty(t, updated.ProxyURL)
+
+			raw, err := repo.GetValue(context.Background(), settingKeyBackupS3Config)
+			require.NoError(t, err)
+
+			var stored BackupS3Config
+			require.NoError(t, json.Unmarshal([]byte(raw), &stored))
+			require.Nil(t, stored.ProxyID)
+
+			var storedMap map[string]any
+			require.NoError(t, json.Unmarshal([]byte(raw), &storedMap))
+			_, hasProxyID := storedMap["proxy_id"]
+			require.False(t, hasProxyID)
+		})
+	}
+}
+
+func TestBackupService_UpdateS3Config_PreservesStoredProxyIDWhenRequestOmitsIt(t *testing.T) {
+	repo := newMockSettingRepo()
+	svc := newTestBackupService(repo, &mockDumper{}, newMockObjectStore())
+	proxyID := int64(1)
+
+	_, err := svc.UpdateS3Config(context.Background(), BackupS3Config{
+		Bucket:          "my-bucket",
+		AccessKeyID:     "AKID",
+		SecretAccessKey: "my-secret",
+		ProxyID:         &proxyID,
+	})
+	require.NoError(t, err)
+
+	updated, err := svc.UpdateS3Config(context.Background(), BackupS3Config{
+		Bucket:      "my-bucket",
+		AccessKeyID: "AKID-NEW",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, updated.ProxyID)
+	require.Equal(t, proxyID, *updated.ProxyID)
+
+	raw, err := repo.GetValue(context.Background(), settingKeyBackupS3Config)
+	require.NoError(t, err)
+	var stored BackupS3Config
+	require.NoError(t, json.Unmarshal([]byte(raw), &stored))
+	require.NotNil(t, stored.ProxyID)
+	require.Equal(t, proxyID, *stored.ProxyID)
+}
+
+func TestBackupService_UpdateS3Config_ClearsStoredProxyIDWhenRequestUsesZero(t *testing.T) {
+	repo := newMockSettingRepo()
+	svc := newTestBackupService(repo, &mockDumper{}, newMockObjectStore())
+	proxyID := int64(1)
+	clearProxyID := int64(0)
+
+	_, err := svc.UpdateS3Config(context.Background(), BackupS3Config{
+		Bucket:          "my-bucket",
+		AccessKeyID:     "AKID",
+		SecretAccessKey: "my-secret",
+		ProxyID:         &proxyID,
+	})
+	require.NoError(t, err)
+
+	updated, err := svc.UpdateS3Config(context.Background(), BackupS3Config{
+		Bucket:      "my-bucket",
+		AccessKeyID: "AKID-NEW",
+		ProxyID:     &clearProxyID,
+	})
+	require.NoError(t, err)
+	require.Nil(t, updated.ProxyID)
+
+	raw, err := repo.GetValue(context.Background(), settingKeyBackupS3Config)
+	require.NoError(t, err)
+	var stored BackupS3Config
+	require.NoError(t, json.Unmarshal([]byte(raw), &stored))
+	require.Nil(t, stored.ProxyID)
+}
+
+func TestBackupService_CreateBackup_ResolvesStoredProxyURLFromProxyID(t *testing.T) {
+	repo := newMockSettingRepo()
+	store := newMockObjectStore()
+	factory := &backupObjectStoreFactorySpy{store: store}
+	svc := newTestBackupServiceWithFactory(repo, &mockDumper{dumpData: []byte("backup-data")}, factory)
+	proxy := &Proxy{ID: 9, Protocol: "http", Host: "proxy.example.com", Port: 8080, Username: "alice", Password: "secret"}
+	setBackupServiceProxyRepo(t, svc, &fakeProxyRepo{proxies: map[int64]*Proxy{proxy.ID: proxy}})
+
+	_, err := svc.UpdateS3Config(context.Background(), BackupS3Config{
+		Bucket:          "my-bucket",
+		AccessKeyID:     "AKID",
+		SecretAccessKey: "my-secret",
+		ProxyID:         &proxy.ID,
+	})
+	require.NoError(t, err)
+
+	_, err = svc.CreateBackup(context.Background(), "manual", 14)
+	require.NoError(t, err)
+	require.NotNil(t, factory.lastCfg)
+	require.NotNil(t, factory.lastCfg.ProxyID)
+	require.Equal(t, proxy.ID, *factory.lastCfg.ProxyID)
+	require.Equal(t, proxy.URL(), factory.lastCfg.ProxyURL)
+}
+
+func TestBackupService_CreateBackup_ResolvesProxyPoolMember(t *testing.T) {
+	repo := newMockSettingRepo()
+	factory := &backupObjectStoreFactorySpy{store: newMockObjectStore()}
+	svc := newTestBackupServiceWithFactory(repo, &mockDumper{dumpData: []byte("backup-data")}, factory)
+	pool := &Proxy{ID: 41, Protocol: ProxyProtocolPool, PoolStrategy: PoolStrategyRoundRobin}
+	setBackupServiceProxyRepo(t, svc, &fakeProxyRepo{proxies: map[int64]*Proxy{pool.ID: pool}})
+	setBackupServiceProxyResolver(t, svc, NewProxyResolver(&proxyResolverMemberRepoStub{members: []ProxyPoolMember{{
+		ID:            1,
+		ProxyID:       pool.ID,
+		NormalizedURL: "socks5://pool-member.example.com:1080",
+		Scheme:        ProxyProtocolSOCKS5,
+		Status:        ProxyPoolMemberStatusActive,
+		Enabled:       true,
+	}}}))
+
+	_, err := svc.UpdateS3Config(context.Background(), BackupS3Config{
+		Bucket:          "my-bucket",
+		AccessKeyID:     "AKID",
+		SecretAccessKey: "my-secret",
+		ProxyID:         &pool.ID,
+	})
+	require.NoError(t, err)
+
+	_, err = svc.CreateBackup(context.Background(), "manual", 14)
+	require.NoError(t, err)
+	require.NotNil(t, factory.lastCfg)
+	require.Equal(t, "socks5://pool-member.example.com:1080", factory.lastCfg.ProxyURL)
+}
+
+func TestBackupService_CreateBackup_RecreatesStoreWhenResolvedProxyURLChanges(t *testing.T) {
+	repo := newMockSettingRepo()
+	factory := &backupObjectStoreFactorySpy{
+		buildFn: func(_ context.Context, cfg *BackupS3Config) (BackupObjectStore, error) {
+			return newMockObjectStore(), nil
+		},
+	}
+	svc := newTestBackupServiceWithFactory(repo, &mockDumper{dumpData: []byte("backup-data")}, factory)
+	proxyID := int64(1)
+	proxyRepo := &fakeProxyRepo{proxies: map[int64]*Proxy{
+		proxyID: {ID: proxyID, Protocol: "http", Host: "proxy-a.example.com", Port: 8080},
+	}}
+	setBackupServiceProxyRepo(t, svc, proxyRepo)
+
+	_, err := svc.UpdateS3Config(context.Background(), BackupS3Config{
+		Bucket:          "my-bucket",
+		AccessKeyID:     "AKID",
+		SecretAccessKey: "my-secret",
+		ProxyID:         &proxyID,
+	})
+	require.NoError(t, err)
+
+	_, err = svc.CreateBackup(context.Background(), "manual", 14)
+	require.NoError(t, err)
+	require.Equal(t, 1, factory.buildCalls)
+	require.Len(t, factory.cfgHistory, 1)
+	require.Equal(t, "http://proxy-a.example.com:8080", factory.cfgHistory[0].ProxyURL)
+
+	proxyRepo.proxies[proxyID] = &Proxy{ID: proxyID, Protocol: "http", Host: "proxy-b.example.com", Port: 8080}
+
+	_, err = svc.CreateBackup(context.Background(), "manual", 14)
+	require.NoError(t, err)
+	require.Equal(t, 2, factory.buildCalls)
+	require.Len(t, factory.cfgHistory, 2)
+	require.Equal(t, "http://proxy-b.example.com:8080", factory.cfgHistory[1].ProxyURL)
+}
+
+func TestBackupS3Config_IsConfigured_NilSafe(t *testing.T) {
+	var cfg *BackupS3Config
+	require.False(t, cfg.IsConfigured())
+}
+
+func TestBackupS3Config_CompatibleWithS3CompatibleConfig(t *testing.T) {
+	generic := &S3CompatibleConfig{
+		Bucket:          "my-bucket",
+		AccessKeyID:     "AKID",
+		SecretAccessKey: "secret",
+	}
+
+	var legacy *BackupS3Config = generic
+	require.Same(t, generic, legacy)
+	require.True(t, legacy.IsConfigured())
 }
 
 // 一次不带 secret 的保存（表单第二次提交、改端点、存定时配置）继承的是 loadS3Config
@@ -1080,6 +1339,70 @@ func TestBackupService_TestS3Connection(t *testing.T) {
 		SecretAccessKey: "sk",
 	})
 	require.NoError(t, err)
+}
+
+func TestBackupService_TestS3Connection_UsesStoredProxyIDWhenRequestOmitsIt(t *testing.T) {
+	repo := newMockSettingRepo()
+	factory := &backupObjectStoreFactorySpy{store: newMockObjectStore()}
+	svc := newTestBackupServiceWithFactory(repo, &mockDumper{}, factory)
+	proxy := &Proxy{ID: 31, Protocol: "http", Host: "proxy.example.com", Port: 8080, Username: "alice", Password: "secret"}
+	setBackupServiceProxyRepo(t, svc, &fakeProxyRepo{proxies: map[int64]*Proxy{proxy.ID: proxy}})
+
+	_, err := svc.UpdateS3Config(context.Background(), BackupS3Config{
+		Bucket:          "stored-bucket",
+		AccessKeyID:     "stored-ak",
+		SecretAccessKey: "stored-sk",
+		ProxyID:         &proxy.ID,
+	})
+	require.NoError(t, err)
+
+	err = svc.TestS3Connection(context.Background(), BackupS3Config{
+		Bucket:          "test",
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, factory.lastCfg)
+	require.NotNil(t, factory.lastCfg.ProxyID)
+	require.Equal(t, proxy.ID, *factory.lastCfg.ProxyID)
+	require.Equal(t, proxy.URL(), factory.lastCfg.ProxyURL)
+}
+
+func TestBackupService_TestS3Connection_WithoutProxyResolutionKeepsBehavior(t *testing.T) {
+	t.Run("nil proxy repository", func(t *testing.T) {
+		repo := newMockSettingRepo()
+		factory := &backupObjectStoreFactorySpy{store: newMockObjectStore()}
+		svc := newTestBackupServiceWithFactory(repo, &mockDumper{}, factory)
+		proxyID := int64(33)
+
+		err := svc.TestS3Connection(context.Background(), BackupS3Config{
+			Bucket:          "test",
+			AccessKeyID:     "ak",
+			SecretAccessKey: "sk",
+			ProxyID:         &proxyID,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, factory.lastCfg)
+		require.Empty(t, factory.lastCfg.ProxyURL)
+	})
+
+	t.Run("nil proxy id", func(t *testing.T) {
+		repo := newMockSettingRepo()
+		factory := &backupObjectStoreFactorySpy{store: newMockObjectStore()}
+		svc := newTestBackupServiceWithFactory(repo, &mockDumper{}, factory)
+		proxyRepo := &fakeProxyRepo{proxies: map[int64]*Proxy{21: &Proxy{ID: 21, Protocol: "http", Host: "proxy.example.com", Port: 8080}}}
+		setBackupServiceProxyRepo(t, svc, proxyRepo)
+
+		err := svc.TestS3Connection(context.Background(), BackupS3Config{
+			Bucket:          "test",
+			AccessKeyID:     "ak",
+			SecretAccessKey: "sk",
+		})
+		require.NoError(t, err)
+		require.NotNil(t, factory.lastCfg)
+		require.Empty(t, factory.lastCfg.ProxyURL)
+		require.Empty(t, proxyRepo.getByIDCalls)
+	})
 }
 
 func TestBackupService_TestS3Connection_Incomplete(t *testing.T) {

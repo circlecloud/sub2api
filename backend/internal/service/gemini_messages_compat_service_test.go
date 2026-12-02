@@ -807,6 +807,48 @@ func TestGeminiMessagesCompatServiceForward_PreservesRequestedModelAndMappedUpst
 	require.Contains(t, httpStub.lastReq.URL.String(), "/models/claude-sonnet-4-20250514:")
 }
 
+func TestGeminiMessagesCompatServiceForward_ProxyPoolResolvesMemberURL(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+	httpStub := &geminiCompatHTTPUpstreamStub{
+		response: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"x-request-id": []string{"gemini-proxy-pool-req"}},
+			Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"hello"}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}`)),
+		},
+	}
+	svc := &GeminiMessagesCompatService{
+		httpUpstream: httpStub,
+		cfg:          &config.Config{},
+		proxyResolver: NewProxyResolver(&proxyResolverMemberRepoStub{members: []ProxyPoolMember{
+			{ID: 22, ProxyID: 77, NormalizedURL: "http://pool-gemini.example:8080", Scheme: ProxyProtocolHTTP, Status: ProxyPoolMemberStatusActive, Enabled: true},
+		}}),
+	}
+	proxyID := int64(77)
+	account := &Account{
+		ID:      1,
+		Type:    AccountTypeAPIKey,
+		ProxyID: &proxyID,
+		Proxy: &Proxy{
+			ID:           proxyID,
+			Protocol:     ProxyProtocolPool,
+			PoolStrategy: PoolStrategyRoundRobin,
+		},
+		Credentials: map[string]any{
+			"api_key": "test-key",
+		},
+	}
+	body := []byte(`{"model":"gemini-2.5-flash","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`)
+
+	result, err := svc.Forward(context.Background(), c, account, body)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, "http://pool-gemini.example:8080", httpStub.lastProxyURL)
+}
+
 func TestGeminiMessagesCompatServiceForward_NormalizesWebSearchToolForAIStudio(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
@@ -1426,6 +1468,76 @@ func TestParseGeminiRateLimitResetTime(t *testing.T) {
 			wantNil: true,
 		},
 		{
+			name:    "RetryInfo 零延迟",
+			input:   `{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0s"}]}}`,
+			wantNil: true,
+		},
+		{
+			name:    "RetryInfo 负延迟",
+			input:   `{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"-1s"}]}}`,
+			wantNil: true,
+		},
+		{
+			name:    "RetryInfo 溢出延迟",
+			input:   `{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"999999999999999999999s"}]}}`,
+			wantNil: true,
+		},
+		{
+			name:    "RetryInfo 数字类型",
+			input:   `{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":39}]}}`,
+			wantNil: true,
+		},
+		{
+			name:    "RetryInfo 对象类型",
+			input:   `{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":{"seconds":39}}]}}`,
+			wantNil: true,
+		},
+		{
+			name:    "RetryInfo 缺少类型",
+			input:   `{"error":{"details":[{"retryDelay":"39s"}]}}`,
+			wantNil: true,
+		},
+		{
+			name:        "RetryInfo 微小正延迟向上取整",
+			input:       `{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.000000001s"}]}}`,
+			approxDelta: 1,
+		},
+		{
+			name:        "RetryInfo 恰好上限",
+			input:       `{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"900s"}]}}`,
+			approxDelta: 900,
+		},
+		{
+			name:        "RetryInfo 先到时优先于后续 quotaResetDelay",
+			input:       `{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"39s"},{"metadata":{"quotaResetDelay":"120s"}}]}}`,
+			approxDelta: 39,
+		},
+		{
+			name:        "同一 detail 优先 quotaResetDelay",
+			input:       `{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"39s","metadata":{"quotaResetDelay":"120s"}}]}}`,
+			approxDelta: 120,
+		},
+		{
+			name:        "同一 detail 无效 quotaResetDelay 后解析 RetryInfo",
+			input:       `{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"39s","metadata":{"quotaResetDelay":"invalid"}}]}}`,
+			approxDelta: 39,
+		},
+		{
+			name:        "无效 RetryInfo 后继续扫描",
+			input:       `{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"invalid"},{"metadata":{"quotaResetDelay":"120s"}}]}}`,
+			approxDelta: 120,
+		},
+		{
+			name:        "结构化 RetryInfo 优先于文本",
+			input:       `{"error":{"message":"Please retry in 90s","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"39s"}]}}`,
+			approxDelta: 39,
+		},
+		{
+			name:        "无效 RetryInfo 回退文本",
+			input:       `{"error":{"message":"Please retry in 90s","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":null}]}}`,
+			approxDelta: 90,
+		},
+		{
 			name:        "quotaResetDelay 与 RetryInfo 并存时先到者优先",
 			input:       `{"error":{"code":429,"details":[{"metadata":{"quotaResetDelay":"120s"}},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"39s"}]}}`,
 			wantNil:     false,
@@ -1458,14 +1570,20 @@ func TestParseGeminiRateLimitResetTime(t *testing.T) {
 				return
 			}
 
-			// 使用 +/-2 秒容差进行范围检查
-			delta := *got - now
-			if delta < tt.approxDelta-2 || delta > tt.approxDelta+2 {
-				t.Errorf("期望 delta 约为 %d 秒（+/-2），实际 delta = %d 秒（返回值=%d, now=%d）",
-					tt.approxDelta, delta, *got, now)
-			}
+			// Bound by the call's actual clock interval; fractional delays must round up.
+			require.GreaterOrEqual(t, *got, now+tt.approxDelta)
+			require.LessOrEqual(t, *got, time.Now().Unix()+tt.approxDelta)
 		})
 	}
+}
+
+func TestParseGeminiRateLimitResetTime_DailyQuotaPrecedesRetryInfo(t *testing.T) {
+	body := []byte(`{"error":{"message":"quota per day exceeded","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"39s"},{"metadata":{"quotaResetDelay":"120s"}}]}}`)
+	before := *nextGeminiDailyResetUnix()
+	got := ParseGeminiRateLimitResetTime(body)
+	after := *nextGeminiDailyResetUnix()
+	require.NotNil(t, got)
+	require.True(t, *got == before || *got == after)
 }
 
 // TestGeminiMessagesHandleStreamingResponse_ClosesToolBlockBeforeText guards the

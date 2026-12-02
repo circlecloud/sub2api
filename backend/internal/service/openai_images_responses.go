@@ -88,6 +88,18 @@ func (e *OpenAIImagesUpstreamError) clientErrorType() string {
 	return "upstream_error"
 }
 
+// ClientErrorCode returns the wire-only HTTP code when no structured Code is set.
+// It must not be used for account health, tool cooldown or failover decisions.
+func (e *OpenAIImagesUpstreamError) ClientErrorCode() string {
+	if e == nil {
+		return ""
+	}
+	if code := strings.TrimSpace(e.Code); code != "" {
+		return code
+	}
+	return strings.TrimSpace(e.httpDisplayCode)
+}
+
 func (e *OpenAIImagesUpstreamError) clientMessage() string {
 	if e == nil {
 		return "Upstream request failed"
@@ -882,6 +894,12 @@ func openAIImagesErrorTypeForStatus(status int) string {
 func openAIImagesUpstreamErrorFromHTTP(statusCode int, header http.Header, body []byte) *OpenAIImagesUpstreamError {
 	errType := strings.TrimSpace(gjson.GetBytes(body, "error.type").String())
 	code := strings.TrimSpace(extractUpstreamErrorCode(body))
+	displayCode := ""
+	if code == "" {
+		if flat := gjson.GetBytes(body, "code"); flat.Type == gjson.String || flat.Type == gjson.Number {
+			displayCode = strings.TrimSpace(flat.String())
+		}
+	}
 	param := strings.TrimSpace(gjson.GetBytes(body, "error.param").String())
 	message := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(body)))
 	if message == "" {
@@ -1112,7 +1130,7 @@ func buildOpenAIImagesStreamErrorBodyFromUpstream(err *OpenAIImagesUpstreamError
 	}
 	body := buildOpenAIImagesStreamErrorBody(err.clientMessage())
 	body, _ = sjson.SetBytes(body, "error.type", err.clientErrorType())
-	if code := strings.TrimSpace(err.Code); code != "" {
+	if code := err.ClientErrorCode(); code != "" {
 		body, _ = sjson.SetBytes(body, "error.code", code)
 	}
 	if param := strings.TrimSpace(err.Param); param != "" {
@@ -1133,7 +1151,7 @@ func writeOpenAIImagesUpstreamErrorResponse(c *gin.Context, err *OpenAIImagesUps
 		"type":    err.clientErrorType(),
 		"message": err.clientMessage(),
 	}
-	if code := strings.TrimSpace(err.Code); code != "" {
+	if code := err.ClientErrorCode(); code != "" {
 		errorObj["code"] = code
 	}
 	if param := strings.TrimSpace(err.Param); param != "" {

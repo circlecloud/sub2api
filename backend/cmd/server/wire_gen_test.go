@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+
 func TestProvideServiceBuildInfo(t *testing.T) {
 	in := handler.BuildInfo{
 		Version:   "v-test",
@@ -27,6 +28,9 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 	openAIOAuthSvc := service.NewOpenAIOAuthService(nil, nil)
 	geminiOAuthSvc := service.NewGeminiOAuthService(nil, nil, nil, nil, cfg)
 	antigravityOAuthSvc := service.NewAntigravityOAuthService(nil)
+	kiroOAuthSvc := service.NewKiroOAuthService(nil)
+	proxyResolver := service.NewProxyResolver(nil)
+	grokOAuthSvc := service.NewGrokOAuthService(nil, nil, proxyResolver)
 
 	tokenRefreshSvc := service.NewTokenRefreshService(
 		nil,
@@ -106,7 +110,49 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		nil, // pluginManager
 	)
 
-	require.NotPanics(t, func() {
-		cleanup()
-	})
+	require.NotPanics(t, cleanup)
+	_, err := excelDashboard.List(t.Context(), false, "", 1, 10)
+	require.Error(t, err)
+	stopped := make(chan struct{})
+	go func() {
+		intelligenceSvc.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("LM Detector probe lifecycle did not finish during cleanup")
+	}
+}
+
+func TestWireGen_ProxyAwareProvidersStayWired(t *testing.T) {
+	sourceBytes, err := os.ReadFile("wire_gen.go")
+	require.NoError(t, err)
+	source := string(sourceBytes)
+
+	for _, expected := range []string{
+		"claudeCodeVersionSyncService := service.ProvideClaudeCodeVersionSyncService(settingRepository, settingService, gitHubReleaseClient)",
+		"openCodeGoUsageService := service.ProvideOpenCodeGoUsageService(accountRepository, httpUpstream, settingService, leaderLockCache, db)",
+		"proxyPoolSelectionStore := repository.NewProxyPoolSelectionStore(redisClient)",
+		"proxyPoolMemberObservabilityCache := repository.NewProxyPoolMemberObservabilityCache(redisClient)",
+		"proxyLatencyCache := repository.NewProxyLatencyCache(redisClient)",
+		"proxyResolver := service.ProvideProxyResolver(proxyPoolMemberRepository, proxyRepository, proxyPoolAssignmentCache, proxyPoolSelectionStore, proxyPoolMemberObservabilityCache)",
+		"proxyPoolObservabilityService := service.ProvideProxyPoolObservabilityService(proxyRepository, proxyPoolMemberRepository, proxyResolver, proxyExitInfoProber, proxyPoolMemberQualityCache, proxyPoolMemberObservabilityCache)",
+		"oAuthService := service.ProvideOAuthService(proxyRepository, claudeOAuthClient, proxyResolver)",
+		"grokOAuthService := service.ProvideGrokOAuthService(proxyRepository, grokOAuthClient, configConfig, redisClient, proxyResolver)",
+		"kiroOAuthService := service.ProvideKiroOAuthService(proxyRepository, proxyResolver)",
+		"geminiOAuthService := service.ProvideGeminiOAuthService(proxyRepository, geminiOAuthClient, geminiCliCodeAssistClient, driveClient, configConfig, proxyResolver)",
+		"antigravityOAuthService := service.ProvideAntigravityOAuthService(proxyRepository, proxyResolver)",
+		"grokQuotaService := service.ProvideGrokQuotaService(accountRepository, proxyRepository, grokTokenProvider, httpUpstream, configConfig, usageLogRepository, settingService, proxyResolver)",
+		"quotaPredictionCache := repository.NewQuotaPredictionCache(redisClient)",
+		"quotaPredictionService := service.NewQuotaPredictionService(quotaPredictionCache, usageLogRepository)",
+		"openAIQuotaService := service.ProvideOpenAIQuotaService(accountRepository, proxyRepository, openAITokenProvider, privacyClientFactory, openAIReferralClient, proxyResolver, quotaPredictionService)",
+		"backupService := service.ProvideBackupService(settingRepository, configConfig, secretEncryptor, backupObjectStoreFactory, dbDumper, leaderLockCache, db, proxyRepository, proxyResolver)",
+		"v := provideCleanup(client, redisClient, opsMetricsCollector, opsAggregationService, opsAlertEvaluatorService, opsCleanupService, opsScheduledReportService, opsSystemLogSink, opsService, opsIngressRejectAggregator, apiKeyService, authCacheInvalidationWorker, schedulerSnapshotService, openAIOAuthRecoveryQueue, tokenRefreshService, accountExpiryService, cnProviderBalanceCheckService, openAICodexVersionSyncService, claudeCodeVersionSyncService, proxyExpiryService, subscriptionExpiryService, usageCleanupService, idempotencyCleanupService, geminiCachedContentService, batchImageCleanupService, batchImageWorkerRuntime, pricingService, emailQueueService, billingCacheService, usageRecordWorkerPool, usageBillingLaneCombiner, balanceNotifyService, digestSessionStore, subscriptionService, oAuthService, openAIOAuthService, geminiOAuthService, antigravityOAuthService, grokOAuthService, openAIGatewayService, scheduledTestRunnerService, backupService, paymentOrderExpiryService, channelMonitorRunner, channelMonitorV2Aggregator, userPlatformQuotaUsageFlusher, upstreamBillingProbeService, ollamaCloudUsageService, openCodeGoUsageService, auditLogService, openAIQuotaAutoResetService, promptService, pluginManager, proxyResolver, openAIIntelligenceService, store)",
+	} {
+		require.Contains(t, source, expected)
+	}
+
+	require.NotContains(t, source, "service.NewProxyResolver(proxyPoolMemberRepository)")
+	require.NotContains(t, source, "openAIQuotaService := service.ProvideOpenAIQuotaService(accountRepository, proxyRepository, openAITokenProvider, privacyClientFactory, openAIGatewayService, proxyResolver)")
 }

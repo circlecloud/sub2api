@@ -49,7 +49,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// 请求在此直接调用搜索 API 构造 Anthropic 响应，不访问上游。
 	if groupID := getOpenAIGroupIDFromContext(c); shouldEmulateWebSearchFor(ctx, s.settingService, s.channelService, account, &groupID, body) {
 		stream := gjson.GetBytes(body, "stream").Bool()
-		res, err := writeEmulatedWebSearch(ctx, c, account, body, gjson.GetBytes(body, "model").String(), stream)
+		res, err := writeEmulatedWebSearch(ctx, c, s.proxyResolver, account, body, gjson.GetBytes(body, "model").String(), stream)
 		if err != nil {
 			return nil, err
 		}
@@ -337,6 +337,11 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	if err := validateGPT61CompatRequest(responsesBody, upstreamModel); err != nil {
 		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
+	}
+
+	responsesBody, _, err = normalizeGPT6ResponsesSampling(responsesBody, upstreamModel)
+	if err != nil {
+		return nil, fmt.Errorf("normalize GPT-6 responses sampling: %w", err)
 	}
 
 	// 4c. Apply OpenAI fast policy (may filter service_tier or block the request).
@@ -705,7 +710,6 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 
 	result := &OpenAIForwardResult{
 		RequestID:                     requestID,
-		UpstreamHeaders:               resp.Header,
 		ResponseID:                    finalResponse.ID,
 		Usage:                         usage,
 		Model:                         originalModel,

@@ -535,8 +535,13 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 // handleRetryExhaustedSideEffects 在重试耗尽后标记账号状态；requestedModel 是实际发往上游的模型，
 // 临时不可调度规则据此按模型隔离。
 func (s *GatewayService) handleRetryExhaustedSideEffects(ctx context.Context, resp *http.Response, account *Account, requestedModel ...string) {
-	body, _ := s.readUpstreamErrorBody(resp)
 	statusCode := resp.StatusCode
+	if ShouldRetryProxyPoolSwitchFailover(account, statusCode) {
+		// 代理池成员失败由 handler 按实际选中成员上报；不能把成员状态码
+		// 写成账号级限流或账号异常。
+		return
+	}
+	body, _ := s.readUpstreamErrorBody(resp)
 
 	// OAuth/Setup Token 账号的 403：标记账号异常
 	if account.IsOAuth() && statusCode == 403 {
@@ -553,6 +558,10 @@ func (s *GatewayService) handleRetryExhaustedSideEffects(ctx context.Context, re
 }
 
 func (s *GatewayService) handleFailoverSideEffects(ctx context.Context, resp *http.Response, account *Account, requestedModel ...string) {
+	if ShouldRetryProxyPoolSwitchFailover(account, resp.StatusCode) {
+		// 代理池切换状态只作用于实际失败成员，不污染账号级限流状态。
+		return
+	}
 	body, _ := s.readUpstreamErrorBody(resp)
 	if len(requestedModel) > 0 {
 		s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, requestedModel[0])

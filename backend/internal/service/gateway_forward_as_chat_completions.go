@@ -43,13 +43,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	originalModel := ccReq.Model
 	clientStream := ccReq.Stream
 
-	// 2. Convert CC → Responses → Anthropic (chained conversion)
-	responsesReq, err := chatCompletionsToResponses(s.cfg, &ccReq)
-	if err != nil {
-		return nil, fmt.Errorf("convert chat completions to responses: %w", err)
-	}
-
-	// Resolve the final upstream model before model-specific conversion.
+	// 2. Resolve the final upstream model before model-specific conversion.
 	mappedModel := originalModel
 	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
 		mappedModel = account.GetMappedModel(originalModel)
@@ -66,19 +60,25 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		}
 	}
 	if err := validateClaude55Request(body, mappedModel); err != nil {
-		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeGatewayCCError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
 	}
-	responsesReq.Model = mappedModel
+
+	// 3. Convert CC → Responses → Anthropic using the mapped model.
+	ccReq.Model = mappedModel
+	responsesReq, err := chatCompletionsToResponses(s.cfg, &ccReq)
+	if err != nil {
+		return nil, fmt.Errorf("convert chat completions to responses: %w", err)
+	}
 	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(responsesReq)
 	if err != nil {
 		if isClaude55SignedThinkingModel(mappedModel) {
-			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			writeGatewayCCError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		}
 		return nil, fmt.Errorf("convert responses to anthropic: %w", err)
 	}
 
-	// 3. Force upstream streaming
+	// 4. Force upstream streaming.
 	anthropicReq.Stream = true
 	reqStream := true
 
@@ -120,13 +120,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		return nil, fmt.Errorf("get access token: %w", err)
 	}
 
-	// 9. Get proxy URL
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
-
-	// 10. Build and send the request, recovering a concurrent token rotation once.
+	startTime = time.Now()
+	upstreamStart := startTime
+	// 9. Build and send the request, recovering a concurrent token rotation once.
 	var upstreamReq *http.Request
 	var forwardedBody []byte
 	var resp *http.Response
@@ -137,10 +133,33 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		if err != nil {
 			return nil, fmt.Errorf("build upstream request: %w", err)
 		}
+		proxyURL, resolveErr := s.ResolveAccountProxyURL(ctx, account, upstreamReq.URL.String())
+		if resolveErr != nil {
+			return nil, fmt.Errorf("resolve proxy: %w", resolveErr)
+		}
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
+			}
+			if s.HandleProxyPoolTransportFailure(ctx, account, upstreamReq.URL.String(), err) {
+				safeErr := sanitizeUpstreamErrorMessage(err.Error())
+				setOpsUpstreamError(c, 0, safeErr, "")
+				appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+					Platform:           account.Platform,
+					AccountID:          account.ID,
+					AccountName:        account.Name,
+					UpstreamStatusCode: 0,
+					UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
+					Kind:               "request_error",
+					Message:            safeErr,
+				})
+				return nil, &UpstreamFailoverError{
+					StatusCode:                http.StatusBadGateway,
+					ResponseBody:              gatewayTransportFailoverBody,
+					RetryableOnSameAccount:    true,
+					ProxyPoolTransportFailure: true,
+				}
 			}
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
 				UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),

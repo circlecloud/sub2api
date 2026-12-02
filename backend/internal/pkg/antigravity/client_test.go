@@ -22,6 +22,13 @@ const defaultFetchAvailableModelsBodyLimit int64 = 8 << 20
 // NewAPIRequestWithURL
 // ---------------------------------------------------------------------------
 
+func TestCloudCodeBaseURL(t *testing.T) {
+	const want = "https://cloudcode-pa.googleapis.com"
+	if CloudCodeBaseURL != want {
+		t.Fatalf("CloudCodeBaseURL = %q, want %q", CloudCodeBaseURL, want)
+	}
+}
+
 func TestNewAPIRequestWithURL_普通请求(t *testing.T) {
 	ctx := context.Background()
 	baseURL := "https://example.com"

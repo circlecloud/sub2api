@@ -84,10 +84,9 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 		return nil, err
 	}
 
-	// 代理 URL
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := s.ResolveAccountProxyURL(ctx, account, resolveAntigravityForwardBaseURL(account))
+	if err != nil {
+		return nil, fmt.Errorf("resolve proxy: %w", err)
 	}
 
 	// 获取转换选项

@@ -168,6 +168,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
+	var pendingImageCooldown pendingOpenAIImageCooldownState
+	defer pendingImageCooldown.discard()
 
 	// 分组利润控制：chat completions 文本入口请求级装门并固定 pricingAt。
 	ccPricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
@@ -324,6 +326,19 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				}
 			})
 		}
+		if err != nil && ((result != nil && (result.ClientDisconnect || result.ClientDisconnected)) || failoverClientGone(c)) {
+			pendingImageCooldown.discardAttempt(err)
+			return
+		}
+		var failoverErr *service.UpstreamFailoverError
+		_ = errors.As(err, &failoverErr)
+		irreversibleAttempt := err != nil && (result != nil ||
+			c.Writer.Size() != writerSizeBeforeForward || openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err))
+		if irreversibleAttempt {
+			failoverErr = pendingImageCooldown.observeIrreversibleAttempt(c.Request.Context(), account.ID, err)
+		} else {
+			failoverErr = pendingImageCooldown.observe(c.Request.Context(), account.ID, err)
+		}
 		if err != nil {
 			if result != nil && result.ImageCount > 0 {
 				reqLog.Warn("openai_chat_completions.forward_partial_error_with_image_result",
@@ -341,19 +356,25 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						)
 						return
 					}
-					if c.Writer.Size() != writerSizeBeforeForward {
+					if result != nil || c.Writer.Size() != writerSizeBeforeForward || !openAISiwcFailureMayRetry(c, failoverErr) {
 						h.gatewayService.ObserveOpenAIAccountHealthFailure(c.Request.Context(), account, err)
-						h.handleFailoverExhausted(c, failoverErr, true)
+						h.handleFailoverExhausted(c, failoverErr, streamStarted || c.Writer.Size() != writerSizeBeforeForward)
+						submitChatUsage(result)
 						return
+					}
+					proxyPoolRetry := service.ShouldRetryProxyPoolSwitchFailover(account, failoverErr.StatusCode)
+					if proxyPoolRetry {
+						h.gatewayService.ReportProxyPoolUpstreamStatus(c.Request.Context(), account, failoverErr.StatusCode)
 					}
 					if failoverErr.ShouldReportAccountScheduleFailure() {
 						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, nil), false, nil, err)
 					}
 					if !failoverErr.ShouldRetryNextAccount() {
+						pendingImageCooldown.finalize(c.Request.Context())
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
-					// Pool mode: retry on the same account
+					// 同账号重试只由 failover 分类与账号预算控制；代理池状态仅隔离失败成员。
 					if failoverErr.RetryableOnSameAccount {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
 						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
@@ -368,12 +389,14 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 							)
 							select {
 							case <-c.Request.Context().Done():
+								pendingImageCooldown.discard()
 								return
 							case <-time.After(retryDelay):
 							}
 							continue
 						}
 					}
+					pendingImageCooldown.finalize(c.Request.Context())
 					h.gatewayService.RecordOpenAIAccountSwitch()
 					failedAccountIDs[account.ID] = struct{}{}
 					lastFailoverErr = failoverErr

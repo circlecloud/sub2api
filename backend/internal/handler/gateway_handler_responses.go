@@ -197,6 +197,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 
 	// 3. Account selection + failover loop
 	fs := NewFailoverState(h.maxAccountSwitches, false)
+	defer func() { fs.discardPendingOpenAIImageCooldown() }()
 
 	for {
 		if failoverClientGone(c) {
@@ -247,6 +248,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		accountReleaseFunc := selection.ReleaseFunc
 		if !selection.Acquired {
 			if selection.WaitPlan == nil {
+				fs.finalizePendingOpenAIImageCooldownBeforeUpstreamAttempt(requestCtx)
 				markOpsRoutingCapacityLimited(c)
 				h.responsesErrorResponse(c, http.StatusServiceUnavailable, "api_error", "No available accounts")
 				return
@@ -260,6 +262,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				&streamStarted,
 			)
 			if err != nil {
+				fs.finalizePendingOpenAIImageCooldownBeforeUpstreamAttempt(requestCtx)
 				reqLog.Warn("gateway.responses.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				h.handleConcurrencyError(c, err, "account", streamStarted)
 				return
@@ -356,12 +359,30 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			})
 		}
 
+		if err != nil && ((result != nil && result.ClientDisconnect) || failoverClientGone(c)) {
+			fs.discardOpenAIImageCooldownAttempt(err)
+			if result != nil {
+				submitForwardUsage(result)
+			}
+			return
+		}
+		var failoverErr *service.UpstreamFailoverError
+		_ = errors.As(err, &failoverErr)
+		irreversibleAttempt := err != nil && (result != nil ||
+			c.Writer.Size() != writerSizeBeforeForward || gatewayForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err))
+		if irreversibleAttempt {
+			failoverErr = fs.observeIrreversibleOpenAIImageCooldownAttempt(requestCtx, account.ID, err)
+		} else {
+			failoverErr = fs.observeOpenAIImageCooldownAttempt(requestCtx, account.ID, err)
+		}
 		if err != nil {
-			var failoverErr *service.UpstreamFailoverError
-			if errors.As(err, &failoverErr) {
-				// Can't failover if streaming content already sent
-				if c.Writer.Size() != writerSizeBeforeForward {
-					h.handleResponsesFailoverExhausted(c, failoverErr, true)
+			if failoverErr != nil {
+				// Partial results or client-visible output make replay unsafe.
+				if result != nil || c.Writer.Size() != writerSizeBeforeForward {
+					if result != nil {
+						submitForwardUsage(result)
+					}
+					h.handleResponsesFailoverExhausted(c, failoverErr, streamStarted || c.Writer.Size() != writerSizeBeforeForward)
 					return
 				}
 				action := fs.HandleFailoverError(requestCtx, h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)

@@ -34,7 +34,7 @@ func TestGeminiNativeModelsUsesAccountMappings(t *testing.T) {
 					Extra:       map[string]any{"mixed_scheduling": tt.mixed},
 					Credentials: map[string]any{"model_mapping": map[string]any{"gemini-synced-custom": "gemini-3.8-flash-high", "claude-custom": "claude-sonnet-4-6"}}}},
 			}}}
-			h := &GatewayHandler{geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, nil, nil, nil)}
+			h := &GatewayHandler{settingService: googleDiscoverySettingsForTest(t, mergeModelIDs(defaultModelIDsForPlatform(service.PlatformAntigravity), []string{"gemini-synced-custom"})...), geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil)}
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models", nil)
@@ -112,7 +112,7 @@ func TestGeminiNativeModelsMergesNativeUpstream(t *testing.T) {
 				{ID: 2, Platform: service.PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true}, Credentials: map[string]any{"model_mapping": map[string]any{"gemini-synced-custom": "gemini-3.8-flash-high"}}},
 			}}}}
 			upstream := &geminiMixedModelsUpstream{status: tt.status, body: tt.body}
-			h := &GatewayHandler{geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})}
+			h := &GatewayHandler{settingService: googleDiscoverySettingsForTest(t, mergeModelIDs(defaultModelIDsForPlatform(service.PlatformAntigravity), []string{"gemini-synced-custom"})...), geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, upstream, nil, &config.Config{}, nil)}
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models", nil)
@@ -159,7 +159,7 @@ func newGeminiDeclaredModelsFixture(t *testing.T, accounts []service.Account) *g
 	return &geminiDeclaredModelsFixture{
 		t:        t,
 		groupID:  groupID,
-		handler:  &GatewayHandler{geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})},
+		handler:  &GatewayHandler{settingService: googleDiscoverySettingsForTest(t, mergeModelIDs(defaultModelIDsForPlatform(service.PlatformAntigravity), []string{"gemini-synced-custom"})...), geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, upstream, nil, &config.Config{}, nil)},
 		upstream: upstream,
 	}
 }

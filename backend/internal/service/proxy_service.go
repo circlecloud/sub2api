@@ -82,6 +82,10 @@ func (s *ProxyService) Create(ctx context.Context, req CreateProxyRequest) (*Pro
 		Password: req.Password,
 		Status:   StatusActive,
 	}
+	proxy.NormalizeSpecialProtocol()
+	if err := validateShadowsocksProxy(proxy); err != nil {
+		return nil, err
+	}
 
 	if err := s.proxyRepo.Create(ctx, proxy); err != nil {
 		return nil, fmt.Errorf("create proxy: %w", err)
@@ -151,6 +155,10 @@ func (s *ProxyService) Update(ctx context.Context, id int64, req UpdateProxyRequ
 
 	if req.Status != nil {
 		proxy.Status = *req.Status
+	}
+	proxy.NormalizeSpecialProtocol()
+	if err := validateShadowsocksProxy(proxy); err != nil {
+		return nil, err
 	}
 
 	if err := s.proxyRepo.Update(ctx, proxy); err != nil {

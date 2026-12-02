@@ -187,6 +187,12 @@ func (_c *ProxyCreate) SetNillableExpiryWarnDays(v *int) *ProxyCreate {
 	return _c
 }
 
+// SetPoolConfig sets the "pool_config" field.
+func (_c *ProxyCreate) SetPoolConfig(v map[string]interface{}) *ProxyCreate {
+	_c.mutation.SetPoolConfig(v)
+	return _c
+}
+
 // AddAccountIDs adds the "accounts" edge to the Account entity by IDs.
 func (_c *ProxyCreate) AddAccountIDs(ids ...int64) *ProxyCreate {
 	_c.mutation.AddAccountIDs(ids...)
@@ -285,6 +291,13 @@ func (_c *ProxyCreate) defaults() error {
 		v := proxy.DefaultExpiryWarnDays
 		_c.mutation.SetExpiryWarnDays(v)
 	}
+	if _, ok := _c.mutation.PoolConfig(); !ok {
+		if proxy.DefaultPoolConfig == nil {
+			return fmt.Errorf("ent: uninitialized proxy.DefaultPoolConfig (forgotten import ent/runtime?)")
+		}
+		v := proxy.DefaultPoolConfig()
+		_c.mutation.SetPoolConfig(v)
+	}
 	return nil
 }
 
@@ -351,6 +364,9 @@ func (_c *ProxyCreate) check() error {
 	}
 	if _, ok := _c.mutation.ExpiryWarnDays(); !ok {
 		return &ValidationError{Name: "expiry_warn_days", err: errors.New(`ent: missing required field "Proxy.expiry_warn_days"`)}
+	}
+	if _, ok := _c.mutation.PoolConfig(); !ok {
+		return &ValidationError{Name: "pool_config", err: errors.New(`ent: missing required field "Proxy.pool_config"`)}
 	}
 	return nil
 }
@@ -430,6 +446,10 @@ func (_c *ProxyCreate) createSpec() (*Proxy, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.ExpiryWarnDays(); ok {
 		_spec.SetField(proxy.FieldExpiryWarnDays, field.TypeInt, value)
 		_node.ExpiryWarnDays = value
+	}
+	if value, ok := _c.mutation.PoolConfig(); ok {
+		_spec.SetField(proxy.FieldPoolConfig, field.TypeJSON, value)
+		_node.PoolConfig = value
 	}
 	if nodes := _c.mutation.AccountsIDs(); len(nodes) > 0 {
 		edge := &sqlgraph.EdgeSpec{
@@ -730,6 +750,18 @@ func (u *ProxyUpsert) AddExpiryWarnDays(v int) *ProxyUpsert {
 	return u
 }
 
+// SetPoolConfig sets the "pool_config" field.
+func (u *ProxyUpsert) SetPoolConfig(v map[string]interface{}) *ProxyUpsert {
+	u.Set(proxy.FieldPoolConfig, v)
+	return u
+}
+
+// UpdatePoolConfig sets the "pool_config" field to the value that was provided on create.
+func (u *ProxyUpsert) UpdatePoolConfig() *ProxyUpsert {
+	u.SetExcluded(proxy.FieldPoolConfig)
+	return u
+}
+
 // UpdateNewValues updates the mutable fields using the new values that were set on create.
 // Using this option is equivalent to using:
 //
@@ -1003,6 +1035,20 @@ func (u *ProxyUpsertOne) AddExpiryWarnDays(v int) *ProxyUpsertOne {
 func (u *ProxyUpsertOne) UpdateExpiryWarnDays() *ProxyUpsertOne {
 	return u.Update(func(s *ProxyUpsert) {
 		s.UpdateExpiryWarnDays()
+	})
+}
+
+// SetPoolConfig sets the "pool_config" field.
+func (u *ProxyUpsertOne) SetPoolConfig(v map[string]interface{}) *ProxyUpsertOne {
+	return u.Update(func(s *ProxyUpsert) {
+		s.SetPoolConfig(v)
+	})
+}
+
+// UpdatePoolConfig sets the "pool_config" field to the value that was provided on create.
+func (u *ProxyUpsertOne) UpdatePoolConfig() *ProxyUpsertOne {
+	return u.Update(func(s *ProxyUpsert) {
+		s.UpdatePoolConfig()
 	})
 }
 
@@ -1445,6 +1491,20 @@ func (u *ProxyUpsertBulk) AddExpiryWarnDays(v int) *ProxyUpsertBulk {
 func (u *ProxyUpsertBulk) UpdateExpiryWarnDays() *ProxyUpsertBulk {
 	return u.Update(func(s *ProxyUpsert) {
 		s.UpdateExpiryWarnDays()
+	})
+}
+
+// SetPoolConfig sets the "pool_config" field.
+func (u *ProxyUpsertBulk) SetPoolConfig(v map[string]interface{}) *ProxyUpsertBulk {
+	return u.Update(func(s *ProxyUpsert) {
+		s.SetPoolConfig(v)
+	})
+}
+
+// UpdatePoolConfig sets the "pool_config" field to the value that was provided on create.
+func (u *ProxyUpsertBulk) UpdatePoolConfig() *ProxyUpsertBulk {
+	return u.Update(func(s *ProxyUpsert) {
+		s.UpdatePoolConfig()
 	})
 }
 

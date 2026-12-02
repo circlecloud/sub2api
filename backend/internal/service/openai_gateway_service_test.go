@@ -3021,6 +3021,27 @@ func TestOpenAIInvalidBaseURLWhenAllowlistDisabled(t *testing.T) {
 	}
 }
 
+func TestOpenAIValidateUpstreamBaseURLNilServiceOrConfigUsesSafeFormatValidation(t *testing.T) {
+	tests := []struct {
+		name string
+		svc  *OpenAIGatewayService
+	}{
+		{name: "nil service"},
+		{name: "nil config", svc: &OpenAIGatewayService{}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			normalized, err := tt.svc.validateUpstreamBaseURL("https://example.com")
+			require.NoError(t, err)
+			require.Equal(t, "https://example.com", normalized)
+
+			_, err = tt.svc.validateUpstreamBaseURL("http://not-https.example.com")
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestOpenAIValidateUpstreamBaseURLDisabledRequiresHTTPS(t *testing.T) {
 	cfg := &config.Config{
 		Security: config.SecurityConfig{

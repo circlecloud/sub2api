@@ -166,13 +166,13 @@ func (s *GatewayService) handleWebSearchEmulation(
 	if parsed.OnUpstreamAccepted != nil {
 		parsed.OnUpstreamAccepted()
 	}
-	return writeEmulatedWebSearch(ctx, c, account, parsed.Body.Bytes(), parsed.Model, parsed.Stream)
+	return writeEmulatedWebSearch(ctx, c, s.proxyResolver, account, parsed.Body.Bytes(), parsed.Model, parsed.Stream)
 }
 
 // writeEmulatedWebSearch runs the search for the last user message and writes
 // an Anthropic Messages response (SSE when stream is true).
 func writeEmulatedWebSearch(
-	ctx context.Context, c *gin.Context, account *Account, body []byte, model string, stream bool,
+	ctx context.Context, c *gin.Context, proxyResolver *ProxyResolver, account *Account, body []byte, model string, stream bool,
 ) (*ForwardResult, error) {
 	startTime := time.Now()
 
@@ -184,7 +184,7 @@ func writeEmulatedWebSearch(
 	slog.Info("web search emulation: executing search",
 		"account_id", account.ID, "account_name", account.Name, "query", query)
 
-	resp, providerName, err := doWebSearch(ctx, account, query)
+	resp, providerName, err := doWebSearch(ctx, proxyResolver, account, query)
 	if err != nil {
 		// Proxy unavailable → trigger account switch via UpstreamFailoverError
 		if errors.Is(err, websearch.ErrProxyUnavailable) {
@@ -209,8 +209,11 @@ func writeEmulatedWebSearch(
 	return writeWebSearchNonStreamResponse(c, query, resp, model, startTime)
 }
 
-func doWebSearch(ctx context.Context, account *Account, query string) (*websearch.SearchResponse, string, error) {
-	proxyURL := resolveAccountProxyURL(account)
+func doWebSearch(ctx context.Context, proxyResolver *ProxyResolver, account *Account, query string) (*websearch.SearchResponse, string, error) {
+	proxyURL, err := ResolveAccountProxyURL(ctx, proxyResolver, account, "")
+	if err != nil {
+		return nil, "", fmt.Errorf("resolve proxy: %w", err)
+	}
 	mgr := getWebSearchManager()
 	if mgr == nil {
 		return nil, "", fmt.Errorf("web search emulation: manager not initialized")
@@ -223,13 +226,6 @@ func doWebSearch(ctx context.Context, account *Account, query string) (*websearc
 		return nil, "", fmt.Errorf("web search emulation: %w", err)
 	}
 	return resp, providerName, nil
-}
-
-func resolveAccountProxyURL(account *Account) string {
-	if account.ProxyID != nil && account.Proxy != nil {
-		return account.Proxy.URL()
-	}
-	return ""
 }
 
 // --- SSE streaming response ---

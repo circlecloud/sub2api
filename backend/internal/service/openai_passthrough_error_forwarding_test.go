@@ -81,6 +81,106 @@ func TestOpenAIGatewayService_APIKeyPassthrough_InvalidEncryptedContentPreserves
 	require.Empty(t, rec.Header().Values("X-Admin-Debug"))
 }
 
+func TestOpenAIGatewayService_APIKeyPassthrough_ErrorCodePrecedence(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cases := []struct {
+		name           string
+		body           string
+		wantCode       string
+		wantClientCode string
+	}{
+		{
+			name:           "nested code precedes detail",
+			body:           `{"error":{"message":"{\"error\":{\"code\":\"invalid_encrypted_content\",\"message\":\"Request rejected\"}}","type":"invalid_request_error"},"detail":{"code":"other"}}`,
+			wantCode:       "invalid_encrypted_content",
+			wantClientCode: "invalid_encrypted_content",
+		},
+		{
+			name:           "blank outer code falls back to nested",
+			body:           `{"error":{"code":"  ","message":"{\"error\":{\"code\":\"invalid_encrypted_content\",\"message\":\"Request rejected\"}}","type":"invalid_request_error"},"detail":{"code":"other"}}`,
+			wantCode:       "invalid_encrypted_content",
+			wantClientCode: "invalid_encrypted_content",
+		},
+		{
+			name:           "null outer code falls back to nested",
+			body:           `{"error":{"code":null,"message":"{\"error\":{\"code\":\"invalid_encrypted_content\",\"message\":\"Request rejected\"}}","type":"invalid_request_error"},"detail":{"code":"other"}}`,
+			wantCode:       "invalid_encrypted_content",
+			wantClientCode: "invalid_encrypted_content",
+		},
+		{
+			name:           "explicit outer code precedes nested and detail",
+			body:           `{"error":{"code":"other","message":"{\"error\":{\"code\":\"invalid_encrypted_content\",\"message\":\"Request rejected\"}}","type":"invalid_request_error"},"detail":{"code":"invalid_encrypted_content"}}`,
+			wantCode:       "other",
+			wantClientCode: "",
+		},
+		{
+			name:           "explicit outer encrypted content code is preserved",
+			body:           `{"error":{"code":"invalid_encrypted_content","message":"{\"error\":{\"code\":\"other\",\"message\":\"Request rejected\"}}","type":"invalid_request_error"},"detail":{"code":"other"}}`,
+			wantCode:       "invalid_encrypted_content",
+			wantClientCode: "invalid_encrypted_content",
+		},
+		{
+			name:           "detail code without nested JSON",
+			body:           `{"error":{"message":"Request rejected","type":"invalid_request_error"},"detail":{"code":"invalid_encrypted_content"}}`,
+			wantCode:       "invalid_encrypted_content",
+			wantClientCode: "invalid_encrypted_content",
+		},
+		{
+			name:           "detail code without nested code",
+			body:           `{"error":{"message":"{\"error\":{\"message\":\"Request rejected\"}}","type":"invalid_request_error"},"detail":{"code":"invalid_encrypted_content"}}`,
+			wantCode:       "invalid_encrypted_content",
+			wantClientCode: "invalid_encrypted_content",
+		},
+		{
+			name:           "custom detail code remains available",
+			body:           `{"error":{"message":"Request rejected","type":"invalid_request_error"},"detail":{"code":"other"}}`,
+			wantCode:       "other",
+			wantClientCode: "",
+		},
+	}
+	for _, path := range []string{"/v1/responses", "/v1/responses/compact"} {
+		t.Run(path, func(t *testing.T) {
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					rec, c := newOpenAIPassthroughErrorTestContext()
+					compact := strings.HasSuffix(path, "/compact")
+					if compact {
+						c.Request = httptest.NewRequest(http.MethodPost, path, bytes.NewReader(nil))
+						MarkOpenAICompactClientStream(c)
+						stop := StartOpenAICompactSSEKeepalive(c, keepaliveTestInterval)
+						defer stop()
+						waitForKeepaliveBeats()
+					}
+
+					forwardOpenAIPassthroughErrorForTest(t, c, http.StatusBadRequest, tc.body,
+						map[string]any{"api_key": "sk-test"})
+
+					body := rec.Body.String()
+					codePath := "error.code"
+					wantCode := tc.wantClientCode
+					if compact {
+						require.Equal(t, http.StatusOK, rec.Code)
+						require.Contains(t, rec.Result().Header.Get("Content-Type"), "text/event-stream")
+						events := parseCompactBridgeSSE(t, stripKeepaliveComments(body))
+						require.Len(t, events, 1)
+						require.Equal(t, "response.failed", events[0][0])
+						body = events[0][1]
+						codePath = "response.error.code"
+						if wantCode == "" {
+							wantCode = "upstream_error"
+						}
+					} else {
+						require.Equal(t, http.StatusBadRequest, rec.Code)
+					}
+					require.Equal(t, wantCode, gjson.Get(body, codePath).String())
+					require.Equal(t, tc.wantCode, extractUpstreamErrorCode([]byte(tc.body)))
+				})
+			}
+		})
+	}
+}
+
 func TestOpenAIGatewayService_APIKeyPassthrough_InvalidEncryptedContentRedactsUpstreamHostAndGuardsNon400(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

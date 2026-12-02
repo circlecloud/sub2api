@@ -37,11 +37,19 @@ func (r *contentModerationTestProxyRepo) Create(ctx context.Context, proxy *Prox
 	panic("not implemented")
 }
 
+func (r *contentModerationTestProxyRepo) CreateWithPoolMembers(ctx context.Context, proxy *Proxy, members []ProxyPoolMember) error {
+	panic("not implemented")
+}
+
 func (r *contentModerationTestProxyRepo) ListByIDs(ctx context.Context, ids []int64) ([]Proxy, error) {
 	panic("not implemented")
 }
 
 func (r *contentModerationTestProxyRepo) Update(ctx context.Context, proxy *Proxy) error {
+	panic("not implemented")
+}
+
+func (r *contentModerationTestProxyRepo) UpdateWithPoolMembers(ctx context.Context, proxy *Proxy, members []ProxyPoolMember) error {
 	panic("not implemented")
 }
 

@@ -71,10 +71,9 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 		req.Header.Set("anthropic-beta", v)
 	}
 
-	// 代理 URL
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := s.ResolveAccountProxyURL(ctx, account, req.URL.String())
+	if err != nil {
+		return nil, fmt.Errorf("resolve proxy: %w", err)
 	}
 
 	// 发送请求

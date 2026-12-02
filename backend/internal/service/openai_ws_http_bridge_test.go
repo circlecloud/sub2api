@@ -1121,7 +1121,7 @@ func TestProxyOpenAIWSHTTPBridgeTurnMarksCyberPolicyForFailureShapes(t *testing.
 
 			result, err := svc.proxyOpenAIWSHTTPBridgeTurn(
 				context.Background(), c, account, "sk-test", payload, len(payload),
-				"gpt-5", "", "", "", "", 1, nil, func([]byte) error { return nil },
+				"gpt-5", "", "", "", "", 2, nil, func([]byte) error { return nil },
 			)
 
 			require.Equal(t, tt.wantResult, result != nil)

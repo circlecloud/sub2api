@@ -609,6 +609,94 @@ func (s *HTTPUpstreamSuite) TestCustomResponseHeaderTimeout() {
 	require.Equal(s.T(), 7*time.Second, transport.ResponseHeaderTimeout, "ResponseHeaderTimeout mismatch")
 }
 
+
+func (s *HTTPUpstreamSuite) TestDo_ReconnectRetryWithProxyOnConnectionReset() {
+	svc := s.newService()
+	entry, err := svc.getClientEntry("http://proxy.local:1085", 149995, 1, false, false)
+	require.NoError(s.T(), err)
+
+	var attempts int32
+	entry.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		attempt := atomic.AddInt32(&attempts, 1)
+		body, _ := io.ReadAll(r.Body)
+		require.JSONEq(s.T(), `{"model":"gpt-5.5"}`, string(body))
+		if attempt == 1 {
+			return nil, &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("ok")),
+			Request:    r,
+		}, nil
+	})
+
+	req, err := http.NewRequest(http.MethodPost, "https://chatgpt.com/backend-api/codex/responses", strings.NewReader(`{"model":"gpt-5.5"}`))
+	require.NoError(s.T(), err)
+
+	resp, err := svc.Do(req, "http://proxy.local:1085", 149995, 1)
+	require.NoError(s.T(), err)
+	defer func() { _ = resp.Body.Close() }()
+
+	b, _ := io.ReadAll(resp.Body)
+	require.Equal(s.T(), "ok", string(b))
+	require.EqualValues(s.T(), 2, atomic.LoadInt32(&attempts))
+}
+
+func (s *HTTPUpstreamSuite) TestDo_ReconnectRetryWithoutProxyOnConnectionReset() {
+	svc := s.newService()
+	entry, err := svc.getClientEntry("", 149995, 1, false, false)
+	require.NoError(s.T(), err)
+
+	var attempts int32
+	entry.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		attempt := atomic.AddInt32(&attempts, 1)
+		body, _ := io.ReadAll(r.Body)
+		require.JSONEq(s.T(), `{"model":"gpt-5.5"}`, string(body))
+		if attempt == 1 {
+			return nil, &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("ok")),
+			Request:    r,
+		}, nil
+	})
+
+	req, err := http.NewRequest(http.MethodPost, "https://chatgpt.com/backend-api/codex/responses", strings.NewReader(`{"model":"gpt-5.5"}`))
+	require.NoError(s.T(), err)
+
+	resp, err := svc.Do(req, "", 149995, 1)
+	require.NoError(s.T(), err)
+	defer func() { _ = resp.Body.Close() }()
+
+	b, _ := io.ReadAll(resp.Body)
+	require.Equal(s.T(), "ok", string(b))
+	require.EqualValues(s.T(), 2, atomic.LoadInt32(&attempts))
+}
+
+func (s *HTTPUpstreamSuite) TestDo_ReconnectRetrySkipsNonReplayableBody() {
+	svc := s.newService()
+	entry, err := svc.getClientEntry("", 149995, 1, false, false)
+	require.NoError(s.T(), err)
+
+	var attempts int32
+	entry.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		atomic.AddInt32(&attempts, 1)
+		_, _ = io.ReadAll(r.Body)
+		return nil, &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
+	})
+
+	req, err := http.NewRequest(http.MethodPost, "https://chatgpt.com/backend-api/codex/responses", io.NopCloser(strings.NewReader(`{"model":"gpt-5.5"}`)))
+	require.NoError(s.T(), err)
+	req.GetBody = nil
+
+	_, err = svc.Do(req, "", 149995, 1)
+	require.Error(s.T(), err)
+	require.EqualValues(s.T(), 1, atomic.LoadInt32(&attempts))
+}
+
 // TestGetOrCreateClient_InvalidURLReturnsError 测试无效代理 URL 返回错误
 // 验证解析失败时拒绝回退到直连模式
 func (s *HTTPUpstreamSuite) TestGetOrCreateClient_InvalidURLReturnsError() {
@@ -1013,8 +1101,6 @@ func TestHTTPUpstreamDoPublicHostsOnlyRejectsPrivateDestinationBeforeConnecting(
 }
 
 func TestHTTPUpstreamPublicHostsOnlyValidatesEveryRedirectHop(t *testing.T) {
-	upstream, ok := NewHTTPUpstream(nil).(*httpUpstreamService)
-	require.True(t, ok)
 	base := &http.Client{}
 
 	plain, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://cdn.example.com/a.png", nil)

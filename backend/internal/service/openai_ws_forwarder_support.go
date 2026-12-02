@@ -132,7 +132,7 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 		if eventType == "error" {
 			errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(message)
 			prewarmModel, _ := reqBody["model"].(string)
-			s.persistOpenAIWSRateLimitSignal(ctx, account, lease.HandshakeHeaders(), message, errCodeRaw, errTypeRaw, errMsgRaw, prewarmModel)
+			_ = s.persistOpenAIWSRateLimitSignal(openAIWSAccountUpstreamErrorEffect{}, ctx, account, lease.HandshakeHeaders(), message, errCodeRaw, errTypeRaw, errMsgRaw, prewarmModel)
 			errMsg := strings.TrimSpace(errMsgRaw)
 			if errMsg == "" {
 				errMsg = "OpenAI websocket prewarm error"
@@ -323,7 +323,6 @@ func (s *OpenAIGatewayService) handleOpenAIWSErrorEventTransientFailure(ctx cont
 	if eventType != "error" {
 		return
 	}
-	status := openAIWSPayloadTransientStatus(payload)
 	if status != 0 {
 		if status == http.StatusTooManyRequests {
 			headers = openAIWSSemantic429Headers(account, canonicalModel, headers)
@@ -360,8 +359,21 @@ func (s *OpenAIGatewayService) handleOpenAIWSFailureAccountSideEffects(ctx conte
 
 func (s *OpenAIGatewayService) handleOpenAIWSDialTransientFailure(ctx context.Context, account *Account, canonicalModel string, err error) {
 	var dialErr *openAIWSDialError
-	if !errors.As(err, &dialErr) || dialErr == nil || !shouldCooldownOpenAITransientUpstreamError(dialErr.StatusCode, dialErr.ResponseBody) {
-		return
+	if !errors.As(err, &dialErr) || dialErr == nil {
+		return openAIWSAccountUpstreamErrorEffect{}
+	}
+	imageIntent := len(imageIntentOverride) > 0 && imageIntentOverride[0]
+	if account != nil && account.Platform == PlatformGrok {
+		if ShouldRetryProxyPoolSwitchFailover(account, dialErr.StatusCode) {
+			return openAIWSAccountUpstreamErrorEffect{}
+		}
+		return s.handleOpenAIWSAccountUpstreamErrorOnce(openAIWSAccountUpstreamErrorEffect{}, ctx, account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, canonicalModel)
+	}
+	if isOpenAIImageRateLimitError(dialErr.StatusCode, dialErr.ResponseBody) {
+		if !openAIWSImageRateLimitIntent(account, dialErr.StatusCode, dialErr.ResponseBody, imageIntent) {
+			return openAIWSAccountUpstreamErrorEffect{Handled: true}
+		}
+		return s.handleOpenAIWSAccountUpstreamErrorOnceForImageIntent(openAIWSAccountUpstreamErrorEffect{}, ctx, account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, true, canonicalModel)
 	}
 	s.handleOpenAIAccountUpstreamError(ctx, account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, canonicalModel)
 }
@@ -687,24 +699,75 @@ func isOpenAIWSRateLimitError(codeRaw, errTypeRaw, msgRaw string) bool {
 	return false
 }
 
-func (s *OpenAIGatewayService) persistOpenAIWSRateLimitSignal(ctx context.Context, account *Account, headers http.Header, responseBody []byte, codeRaw, errTypeRaw, msgRaw string, canonicalModel ...string) {
+func isOpenAIWSBillingLimitedError(codeRaw, errTypeRaw, msgRaw string) bool {
+	code := strings.ToLower(strings.TrimSpace(codeRaw))
+	errType := strings.ToLower(strings.TrimSpace(errTypeRaw))
+	msg := strings.ToLower(strings.TrimSpace(msgRaw))
+
+	if code == "payment_required" || strings.Contains(code, "billing") || strings.Contains(code, "payment") || strings.Contains(code, "hard_limit") {
+		return true
+	}
+	if strings.Contains(errType, "billing") || strings.Contains(errType, "payment") || strings.Contains(errType, "hard_limit") {
+		return true
+	}
+	return strings.Contains(msg, "billing") || strings.Contains(msg, "payment required") || strings.Contains(msg, "hard limit")
+}
+
+func (s *OpenAIGatewayService) persistOpenAIWSRateLimitSignal(args ...any) openAIWSAccountUpstreamErrorEffect {
+	effect := openAIWSAccountUpstreamErrorEffect{}
+	argOffset := 0
+	if len(args) > 0 {
+		if currentEffect, ok := args[0].(openAIWSAccountUpstreamErrorEffect); ok {
+			effect = currentEffect
+			argOffset = 1
+		}
+	}
+	if len(args) < argOffset+7 {
+		return effect
+	}
+	ctx, _ := args[argOffset].(context.Context)
+	account, _ := args[argOffset+1].(*Account)
+	headers, _ := args[argOffset+2].(http.Header)
+	responseBody, _ := args[argOffset+3].([]byte)
+	codeRaw, _ := args[argOffset+4].(string)
+	errTypeRaw, _ := args[argOffset+5].(string)
+	msgRaw, _ := args[argOffset+6].(string)
+	model := ""
+	imageIntent := false
+	for _, extra := range args[argOffset+7:] {
+		switch value := extra.(type) {
+		case string:
+			if model == "" {
+				model = strings.TrimSpace(value)
+			}
+		case bool:
+			imageIntent = value
+		}
+	}
 	if s == nil || s.rateLimitService == nil || account == nil || account.Platform != PlatformOpenAI {
-		return
+		return effect
 	}
 	if !isOpenAIWSRateLimitError(codeRaw, errTypeRaw, msgRaw) {
-		return
+		return effect
 	}
-	model := firstNonEmpty(canonicalModel...)
 	if model == "" {
 		model = firstNonEmpty(gjson.GetBytes(responseBody, "model").String(), gjson.GetBytes(responseBody, "response.model").String())
 	}
-	// 非空 responseBody 表示已建立连接后收到的语义错误事件；握手响应头
-	// 可能只是成功连接时的全局快照，不能用于普通模型的 429 账号级限流。
-	// 实际拨号 HTTP 429 使用 nil responseBody，必须保留响应头。
-	if len(responseBody) > 0 {
+	if isOpenAIImageRateLimitError(http.StatusTooManyRequests, responseBody) {
+		if effect.Handled || !imageIntent {
+			return effect
+		}
+		return s.handleOpenAIWSAccountUpstreamErrorOnceForImageIntent(effect, ctx, account, http.StatusTooManyRequests, headers, responseBody, true, model)
+	}
+	if ShouldRetryProxyPoolSwitchFailover(account, http.StatusTooManyRequests) {
+		return effect
+	}
+	// 仅已建立连接后收到的 WS 语义事件需要隔离成功握手时的全局限流快照。
+	// 拨号 HTTP 429 即使携带错误响应体，也必须保留实际握手响应头。
+	if strings.TrimSpace(gjson.GetBytes(responseBody, "type").String()) != "" {
 		headers = openAIWSSemantic429Headers(account, model, headers)
 	}
-	s.handleOpenAIAccountUpstreamError(ctx, account, http.StatusTooManyRequests, headers, responseBody, model)
+	return s.handleOpenAIWSAccountUpstreamErrorOnce(effect, ctx, account, http.StatusTooManyRequests, headers, responseBody, model)
 }
 
 func openAIWSSemantic429Headers(account *Account, model string, headers http.Header) http.Header {
@@ -746,6 +809,13 @@ func classifyOpenAIWSErrorEventFromRaw(codeRaw, errTypeRaw, msgRaw string) (stri
 	if isOpenAIWSRateLimitError(codeRaw, errTypeRaw, msgRaw) {
 		return "upstream_rate_limited", false
 	}
+	if isOpenAIWSBillingLimitedError(codeRaw, errTypeRaw, msgRaw) {
+		return "billing_limited", true
+	}
+	if strings.Contains(msg, "deactivated_workspace") ||
+		(strings.Contains(msg, "workspace") && strings.Contains(msg, "deactivated")) {
+		return "billing_limited", true
+	}
 	if strings.Contains(msg, "upgrade required") || strings.Contains(msg, "status 426") {
 		return "upgrade_required", true
 	}
@@ -783,16 +853,17 @@ func openAIWSErrorHTTPStatusFromRaw(codeRaw, errTypeRaw string) int {
 	code := strings.ToLower(strings.TrimSpace(codeRaw))
 	errType := strings.ToLower(strings.TrimSpace(errTypeRaw))
 	switch {
+	case code == "token_invalidated",
+		strings.Contains(errType, "authentication"),
+		strings.Contains(code, "invalid_api_key"),
+		strings.Contains(code, "unauthorized"):
+		return http.StatusUnauthorized
 	case strings.Contains(errType, "invalid_request"),
 		strings.Contains(code, "invalid_request"),
 		strings.Contains(code, "bad_request"),
 		code == "invalid_encrypted_content",
 		code == "previous_response_not_found":
 		return http.StatusBadRequest
-	case strings.Contains(errType, "authentication"),
-		strings.Contains(code, "invalid_api_key"),
-		strings.Contains(code, "unauthorized"):
-		return http.StatusUnauthorized
 	case strings.Contains(errType, "permission"),
 		strings.Contains(code, "forbidden"):
 		return http.StatusForbidden

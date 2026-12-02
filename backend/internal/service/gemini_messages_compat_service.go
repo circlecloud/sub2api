@@ -42,9 +42,8 @@ const (
 )
 
 const (
-	// google.rpc.RetryInfo 的标准 @type（Vertex AI 429 响应携带，retryDelay 形如 "39s"）
 	geminiRetryInfoTypeURL = "type.googleapis.com/google.rpc.RetryInfo"
-	// RetryInfo.retryDelay 的上限，防止异常值导致账号长时间不可用
+	// Bound upstream RetryInfo delays so transient throttling cannot disable an account for a day.
 	geminiRetryInfoMaxDelay = 15 * time.Minute
 	// Vertex（service_account）账号自身的 429（按量付费的项目配额、预留吞吐超额等）无法解析重置时间时的兜底冷却：
 	// 这类限速是短窗口 RPM/TPM，没有每日配额，不适用 PST 午夜重置；共享容量不足的 429 不冷却
@@ -67,6 +66,7 @@ type GeminiMessagesCompatService struct {
 	antigravityGatewayService *AntigravityGatewayService
 	cfg                       *config.Config
 	responseHeaderFilter      *responseheaders.CompiledHeaderFilter
+	proxyResolver             *ProxyResolver
 }
 
 func (s *GeminiMessagesCompatService) readUpstreamErrorBody(resp *http.Response) []byte {
@@ -91,6 +91,7 @@ func NewGeminiMessagesCompatService(
 	httpUpstream HTTPUpstream,
 	antigravityGatewayService *AntigravityGatewayService,
 	cfg *config.Config,
+	proxyResolver *ProxyResolver,
 ) *GeminiMessagesCompatService {
 	return &GeminiMessagesCompatService{
 		accountRepo:               accountRepo,
@@ -103,6 +104,7 @@ func NewGeminiMessagesCompatService(
 		antigravityGatewayService: antigravityGatewayService,
 		cfg:                       cfg,
 		responseHeaderFilter:      compileResponseHeaderFilter(cfg),
+		proxyResolver:             proxyResolver,
 	}
 }
 
@@ -564,11 +566,6 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	geminiReq = applyGeminiCompatThinkingConfig(geminiReq, body, mappedModel, includeThoughts)
 	originalClaudeBody := body
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
-
 	var requestIDHeader string
 	var buildReq func(ctx context.Context) (*http.Request, string, error)
 	useUpstreamStream := req.Stream
@@ -738,8 +735,19 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		}
 		requestIDHeader = idHeader
 
+		proxyURL, resolveErr := ResolveAccountProxyURL(ctx, s.proxyResolver, account, upstreamReq.URL.String())
+		if resolveErr != nil {
+			return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "resolve proxy: "+resolveErr.Error())
+		}
+		startTime = time.Now()
 		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || (errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+				return nil, err
+			}
+			if s.proxyResolver != nil && account.Proxy != nil && account.Proxy.IsPool() {
+				s.proxyResolver.ReportTransportFailureForContext(ctx, account, upstreamReq.URL.String(), err)
+			}
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err)
 		}
 
@@ -1132,11 +1140,6 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		return nil, s.writeGoogleError(c, http.StatusBadRequest, ImageGenerationPermissionMessage())
 	}
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
-
 	useUpstreamStream := stream
 	upstreamAction := action
 	if account.Type == AccountTypeOAuth && !stream && action == "generateContent" && strings.TrimSpace(account.GetCredential("project_id")) != "" {
@@ -1295,25 +1298,36 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		}
 		requestIDHeader = idHeader
 
+		proxyURL, resolveErr := ResolveAccountProxyURL(ctx, s.proxyResolver, account, upstreamReq.URL.String())
+		if resolveErr != nil {
+			return nil, s.writeGoogleError(c, http.StatusBadGateway, "resolve proxy: "+resolveErr.Error())
+		}
+		startTime = time.Now()
 		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		if err != nil {
-			transportErr := s.handleUpstreamTransportError(ctx, c, account, err)
-			// countTokens 不因上游链路故障而失败：本地估算兜底，不换号。
-			var failoverErr *UpstreamFailoverError
-			if action == "countTokens" && errors.As(transportErr, &failoverErr) {
-				estimated := estimateGeminiCountTokens(body)
-				c.JSON(http.StatusOK, map[string]any{"totalTokens": estimated})
-				return &ForwardResult{
-					RequestID:     "",
-					Usage:         ClaudeUsage{},
-					Model:         originalModel,
-					UpstreamModel: mappedModel,
-					Stream:        false,
-					Duration:      time.Since(startTime),
-					FirstTokenMs:  nil,
-				}, nil
+			if errors.Is(err, context.Canceled) || (errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+				return nil, err
 			}
-			return nil, transportErr
+			if s.proxyResolver != nil && account.Proxy != nil && account.Proxy.IsPool() {
+				s.proxyResolver.ReportTransportFailureForContext(ctx, account, upstreamReq.URL.String(), err)
+			}
+			transportErr := s.handleUpstreamTransportError(ctx, c, account, err)
+			if action != "countTokens" {
+				return nil, transportErr
+			}
+			// Token counting is a preflight operation: estimate locally after one
+			// transport failure rather than retrying the request.
+			estimated := estimateGeminiCountTokens(body)
+			c.JSON(http.StatusOK, map[string]any{"totalTokens": estimated})
+			return &ForwardResult{
+				RequestID:     "",
+				Usage:         ClaudeUsage{},
+				Model:         originalModel,
+				UpstreamModel: mappedModel,
+				Stream:        false,
+				Duration:      time.Since(startTime),
+				FirstTokenMs:  nil,
+			}, nil
 		}
 
 		// 引用缓存不存在、上游网关持有缓存的账号不可用先于错误策略识别：错误策略会写临时不可调度，
@@ -3289,22 +3303,21 @@ func ParseGeminiRateLimitResetTime(body []byte) *int64 {
 // parseGeminiRetryDelayResetTime 只解析响应里显式给出的重试时长，返回重置时间的 Unix 时间戳。
 func parseGeminiRetryDelayResetTime(body []byte) *int64 {
 	// 第一阶段：gjson 结构化提取
-	// 遍历 error.details 查找 quotaResetDelay（AI Studio）或 RetryInfo.retryDelay（Vertex）
+	// 遍历 error.details 查找 quotaResetDelay（AI Studio）或 RetryInfo.retryDelay（Vertex）。
+	// 按 details 原顺序处理，同一 detail 内优先使用 metadata。
 	var found *int64
 	gjson.GetBytes(body, "error.details").ForEach(func(_, detail gjson.Result) bool {
 		if v := detail.Get("metadata.quotaResetDelay").String(); v != "" {
 			if dur, err := time.ParseDuration(v); err == nil {
-				// Use ceil to avoid undercounting fractional seconds (e.g. 10.1s should not become 10s),
-				// which can affect scheduling decisions around thresholds (like 10s).
 				ts := time.Now().Unix() + int64(math.Ceil(dur.Seconds()))
 				found = &ts
 				return false
 			}
-			return true
 		}
-		// Vertex 标准错误格式：google.rpc.RetryInfo.retryDelay（"39s" / "1.5s"）
-		if detail.Get("@type").String() == geminiRetryInfoTypeURL {
-			if dur, err := time.ParseDuration(detail.Get("retryDelay").String()); err == nil && dur > 0 {
+		typeURL := detail.Get("@type")
+		delay := detail.Get("retryDelay")
+		if typeURL.Type == gjson.String && typeURL.String() == geminiRetryInfoTypeURL && delay.Type == gjson.String {
+			if dur, err := time.ParseDuration(delay.String()); err == nil && dur > 0 {
 				if dur > geminiRetryInfoMaxDelay {
 					dur = geminiRetryInfoMaxDelay
 				}

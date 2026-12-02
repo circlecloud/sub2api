@@ -331,6 +331,11 @@ func TestHTTPUpstreamDetachedRequestDrainsAfterClientDisconnect(t *testing.T) {
 	requireNoUpstreamInFlight(t, s)
 }
 
+type lifecycleFuncBody struct {
+	read  func([]byte) (int, error)
+	close func() error
+}
+
 // Keep the same benchmark runnable against the base revision: it measures a
 // complete public Do/read/Close lifecycle without network latency hiding the
 // per-attempt context and per-Read synchronization costs.

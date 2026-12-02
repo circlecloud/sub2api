@@ -3,7 +3,10 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,7 +37,36 @@ func newProxyRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor) *proxyRep
 }
 
 func (r *proxyRepository) Create(ctx context.Context, proxyIn *service.Proxy) error {
-	builder := r.client.Proxy.Create().
+	return r.createOnClient(ctx, r.client, proxyIn)
+}
+
+func (r *proxyRepository) CreateWithPoolMembers(ctx context.Context, proxyIn *service.Proxy, members []service.ProxyPoolMember) error {
+	proxyIn.NormalizeSpecialProtocol()
+	tx, err := r.client.Tx(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	txCtx := dbent.NewTxContext(ctx, tx)
+	exec, ok := tx.Client().Driver().(sqlExecutor)
+	if !ok {
+		return errors.New("ent tx driver does not support sql executor")
+	}
+	if err := r.createOnClient(txCtx, tx.Client(), proxyIn); err != nil {
+		return err
+	}
+	if err := updateProxyPoolConfig(ctx, exec, proxyIn); err != nil {
+		return err
+	}
+	if err := replaceProxyPoolMembers(ctx, exec, proxyIn.ID, members); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (r *proxyRepository) createOnClient(ctx context.Context, client *dbent.Client, proxyIn *service.Proxy) error {
+	proxyIn.NormalizeSpecialProtocol()
+	builder := client.Proxy.Create().
 		SetName(proxyIn.Name).
 		SetProtocol(proxyIn.Protocol).
 		SetHost(proxyIn.Host).
@@ -56,10 +88,16 @@ func (r *proxyRepository) Create(ctx context.Context, proxyIn *service.Proxy) er
 	}
 
 	created, err := builder.Save(ctx)
-	if err == nil {
-		applyProxyEntityToService(proxyIn, created)
+	if err != nil {
+		return err
 	}
-	return err
+	applyProxyEntityToService(proxyIn, created)
+	if proxyIn.IsPool() && dbent.TxFromContext(ctx) == nil {
+		if err := r.updateProxyPoolConfig(ctx, proxyIn); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *proxyRepository) GetByID(ctx context.Context, id int64) (*service.Proxy, error) {
@@ -70,7 +108,11 @@ func (r *proxyRepository) GetByID(ctx context.Context, id int64) (*service.Proxy
 		}
 		return nil, err
 	}
-	return proxyEntityToService(m), nil
+	out := proxyEntityToService(m)
+	if err := r.attachProxyPoolConfig(ctx, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (r *proxyRepository) ListByIDs(ctx context.Context, ids []int64) ([]service.Proxy, error) {
@@ -89,10 +131,14 @@ func (r *proxyRepository) ListByIDs(ctx context.Context, ids []int64) ([]service
 	for i := range proxies {
 		out = append(out, *proxyEntityToService(proxies[i]))
 	}
+	if err := r.attachProxyPoolConfigs(ctx, out); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
 func (r *proxyRepository) Update(ctx context.Context, proxyIn *service.Proxy) error {
+	proxyIn.NormalizeSpecialProtocol()
 	client := r.client
 	var tx *dbent.Tx
 	if contextTx := dbent.TxFromContext(ctx); contextTx != nil {
@@ -110,9 +156,21 @@ func (r *proxyRepository) Update(ctx context.Context, proxyIn *service.Proxy) er
 		}
 	}
 
-	updated, err := updateProxyAndInvalidateProbeSnapshots(ctx, client, proxyIn)
+	updated, err := r.updateOnClient(ctx, client, proxyIn)
 	if err != nil {
 		return err
+	}
+	if proxyIn.IsPool() {
+		exec, ok := client.Driver().(sqlExecutor)
+		if !ok {
+			if tx != nil {
+				return errors.New("ent tx driver does not support sql executor")
+			}
+			exec = r.sql
+		}
+		if err := updateProxyPoolConfig(ctx, exec, proxyIn); err != nil {
+			return err
+		}
 	}
 	if tx != nil {
 		if err := tx.Commit(); err != nil {
@@ -143,8 +201,38 @@ func proxyProbeIdentityFromService(proxyIn *service.Proxy) proxyProbeIdentity {
 	}
 }
 
-func updateProxyAndInvalidateProbeSnapshots(ctx context.Context, client *dbent.Client, proxyIn *service.Proxy) (*dbent.Proxy, error) {
-	currentIdentity, err := lockProxyProbeIdentity(ctx, client, proxyIn.ID)
+func (r *proxyRepository) UpdateWithPoolMembers(ctx context.Context, proxyIn *service.Proxy, members []service.ProxyPoolMember) error {
+	proxyIn.NormalizeSpecialProtocol()
+	tx, err := r.client.Tx(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	txCtx := dbent.NewTxContext(ctx, tx)
+	exec, ok := tx.Client().Driver().(sqlExecutor)
+	if !ok {
+		return errors.New("ent tx driver does not support sql executor")
+	}
+	updated, err := r.updateOnClient(txCtx, tx.Client(), proxyIn)
+	if err != nil {
+		return err
+	}
+	if err := updateProxyPoolConfig(txCtx, exec, proxyIn); err != nil {
+		return err
+	}
+	if err := replaceProxyPoolMembers(txCtx, exec, proxyIn.ID, members); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	applyProxyEntityToService(proxyIn, updated)
+	return nil
+}
+
+func (r *proxyRepository) updateOnClient(ctx context.Context, client *dbent.Client, proxyIn *service.Proxy) (*dbent.Proxy, error) {
+	proxyIn.NormalizeSpecialProtocol()
+	currentIdentity, identityUpdatedAt, err := lockProxyProbeIdentity(ctx, client, proxyIn.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +272,7 @@ func updateProxyAndInvalidateProbeSnapshots(ctx context.Context, client *dbent.C
 	if err != nil {
 		return nil, err
 	}
-	if currentIdentity == proxyProbeIdentityFromService(proxyIn) {
+	if currentIdentity == proxyProbeIdentityFromService(proxyIn) && !proxyIn.IsPool() {
 		return updated, nil
 	}
 	accountIDs, err := invalidateProxyProbeSnapshots(ctx, client, proxyIn.ID)
@@ -321,6 +409,9 @@ func (r *proxyRepository) ListWithFilters(ctx context.Context, params pagination
 	for i := range proxies {
 		outProxies = append(outProxies, *proxyEntityToService(proxies[i]))
 	}
+	if err := r.attachProxyPoolConfigs(ctx, outProxies); err != nil {
+		return nil, nil, err
+	}
 
 	return outProxies, paginationResultFromTotal(int64(total), params), nil
 }
@@ -406,6 +497,9 @@ func (r *proxyRepository) buildProxyWithAccountCountResult(ctx context.Context, 
 			AccountCount: counts[proxyOut.ID],
 		})
 	}
+	if err := r.attachProxyPoolConfigsToWithCount(ctx, result); err != nil {
+		return nil, nil, err
+	}
 
 	return result, paginationResultFromTotal(total, params), nil
 }
@@ -450,6 +544,9 @@ func (r *proxyRepository) ListActive(ctx context.Context) ([]service.Proxy, erro
 	outProxies := make([]service.Proxy, 0, len(proxies))
 	for i := range proxies {
 		outProxies = append(outProxies, *proxyEntityToService(proxies[i]))
+	}
+	if err := r.attachProxyPoolConfigs(ctx, outProxies); err != nil {
+		return nil, err
 	}
 	return outProxies, nil
 }
@@ -580,6 +677,9 @@ func (r *proxyRepository) ListActiveWithAccountCount(ctx context.Context) ([]ser
 			AccountCount: counts[proxyOut.ID],
 		})
 	}
+	if err := r.attachProxyPoolConfigsToWithCount(ctx, result); err != nil {
+		return nil, err
+	}
 
 	return result, nil
 }
@@ -615,9 +715,397 @@ func applyProxyEntityToService(dst *service.Proxy, src *dbent.Proxy) {
 	if dst == nil || src == nil {
 		return
 	}
-	dst.ID = src.ID
-	dst.CreatedAt = src.CreatedAt
-	dst.UpdatedAt = src.UpdatedAt
+	poolStrategy := dst.PoolStrategy
+	poolEngine := dst.PoolEngine
+	poolHealthCheckURL := dst.PoolHealthCheckURL
+	poolCheckIntervalSeconds := dst.PoolCheckIntervalSeconds
+	poolFailThreshold := dst.PoolFailThreshold
+	poolRecoverySeconds := dst.PoolRecoverySeconds
+	poolSwitchOnStatus := dst.PoolSwitchOnStatus
+	poolAutoDisableOnFailure := dst.PoolAutoDisableOnFailure
+	poolSwitchStatusCodes := append([]int(nil), dst.PoolSwitchStatusCodes...)
+	poolCandidateEnabled := dst.PoolCandidateEnabled
+	poolCandidateEnabledSet := dst.PoolCandidateEnabledSet
+	poolCandidateSize := dst.PoolCandidateSize
+	poolCandidateRefillBelow := dst.PoolCandidateRefillBelow
+	poolCandidateEntryTTLSeconds := dst.PoolCandidateEntryTTLSeconds
+	poolCandidateProbeIntervalSeconds := dst.PoolCandidateProbeIntervalSeconds
+	poolCandidateProbeTimeoutSeconds := dst.PoolCandidateProbeTimeoutSeconds
+	poolCandidateProbeConcurrency := dst.PoolCandidateProbeConcurrency
+	poolCandidateFailureCooldownSeconds := dst.PoolCandidateFailureCooldownSeconds
+	poolCandidateScanBatchSize := dst.PoolCandidateScanBatchSize
+	mapped := proxyEntityToService(src)
+	if mapped != nil {
+		*dst = *mapped
+		if dst.IsPool() {
+			dst.PoolStrategy = poolStrategy
+			dst.PoolEngine = poolEngine
+			dst.PoolHealthCheckURL = poolHealthCheckURL
+			dst.PoolCheckIntervalSeconds = poolCheckIntervalSeconds
+			dst.PoolFailThreshold = poolFailThreshold
+			dst.PoolRecoverySeconds = poolRecoverySeconds
+			dst.PoolSwitchOnStatus = poolSwitchOnStatus
+			dst.PoolAutoDisableOnFailure = poolAutoDisableOnFailure
+			dst.PoolSwitchStatusCodes = poolSwitchStatusCodes
+			dst.PoolCandidateEnabled = poolCandidateEnabled
+			dst.PoolCandidateEnabledSet = poolCandidateEnabledSet
+			dst.PoolCandidateSize = poolCandidateSize
+			dst.PoolCandidateRefillBelow = poolCandidateRefillBelow
+			dst.PoolCandidateEntryTTLSeconds = poolCandidateEntryTTLSeconds
+			dst.PoolCandidateProbeIntervalSeconds = poolCandidateProbeIntervalSeconds
+			dst.PoolCandidateProbeTimeoutSeconds = poolCandidateProbeTimeoutSeconds
+			dst.PoolCandidateProbeConcurrency = poolCandidateProbeConcurrency
+			dst.PoolCandidateFailureCooldownSeconds = poolCandidateFailureCooldownSeconds
+			dst.PoolCandidateScanBatchSize = poolCandidateScanBatchSize
+			service.ApplyProxyPoolDefaults(dst)
+		}
+	}
+}
+
+func (r *proxyRepository) attachProxyPoolConfig(ctx context.Context, proxyOut *service.Proxy) error {
+	if proxyOut == nil || !proxyOut.IsPool() {
+		return nil
+	}
+	configs, err := r.loadProxyPoolConfigs(ctx, []int64{proxyOut.ID})
+	if err != nil {
+		return err
+	}
+	applyLoadedProxyPoolConfig(proxyOut, configs[proxyOut.ID])
+	return nil
+}
+
+func (r *proxyRepository) attachProxyPoolConfigs(ctx context.Context, proxies []service.Proxy) error {
+	ids := make([]int64, 0)
+	for i := range proxies {
+		if proxies[i].IsPool() {
+			ids = append(ids, proxies[i].ID)
+		}
+	}
+	configs, err := r.loadProxyPoolConfigs(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for i := range proxies {
+		if proxies[i].IsPool() {
+			applyLoadedProxyPoolConfig(&proxies[i], configs[proxies[i].ID])
+		}
+	}
+	return nil
+}
+
+func (r *proxyRepository) attachProxyPoolConfigsToWithCount(ctx context.Context, proxies []service.ProxyWithAccountCount) error {
+	ids := make([]int64, 0)
+	for i := range proxies {
+		if proxies[i].IsPool() {
+			ids = append(ids, proxies[i].ID)
+		}
+	}
+	configs, err := r.loadProxyPoolConfigs(ctx, ids)
+	if err != nil {
+		return err
+	}
+	memberCounts, err := r.loadProxyPoolMemberCounts(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for i := range proxies {
+		if proxies[i].IsPool() {
+			applyLoadedProxyPoolConfig(&proxies[i].Proxy, configs[proxies[i].ID])
+			proxies[i].PoolMemberCount = memberCounts[proxies[i].ID]
+		}
+	}
+	return nil
+}
+
+func (r *proxyRepository) loadProxyPoolMemberCounts(ctx context.Context, ids []int64) (map[int64]int64, error) {
+	out := make(map[int64]int64, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	placeholders := make([]string, 0, len(ids))
+	args := make([]any, 0, len(ids))
+	for i, id := range ids {
+		placeholders = append(placeholders, "$"+strconv.Itoa(i+1))
+		args = append(args, id)
+	}
+	rows, err := r.sql.QueryContext(ctx, `
+		SELECT proxy_id, COUNT(*)
+		FROM proxy_pool_members
+		WHERE proxy_id IN (`+strings.Join(placeholders, ",")+`) AND deleted_at IS NULL
+		GROUP BY proxy_id
+	`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			proxyID int64
+			count   int64
+		)
+		if err := rows.Scan(&proxyID, &count); err != nil {
+			return nil, err
+		}
+		out[proxyID] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+type loadedProxyPoolConfig struct {
+	Strategy                        string                                   `json:"pool_strategy,omitempty"`
+	Engine                          string                                   `json:"pool_engine,omitempty"`
+	HealthCheckURL                  string                                   `json:"pool_health_check_url,omitempty"`
+	CheckIntervalSeconds            int                                      `json:"pool_check_interval_seconds,omitempty"`
+	FailThreshold                   int                                      `json:"pool_fail_threshold,omitempty"`
+	RecoverySeconds                 int                                      `json:"pool_recovery_seconds,omitempty"`
+	SwitchOnStatus                  bool                                     `json:"pool_switch_on_status,omitempty"`
+	AutoDisableOnFailure            bool                                     `json:"pool_auto_disable_on_failure,omitempty"`
+	SwitchStatusCodes               []int                                    `json:"pool_switch_status_codes,omitempty"`
+	CandidateEnabled                *bool                                    `json:"pool_candidate_enabled,omitempty"`
+	CandidateSize                   int                                      `json:"pool_candidate_size,omitempty"`
+	CandidateRefillBelow            int                                      `json:"pool_candidate_refill_below,omitempty"`
+	CandidateEntryTTLSeconds        int                                      `json:"pool_candidate_entry_ttl_seconds,omitempty"`
+	CandidateProbeIntervalSeconds   int                                      `json:"pool_candidate_probe_interval_seconds,omitempty"`
+	CandidateProbeTimeoutSeconds    int                                      `json:"pool_candidate_probe_timeout_seconds,omitempty"`
+	CandidateProbeConcurrency       int                                      `json:"pool_candidate_probe_concurrency,omitempty"`
+	CandidateFailureCooldownSeconds int                                      `json:"pool_candidate_failure_cooldown_seconds,omitempty"`
+	CandidateScanBatchSize          int                                      `json:"pool_candidate_scan_batch_size,omitempty"`
+	AccountIPBinding                *service.ProxyPoolAccountIPBindingConfig `json:"account_ip_binding,omitempty"`
+}
+
+func (r *proxyRepository) loadProxyPoolConfigs(ctx context.Context, ids []int64) (map[int64]loadedProxyPoolConfig, error) {
+	out := make(map[int64]loadedProxyPoolConfig, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	placeholders := make([]string, 0, len(ids))
+	args := make([]any, 0, len(ids))
+	for i, id := range ids {
+		placeholders = append(placeholders, "$"+strconv.Itoa(i+1))
+		args = append(args, id)
+	}
+	rows, err := r.sql.QueryContext(ctx, `
+		SELECT id, pool_config
+		FROM proxies
+		WHERE id IN (`+strings.Join(placeholders, ",")+`) AND deleted_at IS NULL
+	`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			id      int64
+			payload []byte
+		)
+		if err := rows.Scan(&id, &payload); err != nil {
+			return nil, err
+		}
+		out[id] = proxyPoolConfigFromJSON(payload)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func applyLoadedProxyPoolConfig(proxyOut *service.Proxy, cfg loadedProxyPoolConfig) {
+	if proxyOut == nil {
+		return
+	}
+	proxyOut.PoolStrategy = cfg.Strategy
+	proxyOut.PoolEngine = cfg.Engine
+	proxyOut.PoolHealthCheckURL = cfg.HealthCheckURL
+	proxyOut.PoolCheckIntervalSeconds = cfg.CheckIntervalSeconds
+	proxyOut.PoolFailThreshold = cfg.FailThreshold
+	proxyOut.PoolRecoverySeconds = cfg.RecoverySeconds
+	proxyOut.PoolSwitchOnStatus = cfg.SwitchOnStatus
+	proxyOut.PoolAutoDisableOnFailure = cfg.AutoDisableOnFailure
+	proxyOut.PoolSwitchStatusCodes = cfg.SwitchStatusCodes
+	if cfg.CandidateEnabled != nil {
+		proxyOut.PoolCandidateEnabled = *cfg.CandidateEnabled
+		proxyOut.PoolCandidateEnabledSet = true
+	} else {
+		proxyOut.PoolCandidateEnabledSet = false
+	}
+	proxyOut.PoolCandidateSize = cfg.CandidateSize
+	proxyOut.PoolCandidateRefillBelow = cfg.CandidateRefillBelow
+	proxyOut.PoolCandidateEntryTTLSeconds = cfg.CandidateEntryTTLSeconds
+	proxyOut.PoolCandidateProbeIntervalSeconds = cfg.CandidateProbeIntervalSeconds
+	proxyOut.PoolCandidateProbeTimeoutSeconds = cfg.CandidateProbeTimeoutSeconds
+	proxyOut.PoolCandidateProbeConcurrency = cfg.CandidateProbeConcurrency
+	proxyOut.PoolCandidateFailureCooldownSeconds = cfg.CandidateFailureCooldownSeconds
+	proxyOut.PoolCandidateScanBatchSize = cfg.CandidateScanBatchSize
+	if cfg.AccountIPBinding != nil {
+		proxyOut.PoolAllowSharedAccounts = cfg.AccountIPBinding.AllowSharedAccounts
+		proxyOut.PoolAllowSharedAccountsSet = true
+	} else {
+		proxyOut.PoolAllowSharedAccounts = true
+		proxyOut.PoolAllowSharedAccountsSet = false
+	}
+	service.ApplyProxyPoolDefaults(proxyOut)
+}
+
+func (r *proxyRepository) updateProxyPoolConfig(ctx context.Context, proxyIn *service.Proxy) error {
+	return updateProxyPoolConfig(ctx, r.sql, proxyIn)
+}
+
+func updateProxyPoolConfig(ctx context.Context, exec sqlExecutor, proxyIn *service.Proxy) error {
+	if proxyIn == nil {
+		return nil
+	}
+	service.ApplyProxyPoolDefaults(proxyIn)
+	candidateEnabled := proxyIn.PoolCandidateEnabled
+	accountIPBinding := &service.ProxyPoolAccountIPBindingConfig{AllowSharedAccounts: proxyIn.PoolAllowsSharedAccounts()}
+	payload, err := json.Marshal(loadedProxyPoolConfig{
+		Strategy:                        proxyIn.PoolStrategy,
+		Engine:                          proxyIn.PoolEngine,
+		HealthCheckURL:                  proxyIn.PoolHealthCheckURL,
+		CheckIntervalSeconds:            proxyIn.PoolCheckIntervalSeconds,
+		FailThreshold:                   proxyIn.PoolFailThreshold,
+		RecoverySeconds:                 proxyIn.PoolRecoverySeconds,
+		SwitchOnStatus:                  proxyIn.PoolSwitchOnStatus,
+		AutoDisableOnFailure:            proxyIn.PoolAutoDisableOnFailure,
+		SwitchStatusCodes:               service.NormalizeProxyPoolSwitchStatusCodes(proxyIn.PoolSwitchStatusCodes),
+		CandidateEnabled:                &candidateEnabled,
+		CandidateSize:                   proxyIn.PoolCandidateSize,
+		CandidateRefillBelow:            proxyIn.PoolCandidateRefillBelow,
+		CandidateEntryTTLSeconds:        proxyIn.PoolCandidateEntryTTLSeconds,
+		CandidateProbeIntervalSeconds:   proxyIn.PoolCandidateProbeIntervalSeconds,
+		CandidateProbeTimeoutSeconds:    proxyIn.PoolCandidateProbeTimeoutSeconds,
+		CandidateProbeConcurrency:       proxyIn.PoolCandidateProbeConcurrency,
+		CandidateFailureCooldownSeconds: proxyIn.PoolCandidateFailureCooldownSeconds,
+		CandidateScanBatchSize:          proxyIn.PoolCandidateScanBatchSize,
+		AccountIPBinding:                accountIPBinding,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = exec.ExecContext(ctx, `
+		UPDATE proxies
+		SET pool_config = COALESCE(pool_config, '{}'::jsonb) || $2::jsonb
+		WHERE id = $1 AND deleted_at IS NULL
+	`, proxyIn.ID, string(payload))
+	return err
+}
+
+func proxyPoolConfigFromJSON(payload []byte) loadedProxyPoolConfig {
+	if len(payload) == 0 {
+		return loadedProxyPoolConfig{}
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(payload, &raw); err != nil {
+		return loadedProxyPoolConfig{}
+	}
+	cfg := loadedProxyPoolConfig{
+		Strategy:                        stringFromMap(raw, "strategy", "pool_strategy"),
+		Engine:                          stringFromMap(raw, "engine", "pool_engine"),
+		HealthCheckURL:                  stringFromMap(raw, "health_check_url", "pool_health_check_url"),
+		CheckIntervalSeconds:            intFromMap(raw, "check_interval_seconds", "pool_check_interval_seconds"),
+		FailThreshold:                   intFromMap(raw, "fail_threshold", "pool_fail_threshold"),
+		RecoverySeconds:                 intFromMap(raw, "recovery_seconds", "pool_recovery_seconds"),
+		SwitchOnStatus:                  boolFromMap(raw, "pool_switch_on_status", "switch_on_status", "switch_on_429", "pool_switch_on_429"),
+		AutoDisableOnFailure:            boolFromMap(raw, "auto_disable_on_failure", "pool_auto_disable_on_failure"),
+		CandidateSize:                   intFromMap(raw, "candidate_size", "pool_candidate_size"),
+		CandidateRefillBelow:            intFromMap(raw, "candidate_refill_below", "pool_candidate_refill_below"),
+		CandidateEntryTTLSeconds:        intFromMap(raw, "candidate_entry_ttl_seconds", "pool_candidate_entry_ttl_seconds"),
+		CandidateProbeIntervalSeconds:   intFromMap(raw, "candidate_probe_interval_seconds", "pool_candidate_probe_interval_seconds"),
+		CandidateProbeTimeoutSeconds:    intFromMap(raw, "candidate_probe_timeout_seconds", "pool_candidate_probe_timeout_seconds"),
+		CandidateProbeConcurrency:       intFromMap(raw, "candidate_probe_concurrency", "pool_candidate_probe_concurrency"),
+		CandidateFailureCooldownSeconds: intFromMap(raw, "candidate_failure_cooldown_seconds", "pool_candidate_failure_cooldown_seconds"),
+		CandidateScanBatchSize:          intFromMap(raw, "candidate_scan_batch_size", "pool_candidate_scan_batch_size"),
+	}
+	if value, ok := boolPtrFromMap(raw, "candidate_enabled", "pool_candidate_enabled"); ok {
+		cfg.CandidateEnabled = value
+	}
+	if value, ok := firstMapValue(raw, "switch_status_codes", "pool_switch_status_codes"); ok {
+		cfg.SwitchStatusCodes = service.NormalizeProxyPoolSwitchStatusCodes(value)
+	}
+	if value, ok := raw["account_ip_binding"]; ok && value != nil {
+		if payload, err := json.Marshal(value); err == nil {
+			var binding service.ProxyPoolAccountIPBindingConfig
+			if json.Unmarshal(payload, &binding) == nil {
+				cfg.AccountIPBinding = &binding
+			}
+		}
+	}
+	return cfg
+}
+
+func firstMapValue(values map[string]any, keys ...string) (any, bool) {
+	for _, key := range keys {
+		if value, ok := values[key]; ok {
+			return value, true
+		}
+	}
+	return nil, false
+}
+
+func stringFromMap(values map[string]any, keys ...string) string {
+	value, ok := firstMapValue(values, keys...)
+	if !ok {
+		return ""
+	}
+	s, _ := value.(string)
+	return strings.TrimSpace(s)
+}
+
+func boolFromMap(values map[string]any, keys ...string) bool {
+	value, ok := boolPtrFromMap(values, keys...)
+	return ok && value != nil && *value
+}
+
+func boolPtrFromMap(values map[string]any, keys ...string) (*bool, bool) {
+	value, ok := firstMapValue(values, keys...)
+	if !ok {
+		return nil, false
+	}
+	switch v := value.(type) {
+	case bool:
+		return &v, true
+	case string:
+		parsed, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err == nil {
+			return &parsed, true
+		}
+	}
+	return nil, true
+}
+
+func intFromMap(values map[string]any, keys ...string) int {
+	value, ok := firstMapValue(values, keys...)
+	if !ok {
+		return 0
+	}
+	switch v := value.(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	case json.Number:
+		i, err := v.Int64()
+		if err == nil {
+			return int(i)
+		}
+	case string:
+		i, err := strconv.Atoi(strings.TrimSpace(v))
+		if err == nil {
+			return i
+		}
+	}
+	return 0
+}
+
+func stringValue(v *string) string {
+	if v == nil {
+		return ""
+	}
+	return *v
 }
 
 // ListAllForFallback 返回所有代理（含过期/非活跃），供改投逻辑使用。
@@ -629,6 +1117,9 @@ func (r *proxyRepository) ListAllForFallback(ctx context.Context) ([]service.Pro
 	out := make([]service.Proxy, 0, len(proxies))
 	for i := range proxies {
 		out = append(out, *proxyEntityToService(proxies[i]))
+	}
+	if err := r.attachProxyPoolConfigs(ctx, out); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

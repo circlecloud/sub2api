@@ -22,6 +22,7 @@ type ClaudeTokenProvider struct {
 	accountRepo   AccountRepository
 	tokenCache    ClaudeTokenCache
 	oauthService  *OAuthService
+	proxyResolver *ProxyResolver
 	refreshAPI    *OAuthRefreshAPI
 	executor      OAuthRefreshExecutor
 	refreshPolicy ProviderRefreshPolicy
@@ -31,13 +32,20 @@ func NewClaudeTokenProvider(
 	accountRepo AccountRepository,
 	tokenCache ClaudeTokenCache,
 	oauthService *OAuthService,
+	args ...any,
 ) *ClaudeTokenProvider {
-	return &ClaudeTokenProvider{
+	provider := &ClaudeTokenProvider{
 		accountRepo:   accountRepo,
 		tokenCache:    tokenCache,
 		oauthService:  oauthService,
 		refreshPolicy: ClaudeProviderRefreshPolicy(),
 	}
+	for _, arg := range args {
+		if resolver, ok := arg.(*ProxyResolver); ok {
+			provider.proxyResolver = resolver
+		}
+	}
+	return provider
 }
 
 // SetRefreshAPI injects unified OAuth refresh API and executor.
@@ -162,5 +170,5 @@ func (p *ClaudeTokenProvider) GetAccessToken(ctx context.Context, account *Accou
 }
 
 func (p *ClaudeTokenProvider) getServiceAccountAccessToken(ctx context.Context, account *Account) (string, error) {
-	return getVertexServiceAccountAccessToken(ctx, p.tokenCache, account)
+	return getVertexServiceAccountAccessToken(ctx, p.tokenCache, account, p.proxyResolver)
 }

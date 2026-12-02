@@ -38,11 +38,27 @@ func TestGetClaudeCodeClientVersionPriority(t *testing.T) {
 	}
 }
 
+type claudeCodeVersionUpdateRepoStub struct {
+	*authSourceDefaultsRepoStub
+}
+
+func (r *claudeCodeVersionUpdateRepoStub) GetValue(_ context.Context, key string) (string, error) {
+	return r.values[key], nil
+}
+
+func (r *claudeCodeVersionUpdateRepoStub) GetAll(context.Context) (map[string]string, error) {
+	values := make(map[string]string, len(r.values))
+	for key, value := range r.values {
+		values[key] = value
+	}
+	return values, nil
+}
+
 func TestUpdateSettingsClaudeCodeVersionTakesEffectImmediately(t *testing.T) {
 	ctx := context.Background()
-	repo := &authSourceDefaultsRepoStub{values: map[string]string{
+	repo := &claudeCodeVersionUpdateRepoStub{authSourceDefaultsRepoStub: &authSourceDefaultsRepoStub{values: map[string]string{
 		SettingKeyClaudeCodeClientVersionSynced: claudeCodeTestVersion(2),
-	}}
+	}}}
 	svc := NewSettingService(repo, &config.Config{})
 	resetGatewayForwardingSettingsCacheForTest(t)
 	defer svc.refreshCachedSettings(&SystemSettings{})

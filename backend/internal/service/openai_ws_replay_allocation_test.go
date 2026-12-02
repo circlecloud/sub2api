@@ -8,7 +8,53 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
+
+// TestOpenAIWSReplayBridgeLineageOwnership covers shared current input, independent
+// collector histories, and copy-on-write lineage stripping before prefix reuse.
+func TestOpenAIWSReplayBridgeLineageOwnership(t *testing.T) {
+	payload := []byte(`{"input":[{"type":"reasoning","encrypted_content":"stale"},{"role":"user","content":"hello"}]}`)
+	original := string(payload)
+	items, exists, err := openAIWSExtractNormalizedInputSequence(payload)
+	require.NoError(t, err)
+	require.True(t, exists)
+	for _, item := range items {
+		require.Equal(t, len(item), cap(item), "raw view must not append over neighboring JSON")
+	}
+	// Deliberately leave spare capacity: append-based saves would overwrite the
+	// other branch's collector element without modifying any RawMessage bytes.
+	shared := make([]json.RawMessage, len(items), len(items)+4)
+	copy(shared, items)
+	normal, normalExists := buildOpenAIWSReplayInputSequenceFromItems(nil, false, shared, true, false)
+	failover, failoverExists := buildOpenAIWSReplayInputSequenceFromItems(nil, false, shared, true, false)
+	require.True(t, normalExists && failoverExists)
+	require.Same(t, &normal[1][0], &failover[1][0])
+	tool := json.RawMessage(`{"type":"function_call","call_id":"call_1","name":"exec","arguments":"{}"}`)
+	assistant := json.RawMessage(`{"role":"assistant","content":"answer"}`)
+	normal = combineOpenAIWSReplayItems(normal, []json.RawMessage{tool})
+	failover = combineOpenAIWSReplayItems(failover, []json.RawMessage{assistant})
+	require.Equal(t, tool, normal[2])
+	require.Equal(t, assistant, failover[2])
+	require.NotSame(t, &normal[0], &failover[0])
+	require.Same(t, &items[1][0], &normal[1][0])
+	invalid := map[string]struct{}{openAIEncryptedContentDigest("stale"): {}}
+	cleanNormal, count := stripOpenAIInvalidEncryptedContentFromReplayItems(normal, invalid)
+	require.Equal(t, 1, count)
+	cleanFailover, count := stripOpenAIInvalidEncryptedContentFromReplayItems(failover, invalid)
+	require.Equal(t, 1, count)
+	require.Len(t, cleanNormal, 2)
+	require.Len(t, cleanFailover, 2)
+	require.Same(t, &items[1][0], &cleanNormal[0][0])
+	require.Equal(t, original, string(payload))
+	require.Contains(t, string(normal[0]), "stale")
+	nextPayload := []byte(`{"input":[{"role":"user","content":"hello"},{"role":"user","content":"next"}]}`)
+	next, exists, err := buildOpenAIWSReplayInputSequence(cleanNormal, true, nextPayload, true)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Len(t, next, 2, "sanitized full-history prefix must not duplicate history")
+	require.Equal(t, "next", gjson.GetBytes(next[1], "content").String())
+}
 
 // buildReplayTurnPayload 构造第 turn 轮的全量重发 payload：客户端历史逐轮追加
 // itemBytes 大小的项（Codex store=false 模式的真实形态）。

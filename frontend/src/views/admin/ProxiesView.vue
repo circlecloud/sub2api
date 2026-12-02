@@ -125,9 +125,9 @@
           <template #cell-protocol="{ value }">
             <span
               v-if="value"
-              :class="['badge', value.startsWith('socks5') ? 'badge-primary' : 'badge-gray']"
+              :class="['badge', value === 'direct' ? 'badge-success' : value.startsWith('socks5') ? 'badge-primary' : 'badge-gray']"
             >
-              {{ value.toUpperCase() }}
+              {{ protocolLabel(value) }}
             </span>
             <span v-else class="text-sm text-gray-400">-</span>
           </template>
@@ -281,6 +281,7 @@
             <div class="flex items-center gap-1">
               <button
                 @click="handleTestConnection(row)"
+                :title="isPoolProxy(row) ? t('admin.proxies.poolTestHint') : undefined"
                 :disabled="testingProxyIds.has(row.id)"
                 class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-emerald-50 hover:text-emerald-600 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-emerald-900/20 dark:hover:text-emerald-400"
               >
@@ -309,6 +310,7 @@
               </button>
               <button
                 @click="handleQualityCheck(row)"
+                :title="isPoolProxy(row) ? t('admin.proxies.poolTestHint') : undefined"
                 :disabled="qualityCheckingProxyIds.has(row.id)"
                 class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-blue-50 hover:text-blue-600 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-blue-900/20 dark:hover:text-blue-400"
               >
@@ -451,57 +453,135 @@
           <label class="input-label">{{ t('admin.proxies.protocol') }}</label>
           <Select v-model="createForm.protocol" :options="protocolSelectOptions" />
         </div>
-        <div class="grid grid-cols-2 gap-4">
+        <template v-if="isPoolProtocol(createForm.protocol)">
           <div>
-            <label class="input-label">{{ t('admin.proxies.host') }}</label>
+            <label class="input-label">{{ t('admin.proxies.poolLinks') }}</label>
+            <textarea
+              v-model="createForm.pool_links_text"
+              rows="6"
+              required
+              class="input font-mono text-sm"
+              :placeholder="t('admin.proxies.poolLinksPlaceholder')"
+            ></textarea>
+            <p class="input-hint mt-2">{{ t('admin.proxies.poolLinksHint') }}</p>
+          </div>
+          <div class="grid grid-cols-2 gap-4">
+            <div>
+              <label class="input-label">{{ t('admin.proxies.poolStrategy') }}</label>
+              <Select v-model="createForm.pool_strategy" :options="poolStrategyOptions" />
+            </div>
+            <div>
+              <label class="input-label">{{ t('admin.proxies.poolEngine') }}</label>
+              <Select v-model="createForm.pool_engine" :options="poolEngineOptions" />
+            </div>
+          </div>
+          <div>
+            <label class="input-label">{{ t('admin.proxies.poolHealthCheckUrl') }}</label>
             <input
-              v-model="createForm.host"
+              v-model="createForm.pool_health_check_url"
+              type="url"
+              class="input"
+              :placeholder="t('admin.proxies.poolHealthCheckUrlPlaceholder')"
+            />
+          </div>
+          <div class="grid grid-cols-3 gap-4">
+            <div>
+              <label class="input-label">{{ t('admin.proxies.poolCheckInterval') }}</label>
+              <input v-model.number="createForm.pool_check_interval_seconds" type="number" min="0" class="input" />
+            </div>
+            <div>
+              <label class="input-label">{{ t('admin.proxies.poolFailThreshold') }}</label>
+              <input v-model.number="createForm.pool_fail_threshold" type="number" min="0" class="input" />
+            </div>
+            <div>
+              <label class="input-label">{{ t('admin.proxies.poolRecoverySeconds') }}</label>
+              <input v-model.number="createForm.pool_recovery_seconds" type="number" min="0" class="input" />
+            </div>
+          </div>
+          <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+            <input v-model="createForm.pool_switch_on_status" type="checkbox" class="rounded border-gray-300" />
+            {{ t('admin.proxies.poolSwitchOnStatus') }}
+          </label>
+          <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+            <input v-model="createForm.pool_auto_disable_on_failure" type="checkbox" class="rounded border-gray-300" />
+            {{ t('admin.proxies.poolAutoDisableOnFailure') }}
+          </label>
+          <div>
+            <label class="input-label">{{ t('admin.proxies.poolSwitchStatusCodes') }}</label>
+            <input
+              v-model="createForm.pool_switch_status_codes_text"
               type="text"
-              required
-              :placeholder="t('admin.proxies.form.hostPlaceholder')"
               class="input"
+              :placeholder="t('admin.proxies.poolSwitchStatusCodesPlaceholder')"
             />
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.proxies.poolSwitchStatusCodesHelp') }}
+            </p>
+          </div>
+          <label class="flex items-start gap-2 text-sm text-gray-700 dark:text-gray-300">
+            <input v-model="createForm.pool_allow_shared_accounts" type="checkbox" class="mt-0.5 rounded border-gray-300" />
+            <span>
+              {{ t('admin.proxies.poolAllowSharedAccounts') }}
+              <span class="mt-1 block text-xs text-gray-500 dark:text-gray-400">{{ t('admin.proxies.poolAllowSharedAccountsHint') }}</span>
+            </span>
+          </label>
+        </template>
+        <template v-else-if="!isDirectProtocol(createForm.protocol)">
+          <div class="grid grid-cols-2 gap-4">
+            <div>
+              <label class="input-label">{{ t('admin.proxies.host') }}</label>
+              <input
+                v-model="createForm.host"
+                type="text"
+                required
+                :placeholder="t('admin.proxies.form.hostPlaceholder')"
+                class="input"
+              />
+            </div>
+            <div>
+              <label class="input-label">{{ t('admin.proxies.port') }}</label>
+              <input
+                v-model.number="createForm.port"
+                type="number"
+                required
+                min="1"
+                max="65535"
+                :placeholder="t('admin.proxies.form.portPlaceholder')"
+                class="input"
+              />
+            </div>
           </div>
           <div>
-            <label class="input-label">{{ t('admin.proxies.port') }}</label>
+            <label class="input-label">{{ t(createForm.protocol === 'ss' ? 'admin.proxies.ssMethod' : 'admin.proxies.username') }}</label>
             <input
-              v-model.number="createForm.port"
-              type="number"
-              required
-              min="1"
-              max="65535"
-              :placeholder="t('admin.proxies.form.portPlaceholder')"
+              v-model="createForm.username"
+              type="text"
               class="input"
+              :required="createForm.protocol === 'ss'"
+              :placeholder="t(createForm.protocol === 'ss' ? 'admin.proxies.ssMethodPlaceholder' : 'admin.proxies.optionalAuth')"
             />
+            <p v-if="createForm.protocol === 'ss'" class="input-hint mt-2">{{ t('admin.proxies.ssMethodHint') }}</p>
           </div>
-        </div>
-        <div>
-          <label class="input-label">{{ t('admin.proxies.username') }}</label>
-          <input
-            v-model="createForm.username"
-            type="text"
-            class="input"
-            :placeholder="t('admin.proxies.optionalAuth')"
-          />
-        </div>
-        <div>
-          <label class="input-label">{{ t('admin.proxies.password') }}</label>
-          <div class="relative">
-            <input
-              v-model="createForm.password"
-              :type="createPasswordVisible ? 'text' : 'password'"
-              class="input pr-10"
-              :placeholder="t('admin.proxies.optionalAuth')"
-            />
-            <button
-              type="button"
-              class="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
-              @click="createPasswordVisible = !createPasswordVisible"
-            >
-              <Icon :name="createPasswordVisible ? 'eyeOff' : 'eye'" size="md" />
-            </button>
+          <div>
+            <label class="input-label">{{ t(createForm.protocol === 'ss' ? 'admin.proxies.ssPassword' : 'admin.proxies.password') }}</label>
+            <div class="relative">
+              <input
+                v-model="createForm.password"
+                :type="createPasswordVisible ? 'text' : 'password'"
+                :required="createForm.protocol === 'ss'"
+                class="input pr-10"
+                :placeholder="t(createForm.protocol === 'ss' ? 'admin.proxies.ssPassword' : 'admin.proxies.optionalAuth')"
+              />
+              <button
+                type="button"
+                class="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
+                @click="createPasswordVisible = !createPasswordVisible"
+              >
+                <Icon :name="createPasswordVisible ? 'eyeOff' : 'eye'" size="md" />
+              </button>
+            </div>
           </div>
-        </div>
+        </template>
         <div>
           <label class="input-label">{{ t('admin.proxies.expiresAt') }}</label>
           <div class="mb-2 flex flex-wrap gap-2">
@@ -691,46 +771,129 @@
           <label class="input-label">{{ t('admin.proxies.protocol') }}</label>
           <Select v-model="editForm.protocol" :options="protocolSelectOptions" />
         </div>
-        <div class="grid grid-cols-2 gap-4">
+        <template v-if="isPoolProtocol(editForm.protocol)">
           <div>
-            <label class="input-label">{{ t('admin.proxies.host') }}</label>
-            <input v-model="editForm.host" type="text" required class="input" />
-          </div>
-          <div>
-            <label class="input-label">{{ t('admin.proxies.port') }}</label>
-            <input
-              v-model.number="editForm.port"
-              type="number"
+            <label class="input-label">{{ t('admin.proxies.poolLinks') }}</label>
+            <textarea
+              v-model="editForm.pool_links_text"
+              rows="6"
               required
-              min="1"
-              max="65535"
-              class="input"
-            />
+              class="input font-mono text-sm"
+              :placeholder="t('admin.proxies.poolLinksPlaceholder')"
+            ></textarea>
+            <p class="input-hint mt-2">{{ t('admin.proxies.poolLinksHint') }}</p>
           </div>
-        </div>
-        <div>
-          <label class="input-label">{{ t('admin.proxies.username') }}</label>
-          <input v-model="editForm.username" type="text" class="input" />
-        </div>
-        <div>
-          <label class="input-label">{{ t('admin.proxies.password') }}</label>
-          <div class="relative">
+          <div class="grid grid-cols-2 gap-4">
+            <div>
+              <label class="input-label">{{ t('admin.proxies.poolStrategy') }}</label>
+              <Select v-model="editForm.pool_strategy" :options="poolStrategyOptions" />
+            </div>
+            <div>
+              <label class="input-label">{{ t('admin.proxies.poolEngine') }}</label>
+              <Select v-model="editForm.pool_engine" :options="poolEngineOptions" />
+            </div>
+          </div>
+          <div>
+            <label class="input-label">{{ t('admin.proxies.poolHealthCheckUrl') }}</label>
             <input
-              v-model="editForm.password"
-              :type="editPasswordVisible ? 'text' : 'password'"
-              :placeholder="t('admin.proxies.leaveEmptyToKeep')"
-              class="input pr-10"
-              @input="editPasswordDirty = true"
+              v-model="editForm.pool_health_check_url"
+              type="url"
+              class="input"
+              :placeholder="t('admin.proxies.poolHealthCheckUrlPlaceholder')"
             />
-            <button
-              type="button"
-              class="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
-              @click="editPasswordVisible = !editPasswordVisible"
-            >
-              <Icon :name="editPasswordVisible ? 'eyeOff' : 'eye'" size="md" />
-            </button>
           </div>
-        </div>
+          <div class="grid grid-cols-3 gap-4">
+            <div>
+              <label class="input-label">{{ t('admin.proxies.poolCheckInterval') }}</label>
+              <input v-model.number="editForm.pool_check_interval_seconds" type="number" min="0" class="input" />
+            </div>
+            <div>
+              <label class="input-label">{{ t('admin.proxies.poolFailThreshold') }}</label>
+              <input v-model.number="editForm.pool_fail_threshold" type="number" min="0" class="input" />
+            </div>
+            <div>
+              <label class="input-label">{{ t('admin.proxies.poolRecoverySeconds') }}</label>
+              <input v-model.number="editForm.pool_recovery_seconds" type="number" min="0" class="input" />
+            </div>
+          </div>
+          <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+            <input v-model="editForm.pool_switch_on_status" type="checkbox" class="rounded border-gray-300" />
+            {{ t('admin.proxies.poolSwitchOnStatus') }}
+          </label>
+          <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+            <input v-model="editForm.pool_auto_disable_on_failure" type="checkbox" class="rounded border-gray-300" />
+            {{ t('admin.proxies.poolAutoDisableOnFailure') }}
+          </label>
+          <div>
+            <label class="input-label">{{ t('admin.proxies.poolSwitchStatusCodes') }}</label>
+            <input
+              v-model="editForm.pool_switch_status_codes_text"
+              type="text"
+              class="input"
+              :placeholder="t('admin.proxies.poolSwitchStatusCodesPlaceholder')"
+            />
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.proxies.poolSwitchStatusCodesHelp') }}
+            </p>
+          </div>
+          <label class="flex items-start gap-2 text-sm text-gray-700 dark:text-gray-300">
+            <input v-model="editForm.pool_allow_shared_accounts" type="checkbox" class="mt-0.5 rounded border-gray-300" />
+            <span>
+              {{ t('admin.proxies.poolAllowSharedAccounts') }}
+              <span class="mt-1 block text-xs text-gray-500 dark:text-gray-400">{{ t('admin.proxies.poolAllowSharedAccountsHint') }}</span>
+            </span>
+          </label>
+        </template>
+        <template v-else-if="!isDirectProtocol(editForm.protocol)">
+          <div class="grid grid-cols-2 gap-4">
+            <div>
+              <label class="input-label">{{ t('admin.proxies.host') }}</label>
+              <input v-model="editForm.host" type="text" required class="input" />
+            </div>
+            <div>
+              <label class="input-label">{{ t('admin.proxies.port') }}</label>
+              <input
+                v-model.number="editForm.port"
+                type="number"
+                required
+                min="1"
+                max="65535"
+                class="input"
+              />
+            </div>
+          </div>
+          <div>
+            <label class="input-label">{{ t(editForm.protocol === 'ss' ? 'admin.proxies.ssMethod' : 'admin.proxies.username') }}</label>
+            <input
+              v-model="editForm.username"
+              type="text"
+              class="input"
+              :required="editForm.protocol === 'ss'"
+              :placeholder="t(editForm.protocol === 'ss' ? 'admin.proxies.ssMethodPlaceholder' : 'admin.proxies.optionalAuth')"
+            />
+            <p v-if="editForm.protocol === 'ss'" class="input-hint mt-2">{{ t('admin.proxies.ssMethodHint') }}</p>
+          </div>
+          <div>
+            <label class="input-label">{{ t(editForm.protocol === 'ss' ? 'admin.proxies.ssPassword' : 'admin.proxies.password') }}</label>
+            <div class="relative">
+              <input
+                v-model="editForm.password"
+                :type="editPasswordVisible ? 'text' : 'password'"
+                :required="editForm.protocol === 'ss' && (editPasswordDirty || !editingProxy?.password)"
+                :placeholder="t('admin.proxies.leaveEmptyToKeep')"
+                class="input pr-10"
+                @input="editPasswordDirty = true"
+              />
+              <button
+                type="button"
+                class="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
+                @click="editPasswordVisible = !editPasswordVisible"
+              >
+                <Icon :name="editPasswordVisible ? 'eyeOff' : 'eye'" size="md" />
+              </button>
+            </div>
+          </div>
+        </template>
         <div>
           <label class="input-label">{{ t('admin.proxies.status') }}</label>
           <Select v-model="editForm.status" :options="editStatusOptions" />
@@ -1021,10 +1184,13 @@ const columns = computed<Column[]>(() => [
 // Filter options
 const protocolOptions = computed(() => [
   { value: '', label: t('admin.proxies.allProtocols') },
+  { value: 'direct', label: t('admin.proxies.protocols.direct') },
   { value: 'http', label: 'HTTP' },
   { value: 'https', label: 'HTTPS' },
   { value: 'socks5', label: 'SOCKS5' },
-  { value: 'socks5h', label: 'SOCKS5H' }
+  { value: 'socks5h', label: 'SOCKS5H' },
+  { value: 'ss', label: t('admin.proxies.protocols.ss') },
+  { value: 'pool', label: t('admin.proxies.protocols.pool') }
 ])
 
 const statusOptions = computed(() => [
@@ -1036,16 +1202,50 @@ const statusOptions = computed(() => [
 
 // Form options
 const protocolSelectOptions = computed(() => [
+  { value: 'direct', label: t('admin.proxies.protocols.direct') },
   { value: 'http', label: t('admin.proxies.protocols.http') },
   { value: 'https', label: t('admin.proxies.protocols.https') },
   { value: 'socks5', label: t('admin.proxies.protocols.socks5') },
-  { value: 'socks5h', label: t('admin.proxies.protocols.socks5h') }
+  { value: 'socks5h', label: t('admin.proxies.protocols.socks5h') },
+  { value: 'ss', label: t('admin.proxies.protocols.ss') },
+  { value: 'pool', label: t('admin.proxies.protocols.pool') }
+])
+
+const poolStrategyOptions = computed(() => [
+  { value: 'sticky_account', label: t('admin.proxies.poolStrategies.sticky_account') },
+  { value: 'round_robin', label: t('admin.proxies.poolStrategies.round_robin') },
+  { value: 'random', label: t('admin.proxies.poolStrategies.random') }
+])
+
+const poolEngineOptions = computed(() => [
+  { value: 'native', label: t('admin.proxies.poolEngines.native') },
+  { value: 'glider', label: t('admin.proxies.poolEngines.glider') }
 ])
 
 const editStatusOptions = computed(() => [
   { value: 'active', label: t('admin.accounts.status.active') },
   { value: 'inactive', label: t('admin.accounts.status.inactive') }
 ])
+
+const isDirectProtocol = (protocol?: string | null) => protocol === 'direct'
+const isPoolProtocol = (protocol?: string | null) => protocol === 'pool'
+const isDirectProxy = (proxy: Pick<Proxy, 'protocol'>) => isDirectProtocol(proxy.protocol)
+const isPoolProxy = (proxy: Pick<Proxy, 'protocol'>) => isPoolProtocol(proxy.protocol)
+const protocolLabel = (protocol: ProxyProtocol | string) => {
+  if (protocol === 'direct') return t('admin.proxies.protocols.direct')
+  if (protocol === 'pool') return t('admin.proxies.protocols.pool')
+  return protocol.toUpperCase()
+}
+const proxyPoolLinks = (proxy: Pick<Proxy, 'pool_links'>) => proxy.pool_links || ''
+const proxyPoolLinkCount = (proxy: Pick<Proxy, 'pool_links' | 'pool_member_count'>) => {
+  if (typeof proxy.pool_member_count === 'number') return proxy.pool_member_count
+  return parsePoolLinks(proxyPoolLinks(proxy)).length
+}
+const proxyAddressLabel = (proxy: Proxy) => {
+  if (isDirectProxy(proxy)) return t('admin.proxies.directAddress')
+  if (isPoolProxy(proxy)) return t('admin.proxies.poolAddress', { count: proxyPoolLinkCount(proxy) })
+  return `${proxy.host}:${proxy.port}`
+}
 
 const proxies = ref<Proxy[]>([])
 const visiblePasswordIds = reactive(new Set<number>())
@@ -1123,6 +1323,7 @@ const batchParseResult = reactive({
   invalid: 0,
   duplicate: 0,
   proxies: [] as Array<{
+    name?: string
     protocol: ProxyProtocol
     host: string
     port: number
@@ -1142,6 +1343,16 @@ const createForm = reactive({
   fallback_mode: 'none' as 'none' | 'proxy' | 'direct',
   backup_proxy_id: null as number | null,
   expiry_warn_days: 7 as number,
+  pool_links_text: '',
+  pool_strategy: 'sticky_account',
+  pool_engine: 'native',
+  pool_health_check_url: '',
+  pool_check_interval_seconds: null as number | null,
+  pool_fail_threshold: null as number | null,
+  pool_recovery_seconds: null as number | null,
+  pool_switch_on_status: false,
+  pool_auto_disable_on_failure: false,
+  pool_switch_status_codes_text: '429',
 })
 
 const editForm = reactive({
@@ -1156,6 +1367,16 @@ const editForm = reactive({
   fallback_mode: 'none' as 'none' | 'proxy' | 'direct',
   backup_proxy_id: null as number | null,
   expiry_warn_days: 7 as number,
+  pool_links_text: '',
+  pool_strategy: 'sticky_account',
+  pool_engine: 'native',
+  pool_health_check_url: '',
+  pool_check_interval_seconds: null as number | null,
+  pool_fail_threshold: null as number | null,
+  pool_recovery_seconds: null as number | null,
+  pool_switch_on_status: false,
+  pool_auto_disable_on_failure: false,
+  pool_switch_status_codes_text: '429',
 })
 
 const allProxiesForBackup = ref<Proxy[]>([])
@@ -1165,7 +1386,58 @@ const loadBackupProxyOptions = async () => {
 const backupProxyOptions = (excludeId?: number) =>
   allProxiesForBackup.value
     .filter(p => p.id !== excludeId)
-    .map(p => ({ label: `${p.name} (${p.host}:${p.port})`, value: p.id }))
+    .map(p => ({ label: `${p.name} (${proxyAddressLabel(p)})`, value: p.id }))
+
+const parsePoolLinks = (value: string) => value
+  .split('\n')
+  .map((line) => line.trim())
+  .filter(Boolean)
+
+const optionalPositiveNumber = (value: number | null) =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null
+
+const parsePoolSwitchStatusCodes = (value: string) => Array.from(new Set(value
+  .split(/[，,\s]+/)
+  .map((part) => Number.parseInt(part.trim(), 10))
+  .filter((code) => Number.isInteger(code) && code >= 100 && code <= 599)))
+  .sort((a, b) => a - b)
+
+const formatPoolSwitchStatusCodes = (codes?: number[] | null) => {
+  const normalized = Array.isArray(codes) && codes.length > 0 ? parsePoolSwitchStatusCodes(codes.join(',')) : [429]
+  return normalized.join(', ')
+}
+
+const buildPoolPayload = (form: typeof createForm | typeof editForm) => ({
+  pool_links: form.pool_links_text.trim(),
+  pool_strategy: form.pool_strategy,
+  pool_engine: form.pool_engine,
+  pool_health_check_url: form.pool_health_check_url.trim() || null,
+  pool_check_interval_seconds: optionalPositiveNumber(form.pool_check_interval_seconds),
+  pool_fail_threshold: optionalPositiveNumber(form.pool_fail_threshold),
+  pool_recovery_seconds: optionalPositiveNumber(form.pool_recovery_seconds),
+  pool_switch_on_status: form.pool_switch_on_status,
+  pool_auto_disable_on_failure: form.pool_auto_disable_on_failure,
+  pool_switch_status_codes: parsePoolSwitchStatusCodes(form.pool_switch_status_codes_text),
+  pool_config: {
+    account_ip_binding: {
+      allow_shared_accounts: form.pool_allow_shared_accounts
+    }
+  }
+})
+
+const resetPoolForm = (form: typeof createForm | typeof editForm) => {
+  form.pool_links_text = ''
+  form.pool_strategy = 'sticky_account'
+  form.pool_engine = 'native'
+  form.pool_health_check_url = ''
+  form.pool_check_interval_seconds = null
+  form.pool_fail_threshold = null
+  form.pool_recovery_seconds = null
+  form.pool_switch_on_status = false
+  form.pool_auto_disable_on_failure = false
+  form.pool_switch_status_codes_text = '429'
+  form.pool_allow_shared_accounts = true
+}
 
 let abortController: AbortController | null = null
 
@@ -1276,6 +1548,7 @@ const closeCreateModal = () => {
   createForm.fallback_mode = 'none'
   createForm.backup_proxy_id = null
   createForm.expiry_warn_days = 7
+  resetPoolForm(createForm)
   createPasswordVisible.value = false
   batchInput.value = ''
   batchParseResult.total = 0
@@ -1295,6 +1568,7 @@ const handleDataImported = () => {
 const parseProxyUrl = (
   line: string
 ): {
+  name?: string
   protocol: ProxyProtocol
   host: string
   port: number
@@ -1304,11 +1578,61 @@ const parseProxyUrl = (
   const trimmed = line.trim()
   if (!trimmed) return null
 
-  // Regex to parse proxy URL (supports http, https, socks5, socks5h).
+  if (/^ss:\/\//i.test(trimmed)) {
+    try {
+      const decodeBase64 = (value: string): string => {
+        const normalized = value.replace(/-/g, '+').replace(/_/g, '/')
+        if (!/^[A-Za-z0-9+/]+={0,2}$/.test(normalized)) throw new Error('Invalid base64')
+        const bytes = atob(normalized)
+        if (btoa(bytes).replace(/=+$/, '') !== normalized.replace(/=+$/, '')) {
+          throw new Error('Invalid base64')
+        }
+        // Base64 stores UTF-8 bytes; decode without changing password whitespace.
+        return decodeURIComponent(Array.from(bytes, c => `%${c.charCodeAt(0).toString(16).padStart(2, '0')}`).join(''))
+      }
+      const fragment = trimmed.indexOf('#')
+      const name = fragment < 0 ? '' : decodeURIComponent(trimmed.slice(fragment + 1)).trim()
+      let authority = trimmed.slice(5, fragment < 0 ? undefined : fragment)
+      // Legacy links encode the whole authority; SIP002 encodes only userinfo.
+      const legacy = !authority.includes('@')
+      if (legacy) authority = decodeBase64(authority)
+      const separator = legacy ? authority.lastIndexOf('@') : authority.indexOf('@')
+      if (separator < 0) return null
+      let credentials = authority.slice(0, separator)
+      if (!credentials.includes(':')) credentials = decodeBase64(credentials)
+      const colon = credentials.indexOf(':')
+      if (colon < 0) return null
+      const username = credentials.slice(0, colon).trim()
+      const password = credentials.slice(colon + 1)
+      if (!username || !password) return null
+
+      // Anchor the endpoint so unsupported queries (including plugin) cannot be discarded.
+      const endpoint = authority.slice(separator + 1).match(/^(\[[0-9a-f:.]+\]|[^\s:@/\\?#\[\]]+):(\d+)\/?$/i)
+      if (!endpoint) return null
+      const [, rawHost, rawPort] = endpoint
+      const port = Number(rawPort)
+      if (port < 1 || port > 65535) return null
+      // Validate IPv6 syntax without passing credentials through URL normalization.
+      if (rawHost.startsWith('[')) new URL(`http://${rawHost}`)
+      return {
+        ...(name ? { name } : {}),
+        protocol: 'ss',
+        host: rawHost.replace(/^\[|\]$/g, ''),
+        port,
+        username,
+        password
+      }
+    } catch {
+      // Invalid base64, UTF-8, remarks and addresses are ordinary invalid input.
+      return null
+    }
+  }
+
+  // Regex to parse proxy URL (supports http, https, socks5, socks5h, ss).
   // Host alternatives: [bracketed-IPv6] | hostname/IPv4 (colon-free, so the
   // match stops before the final :port).
   const regex =
-    /^(https?|socks5h?):\/\/(?:([^:@\[\]]+):([^@\[\]]+)@)?(\[[0-9a-f:.]+\]|[^:\[\]]+):(\d+)$/i
+    /^(https?|socks5h?|ss):\/\/(?:([^:@\[\]]+):([^@\[\]]+)@)?(\[[0-9a-f:.]+\]|[^:\[\]]+):(\d+)$/i
   const match = trimmed.match(regex)
 
   if (!match) return null
@@ -1326,7 +1650,7 @@ const parseProxyUrl = (
     host,
     port: portNum,
     username: username?.trim() || '',
-    password: password?.trim() || ''
+    password: (protocol.toLowerCase() === 'ss' ? password : password?.trim()) || ''
   }
 }
 
@@ -1387,16 +1711,31 @@ const handleBatchCreate = async () => {
 }
 
 const handleCreateProxy = async () => {
+  const direct = isDirectProtocol(createForm.protocol)
+  const pool = isPoolProtocol(createForm.protocol)
+  const poolLinks = parsePoolLinks(createForm.pool_links_text)
   if (!createForm.name.trim()) {
     appStore.showError(t('admin.proxies.nameRequired'))
     return
   }
-  if (!createForm.host.trim()) {
+  if (pool && poolLinks.length === 0) {
+    appStore.showError(t('admin.proxies.poolLinksRequired'))
+    return
+  }
+  if (!direct && !pool && !createForm.host.trim()) {
     appStore.showError(t('admin.proxies.hostRequired'))
     return
   }
-  if (createForm.port < 1 || createForm.port > 65535) {
+  if (!direct && !pool && (!Number.isInteger(createForm.port) || createForm.port < 1 || createForm.port > 65535)) {
     appStore.showError(t('admin.proxies.portInvalid'))
+    return
+  }
+  if (createForm.protocol === 'ss' && !createForm.username.trim()) {
+    appStore.showError(t('admin.proxies.ssMethodRequired'))
+    return
+  }
+  if (createForm.protocol === 'ss' && !createForm.password) {
+    appStore.showError(t('admin.proxies.ssPasswordRequired'))
     return
   }
   submitting.value = true
@@ -1404,10 +1743,11 @@ const handleCreateProxy = async () => {
     await adminAPI.proxies.create({
       name: createForm.name.trim(),
       protocol: createForm.protocol,
-      host: createForm.host.trim(),
-      port: createForm.port,
-      username: createForm.username.trim() || null,
-      password: createForm.password.trim() || null,
+      host: direct || pool ? '' : createForm.host.trim(),
+      port: direct || pool ? 0 : createForm.port,
+      username: direct || pool ? null : createForm.username.trim() || null,
+      password: direct || pool ? null : (createForm.protocol === 'ss' ? createForm.password : createForm.password.trim()) || null,
+      ...(pool ? buildPoolPayload(createForm) : {}),
       expires_at: createForm.expires_at ? Math.floor(new Date(createForm.expires_at).getTime() / 1000) : null,
       fallback_mode: createForm.fallback_mode,
       backup_proxy_id: createForm.fallback_mode === 'proxy' ? createForm.backup_proxy_id : null,
@@ -1424,19 +1764,40 @@ const handleCreateProxy = async () => {
   }
 }
 
-const handleEdit = (proxy: Proxy) => {
+const handleEdit = async (proxy: Proxy) => {
+  let detail = proxy
+  if (isPoolProxy(proxy)) {
+    try {
+      detail = await adminAPI.proxies.getById(proxy.id)
+    } catch (error: any) {
+      appStore.showError(error.response?.data?.detail || t('admin.proxies.failedToLoad'))
+      console.error('Error loading proxy details:', error)
+      return
+    }
+  }
+  proxy = detail
   editingProxy.value = proxy
   editForm.name = proxy.name
   editForm.protocol = proxy.protocol
-  editForm.host = proxy.host
-  editForm.port = proxy.port
-  editForm.username = proxy.username || ''
-  editForm.password = proxy.password || ''
+  editForm.host = isDirectProxy(proxy) || isPoolProxy(proxy) ? '' : proxy.host
+  editForm.port = isDirectProxy(proxy) || isPoolProxy(proxy) ? 8080 : proxy.port
+  editForm.username = isDirectProxy(proxy) || isPoolProxy(proxy) ? '' : proxy.username || ''
+  editForm.password = isDirectProxy(proxy) || isPoolProxy(proxy) ? '' : proxy.password || ''
   editForm.status = proxy.status === 'expired' ? 'inactive' : proxy.status
   editForm.expires_at = proxy.expires_at ? proxy.expires_at.slice(0, 10) : ''
   editForm.fallback_mode = proxy.fallback_mode || 'none'
   editForm.backup_proxy_id = proxy.backup_proxy_id ?? null
   editForm.expiry_warn_days = proxy.expiry_warn_days ?? 7
+  editForm.pool_links_text = proxy.pool_links || ''
+  editForm.pool_strategy = proxy.pool_strategy || 'sticky_account'
+  editForm.pool_engine = proxy.pool_engine || 'native'
+  editForm.pool_health_check_url = proxy.pool_health_check_url || ''
+  editForm.pool_check_interval_seconds = proxy.pool_check_interval_seconds ?? null
+  editForm.pool_fail_threshold = proxy.pool_fail_threshold ?? null
+  editForm.pool_recovery_seconds = proxy.pool_recovery_seconds ?? null
+  editForm.pool_switch_on_status = proxy.pool_switch_on_status ?? false
+  editForm.pool_auto_disable_on_failure = proxy.pool_auto_disable_on_failure ?? false
+  editForm.pool_switch_status_codes_text = formatPoolSwitchStatusCodes(proxy.pool_switch_status_codes)
   editPasswordVisible.value = false
   editPasswordDirty.value = false
   showEditModal.value = true
@@ -1447,20 +1808,38 @@ const closeEditModal = () => {
   editingProxy.value = null
   editPasswordVisible.value = false
   editPasswordDirty.value = false
+  resetPoolForm(editForm)
 }
 
 const handleUpdateProxy = async () => {
   if (!editingProxy.value) return
+  const direct = isDirectProtocol(editForm.protocol)
+  const pool = isPoolProtocol(editForm.protocol)
+  const poolLinks = parsePoolLinks(editForm.pool_links_text)
   if (!editForm.name.trim()) {
     appStore.showError(t('admin.proxies.nameRequired'))
     return
   }
-  if (!editForm.host.trim()) {
+  if (pool && poolLinks.length === 0) {
+    appStore.showError(t('admin.proxies.poolLinksRequired'))
+    return
+  }
+  if (!direct && !pool && !editForm.host.trim()) {
     appStore.showError(t('admin.proxies.hostRequired'))
     return
   }
-  if (editForm.port < 1 || editForm.port > 65535) {
+  if (!direct && !pool && (!Number.isInteger(editForm.port) || editForm.port < 1 || editForm.port > 65535)) {
     appStore.showError(t('admin.proxies.portInvalid'))
+    return
+  }
+
+  if (editForm.protocol === 'ss' && !editForm.username.trim()) {
+    appStore.showError(t('admin.proxies.ssMethodRequired'))
+    return
+  }
+  const password = editPasswordDirty.value ? editForm.password : editingProxy.value.password
+  if (editForm.protocol === 'ss' && !password) {
+    appStore.showError(t('admin.proxies.ssPasswordRequired'))
     return
   }
 
@@ -1469,19 +1848,22 @@ const handleUpdateProxy = async () => {
     const updateData: any = {
       name: editForm.name.trim(),
       protocol: editForm.protocol,
-      host: editForm.host.trim(),
-      port: editForm.port,
-      username: editForm.username.trim(),
+      host: direct || pool ? '' : editForm.host.trim(),
+      port: direct || pool ? 0 : editForm.port,
+      username: direct || pool ? '' : editForm.username.trim(),
       status: editForm.status,
+      ...(pool ? buildPoolPayload(editForm) : {}),
       expires_at: editForm.expires_at ? Math.floor(new Date(editForm.expires_at).getTime() / 1000) : null,
       fallback_mode: editForm.fallback_mode,
       backup_proxy_id: editForm.fallback_mode === 'proxy' ? editForm.backup_proxy_id : null,
       expiry_warn_days: editForm.expiry_warn_days,
     }
 
-    // Only include password if user actually modified the field
-    if (editPasswordDirty.value) {
-      updateData.password = editForm.password.trim()
+    // Clear credentials for direct/pool proxies; otherwise only submit a modified password.
+    if (direct || pool) {
+      updateData.password = ''
+    } else if (editPasswordDirty.value) {
+      updateData.password = editForm.protocol === 'ss' ? editForm.password : editForm.password.trim()
     }
 
     await adminAPI.proxies.update(editingProxy.value.id, updateData)
@@ -2044,10 +2426,13 @@ function buildAuthPart(row: any): string {
 }
 
 function buildProxyUrl(row: any): string {
+  if (isDirectProtocol(row?.protocol)) return ''
+  if (isPoolProtocol(row?.protocol)) return row.pool_links || ''
   return `${row.protocol}://${buildAuthPart(row)}${row.host}:${row.port}`
 }
 
 function getCopyFormats(row: any) {
+  if (isDirectProtocol(row?.protocol) || isPoolProtocol(row?.protocol)) return []
   const hasAuth = row.username || row.password
   const fullUrl = buildProxyUrl(row)
   const formats = [

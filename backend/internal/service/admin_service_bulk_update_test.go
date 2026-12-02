@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"reflect"
 	"testing"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -42,14 +41,13 @@ type accountRepoStubForBulkUpdate struct {
 	listErr             error
 	listCalled          bool
 	lastListParams      pagination.PaginationParams
-	lastListFilters     struct {
-		platform    string
-		accountType string
-		status      string
-		search      string
-		groupID     int64
-		privacyMode string
-	}
+	lastListFilters     AccountListFilters
+	previewFilter       AccountBulkFilter
+	previewResult       *BulkAccountTargetPreview
+	previewErr          error
+	resolveFilter       AccountBulkFilter
+	resolveTargets      []BulkAccountTargetRef
+	resolveErr          error
 }
 
 func (s *accountRepoStubForBulkUpdate) BulkUpdate(_ context.Context, ids []int64, updates AccountBulkUpdate) (int64, error) {

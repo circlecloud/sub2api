@@ -115,6 +115,9 @@ func (r *usageBatchLogRepoStub) GetAccountUsageStats(context.Context, int64, tim
 func (r *usageBatchLogRepoStub) GetUserStatsAggregated(context.Context, int64, time.Time, time.Time) (*usagestats.UsageStats, error) {
 	return nil, nil
 }
+func (r *usageBatchLogRepoStub) GetUserActualCostSummary(context.Context, int64, time.Time, time.Time, time.Time, time.Time) (*usagestats.UserActualCostSummary, error) {
+	return nil, nil
+}
 func (r *usageBatchLogRepoStub) GetAPIKeyStatsAggregated(context.Context, int64, time.Time, time.Time) (*usagestats.UsageStats, error) {
 	return nil, nil
 }

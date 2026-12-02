@@ -30,12 +30,13 @@ func TestProxyHandlerUpdateCredentialPresence(t *testing.T) {
 			require.Equal(t, password, svc.input.Password)
 		})
 	}
-	empty, username, password := "", "user", "pass"
+	empty, username, password, whitespace := "", "user", " pass ", "  "
 	check("omitted", `{"status":"inactive"}`, nil, nil)
 	check("null preserves", `{"username":null,"password":null}`, nil, nil)
 	check("clear both", `{"username":"","password":""}`, &empty, &empty)
 	check("clear username only", `{"username":""}`, &empty, nil)
 	check("clear password only", `{"password":""}`, nil, &empty)
-	check("trim values", `{"username":" user ","password":" pass "}`, &username, &password)
-	check("whitespace clears", `{"username":"  ","password":"  "}`, &empty, &empty)
+	// The handler trims usernames but preserves passwords for service normalization using the final protocol.
+	check("padded password passes through", `{"username":" user ","password":" pass "}`, &username, &password)
+	check("whitespace password passes through", `{"username":"  ","password":"  "}`, &empty, &whitespace)
 }

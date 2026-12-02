@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
 	"strconv"
 	"strings"
 	"time"
@@ -28,23 +29,37 @@ func NewProxyHandler(adminService service.AdminService) *ProxyHandler {
 // CreateProxyRequest represents create proxy request
 type CreateProxyRequest struct {
 	Name           string `json:"name" binding:"required"`
-	Protocol       string `json:"protocol" binding:"required,oneof=http https socks5 socks5h"`
-	Host           string `json:"host" binding:"required"`
-	Port           int    `json:"port" binding:"required,min=1,max=65535"`
+	Protocol       string `json:"protocol" binding:"required"`
+	Host           string `json:"host"`
+	Port           int    `json:"port"`
 	Username       string `json:"username"`
 	Password       string `json:"password"`
 	ExpiresAt      *int64 `json:"expires_at"`
 	FallbackMode   string `json:"fallback_mode" binding:"omitempty,oneof=none proxy direct"`
 	BackupProxyID  *int64 `json:"backup_proxy_id"`
 	ExpiryWarnDays int    `json:"expiry_warn_days" binding:"omitempty,min=0"`
+
+}
+
+func (r *CreateProxyRequest) UnmarshalJSON(data []byte) error {
+	type alias CreateProxyRequest
+	var out alias
+	if err := json.Unmarshal(data, &out); err != nil {
+		return err
+	}
+	*r = CreateProxyRequest(out)
+	fields := proxyPoolRequestFields{PoolSwitchOnStatus: r.PoolSwitchOnStatus}
+	fields.applyLegacySwitchOn429(data)
+	r.PoolSwitchOnStatus = fields.PoolSwitchOnStatus
+	return nil
 }
 
 // UpdateProxyRequest represents update proxy request
 type UpdateProxyRequest struct {
 	Name           string                 `json:"name"`
-	Protocol       string                 `json:"protocol" binding:"omitempty,oneof=http https socks5 socks5h"`
+	Protocol       string                 `json:"protocol"`
 	Host           string                 `json:"host"`
-	Port           int                    `json:"port" binding:"omitempty,min=1,max=65535"`
+	Port           int                    `json:"port"`
 	Username       *string                `json:"username"`
 	Password       *string                `json:"password"`
 	Status         string                 `json:"status" binding:"omitempty,oneof=active inactive"`
@@ -52,6 +67,75 @@ type UpdateProxyRequest struct {
 	FallbackMode   string                 `json:"fallback_mode" binding:"omitempty,oneof=none proxy direct"`
 	BackupProxyID  dto.NullableInt64Field `json:"backup_proxy_id"`
 	ExpiryWarnDays *int                   `json:"expiry_warn_days" binding:"omitempty,min=0"`
+
+}
+
+func (r *UpdateProxyRequest) UnmarshalJSON(data []byte) error {
+	type alias UpdateProxyRequest
+	var out alias
+	if err := json.Unmarshal(data, &out); err != nil {
+		return err
+	}
+	*r = UpdateProxyRequest(out)
+	fields := proxyPoolRequestFields{PoolSwitchOnStatus: r.PoolSwitchOnStatus}
+	fields.applyLegacySwitchOn429(data)
+	r.PoolSwitchOnStatus = fields.PoolSwitchOnStatus
+	return nil
+}
+
+func normalizeProxyProtocol(protocol string) string {
+	return strings.ToLower(strings.TrimSpace(protocol))
+}
+
+func validateCreateProxyRequest(req CreateProxyRequest) string {
+	protocol := normalizeProxyProtocol(req.Protocol)
+	if !service.IsValidProxyProtocol(protocol) {
+		return "proxy protocol is invalid"
+	}
+	if protocol == service.ProxyProtocolDirect {
+		return ""
+	}
+	if protocol == service.ProxyProtocolPool {
+		if strings.TrimSpace(req.PoolLinks) == "" {
+			return "pool links are required"
+		}
+		return ""
+	}
+	if strings.TrimSpace(req.Host) == "" {
+		return "proxy host is required"
+	}
+	if req.Port < 1 || req.Port > 65535 {
+		return "proxy port is invalid"
+	}
+	return ""
+}
+
+func validateUpdateProxyRequest(req UpdateProxyRequest) string {
+	protocol := normalizeProxyProtocol(req.Protocol)
+	if protocol != "" && !service.IsValidProxyProtocol(protocol) {
+		return "proxy protocol is invalid"
+	}
+	if protocol == service.ProxyProtocolDirect {
+		return ""
+	}
+	if protocol == service.ProxyProtocolPool {
+		if strings.TrimSpace(req.PoolLinks) == "" {
+			return "pool links are required"
+		}
+		return ""
+	}
+	if protocol != "" {
+		if strings.TrimSpace(req.Host) == "" {
+			return "proxy host is required"
+		}
+		if req.Port < 1 || req.Port > 65535 {
+			return "proxy port is invalid"
+		}
+	}
+	if req.Port < 0 || req.Port > 65535 {
+		return "proxy port is invalid"
+	}
+	return ""
 }
 
 // List handles listing all proxies with pagination
@@ -150,6 +234,10 @@ func (h *ProxyHandler) Create(c *gin.Context) {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
+	if msg := validateCreateProxyRequest(req); msg != "" {
+		response.BadRequest(c, msg)
+		return
+	}
 
 	executeAdminIdempotentJSON(c, "admin.proxies.create", req, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
 		var expiresAt *time.Time
@@ -159,15 +247,16 @@ func (h *ProxyHandler) Create(c *gin.Context) {
 		}
 		proxy, err := h.adminService.CreateProxy(ctx, &service.CreateProxyInput{
 			Name:           strings.TrimSpace(req.Name),
-			Protocol:       strings.TrimSpace(req.Protocol),
+			Protocol:       normalizeProxyProtocol(req.Protocol),
 			Host:           strings.TrimSpace(req.Host),
 			Port:           req.Port,
 			Username:       strings.TrimSpace(req.Username),
-			Password:       strings.TrimSpace(req.Password),
+			Password:       req.Password,
 			ExpiresAt:      expiresAt,
 			FallbackMode:   strings.TrimSpace(req.FallbackMode),
 			BackupProxyID:  req.BackupProxyID,
 			ExpiryWarnDays: req.ExpiryWarnDays,
+
 		})
 		if err != nil {
 			return nil, err
@@ -190,6 +279,10 @@ func (h *ProxyHandler) Update(c *gin.Context) {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
+	if msg := validateUpdateProxyRequest(req); msg != "" {
+		response.BadRequest(c, msg)
+		return
+	}
 
 	var expiresAt *time.Time
 	if req.ExpiresAt.Value != nil && *req.ExpiresAt.Value > 0 {
@@ -199,12 +292,9 @@ func (h *ProxyHandler) Update(c *gin.Context) {
 	if req.Username != nil {
 		*req.Username = strings.TrimSpace(*req.Username)
 	}
-	if req.Password != nil {
-		*req.Password = strings.TrimSpace(*req.Password)
-	}
 	proxy, err := h.adminService.UpdateProxy(c.Request.Context(), proxyID, &service.UpdateProxyInput{
 		Name:           strings.TrimSpace(req.Name),
-		Protocol:       strings.TrimSpace(req.Protocol),
+		Protocol:       normalizeProxyProtocol(req.Protocol),
 		Host:           strings.TrimSpace(req.Host),
 		Port:           req.Port,
 		Username:       req.Username,
@@ -216,6 +306,7 @@ func (h *ProxyHandler) Update(c *gin.Context) {
 		BackupProxyID:  req.BackupProxyID.Value,
 		ClearBackupID:  req.BackupProxyID.Set && req.BackupProxyID.Value == nil,
 		ExpiryWarnDays: req.ExpiryWarnDays,
+
 	})
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -345,9 +436,10 @@ func (h *ProxyHandler) GetProxyAccounts(c *gin.Context) {
 
 // BatchCreateProxyItem represents a single proxy in batch create request
 type BatchCreateProxyItem struct {
-	Protocol string `json:"protocol" binding:"required,oneof=http https socks5 socks5h"`
-	Host     string `json:"host" binding:"required"`
-	Port     int    `json:"port" binding:"required,min=1,max=65535"`
+	Name     string `json:"name"`
+	Protocol string `json:"protocol" binding:"required"`
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
 	Username string `json:"username"`
 	Password string `json:"password"`
 }
@@ -370,11 +462,15 @@ func (h *ProxyHandler) BatchCreate(c *gin.Context) {
 	skipped := 0
 
 	for _, item := range req.Proxies {
-		// Trim all string fields
+		// Normalize credentials consistently with persistence and duplicate detection.
 		host := strings.TrimSpace(item.Host)
-		protocol := strings.TrimSpace(item.Protocol)
+		protocol := normalizeProxyProtocol(item.Protocol)
 		username := strings.TrimSpace(item.Username)
-		password := strings.TrimSpace(item.Password)
+		password := service.NormalizeProxyPassword(protocol, item.Password)
+		if msg := validateCreateProxyRequest(CreateProxyRequest{Protocol: protocol, Host: host, Port: item.Port}); msg != "" {
+			skipped++
+			continue
+		}
 
 		// Check for duplicates (same host, port, username, password)
 		exists, err := h.adminService.CheckProxyExists(c.Request.Context(), host, item.Port, username, password)
@@ -388,9 +484,12 @@ func (h *ProxyHandler) BatchCreate(c *gin.Context) {
 			continue
 		}
 
-		// Create proxy with default name
+		name := strings.TrimSpace(item.Name)
+		if name == "" {
+			name = "default"
+		}
 		_, err = h.adminService.CreateProxy(c.Request.Context(), &service.CreateProxyInput{
-			Name:     "default",
+			Name:     name,
 			Protocol: protocol,
 			Host:     host,
 			Port:     item.Port,
