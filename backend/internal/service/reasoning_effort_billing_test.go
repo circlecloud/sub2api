@@ -20,14 +20,16 @@ func TestReasoningEffortBillingMultiplier(t *testing.T) {
 	}{
 		{"none", 0.5}, {"minimal", 0.75}, {"low", 0.9}, {"medium", 1.25},
 		{"high", 1.5}, {"xhigh", 2}, {"max", 3}, {" Extra-High ", 2},
-		{" MAX ", 3}, {"", 1}, {"unknown", 1},
+		{"extra high", 2}, {"extra_high", 2}, {"extrahigh", 2}, {"x-high", 2},
+		{" NONE ", 0.5}, {" MAX ", 3}, {"", 1}, {"unknown", 1},
+		{"off", 1}, {"disabled", 1}, {"ultra", 1},
 	} {
 		t.Run(tc.effort, func(t *testing.T) {
 			require.Equal(t, tc.want, reasoningEffortBillingMultiplier(tc.effort, multipliers))
 		})
 	}
 	require.Equal(t, 1.0, reasoningEffortBillingMultiplier("max", nil))
-	for _, invalid := range []float64{0, -1, math.NaN(), math.Inf(1)} {
+	for _, invalid := range []float64{0, -1, math.NaN(), math.Inf(1), math.Inf(-1)} {
 		require.Equal(t, 1.0, reasoningEffortBillingMultiplier("max", map[string]float64{"max": invalid}))
 	}
 }
@@ -138,6 +140,157 @@ func TestReasoningEffortBillingGroupOverrideAndUnitBilling(t *testing.T) {
 	}
 }
 
+func TestReasoningEffortBillingSelectedCardMultipliers(t *testing.T) {
+	for _, mode := range []BillingMode{BillingModeToken, BillingModePerRequest, BillingModeImage, BillingModeVideo, BillingModeCredit} {
+		for _, source := range []string{PricingSourceChannel, PricingSourceGroup} {
+			t.Run(string(mode)+"/"+source, func(t *testing.T) {
+				selected := map[string]float64{"none": 0.5, "minimal": 0.75, "high": 1.5, "max": 2, "xhigh": 1, "": 9, "unknown": 9, "default": 9, "off": 9}
+				card := ChannelModelPricing{
+					Platform: PlatformOpenAI, Models: []string{"custom-model"}, BillingMode: mode,
+					InputPrice: testPtrFloat64(1e-6), PerRequestPrice: testPtrFloat64(0.1),
+					ReasoningEffortMultipliers: selected,
+				}
+				group := &Group{ID: 100, Platform: PlatformOpenAI}
+				if source == PricingSourceGroup {
+					group.ModelPricing = []ChannelModelPricing{card}
+					card.ReasoningEffortMultipliers = map[string]float64{"none": 4, "minimal": 4, "high": 4, "max": 4, "xhigh": 4, "low": 4}
+				}
+				bs, resolver := newTokenCostTestEnv(t, PlatformOpenAI, []ChannelModelPricing{card}, nil)
+				resolved := resolver.Resolve(context.Background(), PricingInput{Model: "custom-model", GroupID: &group.ID, Group: group})
+				require.Equal(t, source, resolved.Source)
+				for _, rate := range []float64{0, 0.8} {
+					for effort, multiplier := range map[string]float64{" NONE ": 0.5, "minimal": 0.75, " HIGH ": 1.5, " MAX ": 2, "extra-high": 1, "low": 1, "": 1, "unknown": 1, "default": 1, "off": 1} {
+						input := CostInput{
+							Model: "custom-model", Tokens: UsageTokens{InputTokens: 1000},
+							RequestCount: 2, RateMultiplier: rate, ReasoningEffort: effort,
+							Resolved: resolved, UpstreamUsageQuantity: 2,
+						}
+						base := 0.2
+						if mode == BillingModeToken {
+							base = 0.001
+						} else if mode == BillingModeCredit {
+							base = input.UpstreamUsageQuantity * resolved.CreditUSDPerUnit
+							multiplier = 1
+						}
+						for repeat := 0; repeat < 2; repeat++ {
+							cost, err := bs.CalculateCostUnified(input)
+							require.NoError(t, err)
+							require.InDelta(t, base*multiplier, cost.TotalCost, 1e-12, effort)
+							require.InDelta(t, base*multiplier*rate, cost.ActualCost, 1e-12, effort)
+							if mode != BillingModeToken {
+								require.Zero(t, cost.InputCost+cost.OutputCost+cost.ImageInputCost+cost.ImageOutputCost+cost.CacheCreationCost+cost.CacheReadCost)
+							}
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestReasoningEffortBillingInvalidConfiguredMultipliers(t *testing.T) {
+	for _, mode := range []BillingMode{BillingModeToken, BillingModePerRequest, BillingModeImage, BillingModeVideo} {
+		t.Run(string(mode), func(t *testing.T) {
+			for _, effort := range []string{"none", "minimal", "high", "max"} {
+				for _, invalid := range []float64{0, -1, math.NaN(), math.Inf(1), math.Inf(-1)} {
+					card := &ChannelModelPricing{
+						ReasoningEffortMultipliers: map[string]float64{effort: invalid},
+					}
+					resolved := &ResolvedPricing{
+						Mode: mode, Source: PricingSourceChannel, DefaultPerRequestPrice: 0.1, channelPricing: card,
+						BasePricing: &ModelPricing{InputPricePerToken: 1e-6, ReasoningEffortMultipliers: card.ReasoningEffortMultipliers},
+					}
+					cost, err := (&BillingService{}).CalculateCostUnified(CostInput{
+						Model: "custom-model", Resolved: resolved, Tokens: UsageTokens{InputTokens: 1000},
+						ReasoningEffort: effort, RequestCount: 2, RateMultiplier: 0.8,
+					})
+					require.NoError(t, err)
+					base := 0.2
+					if mode == BillingModeToken {
+						base = 0.001
+					}
+					require.InDelta(t, base, cost.TotalCost, 1e-12, effort)
+					require.InDelta(t, base*0.8, cost.ActualCost, 1e-12, effort)
+				}
+			}
+		})
+	}
+}
+
+func TestReasoningEffortBillingConfiguredMaxSelection(t *testing.T) {
+	for _, mode := range []BillingMode{BillingModeToken, BillingModePerRequest, BillingModeImage, BillingModeVideo} {
+		for _, source := range []string{PricingSourceChannel, PricingSourceGroup} {
+			for _, tc := range []struct {
+				name        string
+				multipliers map[string]float64
+				want        float64
+			}{
+				{"unconfigured", nil, 1},
+				{"cleared", map[string]float64{}, 1},
+				{"other_level", map[string]float64{"high": 1.5}, 1},
+				{"explicit_one", map[string]float64{"max": 1}, 1},
+				{"explicit_max", map[string]float64{"max": 2}, 2},
+				{"invalid_max", map[string]float64{"max": 0}, 1},
+			} {
+				t.Run(string(mode)+"/"+source+"/"+tc.name, func(t *testing.T) {
+					card := ChannelModelPricing{
+						Platform: PlatformAnthropic, Models: []string{"claude-fable-5-1"}, BillingMode: mode,
+						InputPrice: testPtrFloat64(1e-6), PerRequestPrice: testPtrFloat64(0.1),
+						ReasoningEffortMultipliers: tc.multipliers,
+					}
+					group := &Group{ID: 100, Platform: PlatformAnthropic}
+					if source == PricingSourceGroup {
+						group.ModelPricing = []ChannelModelPricing{card}
+						card.ReasoningEffortMultipliers = map[string]float64{"max": 4}
+					}
+					bs, resolver := newTokenCostTestEnv(t, PlatformAnthropic, []ChannelModelPricing{card}, nil)
+					resolved := resolver.Resolve(context.Background(), PricingInput{Model: "claude-fable-5-1", GroupID: &group.ID, Group: group})
+					require.Equal(t, source, resolved.Source)
+					cost, err := bs.CalculateCostUnified(CostInput{
+						Model: "claude-fable-5-1", Resolved: resolved, Tokens: UsageTokens{InputTokens: 1000},
+						RequestCount: 2, RateMultiplier: 0.8, ReasoningEffort: "max",
+					})
+					require.NoError(t, err)
+					base := 0.2
+					if mode == BillingModeToken {
+						base = 0.001
+						require.Equal(t, tc.multipliers, resolved.BasePricing.ReasoningEffortMultipliers)
+					}
+					require.InDelta(t, base*tc.want, cost.TotalCost, 1e-12)
+					require.InDelta(t, base*tc.want*0.8, cost.ActualCost, 1e-12)
+				})
+			}
+		}
+	}
+}
+
+func TestReasoningEffortBillingExplicitOneOverridesChannel(t *testing.T) {
+	for _, mode := range []BillingMode{BillingModeToken, BillingModePerRequest, BillingModeImage, BillingModeVideo} {
+		t.Run(string(mode), func(t *testing.T) {
+			bs, resolver := newTokenCostTestEnv(t, PlatformAnthropic, []ChannelModelPricing{{
+				Platform: PlatformAnthropic, Models: []string{"claude-fable-5-1"}, BillingMode: mode,
+				InputPrice: testPtrFloat64(1e-6), PerRequestPrice: testPtrFloat64(0.1),
+				ReasoningEffortMultipliers: map[string]float64{"max": 2},
+			}}, nil)
+			group := &Group{ID: 100, Platform: PlatformAnthropic, ModelPricing: []ChannelModelPricing{{
+				Models: []string{"claude-fable-5-1"}, BillingMode: mode,
+				InputPrice: testPtrFloat64(1e-6), PerRequestPrice: testPtrFloat64(0.1),
+				ReasoningEffortMultipliers: map[string]float64{"max": 1},
+			}}}
+			input := CostInput{
+				Ctx: context.Background(), Model: "claude-fable-5-1", Group: group, GroupID: &group.ID,
+				Tokens: UsageTokens{InputTokens: 1000}, RequestCount: 2, RateMultiplier: 0.8, Resolver: resolver,
+			}
+			standard, err := bs.CalculateCostUnified(input)
+			require.NoError(t, err)
+			input.ReasoningEffort = "max"
+			adjusted, err := bs.CalculateCostUnified(input)
+			require.NoError(t, err)
+			require.Equal(t, standard, adjusted)
+		})
+	}
+}
+
 func TestAccountStatsCustomRulesUseOwnReasoningEffortMultipliers(t *testing.T) {
 	for _, mode := range []BillingMode{BillingModeToken, BillingModePerRequest, BillingModeImage, BillingModeVideo} {
 		t.Run(string(mode), func(t *testing.T) {
@@ -145,10 +298,14 @@ func TestAccountStatsCustomRulesUseOwnReasoningEffortMultipliers(t *testing.T) {
 				AccountIDs: []int64{1}, Pricing: []ChannelModelPricing{{
 					Models: []string{"claude-fable-5-1"}, BillingMode: mode,
 					InputPrice: testPtrFloat64(0.001), PerRequestPrice: testPtrFloat64(0.1),
-					ReasoningEffortMultipliers: map[string]float64{"high": 1.5},
+					ReasoningEffortMultipliers: map[string]float64{"none": 0.5, "high": 1.5, "xhigh": 2},
 				}},
 			}}}
-			for effort, multiplier := range map[string]float64{"high": 1.5, "max": 1} {
+			for effort, multiplier := range map[string]float64{
+				"high": 1.5, "max": 1, " NONE ": 0.5,
+				"extra high": 2, "Extra-High": 2, "extra_high": 2, "extrahigh": 2,
+				"off": 1, "disabled": 1, "ultra": 1,
+			} {
 				cost := tryCustomRules(channel, 1, 100, PlatformAnthropic, "claude-fable-5-1", UsageTokens{InputTokens: 100}, 2, effort)
 				require.NotNil(t, cost)
 				base := 0.2
@@ -193,19 +350,23 @@ func TestPlazaUsesGroupReasoningEffortMultipliers(t *testing.T) {
 func TestReasoningEffortBillingNoResolverPreservesCatalogPolicies(t *testing.T) {
 	bs := NewBillingService(&config.Config{}, nil)
 	tokens := UsageTokens{InputTokens: 300000, OutputTokens: 100, CacheCreationTokens: 20, CacheReadTokens: 10}
-	for _, applyLongContext := range []bool{false, true} {
-		for _, serviceTier := range []string{"", "priority", "flex"} {
-			for _, rateMultiplier := range []float64{-1, 0, 0.8} {
-				want, err := bs.calculateCostInternalWithPolicy("gpt-5.4", tokens, rateMultiplier, serviceTier, nil, applyLongContext)
-				require.NoError(t, err)
-				got, err := bs.CalculateCostUnified(CostInput{
-					Model: "gpt-5.4", Tokens: tokens, RateMultiplier: rateMultiplier,
-					ServiceTier: serviceTier, LongContextBillingEnabled: &applyLongContext, ReasoningEffort: "max",
-				})
-				require.NoError(t, err)
-				require.Equal(t, want, got)
+	for _, model := range []string{"gpt-5.4", "claude-fable-5-1"} {
+		t.Run(model, func(t *testing.T) {
+			for _, applyLongContext := range []bool{false, true} {
+				for _, serviceTier := range []string{"", "priority", "flex"} {
+					for _, rateMultiplier := range []float64{-1, 0, 0.8} {
+						want, err := bs.calculateCostInternalWithPolicy(model, tokens, rateMultiplier, serviceTier, nil, applyLongContext)
+						require.NoError(t, err)
+						got, err := bs.CalculateCostUnified(CostInput{
+							Model: model, Tokens: tokens, RateMultiplier: rateMultiplier,
+							ServiceTier: serviceTier, LongContextBillingEnabled: &applyLongContext, ReasoningEffort: "max",
+						})
+						require.NoError(t, err)
+						require.Equal(t, want, got)
+					}
+				}
 			}
-		}
+		})
 	}
 }
 

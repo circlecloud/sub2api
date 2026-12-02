@@ -534,6 +534,61 @@ func TestPricingToResponse_TimePricingNil(t *testing.T) {
 	require.Nil(t, got.TimePricing)
 }
 
+func TestPricingRequestAndResponse_IgnoreGroupRateMultiplier(t *testing.T) {
+	for _, mode := range []struct {
+		name                    string
+		allowChannelMultipliers bool
+	}{
+		{name: "channel multipliers allowed", allowChannelMultipliers: true},
+		{name: "channel multipliers disabled", allowChannelMultipliers: false},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			for _, tt := range []struct {
+				name    string
+				request string
+				want    bool
+			}{
+				{
+					name:    "enabled",
+					request: `{"models":["custom-model"],"ignore_group_rate_multiplier":true}`,
+					want:    true,
+				},
+				{
+					name:    "disabled",
+					request: `{"models":["custom-model"],"ignore_group_rate_multiplier":false}`,
+				},
+				{
+					name:    "omitted defaults to false",
+					request: `{"models":["custom-model"]}`,
+				},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					var req channelModelPricingRequest
+					require.NoError(t, json.Unmarshal([]byte(tt.request), &req))
+					require.Equal(t, tt.want, req.IgnoreGroupRateMultiplier)
+
+					pricing := pricingRequestToService([]channelModelPricingRequest{req}, mode.allowChannelMultipliers)
+					require.Len(t, pricing, 1)
+					require.Equal(t, tt.want, pricing[0].IgnoreGroupRateMultiplier)
+
+					got := pricingToResponse(&pricing[0])
+					require.Equal(t, tt.want, got.IgnoreGroupRateMultiplier)
+					data, err := json.Marshal(got)
+					require.NoError(t, err)
+					var response map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(data, &response))
+					require.Contains(t, response, "ignore_group_rate_multiplier")
+					wantJSON := "false"
+					if tt.want {
+						wantJSON = "true"
+					}
+					require.JSONEq(t, wantJSON, string(response["ignore_group_rate_multiplier"]))
+				})
+			}
+		})
+	}
+}
+
 func TestPricingRequestAndResponse_ReasoningEffortMultipliers(t *testing.T) {
 	var req channelModelPricingRequest
 	require.NoError(t, json.Unmarshal([]byte(`{"models":["custom-model"],"reasoning_effort_multipliers":{"none":0.5,"high":1.5,"max":3}}`), &req))
@@ -543,12 +598,60 @@ func TestPricingRequestAndResponse_ReasoningEffortMultipliers(t *testing.T) {
 	data, err := json.Marshal(got)
 	require.NoError(t, err)
 	require.Contains(t, string(data), `"reasoning_effort_multipliers":{"high":1.5,"max":3,"none":0.5}`)
-	require.NotContains(t, string(data), "max_reasoning_effort_multiplier")
+	require.Equal(t, float64Ptr(3), got.MaxReasoningEffortMultiplier)
+	var response map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(data, &response))
+	require.JSONEq(t, `3`, string(response["max_reasoning_effort_multiplier"]))
 
-	req = channelModelPricingRequest{}
-	require.NoError(t, json.Unmarshal([]byte(`{"models":["custom-model"],"reasoning_effort_multipliers":{}}`), &req))
-	pricing = pricingRequestToService([]channelModelPricingRequest{req}, true)
-	require.Empty(t, pricing[0].ReasoningEffortMultipliers)
+	for _, tt := range []struct {
+		name        string
+		request     string
+		multipliers map[string]float64
+		max         *float64
+		maxJSON     string
+	}{
+		{
+			name:        "legacy field input",
+			request:     `{"models":["custom-model"],"max_reasoning_effort_multiplier":3}`,
+			multipliers: map[string]float64{"max": 3}, max: float64Ptr(3), maxJSON: `3`,
+		},
+		{
+			name:        "map takes precedence over legacy field",
+			request:     `{"models":["custom-model"],"reasoning_effort_multipliers":{"high":1.5,"max":3},"max_reasoning_effort_multiplier":9}`,
+			multipliers: map[string]float64{"high": 1.5, "max": 3}, max: float64Ptr(3), maxJSON: `3`,
+		},
+		{
+			name:    "unconfigured projects null",
+			request: `{"models":["custom-model"]}`, maxJSON: `null`,
+		},
+		{
+			name:        "empty map projects null",
+			request:     `{"models":["custom-model"],"reasoning_effort_multipliers":{}}`,
+			multipliers: map[string]float64{}, maxJSON: `null`,
+		},
+		{
+			name:        "other levels project null",
+			request:     `{"models":["custom-model"],"reasoning_effort_multipliers":{"high":1.5}}`,
+			multipliers: map[string]float64{"high": 1.5}, maxJSON: `null`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var req channelModelPricingRequest
+			require.NoError(t, json.Unmarshal([]byte(tt.request), &req))
+			pricing := pricingRequestToService([]channelModelPricingRequest{req}, true)
+			require.Len(t, pricing, 1)
+			require.Equal(t, tt.multipliers, pricing[0].ReasoningEffortMultipliers)
+			got := pricingToResponse(&pricing[0])
+			require.Equal(t, tt.multipliers, got.ReasoningEffortMultipliers)
+			require.Equal(t, tt.max, got.MaxReasoningEffortMultiplier)
+			data, err := json.Marshal(got)
+			require.NoError(t, err)
+			var response map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(data, &response))
+			require.Contains(t, response, "max_reasoning_effort_multiplier")
+			require.JSONEq(t, tt.maxJSON, string(response["max_reasoning_effort_multiplier"]))
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------

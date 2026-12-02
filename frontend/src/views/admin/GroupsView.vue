@@ -4519,6 +4519,7 @@ const emptyGroupPricing = (): PricingFormEntry => ({
   cache_write_1h_price: null,
   cache_write_12h_price: null,
   cache_read_price: null,
+  ignore_group_rate_multiplier: false,
   reasoning_effort_multipliers: null,
   image_input_price: null,
   image_output_price: null,
@@ -4542,6 +4543,7 @@ const groupPricingFromAPI = (
     cache_write_1h_price: perTokenToMTok(entry.cache_write_1h_price),
     cache_write_12h_price: perTokenToMTok(entry.cache_write_12h_price),
     cache_read_price: perTokenToMTok(entry.cache_read_price),
+    ignore_group_rate_multiplier: entry.ignore_group_rate_multiplier === true,
     reasoning_effort_multipliers: entry.reasoning_effort_multipliers
       ? { ...entry.reasoning_effort_multipliers }
       : null,
@@ -4568,6 +4570,7 @@ const groupPricingToAPI = (
       cache_write_1h_price: mTokToPerToken(entry.cache_write_1h_price),
       cache_write_12h_price: mTokToPerToken(entry.cache_write_12h_price),
       cache_read_price: mTokToPerToken(entry.cache_read_price),
+      ignore_group_rate_multiplier: entry.ignore_group_rate_multiplier === true,
       reasoning_effort_multipliers: formReasoningEffortMultipliersToAPI(
         entry.reasoning_effort_multipliers,
       ),

@@ -103,6 +103,7 @@ type ChannelModelPricing struct {
 	FlexMultiplier             *float64            `json:"flex_multiplier"`
 	UltrafastMultiplier        *float64            `json:"ultrafast_multiplier"`
 	ReasoningEffortMultipliers map[string]float64  `json:"reasoning_effort_multipliers,omitempty"`
+	IgnoreGroupRateMultiplier  bool                `json:"ignore_group_rate_multiplier,omitempty"`
 	ImageInputPrice            *float64            `json:"image_input_price"`
 	ImageOutputPrice           *float64            `json:"image_output_price"`
 	PerRequestPrice            *float64            `json:"per_request_price"`

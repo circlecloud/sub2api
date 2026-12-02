@@ -37,7 +37,46 @@ func TestOpenAISelectAccountForModelWithExclusions_ChannelMappedRestrictionRejec
 	groupID := int64(10)
 	_, err := svc.SelectAccountForModelWithExclusions(context.Background(), &groupID, "", "gpt-4.1", nil)
 	require.ErrorIs(t, err, ErrNoAvailableAccounts)
-	require.Contains(t, err.Error(), "channel pricing restriction")
+	require.Contains(t, err.Error(), "当前分组 10 不支持 gpt-4.1 模型")
+}
+
+func TestChannelRestriction_AllowsMappedSourceWhenTargetHasPricing(t *testing.T) {
+	t.Parallel()
+
+	channelSvc := newTestChannelService(makeStandardRepo(Channel{
+		ID:             1,
+		Status:         StatusActive,
+		GroupIDs:       []int64{10},
+		RestrictModels: true,
+		ModelPricing: []ChannelModelPricing{
+			{Platform: PlatformOpenAI, Models: []string{"o3-mini"}},
+		},
+		ModelMapping: map[string]map[string]string{
+			PlatformOpenAI: {"gpt-4.1": "o3-mini"},
+		},
+	}, map[int64]string{10: PlatformOpenAI}))
+
+	require.False(t, channelSvc.IsModelRestricted(context.Background(), 10, "gpt-4.1"))
+}
+
+func TestOpenAIRequestChannelRestriction_AllowsAllowedPrimaryModel(t *testing.T) {
+	t.Parallel()
+
+	channelSvc := newTestChannelService(makeStandardRepo(Channel{
+		ID:             1,
+		Status:         StatusActive,
+		GroupIDs:       []int64{10},
+		RestrictModels: true,
+		ModelPricing: []ChannelModelPricing{
+			{Platform: PlatformOpenAI, Models: []string{"gpt-5.5"}},
+		},
+	}, map[int64]string{10: PlatformOpenAI}))
+	svc := &OpenAIGatewayService{channelService: channelSvc}
+
+	groupID := int64(10)
+	err := svc.OpenAIRequestChannelRestrictionError(context.Background(), &groupID, "gpt-5.5")
+
+	require.NoError(t, err)
 }
 
 func TestOpenAISelectAccountForModelWithExclusions_UpstreamRestrictionSkipsDisallowedAccount(t *testing.T) {
@@ -305,6 +344,49 @@ func TestIsUpstreamModelRestrictedByChannel_ForwardModelContextMatchesNormalForw
 	require.False(t, svc.isUpstreamModelRestrictedByChannel(
 		ctx, 10, account, "gpt-5.4", false,
 	))
+}
+
+func TestOpenAISelectAccountWithScheduler_ChannelRestrictionSkipsDisallowedUpstream(t *testing.T) {
+	t.Parallel()
+
+	channelSvc := newTestChannelService(makeStandardRepo(Channel{
+		ID:                 1,
+		Status:             StatusActive,
+		GroupIDs:           []int64{10},
+		RestrictModels:     true,
+		BillingModelSource: BillingModelSourceUpstream,
+		ModelPricing: []ChannelModelPricing{
+			{Platform: PlatformOpenAI, Models: []string{"o3-mini"}},
+		},
+	}, map[int64]string{10: PlatformOpenAI}))
+
+	svc := &OpenAIGatewayService{
+		accountRepo: stubOpenAIAccountRepo{accounts: []Account{
+			{
+				ID:          1,
+				Platform:    PlatformOpenAI,
+				Status:      StatusActive,
+				Schedulable: true,
+				Concurrency: 1,
+				Credentials: map[string]any{
+					"model_mapping": map[string]any{"gpt-5.2": "gpt-4o"},
+				},
+			},
+		}},
+		channelService:   channelSvc,
+		rateLimitService: newOpenAIAdvancedSchedulerRateLimitService("true"),
+	}
+
+	groupID := int64(10)
+	selection, decision, err := svc.SelectAccountWithScheduler(context.Background(), &groupID, "", "", "gpt-5.2", nil, OpenAIUpstreamTransportAny, false)
+	require.ErrorIs(t, err, ErrNoAvailableAccounts)
+	var restrictionErr *ChannelModelRestrictionError
+	require.ErrorAs(t, err, &restrictionErr)
+	require.Nil(t, selection)
+	require.Equal(t, "channel_upstream_restricted", decision.FailureReason)
+	require.Contains(t, err.Error(), "当前分组 10 不支持 gpt-5.2 模型")
+	require.Contains(t, decision.FailureDetail, "当前分组 10 不支持 gpt-5.2 模型")
+	require.Contains(t, decision.FailureDetail, "channel_upstream_restricted=1")
 }
 
 func TestOpenAIWarmPoolCandidates_SkipChannelRestrictedUpstream(t *testing.T) {

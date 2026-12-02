@@ -76,6 +76,9 @@
             <ModelTagInput
               :models="entry.models"
               :platform="props.platform"
+              :suggested-models="props.suggestedModels"
+              :suggestions-loading="props.suggestedModelsLoading"
+              @open:suggestions="emit('openModelSuggestions')"
               @update:models="onModelsUpdate($event)"
               :placeholder="t('admin.channels.form.modelsPlaceholder')"
               class="mt-1"
@@ -97,6 +100,23 @@
               class="mt-1"
             />
           </div>
+        </div>
+
+        <div class="mt-3 flex items-center justify-between gap-3">
+          <div>
+            <label :for="groupRateToggleId" class="text-xs font-medium text-gray-500 dark:text-gray-400">
+              {{ t('admin.channels.form.ignoreGroupRateMultiplier') }}
+            </label>
+            <p :id="`${groupRateToggleId}-description`" class="mt-1 text-xs text-gray-400">
+              {{ t('admin.channels.form.ignoreGroupRateMultiplierHint') }}
+            </p>
+          </div>
+          <Toggle
+            :id="groupRateToggleId"
+            :model-value="entry.ignore_group_rate_multiplier === true"
+            :aria-describedby="`${groupRateToggleId}-description`"
+            @update:model-value="emitField('ignore_group_rate_multiplier', $event)"
+          />
         </div>
 
         <!-- Token mode -->
@@ -310,9 +330,10 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, useId } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Select from '@/components/common/Select.vue'
+import Toggle from '@/components/common/Toggle.vue'
 import Icon from '@/components/icons/Icon.vue'
 import IntervalRow from './IntervalRow.vue'
 import ModelTagInput from './ModelTagInput.vue'
@@ -324,6 +345,7 @@ import type { BillingMode } from '@/api/admin/channels'
 import channelsAPI from '@/api/admin/channels'
 
 const { t } = useI18n()
+const groupRateToggleId = useId()
 
 const props = withDefaults(defineProps<{
   entry: PricingFormEntry
@@ -331,6 +353,8 @@ const props = withDefaults(defineProps<{
   hideTokenIntervals?: boolean
   enableTimePricing?: boolean
   enableTierMultipliers?: boolean
+  suggestedModels?: string[]
+  suggestedModelsLoading?: boolean
 }>(), {
   hideTokenIntervals: false,
   enableTimePricing: false,
@@ -340,6 +364,7 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   update: [entry: PricingFormEntry]
   remove: []
+  openModelSuggestions: []
 }>()
 
 // Collapse state: entries with existing models default to collapsed
@@ -349,7 +374,8 @@ const billingModeOptions = computed(() => [
   { value: 'token', label: t('admin.channels.billingMode.token') },
   { value: 'per_request', label: t('admin.channels.billingMode.perRequest') },
   { value: 'image', label: t('admin.channels.billingMode.image') },
-  { value: 'video', label: t('admin.channels.billingMode.video') }
+  { value: 'video', label: t('admin.channels.billingMode.video') },
+  { value: 'credit', label: t('admin.channels.billingMode.credit', 'Credit') }
 ])
 
 const billingModeLabel = computed(() => {
@@ -371,8 +397,8 @@ function updateReasoningEffortMultiplier(effort: ReasoningEffortLevel, value: st
   })
 }
 
-function emitField(field: keyof PricingFormEntry, value: string) {
-  emit('update', { ...props.entry, [field]: value === '' ? null : value })
+function emitField(field: keyof PricingFormEntry, value: string | boolean) {
+  emit('update', { ...props.entry, [field]: typeof value === 'string' && value === '' ? null : value })
 }
 
 function addInterval() {

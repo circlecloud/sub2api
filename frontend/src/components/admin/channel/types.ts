@@ -34,6 +34,7 @@ export interface PricingFormEntry {
   flex_multiplier?: number | string | null
   ultrafast_multiplier?: number | string | null
   reasoning_effort_multipliers?: Record<string, number | string> | null
+  ignore_group_rate_multiplier?: boolean
   image_input_price: number | string | null
   image_output_price: number | string | null
   per_request_price: number | string | null

@@ -813,8 +813,8 @@ func (s *OpenAIGatewayService) calculateOpenAIImageCost(
 			Group:           apiKey.Group,
 			RequestCount:    result.ImageCount,
 			SizeTier:        sizeTier,
-			ReasoningEffort: optionalStringValue(result.ReasoningEffort),
 			RateMultiplier:  multiplier,
+			ReasoningEffort: optionalStringValue(result.ReasoningEffort),
 			Resolver:        s.resolver,
 			Resolved:        resolved,
 		})
@@ -880,8 +880,8 @@ func (s *OpenAIGatewayService) calculateOpenAIVideoCost(
 			RequestCount:    videoCount,
 			UsageUnits:      units,
 			SizeTier:        resolution,
-			ReasoningEffort: optionalStringValue(result.ReasoningEffort),
 			RateMultiplier:  multiplier,
+			ReasoningEffort: optionalStringValue(result.ReasoningEffort),
 			Resolver:        s.resolver,
 			Resolved:        resolved,
 		})

@@ -6,13 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"golang.org/x/sync/singleflight"
-	"sync"
 )
 
 const (
@@ -422,13 +422,13 @@ func (s *SettingService) notifyChannelMonitorRuntimeListeners() {
 	}
 	s.channelMonitorRuntimeListenersMu.Lock()
 	listeners := make([]func(), 0, len(s.channelMonitorRuntimeListeners))
-	for _, l := range s.channelMonitorRuntimeListeners {
-		if l != nil {
-			listeners = append(listeners, l)
+	for _, listener := range s.channelMonitorRuntimeListeners {
+		if listener != nil {
+			listeners = append(listeners, listener)
 		}
 	}
 	s.channelMonitorRuntimeListenersMu.Unlock()
-	for _, l := range listeners {
+	for _, listener := range listeners {
 		func(fn func()) {
 			defer func() {
 				if recovered := recover(); recovered != nil {
@@ -436,7 +436,7 @@ func (s *SettingService) notifyChannelMonitorRuntimeListeners() {
 				}
 			}()
 			fn()
-		}(l)
+		}(listener)
 	}
 }
 

@@ -93,6 +93,30 @@ func TestCheckChannelPricingRestriction_EmptyModel(t *testing.T) {
 	require.False(t, svc.checkChannelPricingRestriction(context.Background(), &gid, ""))
 }
 
+func TestChannelModelRestriction_AllowsMappingSourceWithoutPricing(t *testing.T) {
+	t.Parallel()
+	ch := Channel{
+		ID:             1,
+		Status:         StatusActive,
+		GroupIDs:       []int64{10},
+		RestrictModels: true,
+		ModelPricing: []ChannelModelPricing{
+			{Platform: "anthropic", Models: []string{"priced-model"}},
+		},
+		ModelMapping: map[string]map[string]string{
+			"anthropic": {
+				"exact-alias": "upstream-exact",
+				"wild-*":      "upstream-wild-*",
+			},
+		},
+	}
+	channelSvc := newTestChannelService(makeStandardRepo(ch, map[int64]string{10: "anthropic"}))
+
+	require.False(t, channelSvc.IsModelRestricted(context.Background(), 10, "exact-alias"))
+	require.False(t, channelSvc.IsModelRestricted(context.Background(), 10, "wild-child"))
+	require.True(t, channelSvc.IsModelRestricted(context.Background(), 10, "unmapped-model"))
+}
+
 func TestCheckChannelPricingRestriction_ChannelMapped_Restricted(t *testing.T) {
 	t.Parallel()
 	// 渠道映射 claude-sonnet-4-5 → claude-sonnet-4-6，但定价列表只有 claude-opus-4-6
@@ -160,6 +184,10 @@ func TestCheckChannelPricingRestriction_Requested_Restricted(t *testing.T) {
 	gid := int64(10)
 	require.True(t, svc.checkChannelPricingRestriction(context.Background(), &gid, "claude-sonnet-4-5"),
 		"requested model claude-sonnet-4-5 is NOT in pricing → restricted")
+
+	err := svc.channelPricingRestrictionError(context.Background(), &gid, "claude-sonnet-4-5")
+	require.ErrorIs(t, err, ErrNoAvailableAccounts)
+	require.Contains(t, err.Error(), "当前分组 10 不支持 claude-sonnet-4-5 模型")
 }
 
 func TestCheckChannelPricingRestriction_Requested_Allowed(t *testing.T) {

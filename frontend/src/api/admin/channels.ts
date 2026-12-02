@@ -54,6 +54,7 @@ export interface ChannelModelPricing {
   flex_multiplier?: number | null
   ultrafast_multiplier?: number | null
   reasoning_effort_multipliers?: Record<string, number> | null
+  ignore_group_rate_multiplier?: boolean
   image_input_price: number | null
   image_output_price: number | null
   per_request_price: number | null
@@ -208,5 +209,24 @@ export async function syncPricingModels(platform: string): Promise<SyncPricingMo
   return data
 }
 
-const channelsAPI = { list, getById, create, update, remove, getModelDefaultPricing, syncPricingModels }
+export interface ImportModelMappingRequest {
+  platform: string
+  group_ids: number[]
+  existing_mapping?: Record<string, string>
+  mode?: 'fill_missing'
+}
+
+export interface ImportModelMappingResponse {
+  mapping: Record<string, string>
+  imported_count: number
+  skipped_count: number
+  source_account_count: number
+}
+
+export async function importModelMapping(req: ImportModelMappingRequest): Promise<ImportModelMappingResponse> {
+  const { data } = await apiClient.post<ImportModelMappingResponse>('/admin/channels/model-mapping/import', req)
+  return data
+}
+
+const channelsAPI = { list, getById, create, update, remove, getModelDefaultPricing, syncPricingModels, importModelMapping }
 export default channelsAPI

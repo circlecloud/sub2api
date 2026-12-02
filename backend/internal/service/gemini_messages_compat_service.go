@@ -1627,16 +1627,17 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		UpstreamModel:                 mappedModel,
 		UpstreamResponseModel:         observedUpstreamResponseModel(c),
 		UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
-		Stream:                        stream,
-		ReasoningEffort:               extractGeminiReasoningEffortFromBody(body),
-		Duration:                      time.Since(startTime),
-		FirstTokenMs:                  firstTokenMs,
-		ClientDisconnect:              clientDisconnect,
-		ImageEndpoint:                 imageCount > 0,
-		ImageCount:                    imageCount,
-		ImageSize:                     imageSize,
-		ImageInputSize:                imageInputSize,
-		UpstreamPriceMultiplier:       VertexUpstreamPriceMultiplier(account, mappedModel, cachedContentLocation),
+		// body is sent directly, or unchanged inside Code Assist's request envelope.
+		ReasoningEffort:         extractGeminiReasoningEffortFromBody(body),
+		Stream:                  stream,
+		Duration:                time.Since(startTime),
+		FirstTokenMs:            firstTokenMs,
+		ClientDisconnect:        clientDisconnect,
+		ImageEndpoint:           imageCount > 0,
+		ImageCount:              imageCount,
+		ImageSize:               imageSize,
+		ImageInputSize:          imageInputSize,
+		UpstreamPriceMultiplier: VertexUpstreamPriceMultiplier(account, mappedModel, cachedContentLocation),
 	}, nil
 }
 

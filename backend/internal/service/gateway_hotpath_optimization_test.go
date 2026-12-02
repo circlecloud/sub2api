@@ -10,7 +10,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	gocache "github.com/patrickmn/go-cache"
 	"github.com/stretchr/testify/require"
@@ -747,6 +747,56 @@ func TestGetAvailableModels_GlobalListPreservesMappedModelsWithOpenAIPassthrough
 	}
 
 	require.Equal(t, []string{"claude-mapped"}, svc.GetAvailableModels(context.Background(), &groupID, ""))
+}
+
+func TestGetAvailableModels_FiltersChannelRestrictedModels(t *testing.T) {
+	resetGatewayHotpathStatsForTest()
+
+	groupID := int64(10)
+	repo := &modelsListAccountRepoStub{
+		byGroup: map[int64][]Account{
+			groupID: {
+				{
+					ID:       1,
+					Platform: PlatformOpenAI,
+					Credentials: map[string]any{
+						"model_mapping": map[string]any{
+							"gpt-4.1": "gpt-4.1",
+							"gpt-4o":  "gpt-4o",
+						},
+					},
+				},
+			},
+		},
+	}
+	channel := &Channel{
+		ID:                 1,
+		Status:             StatusActive,
+		GroupIDs:           []int64{groupID},
+		RestrictModels:     true,
+		BillingModelSource: BillingModelSourceRequested,
+		ModelPricing: []ChannelModelPricing{
+			{Platform: PlatformOpenAI, Models: []string{"gpt-4o"}},
+		},
+	}
+	channelCache := newEmptyChannelCache()
+	channelCache.loadedAt = time.Now()
+	channelCache.byID[channel.ID] = channel
+	channelCache.channelByGroupID[groupID] = channel
+	channelCache.groupPlatform[groupID] = PlatformOpenAI
+	expandPricingToCache(channelCache, channel, groupID, PlatformOpenAI)
+	channelService := &ChannelService{}
+	channelService.cache.Store(channelCache)
+	svc := &GatewayService{
+		accountRepo:        repo,
+		channelService:     channelService,
+		modelsListCache:    gocache.New(time.Minute, time.Minute),
+		modelsListCacheTTL: time.Minute,
+	}
+
+	models := svc.GetAvailableModels(context.Background(), &groupID, PlatformOpenAI)
+
+	require.Equal(t, []string{"gpt-4o"}, models)
 }
 
 func TestGatewayHotpathHelpers_CacheTTLAndStickyContext(t *testing.T) {

@@ -684,15 +684,29 @@ func (s *OpenAIGatewayService) isCodexImageGenerationBridgeEnabled(ctx context.C
 }
 
 func (s *OpenAIGatewayService) checkChannelPricingRestriction(ctx context.Context, groupID *int64, requestedModel string) bool {
-	if groupID == nil || s.channelService == nil || requestedModel == "" {
-		return false
+	return s.channelPricingRestrictionError(ctx, groupID, requestedModel) != nil
+}
+
+// OpenAIRequestChannelRestrictionError checks the request's primary model against the channel whitelist.
+// Image generation tool models are handled by the image-generation policy and route selection, not by
+// channel model restrictions.
+func (s *OpenAIGatewayService) OpenAIRequestChannelRestrictionError(ctx context.Context, groupID *int64, requestedModel string) error {
+	return s.channelPricingRestrictionError(ctx, groupID, requestedModel)
+}
+
+func (s *OpenAIGatewayService) channelPricingRestrictionError(ctx context.Context, groupID *int64, requestedModel string) error {
+	if groupID == nil || s.channelService == nil || strings.TrimSpace(requestedModel) == "" {
+		return nil
 	}
 	mapping := s.channelService.ResolveChannelMapping(ctx, *groupID, requestedModel)
 	billingModel := billingModelForRestriction(mapping.BillingModelSource, requestedModel, mapping.MappedModel)
-	if billingModel == "" {
-		return false
+	if strings.TrimSpace(billingModel) == "" {
+		return nil
 	}
-	return s.channelService.IsModelRestricted(ctx, *groupID, billingModel)
+	if !s.channelService.IsModelRestricted(ctx, *groupID, billingModel) {
+		return nil
+	}
+	return newChannelModelRestrictionErrorFromContext(ctx, groupID, requestedModel, billingModel)
 }
 
 func (s *OpenAIGatewayService) isUpstreamModelRestrictedByChannel(ctx context.Context, groupID int64, account *Account, requestedModel string, requireCompact bool) bool {

@@ -24,6 +24,47 @@ func newTestBillingServiceForResolver() *BillingService {
 	return bs
 }
 
+func TestResolve_GroupModelPricingPropagatesIgnoreGroupRateMultiplier(t *testing.T) {
+	bs := newTestBillingServiceForResolver()
+	resolver := NewModelPricingResolver(nil, bs)
+	group := &Group{
+		ModelPricing: []ChannelModelPricing{{
+			Models:                    []string{"claude-sonnet-4"},
+			BillingMode:               BillingModeToken,
+			InputPrice:                testPtrFloat64(10e-6),
+			IgnoreGroupRateMultiplier: true,
+		}},
+	}
+
+	resolved := resolver.Resolve(context.Background(), PricingInput{
+		Model: "claude-sonnet-4",
+		Group: group,
+	})
+
+	require.NotNil(t, resolved)
+	require.Equal(t, PricingSourceGroup, resolved.Source)
+	require.True(t, resolved.IgnoreGroupRateMultiplier)
+}
+
+func TestResolve_ChannelModelPricingPropagatesIgnoreGroupRateMultiplier(t *testing.T) {
+	resolver := newResolverWithChannel(t, []ChannelModelPricing{{
+		Platform:                  "anthropic",
+		Models:                    []string{"claude-sonnet-4"},
+		BillingMode:               BillingModeToken,
+		InputPrice:                testPtrFloat64(10e-6),
+		IgnoreGroupRateMultiplier: true,
+	}})
+
+	resolved := resolver.Resolve(context.Background(), PricingInput{
+		Model:   "claude-sonnet-4",
+		GroupID: groupIDPtr(),
+	})
+
+	require.NotNil(t, resolved)
+	require.Equal(t, PricingSourceChannel, resolved.Source)
+	require.True(t, resolved.IgnoreGroupRateMultiplier)
+}
+
 func TestResolve_NoGroupID(t *testing.T) {
 	bs := newTestBillingServiceForResolver()
 	r := NewModelPricingResolver(&ChannelService{}, bs)

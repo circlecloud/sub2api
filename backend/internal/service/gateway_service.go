@@ -23,7 +23,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/cespare/xxhash/v2"
@@ -480,6 +479,76 @@ var (
 
 // ErrNoAvailableAccounts 表示没有可用的账号
 var ErrNoAvailableAccounts = errors.New("no available accounts")
+
+// ChannelModelRestrictionError 表示当前分组的渠道模型限制拒绝了请求模型。
+type ChannelModelRestrictionError struct {
+	GroupID        int64
+	GroupName      string
+	RequestedModel string
+	BillingModel   string
+}
+
+// NewChannelModelRestrictionError 构造对下游可读的渠道模型限制错误。
+func NewChannelModelRestrictionError(groupID int64, groupName string, requestedModel string, billingModel string) *ChannelModelRestrictionError {
+	return &ChannelModelRestrictionError{
+		GroupID:        groupID,
+		GroupName:      strings.TrimSpace(groupName),
+		RequestedModel: strings.TrimSpace(requestedModel),
+		BillingModel:   strings.TrimSpace(billingModel),
+	}
+}
+
+func (e *ChannelModelRestrictionError) Error() string {
+	if e == nil {
+		return ""
+	}
+	model := strings.TrimSpace(e.RequestedModel)
+	if model == "" {
+		model = strings.TrimSpace(e.BillingModel)
+	}
+	if model == "" {
+		model = "当前请求"
+	}
+	return fmt.Sprintf("当前分组 %s 不支持 %s 模型", e.groupLabel(), model)
+}
+
+func (e *ChannelModelRestrictionError) Unwrap() error {
+	return ErrNoAvailableAccounts
+}
+
+func (e *ChannelModelRestrictionError) groupLabel() string {
+	if e == nil {
+		return "unknown"
+	}
+	if e.GroupID <= 0 {
+		return "unknown"
+	}
+	name := strings.TrimSpace(e.GroupName)
+	if name == "" {
+		return strconv.FormatInt(e.GroupID, 10)
+	}
+	return fmt.Sprintf("%s(%d)", name, e.GroupID)
+}
+
+func newChannelModelRestrictionErrorFromContext(ctx context.Context, groupID *int64, requestedModel string, billingModel string) error {
+	if groupID == nil || *groupID <= 0 {
+		return NewChannelModelRestrictionError(0, "", requestedModel, billingModel)
+	}
+	groupName := ""
+	if group, ok := ctx.Value(ctxkey.Group).(*Group); ok && IsGroupContextValid(group) && group.ID == *groupID {
+		groupName = group.Name
+	}
+	return NewChannelModelRestrictionError(*groupID, groupName, requestedModel, billingModel)
+}
+
+// ChannelModelRestrictionClientMessage 返回渠道模型限制错误的下游可读文案。
+func ChannelModelRestrictionClientMessage(err error) string {
+	var restriction *ChannelModelRestrictionError
+	if errors.As(err, &restriction) && restriction != nil {
+		return restriction.Error()
+	}
+	return ""
+}
 
 // ErrClaudeCodeOnly 表示分组仅允许 Claude Code 客户端访问
 var ErrClaudeCodeOnly = errors.New("this group only allows Claude Code clients")
@@ -1685,9 +1754,6 @@ func (s *GatewayService) getOAuthToken(ctx context.Context, account *Account) (s
 	return accessToken, "oauth", nil
 }
 
-// GetAvailableModels returns the list of models available for a group
-// It aggregates model_mapping keys from all schedulable accounts in the group
-
 // DoGrokNativeResponsesJSON POSTs a non-streaming Responses body to the account's
 // Grok upstream and returns the raw JSON body. Used by /v1/web_search.
 // Gin-free: UA is always the pinned Grok CLI identity (resolveGrokUpstreamUserAgent ignores inbound).
@@ -2025,6 +2091,21 @@ func (s *GatewayService) invalidateCompositeModelOwnershipCache(groupID *int64) 
 			s.modelsListCache.Delete(key)
 		}
 	}
+}
+
+func (s *GatewayService) channelPricingRestrictionError(ctx context.Context, groupID *int64, requestedModel string) error {
+	if groupID == nil || s.channelService == nil || strings.TrimSpace(requestedModel) == "" {
+		return nil
+	}
+	mapping := s.channelService.ResolveChannelMapping(ctx, *groupID, requestedModel)
+	billingModel := billingModelForRestriction(mapping.BillingModelSource, requestedModel, mapping.MappedModel)
+	if strings.TrimSpace(billingModel) == "" {
+		return nil
+	}
+	if !s.channelService.IsModelRestricted(ctx, *groupID, billingModel) {
+		return nil
+	}
+	return newChannelModelRestrictionErrorFromContext(ctx, groupID, requestedModel, billingModel)
 }
 
 const debugGatewayBodyDefaultFilename = "gateway_debug.log"
