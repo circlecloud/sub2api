@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"strings"
 
+	entsql "entgo.io/ent/dialect/sql"
+	"entgo.io/ent/dialect/sql/sqljson"
+
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
 	dbmailcodemailbox "github.com/Wei-Shaw/sub2api/ent/mailcodemailbox"
@@ -143,6 +146,7 @@ func (r *mailCodeMailboxRepository) Create(ctx context.Context, mailbox *service
 		SetNillableNotes(mailbox.Notes).
 		SetNillableBoundAccountID(mailbox.BoundAccountID).
 		SetNillableLastSeenAt(mailbox.LastSeenAt).
+		SetCredentials(cloneMapForRepo(mailbox.Credentials)).
 		SetMetadata(cloneMapForRepo(mailbox.Metadata))
 	created, err := builder.Save(ctx)
 	if err != nil {
@@ -258,6 +262,81 @@ func (r *mailCodeMailboxRepository) Update(ctx context.Context, mailbox *service
 	return nil
 }
 
+// UpdateCredentials merges only supplied nonempty credential fields. The conditional
+// update is retried against fresh state so an omitted refresh token is never restored
+// from an older mailbox snapshot while OAuth rotates it concurrently.
+func (r *mailCodeMailboxRepository) UpdateCredentials(ctx context.Context, providerID, mailboxID int64, input map[string]any) error {
+	client := clientFromContext(ctx, r.client)
+	provider, err := client.MailCodeProvider.Query().Where(dbmailcodeprovider.IDEQ(providerID)).Only(ctx)
+	if err != nil {
+		return translatePersistenceError(err, service.ErrMailCodeProviderNotFound, nil)
+	}
+	for attempt := 0; attempt < 8; attempt++ {
+		mailbox, err := client.MailCodeMailbox.Query().Where(dbmailcodemailbox.IDEQ(mailboxID), dbmailcodemailbox.ProviderIDEQ(providerID)).Only(ctx)
+		if err != nil {
+			return translatePersistenceError(err, service.ErrMailCodeMailboxNotFound, nil)
+		}
+		credentials, patch, err := service.NormalizeMailCodeMailboxCredentials(provider.Type, mailbox.Credentials, input, "")
+		if err != nil {
+			return err
+		}
+		if len(patch) == 0 {
+			return nil
+		}
+		if !service.MailCodeMailboxCredentialsConfigured(provider.Type, credentials) {
+			return service.NewTerminalMailCodeError("MAIL_CODE_CREDENTIALS_REQUIRED", "mailbox credentials are not configured")
+		}
+		updated, err := client.MailCodeMailbox.Update().
+			Where(dbmailcodemailbox.IDEQ(mailboxID), dbmailcodemailbox.ProviderIDEQ(providerID), dbmailcodemailbox.DeletedAtIsNil(), matchMailCodeCredentials(mailbox.Credentials)).
+			SetCredentials(credentials).Save(ctx)
+		if err != nil {
+			return err
+		}
+		if updated > 0 {
+			return nil
+		}
+	}
+	return infraerrors.Conflict("MAIL_CODE_CREDENTIALS_CHANGED", "mailbox credentials changed; retry the update")
+}
+
+// UpdateOutlookRefreshToken only rotates the authorization that was actually used.
+func (r *mailCodeMailboxRepository) UpdateOutlookRefreshToken(ctx context.Context, providerID, mailboxID int64, expectedClientID, expectedRefreshToken, newRefreshToken string) (bool, error) {
+	if strings.TrimSpace(expectedClientID) == "" || strings.TrimSpace(expectedRefreshToken) == "" || strings.TrimSpace(newRefreshToken) == "" {
+		return false, service.ErrMailCodeMailboxInvalid
+	}
+	client := clientFromContext(ctx, r.client)
+	mailbox, err := client.MailCodeMailbox.Query().Where(dbmailcodemailbox.IDEQ(mailboxID), dbmailcodemailbox.ProviderIDEQ(providerID)).Only(ctx)
+	if dbent.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if mailbox.Credentials["client_id"] != expectedClientID || mailbox.Credentials["refresh_token"] != expectedRefreshToken {
+		return false, nil
+	}
+	credentials := cloneMapForRepo(mailbox.Credentials)
+	credentials["refresh_token"] = newRefreshToken
+	updated, err := client.MailCodeMailbox.Update().
+		Where(dbmailcodemailbox.IDEQ(mailboxID), dbmailcodemailbox.ProviderIDEQ(providerID), dbmailcodemailbox.DeletedAtIsNil(), func(s *entsql.Selector) {
+			s.Where(sqljson.ValueEQ(dbmailcodemailbox.FieldCredentials, expectedClientID, sqljson.Path("client_id")))
+			s.Where(sqljson.ValueEQ(dbmailcodemailbox.FieldCredentials, expectedRefreshToken, sqljson.Path("refresh_token")))
+		}).SetCredentials(credentials).Save(ctx)
+	return updated > 0, err
+}
+
+func matchMailCodeCredentials(credentials map[string]any) func(*entsql.Selector) {
+	return func(s *entsql.Selector) {
+		for _, key := range []string{"client_id", "refresh_token", "username", "password"} {
+			if value, exists := credentials[key]; exists {
+				s.Where(sqljson.ValueEQ(dbmailcodemailbox.FieldCredentials, value, sqljson.Path(key)))
+			} else {
+				s.Where(entsql.Not(sqljson.HasKey(dbmailcodemailbox.FieldCredentials, sqljson.Path(key))))
+			}
+		}
+	}
+}
+
 func (r *mailCodeMailboxRepository) Delete(ctx context.Context, id int64) error {
 	client := clientFromContext(ctx, r.client)
 	_, err := client.MailCodeMailbox.Delete().Where(dbmailcodemailbox.IDEQ(id)).Exec(ctx)
@@ -358,6 +437,7 @@ func mailCodeMailboxEntityToService(mailbox *dbent.MailCodeMailbox) *service.Mai
 		BoundAccountID: mailbox.BoundAccountID,
 		LastSeenAt:     mailbox.LastSeenAt,
 		Metadata:       cloneMapForRepo(mailbox.Metadata),
+		Credentials:    cloneMapForRepo(mailbox.Credentials),
 		CreatedAt:      mailbox.CreatedAt,
 		UpdatedAt:      mailbox.UpdatedAt,
 	}

@@ -7,6 +7,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -59,7 +60,23 @@ type mailCodeProviderUpdateRequest struct {
 	Config    map[string]any `json:"config"`
 }
 
+type mailCodeMailboxRequest struct {
+	Email       string         `json:"email" binding:"required"`
+	Mailbox     string         `json:"mailbox"`
+	Status      string         `json:"status" binding:"omitempty,oneof=active disabled"`
+	Notes       *string        `json:"notes"`
+	Metadata    map[string]any `json:"metadata"`
+	Credentials map[string]any `json:"credentials"`
+}
 
+type mailCodeMailboxUpdateRequest struct {
+	Email       string         `json:"email"`
+	Mailbox     string         `json:"mailbox"`
+	Status      string         `json:"status" binding:"omitempty,oneof=active disabled"`
+	Notes       *string        `json:"notes"`
+	Metadata    map[string]any `json:"metadata"`
+	Credentials map[string]any `json:"credentials"`
+}
 
 type mailCodeMailboxImportRequest struct {
 	Emails []string                 `json:"emails"`
@@ -185,6 +202,18 @@ func (h *MailCodeHandler) TestProvider(c *gin.Context) {
 		return
 	}
 	response.Success(c, gin.H{"ok": true, "success": true, "message": "Provider test passed"})
+}
+
+func (h *MailCodeHandler) TestMailbox(c *gin.Context) {
+	providerID, mailboxID, ok := h.parseProviderMailboxIDs(c)
+	if !ok {
+		return
+	}
+	if err := h.mailCodeService.TestMailbox(c.Request.Context(), providerID, mailboxID); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, gin.H{"success": true, "message": "Mailbox test passed"})
 }
 
 func (h *MailCodeHandler) ListMailboxes(c *gin.Context) {

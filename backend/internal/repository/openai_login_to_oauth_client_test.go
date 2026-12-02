@@ -1452,6 +1452,58 @@ func (f *fakeOpenAILoginToOAuthFetcher) Test(ctx context.Context, provider *serv
 	return nil
 }
 
+func TestOpenAILoginToOAuthClientTerminalMailErrorStopsWithoutManualWaitOrResend(t *testing.T) {
+	for _, providerType := range []string{service.MailCodeProviderTypeOutlook, service.MailCodeProviderTypeIMAP} {
+		for _, reason := range []string{"MAIL_CODE_CREDENTIALS_REQUIRED", "MAIL_CODE_AUTHENTICATION_FAILED"} {
+			for _, mode := range []string{"automatic", "manual fallback"} {
+				t.Run(providerType+"/"+reason+"/"+mode, func(t *testing.T) {
+					session := newFakeOpenAILoginHTTPSession(t)
+					fetcher := &fakeOpenAILoginToOAuthFetcher{err: errors.Join(errors.New("mail fetch failed"), service.NewTerminalMailCodeError(reason, "mailbox authentication requires attention"))}
+					client := &openAILoginToOAuthClient{httpClient: &fakeOpenAILoginHTTPClient{session: session}, fetcher: fetcher, manualOTPDelay: time.Hour}
+					sendCalls, validateCalls := 0, 0
+					session.getOverride = func(_ context.Context, req openAILoginHTTPRequest) (*openAILoginHTTPResponse, error) {
+						switch req.URL {
+						case "https://auth.openai.com/oauth/authorize?state=expected":
+							return fakeOpenAILoginJSONResponse(req.URL, http.StatusOK, map[string]any{"page": map[string]any{"type": "email_otp_verification"}}), nil
+						case "https://auth.openai.com/api/accounts/email-otp/send":
+							sendCalls++
+							return fakeOpenAILoginJSONResponse(req.URL, http.StatusOK, map[string]any{"ok": true}), nil
+						default:
+							t.Fatalf("unexpected GET %s", req.URL)
+							return nil, nil
+						}
+					}
+					session.postJSONOverride = func(_ context.Context, req openAILoginHTTPRequest) (*openAILoginHTTPResponse, error) {
+						validateCalls++
+						return fakeOpenAILoginJSONResponse(req.URL, http.StatusOK, map[string]any{"continue_url": "http://localhost:1455/auth/callback?code=auth-code&state=expected"}), nil
+					}
+					input := service.OpenAILoginToOAuthAuthorizeInput{
+						Credential: &service.OpenAILoginSessionCredential{CookieHeader: "login=1"},
+						AuthURL:    "https://auth.openai.com/oauth/authorize?state=expected", State: "expected", RedirectURI: "http://localhost:1455/auth/callback",
+						Email: "user+tag@example.com", MailProviderID: 1, MailProvider: &service.MailCodeProvider{ID: 1, Type: providerType, Enabled: true}, MailboxID: 10, Mailbox: "user+tag@example.com",
+					}
+					manual := &fakeManualOTPProvider{}
+					if mode == "manual fallback" {
+						input.ManualOTPProvider = manual
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+					defer cancel()
+					result, err := client.AuthorizeOAuthFromLoginSession(ctx, input)
+					require.Nil(t, result)
+					require.Equal(t, reason, infraerrors.Reason(err))
+					require.True(t, service.IsTerminalMailCodeError(err))
+					require.NoError(t, ctx.Err())
+					require.Equal(t, 1, fetcher.Calls())
+					require.Equal(t, "user+tag@example.com", fetcher.lastMailbox)
+					require.Zero(t, sendCalls)
+					require.Zero(t, validateCalls)
+					require.Zero(t, manual.calls)
+				})
+			}
+		}
+	}
+}
+
 func TestOpenAILoginToOAuthExtractCallback(t *testing.T) {
 	result, ok, err := openAILoginToOAuthCallbackFromURL("http://localhost:1455/auth/callback?code=c&state=s", "http://localhost:1455/auth/callback", "s")
 	require.NoError(t, err)

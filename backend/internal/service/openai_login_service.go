@@ -849,6 +849,10 @@ func (s *OpenAILoginService) validateMailBinding(ctx context.Context, providerID
 	return s.resolveOpenAILoginMailbox(ctx, providerID, mailboxID, email, allowedAccountID)
 }
 
+func (s *OpenAILoginService) resolveOpenAILoginMailbox(ctx context.Context, providerID, mailboxID int64, email string, allowedAccountID int64) (*MailCodeProvider, *MailCodeMailbox, error) {
+	return resolveOpenAILoginMailBinding(ctx, s.providerRepo, s.mailboxRepo, providerID, mailboxID, email, allowedAccountID)
+}
+
 func resolveOpenAILoginMailBinding(ctx context.Context, providerRepo MailCodeProviderRepository, mailboxRepo MailCodeMailboxRepository, providerID, mailboxID int64, email string, allowedAccountID int64) (*MailCodeProvider, *MailCodeMailbox, error) {
 	if providerRepo == nil || mailboxRepo == nil {
 		return nil, nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_LOGIN_MAIL_REPO_NOT_CONFIGURED", "mail code repositories are not configured")
@@ -947,6 +951,41 @@ func findReusableOpenAILoginMailbox(ctx context.Context, repo MailCodeMailboxRep
 	return nil, ErrMailCodeMailboxNotFound
 }
 
+func validateResolvedOpenAILoginMailbox(provider *MailCodeProvider, mailbox *MailCodeMailbox, inputEmail string, allowedAccountID int64) error {
+	if mailbox == nil {
+		return infraerrors.New(http.StatusBadRequest, "OPENAI_LOGIN_MAILBOX_NOT_FOUND", "mailbox not found")
+	}
+	if normalizeOpenAILoginEmail(inputEmail) == "" {
+		return infraerrors.New(http.StatusBadRequest, "OPENAI_LOGIN_EMAIL_REQUIRED", "email is required")
+	}
+	if provider != nil && MailCodeProviderRequiresCredentials(provider.Type) {
+		if mailbox.ProviderID != provider.ID {
+			return infraerrors.New(http.StatusBadRequest, "OPENAI_LOGIN_MAILBOX_PROVIDER_MISMATCH", "mailbox does not belong to the selected provider")
+		}
+		if mailbox.Status != MailCodeMailboxStatusActive {
+			return infraerrors.New(http.StatusBadRequest, "OPENAI_LOGIN_MAILBOX_DISABLED", "mailbox is not active")
+		}
+		if normalizeOpenAILoginEmail(mailbox.Email) != normalizeOpenAILoginEmail(inputEmail) {
+			return infraerrors.New(http.StatusBadRequest, "OPENAI_LOGIN_MAILBOX_EMAIL_MISMATCH", "mailbox email does not match login email")
+		}
+		if mailbox.BoundAccountID != nil && (allowedAccountID <= 0 || *mailbox.BoundAccountID != allowedAccountID) {
+			return infraerrors.New(http.StatusConflict, "OPENAI_LOGIN_MAILBOX_ALREADY_BOUND", "mailbox is bound to another account")
+		}
+		if !MailCodeMailboxCredentialsConfigured(provider.Type, mailbox.Credentials) {
+			return NewTerminalMailCodeError("MAIL_CODE_CREDENTIALS_REQUIRED", "mailbox credentials are not configured")
+		}
+		return nil
+	}
+	if mailbox.Status != "" && mailbox.Status != MailCodeMailboxStatusActive {
+		return infraerrors.New(http.StatusBadRequest, "OPENAI_LOGIN_MAILBOX_DISABLED", "mailbox is not active")
+	}
+	expectedMailboxName := strings.TrimSpace(openAILoginMailboxNameFromEmail(inputEmail))
+	actualMailboxName := strings.TrimSpace(mailbox.Mailbox)
+	if expectedMailboxName != "" && actualMailboxName != "" && !strings.EqualFold(actualMailboxName, expectedMailboxName) {
+		return infraerrors.New(http.StatusBadRequest, "OPENAI_LOGIN_MAILBOX_EMAIL_MISMATCH", "mailbox name does not match login email")
+	}
+	return nil
+}
 
 func (s *OpenAILoginService) ReauthorizeWithEmailOTP(ctx context.Context, input OpenAILoginReauthorizeInput) (*Account, error) {
 	if s == nil {

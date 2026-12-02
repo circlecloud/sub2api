@@ -204,7 +204,18 @@ func NewAuditLogMiddleware(auditService *service.AuditLogService) AuditLogMiddle
 		// 只读取脱敏解析上限内的字节，超出部分与已读部分拼接回填，
 		// 避免大体积导入请求被完整复制进内存两次。
 		var bodyRedacted string
-		if _, omit := auditBodyOmittedRoutes[routeKey]; omit {
+		_, omitBody := auditBodyOmittedRoutes[routeKey]
+		oauthPath := c.Request.URL.Path
+		if strings.HasPrefix(oauthPath, "/api/v1/admin/openai/login/") || strings.HasPrefix(oauthPath, "/api/v1/admin/openai/web/") || oauthPath == "/api/v1/admin/openai/exchange-code" || oauthPath == "/api/v1/admin/openai/create-from-oauth" || oauthPath == "/api/v1/admin/openai/refresh-token" {
+			omitBody = true
+		}
+		// Also protect malformed/unmatched mailbox mutations before a route template
+		// is available; pasted import credentials can be hidden in a plain text field.
+		mailboxPath := c.Request.URL.Path
+		if strings.HasPrefix(mailboxPath, "/api/v1/admin/mail-services/providers/") && strings.Contains(mailboxPath, "/mailboxes") {
+			omitBody = true
+		}
+		if omitBody {
 			bodyRedacted = "<credential-bearing body omitted>"
 		} else if c.Request.Body != nil && c.Request.Method != "GET" {
 			orig := c.Request.Body

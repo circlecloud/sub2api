@@ -139,6 +139,12 @@ func (_c *MailCodeMailboxCreate) SetNillableLastSeenAt(v *time.Time) *MailCodeMa
 	return _c
 }
 
+// SetCredentials sets the "credentials" field.
+func (_c *MailCodeMailboxCreate) SetCredentials(v map[string]interface{}) *MailCodeMailboxCreate {
+	_c.mutation.SetCredentials(v)
+	return _c
+}
+
 // SetMetadata sets the "metadata" field.
 func (_c *MailCodeMailboxCreate) SetMetadata(v map[string]interface{}) *MailCodeMailboxCreate {
 	_c.mutation.SetMetadata(v)
@@ -205,6 +211,13 @@ func (_c *MailCodeMailboxCreate) defaults() error {
 		v := mailcodemailbox.DefaultStatus
 		_c.mutation.SetStatus(v)
 	}
+	if _, ok := _c.mutation.Credentials(); !ok {
+		if mailcodemailbox.DefaultCredentials == nil {
+			return fmt.Errorf("ent: uninitialized mailcodemailbox.DefaultCredentials (forgotten import ent/runtime?)")
+		}
+		v := mailcodemailbox.DefaultCredentials()
+		_c.mutation.SetCredentials(v)
+	}
 	if _, ok := _c.mutation.Metadata(); !ok {
 		if mailcodemailbox.DefaultMetadata == nil {
 			return fmt.Errorf("ent: uninitialized mailcodemailbox.DefaultMetadata (forgotten import ent/runtime?)")
@@ -249,6 +262,9 @@ func (_c *MailCodeMailboxCreate) check() error {
 		if err := mailcodemailbox.StatusValidator(v); err != nil {
 			return &ValidationError{Name: "status", err: fmt.Errorf(`ent: validator failed for field "MailCodeMailbox.status": %w`, err)}
 		}
+	}
+	if _, ok := _c.mutation.Credentials(); !ok {
+		return &ValidationError{Name: "credentials", err: errors.New(`ent: missing required field "MailCodeMailbox.credentials"`)}
 	}
 	if _, ok := _c.mutation.Metadata(); !ok {
 		return &ValidationError{Name: "metadata", err: errors.New(`ent: missing required field "MailCodeMailbox.metadata"`)}
@@ -318,6 +334,10 @@ func (_c *MailCodeMailboxCreate) createSpec() (*MailCodeMailbox, *sqlgraph.Creat
 	if value, ok := _c.mutation.LastSeenAt(); ok {
 		_spec.SetField(mailcodemailbox.FieldLastSeenAt, field.TypeTime, value)
 		_node.LastSeenAt = &value
+	}
+	if value, ok := _c.mutation.Credentials(); ok {
+		_spec.SetField(mailcodemailbox.FieldCredentials, field.TypeJSON, value)
+		_node.Credentials = value
 	}
 	if value, ok := _c.mutation.Metadata(); ok {
 		_spec.SetField(mailcodemailbox.FieldMetadata, field.TypeJSON, value)
@@ -527,6 +547,18 @@ func (u *MailCodeMailboxUpsert) UpdateLastSeenAt() *MailCodeMailboxUpsert {
 // ClearLastSeenAt clears the value of the "last_seen_at" field.
 func (u *MailCodeMailboxUpsert) ClearLastSeenAt() *MailCodeMailboxUpsert {
 	u.SetNull(mailcodemailbox.FieldLastSeenAt)
+	return u
+}
+
+// SetCredentials sets the "credentials" field.
+func (u *MailCodeMailboxUpsert) SetCredentials(v map[string]interface{}) *MailCodeMailboxUpsert {
+	u.Set(mailcodemailbox.FieldCredentials, v)
+	return u
+}
+
+// UpdateCredentials sets the "credentials" field to the value that was provided on create.
+func (u *MailCodeMailboxUpsert) UpdateCredentials() *MailCodeMailboxUpsert {
+	u.SetExcluded(mailcodemailbox.FieldCredentials)
 	return u
 }
 
@@ -745,6 +777,20 @@ func (u *MailCodeMailboxUpsertOne) UpdateLastSeenAt() *MailCodeMailboxUpsertOne 
 func (u *MailCodeMailboxUpsertOne) ClearLastSeenAt() *MailCodeMailboxUpsertOne {
 	return u.Update(func(s *MailCodeMailboxUpsert) {
 		s.ClearLastSeenAt()
+	})
+}
+
+// SetCredentials sets the "credentials" field.
+func (u *MailCodeMailboxUpsertOne) SetCredentials(v map[string]interface{}) *MailCodeMailboxUpsertOne {
+	return u.Update(func(s *MailCodeMailboxUpsert) {
+		s.SetCredentials(v)
+	})
+}
+
+// UpdateCredentials sets the "credentials" field to the value that was provided on create.
+func (u *MailCodeMailboxUpsertOne) UpdateCredentials() *MailCodeMailboxUpsertOne {
+	return u.Update(func(s *MailCodeMailboxUpsert) {
+		s.UpdateCredentials()
 	})
 }
 
@@ -1131,6 +1177,20 @@ func (u *MailCodeMailboxUpsertBulk) UpdateLastSeenAt() *MailCodeMailboxUpsertBul
 func (u *MailCodeMailboxUpsertBulk) ClearLastSeenAt() *MailCodeMailboxUpsertBulk {
 	return u.Update(func(s *MailCodeMailboxUpsert) {
 		s.ClearLastSeenAt()
+	})
+}
+
+// SetCredentials sets the "credentials" field.
+func (u *MailCodeMailboxUpsertBulk) SetCredentials(v map[string]interface{}) *MailCodeMailboxUpsertBulk {
+	return u.Update(func(s *MailCodeMailboxUpsert) {
+		s.SetCredentials(v)
+	})
+}
+
+// UpdateCredentials sets the "credentials" field to the value that was provided on create.
+func (u *MailCodeMailboxUpsertBulk) UpdateCredentials() *MailCodeMailboxUpsertBulk {
+	return u.Update(func(s *MailCodeMailboxUpsert) {
+		s.UpdateCredentials()
 	})
 }
 

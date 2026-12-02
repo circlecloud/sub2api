@@ -53,6 +53,10 @@ func (MailCodeMailbox) Fields() []ent.Field {
 			Optional().
 			Nillable().
 			SchemaType(map[string]string{dialect.Postgres: "timestamptz"}),
+		field.JSON("credentials", map[string]any{}).
+			Default(func() map[string]any { return map[string]any{} }).
+			Sensitive().
+			SchemaType(map[string]string{dialect.Postgres: "jsonb"}),
 		field.JSON("metadata", map[string]any{}).
 			Default(func() map[string]any { return map[string]any{} }).
 			SchemaType(map[string]string{dialect.Postgres: "jsonb"}),

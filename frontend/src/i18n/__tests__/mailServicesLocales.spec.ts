@@ -15,6 +15,53 @@ describe('mail services locale messages', () => {
     expect(getMessage(zh, key)).toBe("one{'@'}example.com\ntwo{'@'}example.com")
   })
 
+  it.each([
+    'admin.mailServices.actions.editCredentials',
+    'admin.mailServices.actions.testMailbox',
+    'admin.mailServices.mailboxes.credentialsConfigured',
+    'admin.mailServices.mailboxes.credentialsMissing',
+    'admin.mailServices.form.imapHost',
+    'admin.mailServices.form.imapPort',
+    'admin.mailServices.form.imapTlsHint',
+    'admin.mailServices.form.clientId',
+    'admin.mailServices.form.refreshToken',
+    'admin.mailServices.form.imapUsername',
+    'admin.mailServices.form.imapPassword',
+    'admin.mailServices.form.keepSecretHint',
+    'admin.mailServices.form.providerTestHint',
+    'admin.mailServices.form.mailboxTestHint',
+    'admin.mailServices.form.importHints.inbucket',
+    'admin.mailServices.form.importHints.outlook',
+    'admin.mailServices.form.importHints.imap',
+    'admin.mailServices.form.importLineError',
+    'admin.mailServices.form.importErrors.email',
+    'admin.mailServices.form.importErrors.outlookFormat',
+    'admin.mailServices.form.importErrors.ambiguousClientId',
+    'admin.mailServices.form.importErrors.imapFormat',
+    'admin.mailServices.feedback.credentialsSaved',
+    'admin.mailServices.feedback.mailboxTestPassed',
+    'admin.mailServices.errors.imapConnectionRequired',
+    'admin.mailServices.errors.outlookCredentialsRequired',
+    'admin.mailServices.errors.imapPasswordRequired',
+    'admin.mailServices.errors.saveCredentials',
+    'admin.mailServices.errors.mailboxTestFailed',
+    'admin.mailServices.errors.importItem',
+    'admin.accounts.openaiLogin.configuredEmailPlaceholder',
+    'admin.accounts.openaiLogin.configuredMailboxSearchHint',
+    'admin.accounts.openaiLogin.configuredMailboxRequired'
+  ])('provides matching Chinese and English messages for %s', key => {
+    expect(getMessage(en, key)).toEqual(expect.any(String))
+    expect(getMessage(zh, key)).toEqual(expect.any(String))
+    expect(getMessage(en, key).length).toBeGreaterThan(0)
+    expect(getMessage(zh, key).length).toBeGreaterThan(0)
+  })
+
+  it.each(['outlook', 'imap'])('escapes email addresses in %s import placeholders', type => {
+    for (const messages of [en, zh]) {
+      expect(getMessage(messages, `admin.mailServices.form.importMailboxesPlaceholderByType.${type}`)).toContain("{'@'}")
+    }
+  })
+
   it('contains mailbox section title and description keys used by the view', () => {
     expect(getMessage(en, 'admin.mailServices.mailboxes.title')).toBe('Mailboxes · {name}')
     expect(getMessage(en, 'admin.mailServices.mailboxes.description')).toBe(

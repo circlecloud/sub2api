@@ -6,6 +6,8 @@
       class="input"
       :data-testid="inputTestId"
       :disabled="disabled"
+      :placeholder="placeholder || t(requiresConfiguredMailbox ? 'admin.accounts.openaiLogin.configuredEmailPlaceholder' : 'admin.accounts.openaiLogin.emailPlaceholder')"
+      :aria-invalid="requiresConfiguredMailbox && !!modelValue.trim() && !matchedMailbox"
       @focus="openPicker"
       @input="handleInput"
       @keydown.escape="isOpen = false"
@@ -32,12 +34,15 @@
         {{ t('admin.accounts.openaiLogin.mailboxNoMatches') }}
       </div>
     </div>
+    <p class="input-hint">{{ t(requiresConfiguredMailbox ? 'admin.accounts.openaiLogin.configuredMailboxSearchHint' : 'admin.accounts.openaiLogin.mailboxSearchHint') }}</p>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import type { Mailbox, MailProviderType } from '@/api/admin/mailServices'
+import { matchLoginMailbox, requiresMailboxCredentials } from '@/utils/mailServices'
 
 const { t } = useI18n()
 
@@ -45,12 +50,14 @@ const props = withDefaults(defineProps<{
   modelValue: string
   selectedMailboxId: number | null
   mailboxes: Mailbox[]
+  providerType?: MailProviderType
   disabled?: boolean
   inputTestId?: string
   optionTestIdPrefix?: string
   placeholder?: string
 }>(), {
   disabled: false,
+  providerType: 'inbucket',
   inputTestId: undefined,
   optionTestIdPrefix: 'openai-login-mailbox-option-',
   placeholder: undefined
@@ -65,6 +72,12 @@ const emit = defineEmits<{
 const isOpen = ref(false)
 
 const mailboxEmail = (mailbox: Mailbox) => mailbox.email || mailbox.mailbox || ''
+
+const requiresConfiguredMailbox = computed(() => requiresMailboxCredentials(props.providerType))
+const availableMailboxes = computed(() => props.mailboxes.filter(mailbox =>
+  !requiresConfiguredMailbox.value || (mailbox.credentials_configured === true && (!mailbox.status || mailbox.status === 'active'))
+))
+const matchedMailbox = computed(() => matchLoginMailbox(availableMailboxes.value, props.modelValue))
 
 const filteredMailboxes = computed(() => {
   const query = props.modelValue.trim().toLowerCase()
@@ -86,6 +99,7 @@ const openPicker = () => {
 const handleInput = (event: Event) => {
   const value = (event.target as HTMLInputElement).value
   emit('update:modelValue', value)
+  emit('update:selectedMailboxId', requiresConfiguredMailbox.value ? (matchLoginMailbox(availableMailboxes.value, value)?.id ?? null) : null)
   openPicker()
 }
 

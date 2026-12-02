@@ -334,6 +334,25 @@ func (r *fakeMailProviderRepo) Update(ctx context.Context, provider *MailCodePro
 func (r *fakeMailProviderRepo) Delete(ctx context.Context, id int64) error     { return nil }
 func (r *fakeMailProviderRepo) SetDefault(ctx context.Context, id int64) error { return nil }
 
+type fakeMailboxRepo struct {
+	mailboxes            map[int64]*MailCodeMailbox
+	boundByAcct          map[int64]*MailCodeMailbox
+	nextID               int64
+	createCalls          int
+	createdMailbox       *MailCodeMailbox
+	bindCalls            int
+	boundMailbox         int64
+	boundAccount         int64
+	bindErr              error
+	unbindCalls          int
+	unboundAccount       int64
+	unbindErr            error
+	getByBoundErr        error
+	getByEmailCalls      int
+	getByMailboxCalls    int
+	lastLookupProviderID int64
+	lastLookupEmail      string
+}
 
 var _ MailCodeMailboxRepository = (*fakeMailboxRepo)(nil)
 
@@ -2893,6 +2912,345 @@ func TestOpenAIWebRefreshTokenFromAccountReadsNestedSessionMetadata(t *testing.T
 	require.Equal(t, "refresh-session", OpenAIWebRefreshTokenFromAccount(account))
 	require.Equal(t, "client-session", OpenAIWebClientIDFromAccount(account))
 	require.Equal(t, "2026-05-02T12:00:00Z", OpenAIWebExpiresAtFromAccount(account))
+}
+
+func openAILoginMailboxCredentialsForTest(providerType string) map[string]any {
+	if providerType == MailCodeProviderTypeOutlook {
+		return map[string]any{"client_id": "mail-client", "refresh_token": "mail-refresh-secret"}
+	}
+	return map[string]any{"username": "mail-user", "password": "mail-password-secret"}
+}
+
+func TestOpenAILoginMailBindingCredentialProvidersValidateImportedMailbox(t *testing.T) {
+	for _, providerType := range []string{MailCodeProviderTypeOutlook, MailCodeProviderTypeIMAP} {
+		for _, resolver := range []string{"login", "oauth"} {
+			for _, tc := range []struct {
+				name             string
+				allowedAccountID int64
+				modify           func(*MailCodeProvider, *MailCodeMailbox)
+				reason           string
+			}{
+				{name: "unbound"},
+				{name: "reauthorize unbound", allowedAccountID: 42},
+				{name: "reauthorize own binding", allowedAccountID: 42, modify: func(_ *MailCodeProvider, mailbox *MailCodeMailbox) { id := int64(42); mailbox.BoundAccountID = &id }},
+				{name: "create bound", modify: func(_ *MailCodeProvider, mailbox *MailCodeMailbox) { id := int64(42); mailbox.BoundAccountID = &id }, reason: "OPENAI_LOGIN_MAILBOX_ALREADY_BOUND"},
+				{name: "reauthorize other binding", allowedAccountID: 42, modify: func(_ *MailCodeProvider, mailbox *MailCodeMailbox) { id := int64(99); mailbox.BoundAccountID = &id }, reason: "OPENAI_LOGIN_MAILBOX_ALREADY_BOUND"},
+				{name: "missing credentials", modify: func(_ *MailCodeProvider, mailbox *MailCodeMailbox) { mailbox.Credentials = nil }, reason: "MAIL_CODE_CREDENTIALS_REQUIRED"},
+				{name: "partial credentials", modify: func(_ *MailCodeProvider, mailbox *MailCodeMailbox) {
+					mailbox.Credentials = map[string]any{"client_id": "mail-client", "username": "mail-user"}
+				}, reason: "MAIL_CODE_CREDENTIALS_REQUIRED"},
+				{name: "disabled provider", modify: func(provider *MailCodeProvider, _ *MailCodeMailbox) { provider.Enabled = false }, reason: "OPENAI_LOGIN_MAIL_PROVIDER_DISABLED"},
+				{name: "disabled mailbox", modify: func(_ *MailCodeProvider, mailbox *MailCodeMailbox) { mailbox.Status = MailCodeMailboxStatusDisabled }, reason: "OPENAI_LOGIN_MAILBOX_DISABLED"},
+				{name: "unset mailbox status", modify: func(_ *MailCodeProvider, mailbox *MailCodeMailbox) { mailbox.Status = "" }, reason: "OPENAI_LOGIN_MAILBOX_DISABLED"},
+				{name: "other provider", modify: func(_ *MailCodeProvider, mailbox *MailCodeMailbox) { mailbox.ProviderID = 2 }, reason: "OPENAI_LOGIN_MAILBOX_NOT_FOUND"},
+				{name: "same local part other domain", modify: func(_ *MailCodeProvider, mailbox *MailCodeMailbox) { mailbox.Email = "user+tag@other.example" }, reason: "OPENAI_LOGIN_MAILBOX_EMAIL_MISMATCH"},
+				{name: "different plus tag", modify: func(_ *MailCodeProvider, mailbox *MailCodeMailbox) { mailbox.Email = "user@example.com" }, reason: "OPENAI_LOGIN_MAILBOX_EMAIL_MISMATCH"},
+			} {
+				t.Run(providerType+"/"+resolver+"/"+tc.name, func(t *testing.T) {
+					provider := &MailCodeProvider{ID: 1, Type: providerType, Enabled: true}
+					mailbox := &MailCodeMailbox{ID: 10, ProviderID: 1, Email: "User+Tag@Example.COM", Mailbox: "user", Status: MailCodeMailboxStatusActive, Credentials: openAILoginMailboxCredentialsForTest(providerType)}
+					if tc.modify != nil {
+						tc.modify(provider, mailbox)
+					}
+					providerRepo := &fakeMailProviderRepo{providers: map[int64]*MailCodeProvider{1: provider}}
+					mailboxRepo := &fakeMailboxRepo{mailboxes: map[int64]*MailCodeMailbox{10: mailbox}}
+					resolve := (&OpenAILoginService{providerRepo: providerRepo, mailboxRepo: mailboxRepo}).resolveOpenAILoginMailbox
+					if resolver == "oauth" {
+						resolve = (&OpenAILoginToOAuthService{providerRepo: providerRepo, mailboxRepo: mailboxRepo}).resolveOpenAILoginToOAuthEmailOTPMailbox
+					}
+					resolvedProvider, resolvedMailbox, err := resolve(context.Background(), 1, 10, " user+tag@example.com ", tc.allowedAccountID)
+					if tc.reason != "" {
+						require.Error(t, err)
+						require.Equal(t, tc.reason, infraerrors.Reason(err))
+						require.Nil(t, resolvedProvider)
+						require.Nil(t, resolvedMailbox)
+						if tc.reason == "MAIL_CODE_CREDENTIALS_REQUIRED" {
+							require.True(t, IsTerminalMailCodeError(err))
+						}
+					} else {
+						require.NoError(t, err)
+						require.Equal(t, provider, resolvedProvider)
+						require.Equal(t, "user+tag@example.com", resolvedMailbox.Mailbox)
+					}
+					require.Zero(t, mailboxRepo.createCalls)
+				})
+			}
+		}
+	}
+}
+
+func TestOpenAILoginMailBindingCredentialProvidersUseProviderAndFullEmail(t *testing.T) {
+	for _, providerType := range []string{MailCodeProviderTypeOutlook, MailCodeProviderTypeIMAP} {
+		for _, resolver := range []string{"login", "oauth"} {
+			t.Run(providerType+"/"+resolver, func(t *testing.T) {
+				providerRepo := &fakeMailProviderRepo{providers: map[int64]*MailCodeProvider{1: {ID: 1, Type: providerType, Enabled: true}}}
+				mailboxRepo := &fakeMailboxRepo{mailboxes: map[int64]*MailCodeMailbox{}}
+				for i, email := range []string{"user@example.com", "user@other.example", "user+tag@example.com", "user+other@example.com"} {
+					id := int64(i + 10)
+					mailboxRepo.mailboxes[id] = &MailCodeMailbox{ID: id, ProviderID: 1, Email: email, Mailbox: "user", Status: MailCodeMailboxStatusActive, Credentials: openAILoginMailboxCredentialsForTest(providerType)}
+				}
+				mailboxRepo.mailboxes[20] = &MailCodeMailbox{ID: 20, ProviderID: 2, Email: "user+tag@example.com", Status: MailCodeMailboxStatusActive, Credentials: openAILoginMailboxCredentialsForTest(providerType)}
+				resolve := (&OpenAILoginService{providerRepo: providerRepo, mailboxRepo: mailboxRepo}).resolveOpenAILoginMailbox
+				if resolver == "oauth" {
+					resolve = (&OpenAILoginToOAuthService{providerRepo: providerRepo, mailboxRepo: mailboxRepo}).resolveOpenAILoginToOAuthEmailOTPMailbox
+				}
+				for i, email := range []string{"user@example.com", "user@other.example", "user+tag@example.com", "user+other@example.com"} {
+					_, mailbox, err := resolve(context.Background(), 1, 0, " "+strings.ToUpper(email)+" ", 0)
+					require.NoError(t, err)
+					require.Equal(t, int64(i+10), mailbox.ID)
+					require.Equal(t, email, mailbox.Mailbox)
+					require.Equal(t, int64(1), mailboxRepo.lastLookupProviderID)
+					require.Equal(t, email, mailboxRepo.lastLookupEmail)
+				}
+				_, _, err := resolve(context.Background(), 1, 0, "user@missing.example", 0)
+				require.Equal(t, "OPENAI_LOGIN_MAILBOX_NOT_FOUND", infraerrors.Reason(err))
+				require.Equal(t, 5, mailboxRepo.getByEmailCalls)
+				require.Zero(t, mailboxRepo.getByMailboxCalls)
+				require.Zero(t, mailboxRepo.createCalls)
+			})
+		}
+	}
+}
+
+func TestOpenAILoginMailBindingCredentialProvidersRejectWrongProviderRecord(t *testing.T) {
+	for _, providerType := range []string{MailCodeProviderTypeOutlook, MailCodeProviderTypeIMAP} {
+		err := validateResolvedOpenAILoginMailbox(&MailCodeProvider{ID: 1, Type: providerType}, &MailCodeMailbox{ProviderID: 2, Email: "user@example.com", Status: MailCodeMailboxStatusActive, Credentials: openAILoginMailboxCredentialsForTest(providerType)}, "user@example.com", 0)
+		require.Equal(t, "OPENAI_LOGIN_MAILBOX_PROVIDER_MISMATCH", infraerrors.Reason(err))
+	}
+}
+
+func TestOpenAILoginService_CredentialMailboxesKeepSecretsInMailbox(t *testing.T) {
+	for _, providerType := range []string{MailCodeProviderTypeOutlook, MailCodeProviderTypeIMAP} {
+		t.Run(providerType, func(t *testing.T) {
+			svc, client, fetcher, _, mailboxRepo := newOpenAILoginServiceForTest()
+			svc.providerRepo.(*fakeMailProviderRepo).providers[1].Type = providerType
+			mailboxRepo.mailboxes[10].Email = "user+tag@example.com"
+			mailboxRepo.mailboxes[10].Credentials = openAILoginMailboxCredentialsForTest(providerType)
+			client.submitCredential = &OpenAILoginSessionCredential{AccessToken: "openai-access", RefreshToken: "openai-refresh", Password: "openai-password", CookieHeader: "session=openai"}
+			account, err := svc.CreateWithEmailOTP(context.Background(), OpenAILoginCreateInput{Email: "user+tag@example.com", MailProviderID: 1, Name: "credential mailbox", ClientID: openai.ChatGPTWebOAuthClientID})
+			require.NoError(t, err)
+			require.Equal(t, "user+tag@example.com", fetcher.lastMailbox)
+			require.Equal(t, "user+tag@example.com", account.GetCredential("email"))
+			require.Equal(t, int64(1), account.GetCredentialAsInt64("mail_provider_id"))
+			require.Equal(t, int64(10), account.GetCredentialAsInt64("mailbox_id"))
+			require.Equal(t, "openai-access", account.GetCredential("access_token"))
+			require.Equal(t, "openai-refresh", account.GetCredential("refresh_token"))
+			require.Equal(t, "openai-password", account.GetCredential("password"))
+			serialized, err := json.Marshal(account.Credentials)
+			require.NoError(t, err)
+			for _, value := range mailboxRepo.mailboxes[10].Credentials {
+				require.NotContains(t, string(serialized), value)
+			}
+			require.NotContains(t, account.Credentials, "credentials")
+			require.Zero(t, mailboxRepo.createCalls)
+		})
+	}
+}
+
+func TestOpenAILoginToOAuthService_CreateOAuthFromCredentialMailbox(t *testing.T) {
+	for _, providerType := range []string{MailCodeProviderTypeOutlook, MailCodeProviderTypeIMAP} {
+		t.Run(providerType, func(t *testing.T) {
+			svc, _, _, authClient, _, mailboxRepo := newOpenAILoginToOAuthEmailOTPServiceForTest()
+			defer svc.oauthService.Stop()
+			svc.providerRepo.(*fakeMailProviderRepo).providers[1].Type = providerType
+			mailboxRepo.mailboxes[10].Email = "user+tag@example.com"
+			mailboxRepo.mailboxes[10].Credentials = openAILoginMailboxCredentialsForTest(providerType)
+			account, err := svc.CreateOAuthFromEmailOTP(context.Background(), OpenAILoginCreateOAuthInput{Email: "user+tag@example.com", MailProviderID: 1, Name: "credential mailbox"})
+			require.NoError(t, err)
+			require.Equal(t, "user+tag@example.com", authClient.last.Mailbox)
+			require.Equal(t, "user+tag@example.com", authClient.last.Email)
+			require.Equal(t, "at", account.GetCredential("access_token"))
+			require.Equal(t, "rt", account.GetCredential("refresh_token"))
+			recoveryInput, ok := openAIOAuthRecoveryInputFromAccount(account)
+			require.True(t, ok)
+			require.Equal(t, int64(1), recoveryInput.MailProviderID)
+			require.Equal(t, "user+tag@example.com", recoveryInput.Email)
+			serialized, err := json.Marshal(account.Credentials)
+			require.NoError(t, err)
+			for _, value := range mailboxRepo.mailboxes[10].Credentials {
+				require.NotContains(t, string(serialized), value)
+			}
+			require.Zero(t, mailboxRepo.createCalls)
+		})
+	}
+}
+
+func TestOpenAILoginService_ReauthorizeCredentialMailboxBinding(t *testing.T) {
+	for _, providerType := range []string{MailCodeProviderTypeOutlook, MailCodeProviderTypeIMAP} {
+		for _, boundAccountID := range []int64{0, 42, 99} {
+			t.Run(fmt.Sprintf("%s/binding_%d", providerType, boundAccountID), func(t *testing.T) {
+				svc, client, fetcher, accountRepo, mailboxRepo := newOpenAILoginServiceForTest()
+				svc.providerRepo.(*fakeMailProviderRepo).providers[1].Type = providerType
+				mailboxRepo.mailboxes[10].Email = "user+tag@example.com"
+				mailboxRepo.mailboxes[10].Credentials = openAILoginMailboxCredentialsForTest(providerType)
+				if boundAccountID > 0 {
+					id := boundAccountID
+					mailboxRepo.mailboxes[10].BoundAccountID = &id
+				}
+				accountRepo.store.accounts[42] = &Account{ID: 42, Name: "existing login", Platform: PlatformOpenAI, Type: AccountTypeWeb, Credentials: map[string]any{
+					"email": "user+tag@example.com", "login_method": OpenAILoginMethodEmailOTP, "mail_provider_id": int64(1), "mailbox_id": int64(10), "access_token": "old-openai-access", "session": map[string]any{"cookie_header": "session=old"},
+				}}
+				account, err := svc.ReauthorizeWithEmailOTP(context.Background(), OpenAILoginReauthorizeInput{AccountID: 42, ClientID: openai.ChatGPTWebOAuthClientID})
+				if boundAccountID == 99 {
+					require.Equal(t, "OPENAI_LOGIN_MAILBOX_ALREADY_BOUND", infraerrors.Reason(err))
+					require.Nil(t, account)
+					require.Zero(t, client.startCalls)
+					require.Zero(t, fetcher.Calls())
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, "user+tag@example.com", fetcher.lastMailbox)
+				require.Equal(t, "user+tag@example.com", account.GetCredential("email"))
+				require.Equal(t, 1, client.startCalls)
+				require.Zero(t, mailboxRepo.createCalls)
+			})
+		}
+	}
+}
+
+func TestOpenAILoginToOAuthService_ConvertCredentialMailboxValidation(t *testing.T) {
+	for _, providerType := range []string{MailCodeProviderTypeOutlook, MailCodeProviderTypeIMAP} {
+		for _, tc := range []struct {
+			name   string
+			modify func(*MailCodeProvider, *MailCodeMailbox)
+			reason string
+		}{
+			{name: "unbound"},
+			{name: "own binding", modify: func(_ *MailCodeProvider, mailbox *MailCodeMailbox) { id := int64(42); mailbox.BoundAccountID = &id }},
+			{name: "other binding", modify: func(_ *MailCodeProvider, mailbox *MailCodeMailbox) { id := int64(99); mailbox.BoundAccountID = &id }, reason: OpenAILoginToOAuthOTPMailboxRequiredReason},
+			{name: "other provider", modify: func(_ *MailCodeProvider, mailbox *MailCodeMailbox) { mailbox.ProviderID = 2 }, reason: OpenAILoginToOAuthOTPMailboxRequiredReason},
+			{name: "disabled provider", modify: func(provider *MailCodeProvider, _ *MailCodeMailbox) { provider.Enabled = false }, reason: OpenAILoginToOAuthOTPMailboxRequiredReason},
+			{name: "disabled mailbox", modify: func(_ *MailCodeProvider, mailbox *MailCodeMailbox) { mailbox.Status = MailCodeMailboxStatusDisabled }, reason: "OPENAI_LOGIN_MAILBOX_DISABLED"},
+			{name: "missing credentials", modify: func(_ *MailCodeProvider, mailbox *MailCodeMailbox) { mailbox.Credentials = nil }, reason: "MAIL_CODE_CREDENTIALS_REQUIRED"},
+			{name: "different domain", modify: func(_ *MailCodeProvider, mailbox *MailCodeMailbox) { mailbox.Email = "user+tag@other.example" }, reason: "OPENAI_LOGIN_MAILBOX_EMAIL_MISMATCH"},
+			{name: "different tag", modify: func(_ *MailCodeProvider, mailbox *MailCodeMailbox) { mailbox.Email = "user@example.com" }, reason: "OPENAI_LOGIN_MAILBOX_EMAIL_MISMATCH"},
+		} {
+			t.Run(providerType+"/"+tc.name, func(t *testing.T) {
+				svc, _, _, authClient, accountRepo, mailboxRepo := newOpenAILoginToOAuthEmailOTPServiceForTest()
+				defer svc.oauthService.Stop()
+				provider := svc.providerRepo.(*fakeMailProviderRepo).providers[1]
+				provider.Type = providerType
+				mailbox := mailboxRepo.mailboxes[10]
+				mailbox.Email = "user+tag@example.com"
+				mailbox.Credentials = openAILoginMailboxCredentialsForTest(providerType)
+				if tc.modify != nil {
+					tc.modify(provider, mailbox)
+				}
+				accountRepo.store.accounts[42] = &Account{ID: 42, Name: "existing login", Platform: PlatformOpenAI, Type: AccountTypeWeb, Credentials: map[string]any{
+					"email": "user+tag@example.com", "login_method": OpenAILoginMethodEmailOTP, "mail_provider_id": int64(1), "mailbox_id": int64(10), "access_token": "old-openai-access", "session": map[string]any{"cookie_header": "session=old"},
+				}}
+				account, err := svc.Convert(context.Background(), OpenAILoginToOAuthInput{AccountID: 42})
+				if tc.reason != "" {
+					require.Equal(t, tc.reason, infraerrors.Reason(err))
+					require.Nil(t, account)
+					require.Zero(t, authClient.calls)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, "user+tag@example.com", authClient.last.Mailbox)
+				require.Equal(t, "user+tag@example.com", authClient.last.Email)
+				require.Equal(t, "at", account.GetCredential("access_token"))
+				require.Equal(t, "rt", account.GetCredential("refresh_token"))
+				recoveryInput, ok := openAIOAuthRecoveryInputFromAccount(account)
+				require.True(t, ok)
+				require.Equal(t, int64(1), recoveryInput.MailProviderID)
+				require.Equal(t, "user+tag@example.com", recoveryInput.Email)
+				serialized, err := json.Marshal(account.Credentials)
+				require.NoError(t, err)
+				for _, value := range mailbox.Credentials {
+					require.NotContains(t, string(serialized), value)
+				}
+			})
+		}
+	}
+}
+
+func TestOpenAILoginService_CredentialMailboxTerminalErrorStopsWithoutResend(t *testing.T) {
+	for _, providerType := range []string{MailCodeProviderTypeOutlook, MailCodeProviderTypeIMAP} {
+		for _, reason := range []string{"MAIL_CODE_CREDENTIALS_REQUIRED", "MAIL_CODE_AUTHENTICATION_FAILED"} {
+			t.Run(providerType+"/"+reason, func(t *testing.T) {
+				svc, client, fetcher, _, mailboxRepo := newOpenAILoginServiceForTest()
+				svc.providerRepo.(*fakeMailProviderRepo).providers[1].Type = providerType
+				mailboxRepo.mailboxes[10].Credentials = openAILoginMailboxCredentialsForTest(providerType)
+				svc.manualOTPDelay = time.Hour
+				svc.otpWaitTimeout = time.Hour
+				fetcher.err = fmt.Errorf("mail fetch: %w", NewTerminalMailCodeError(reason, "mailbox authentication requires attention"))
+				start, err := svc.Start(context.Background(), OpenAILoginStartInput{ClientID: openai.ChatGPTWebOAuthClientID, Email: "user@example.com", MailProviderID: 1, MailboxID: 10})
+				require.NoError(t, err)
+				ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+				defer cancel()
+				account, err := svc.Complete(ctx, OpenAILoginCompleteInput{ClientID: openai.ChatGPTWebOAuthClientID, LoginSessionID: start.LoginSessionID})
+				require.Nil(t, account)
+				require.Equal(t, reason, infraerrors.Reason(err))
+				require.True(t, IsTerminalMailCodeError(err))
+				require.NoError(t, ctx.Err())
+				require.Equal(t, 1, fetcher.Calls())
+				require.Zero(t, client.resendCalls)
+				require.Zero(t, client.submitCalls)
+			})
+		}
+	}
+}
+
+func TestOpenAILoginToOAuthService_TerminalEmailOTPErrorStopsWithoutResend(t *testing.T) {
+	for _, providerType := range []string{MailCodeProviderTypeOutlook, MailCodeProviderTypeIMAP} {
+		fetcher := &fakeMailCodeFetcher{err: fmt.Errorf("mail fetch: %w", NewTerminalMailCodeError("MAIL_CODE_AUTHENTICATION_FAILED", "mailbox authentication requires attention"))}
+		client := &fakeOpenAILoginClient{}
+		svc := &OpenAILoginToOAuthService{fetcher: fetcher, loginClient: client, otpWaitTimeout: time.Second}
+		otp, err := svc.waitOpenAILoginToOAuthEmailOTPWithRetry(context.Background(), "test", &MailCodeProvider{ID: 1, Type: providerType}, &MailCodeMailbox{Mailbox: "user+tag@example.com"}, time.Now(), &OpenAILoginChallenge{}, "")
+		require.Nil(t, otp)
+		require.Equal(t, "MAIL_CODE_AUTHENTICATION_FAILED", infraerrors.Reason(err))
+		require.True(t, IsTerminalMailCodeError(err))
+		require.Equal(t, 1, fetcher.Calls())
+		require.Zero(t, client.resendCalls)
+	}
+}
+
+func TestOpenAILoginToOAuthService_RecoveryFindsCredentialMailboxByFullEmail(t *testing.T) {
+	for _, providerType := range []string{MailCodeProviderTypeOutlook, MailCodeProviderTypeIMAP} {
+		for _, imported := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/imported_%t", providerType, imported), func(t *testing.T) {
+				svc, _, _, authClient, accountRepo, mailboxRepo := newOpenAILoginToOAuthEmailOTPServiceForTest()
+				defer svc.oauthService.Stop()
+				svc.providerRepo.(*fakeMailProviderRepo).providers[1].Type = providerType
+				account := &Account{ID: 42, Name: "existing oauth", Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{
+					"email": "User+Tag@Example.COM", "mail_provider_id": int64(1), "mailbox_id": int64(99), "access_token": "old-openai-access", "refresh_token": "old-openai-refresh",
+				}}
+				accountRepo.store.accounts[42] = account
+				boundAccountID := int64(42)
+				mailboxRepo.mailboxes[10] = &MailCodeMailbox{ID: 10, ProviderID: 1, Email: "user+tag@other.example", Mailbox: "user+tag", Status: MailCodeMailboxStatusActive, Credentials: openAILoginMailboxCredentialsForTest(providerType)}
+				mailboxRepo.mailboxes[20] = &MailCodeMailbox{ID: 20, ProviderID: 2, Email: "user+tag@example.com", Mailbox: "user+tag", Status: MailCodeMailboxStatusActive, Credentials: openAILoginMailboxCredentialsForTest(providerType)}
+				if imported {
+					mailboxRepo.mailboxes[12] = &MailCodeMailbox{ID: 12, ProviderID: 1, Email: "user+tag@example.com", Mailbox: "user+tag", Status: MailCodeMailboxStatusActive, BoundAccountID: &boundAccountID, Credentials: openAILoginMailboxCredentialsForTest(providerType)}
+				}
+				input, ok := openAIOAuthRecoveryInputFromAccount(account)
+				require.True(t, ok)
+				require.Zero(t, input.MailboxID)
+				require.True(t, input.IgnoreStoredMailboxID)
+				updated, err := svc.ReauthorizeOAuthFromEmailOTP(context.Background(), input)
+				if !imported {
+					require.Equal(t, "OPENAI_LOGIN_MAILBOX_NOT_FOUND", infraerrors.Reason(err))
+					require.Nil(t, updated)
+					require.Zero(t, authClient.calls)
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, int64(12), authClient.last.MailboxID)
+					require.Equal(t, "user+tag@example.com", authClient.last.Mailbox)
+					require.Equal(t, "user+tag@example.com", authClient.last.Email)
+					require.Equal(t, "at", updated.GetCredential("access_token"))
+					require.Equal(t, "rt", updated.GetCredential("refresh_token"))
+					retryInput, retryOK := openAIOAuthRecoveryInputFromAccount(updated)
+					require.True(t, retryOK)
+					require.Equal(t, int64(1), retryInput.MailProviderID)
+					require.Equal(t, "user+tag@example.com", retryInput.Email)
+				}
+				require.Equal(t, int64(1), mailboxRepo.lastLookupProviderID)
+				require.Equal(t, "user+tag@example.com", mailboxRepo.lastLookupEmail)
+				require.Zero(t, mailboxRepo.getByMailboxCalls)
+				require.Zero(t, mailboxRepo.createCalls)
+			})
+		}
+	}
 }
 
 func TestOpenAIWebMergeOAuthTokenCredentialsPreservesRefreshOnlyForSameClient(t *testing.T) {

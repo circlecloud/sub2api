@@ -4,6 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"net"
+	"net/mail"
+	"net/url"
+	"strconv"
 	"strings"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -266,6 +271,81 @@ func (s *MailCodeService) CreateMailbox(ctx context.Context, providerID int64, i
 	return mailbox, nil
 }
 
+func (s *MailCodeService) UpdateMailbox(ctx context.Context, providerID, mailboxID int64, input MailCodeMailboxInput) (*MailCodeMailbox, error) {
+	mailbox, err := s.GetMailbox(ctx, providerID, mailboxID)
+	if err != nil {
+		return nil, err
+	}
+	providerType := mailbox.ProviderType
+	originalEmail, originalMailbox := mailbox.Email, mailbox.Mailbox
+	if strings.TrimSpace(input.Email) != "" {
+		email, defaultMailbox, err := normalizeMailboxEmail(input.Email)
+		if err != nil {
+			return nil, err
+		}
+		mailbox.Email = email
+		if strings.TrimSpace(input.Mailbox) == "" {
+			mailbox.Mailbox = defaultMailbox
+		}
+	}
+	if strings.TrimSpace(input.Mailbox) != "" {
+		mailbox.Mailbox = normalizeMailboxName(input.Mailbox)
+	}
+	if MailCodeProviderRequiresCredentials(providerType) {
+		if strings.TrimSpace(input.Mailbox) != "" && mailbox.Mailbox != mailbox.Email {
+			return nil, ErrMailCodeMailboxInvalid.WithMetadata(map[string]string{"reason": "mailbox must match the complete email address"})
+		}
+		mailbox.Mailbox = mailbox.Email
+	}
+	if mailbox.BoundAccountID != nil && (mailbox.Email != originalEmail || mailbox.Mailbox != originalMailbox) {
+		return nil, ErrMailCodeMailboxInvalid.WithMetadata(map[string]string{"reason": "unbind the account before changing the mailbox address"})
+	}
+	credentialEmail := ""
+	if len(input.Credentials) > 0 {
+		credentialEmail = mailbox.Email
+	}
+	credentials, patch, err := NormalizeMailCodeMailboxCredentials(providerType, mailbox.Credentials, input.Credentials, credentialEmail)
+	if err != nil {
+		return nil, err
+	}
+	if len(patch) != 0 && !MailCodeMailboxCredentialsConfigured(providerType, credentials) {
+		return nil, NewTerminalMailCodeError("MAIL_CODE_CREDENTIALS_REQUIRED", "mailbox credentials are not configured")
+	}
+	var credentialsRepo MailCodeMailboxCredentialsRepository
+	if len(patch) != 0 {
+		var ok bool
+		credentialsRepo, ok = s.mailboxRepo.(MailCodeMailboxCredentialsRepository)
+		if !ok {
+			return nil, ErrMailCodeProviderUnavailable
+		}
+	}
+	if strings.TrimSpace(input.Status) != "" {
+		status, err := normalizeMailboxStatus(input.Status)
+		if err != nil {
+			return nil, err
+		}
+		mailbox.Status = status
+	}
+	if input.Notes != nil {
+		notes := strings.TrimSpace(*input.Notes)
+		mailbox.Notes = &notes
+	}
+	if input.Metadata != nil {
+		if MailCodeProviderRequiresCredentials(providerType) && mailCodeMetadataContainsCredentials(input.Metadata) {
+			return nil, ErrMailCodeMailboxInvalid.WithMetadata(map[string]string{"reason": "mailbox credentials must use the credentials field"})
+		}
+		mailbox.Metadata = cloneMap(input.Metadata)
+	}
+	if err := s.mailboxRepo.Update(ctx, mailbox); err != nil {
+		return nil, fmt.Errorf("update mail code mailbox: %w", err)
+	}
+	if len(patch) != 0 {
+		if err := credentialsRepo.UpdateCredentials(ctx, providerID, mailboxID, patch); err != nil {
+			return nil, fmt.Errorf("update mail code mailbox credentials: %w", err)
+		}
+	}
+	return s.GetMailbox(ctx, providerID, mailboxID)
+}
 
 func (s *MailCodeService) DeleteMailbox(ctx context.Context, providerID, mailboxID int64) error {
 	mailbox, err := s.GetMailbox(ctx, providerID, mailboxID)
@@ -451,6 +531,51 @@ func (s *MailCodeService) providerMailbox(ctx context.Context, providerID, mailb
 	return provider, mailbox, nil
 }
 
+// TestMailbox only checks authentication and read access; it never invokes OTP polling.
+func (s *MailCodeService) TestMailbox(ctx context.Context, providerID, mailboxID int64) error {
+	provider, mailbox, err := s.providerMailbox(ctx, providerID, mailboxID)
+	if err != nil {
+		return err
+	}
+	tester, ok := s.fetcher.(MailCodeMailboxTester)
+	if !ok {
+		if provider.Type == MailCodeProviderTypeInbucket && s.fetcher != nil {
+			_, err := s.fetcher.ListMessages(ctx, provider, mailbox.Mailbox)
+			return err
+		}
+		return ErrMailCodeFetcherUnavailable
+	}
+	if err := tester.TestMailbox(ctx, provider, mailbox.Mailbox); err != nil {
+		return fmt.Errorf("test mail code mailbox: %w", err)
+	}
+	return nil
+}
+
+func normalizeMailboxCreateInputForProvider(provider *MailCodeProvider, input MailCodeMailboxInput) (*MailCodeMailbox, error) {
+	mailbox, err := normalizeMailboxCreateInput(provider.ID, input)
+	if err != nil {
+		return nil, err
+	}
+	mailbox.ProviderType = provider.Type
+	if MailCodeProviderRequiresCredentials(provider.Type) {
+		if mailCodeMetadataContainsCredentials(input.Metadata) {
+			return nil, ErrMailCodeMailboxInvalid.WithMetadata(map[string]string{"reason": "mailbox credentials must use the credentials field"})
+		}
+		if strings.TrimSpace(input.Mailbox) != "" && normalizeMailboxName(input.Mailbox) != mailbox.Email {
+			return nil, ErrMailCodeMailboxInvalid.WithMetadata(map[string]string{"reason": "mailbox must match the complete email address"})
+		}
+		mailbox.Mailbox = mailbox.Email
+	}
+	mailbox.Credentials, _, err = NormalizeMailCodeMailboxCredentials(provider.Type, nil, input.Credentials, mailbox.Email)
+	if err != nil {
+		return nil, err
+	}
+	if !MailCodeMailboxCredentialsConfigured(provider.Type, mailbox.Credentials) {
+		return nil, NewTerminalMailCodeError("MAIL_CODE_CREDENTIALS_REQUIRED", "mailbox credentials are not configured")
+	}
+	return mailbox, nil
+}
+
 func normalizeMailboxCreateInput(providerID int64, input MailCodeMailboxInput) (*MailCodeMailbox, error) {
 	email, mailboxName, err := normalizeMailboxEmail(input.Email)
 	if err != nil {
@@ -505,6 +630,103 @@ func normalizeMailboxStatus(raw string) (string, error) {
 	default:
 		return "", ErrMailCodeMailboxInvalid.WithMetadata(map[string]string{"reason": "status must be active or disabled"})
 	}
+}
+
+func normalizeMailCodeProviderConfig(providerType string, input map[string]any) (map[string]any, error) {
+	config := cloneMap(input)
+	if providerType != MailCodeProviderTypeInbucket && providerType != MailCodeProviderTypeOutlook && providerType != MailCodeProviderTypeIMAP {
+		return nil, ErrMailCodeProviderInvalid.WithMetadata(map[string]string{"reason": "unsupported provider type"})
+	}
+	limits := map[string]float64{"timeout_seconds": 120, "poll_interval_seconds": 60, "max_wait_seconds": 600}
+	if providerType == MailCodeProviderTypeInbucket {
+		// Keep existing duration/default handling in the Inbucket fetcher.
+		if value, exists := config["base_url"]; exists {
+			baseURL, ok := value.(string)
+			parsed, err := url.Parse(strings.TrimSpace(baseURL))
+			if !ok || err != nil || parsed.Hostname() == "" || parsed.User != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+				return nil, ErrMailCodeProviderInvalid.WithMetadata(map[string]string{"reason": "base_url must be an HTTP or HTTPS URL"})
+			}
+			config["base_url"] = strings.TrimSpace(baseURL)
+		}
+		return config, nil
+	}
+	for key, max := range limits {
+		if raw, exists := config[key]; exists {
+			value, ok := mailCodeConfigNumber(raw)
+			if !ok || value <= 0 || value > max {
+				return nil, ErrMailCodeProviderInvalid.WithMetadata(map[string]string{"reason": key + " is out of range"})
+			}
+			config[key] = value
+		}
+	}
+	for key := range config {
+		if _, ok := limits[key]; ok {
+			continue
+		}
+		if providerType == MailCodeProviderTypeIMAP && (key == "host" || key == "port") {
+			continue
+		}
+		return nil, ErrMailCodeProviderInvalid.WithMetadata(map[string]string{"reason": "unsupported provider configuration field"})
+	}
+	if providerType == MailCodeProviderTypeIMAP {
+		host, _ := config["host"].(string)
+		host = strings.TrimSpace(host)
+		if !validMailCodeIMAPHost(host) {
+			return nil, ErrMailCodeProviderInvalid.WithMetadata(map[string]string{"reason": "host must be a hostname or IP address"})
+		}
+		config["host"] = host
+		port := float64(993)
+		if raw, exists := config["port"]; exists {
+			var ok bool
+			port, ok = mailCodeConfigNumber(raw)
+			if !ok || port < 1 || port > 65535 || math.Trunc(port) != port {
+				return nil, ErrMailCodeProviderInvalid.WithMetadata(map[string]string{"reason": "port must be between 1 and 65535"})
+			}
+		}
+		config["port"] = int(port)
+	}
+	return config, nil
+}
+
+func validMailCodeIMAPHost(host string) bool {
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(strings.TrimSuffix(host, "."), ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, char := range label {
+			if (char < 'a' || char > 'z') && (char < 'A' || char > 'Z') && (char < '0' || char > '9') && char != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func mailCodeConfigNumber(raw any) (float64, bool) {
+	var value float64
+	switch typed := raw.(type) {
+	case float64:
+		value = typed
+	case int:
+		value = float64(typed)
+	case int64:
+		value = float64(typed)
+	case string:
+		var err error
+		value, err = strconv.ParseFloat(strings.TrimSpace(typed), 64)
+		if err != nil {
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+	return value, !math.IsNaN(value) && !math.IsInf(value, 0)
 }
 
 func cloneMap(in map[string]any) map[string]any {
