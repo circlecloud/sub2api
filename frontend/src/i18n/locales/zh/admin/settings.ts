@@ -14,6 +14,12 @@ export default {
         payment: '支付设置',
       },
       features: {
+        frontendAccessVerification: {
+          title: '前端访问验证',
+          description: '访问应用前要求访客先通过已配置的前端验证门禁。',
+          enabled: '启用前端访问验证',
+          enabledHint: '启用后，未认证的前端访问必须先完成验证才能继续。'
+        },
         channelMonitor: {
           title: '渠道监控',
           description: '启用后在 V1 主动探测与 V2 被动用量监控中二选一。关闭后两种模式的后台任务均停止，用户端入口隐藏。',

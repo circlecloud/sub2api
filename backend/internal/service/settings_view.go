@@ -30,6 +30,8 @@ type SystemSettings struct {
 	LoginAgreementUpdatedAt             string
 	LoginAgreementDocuments             []LoginAgreementDocument
 
+	FrontendAccessVerificationEnabled bool
+
 	SMTPHost               string
 	SMTPPort               int
 	SMTPUsername           string
@@ -348,6 +350,7 @@ type PublicSettings struct {
 	LoginAgreementUpdatedAt             string
 	LoginAgreementRevision              string
 	LoginAgreementDocuments             []LoginAgreementDocument
+	FrontendAccessVerificationEnabled   bool
 	TurnstileEnabled                    bool
 	TurnstileSiteKey                    string
 	TencentCaptchaEnabled               bool

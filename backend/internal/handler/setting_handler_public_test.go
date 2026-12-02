@@ -53,6 +53,47 @@ func (s *settingHandlerPublicRepoStub) Delete(ctx context.Context, key string) e
 	panic("unexpected Delete call")
 }
 
+func TestSettingHandler_GetPublicSettings_ExposesFrontendAccessVerificationStateWithoutSecrets(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	repo := &settingHandlerPublicRepoStub{
+		values: map[string]string{
+			service.SettingKeyFrontendAccessVerificationEnabled: "true",
+			service.SettingKeyTurnstileEnabled:                  "true",
+			service.SettingKeyTurnstileSiteKey:                  "turnstile-site",
+			service.SettingKeyTurnstileSecretKey:                "turnstile-secret",
+			service.SettingKeyGeetestEnabled:                    "true",
+			service.SettingKeyGeetestCaptchaID:                  "geetest-id",
+			service.SettingKeyGeetestCaptchaKey:                 "geetest-secret",
+		},
+	}
+	h := NewSettingHandler(service.NewSettingService(repo, &config.Config{}), "test-version")
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/settings/public", nil)
+
+	h.GetPublicSettings(c)
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+
+	var resp struct {
+		Code int            `json:"code"`
+		Data map[string]any `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &resp))
+	require.Equal(t, 0, resp.Code)
+	require.Equal(t, true, resp.Data["frontend_access_verification_enabled"])
+	require.Equal(t, true, resp.Data["turnstile_enabled"])
+	require.Equal(t, "turnstile-site", resp.Data["turnstile_site_key"])
+	require.Equal(t, true, resp.Data["geetest_enabled"])
+	require.Equal(t, "geetest-id", resp.Data["geetest_captcha_id"])
+	require.NotContains(t, resp.Data, "turnstile_secret_key")
+	require.NotContains(t, resp.Data, "geetest_captcha_key")
+	require.NotContains(t, recorder.Body.String(), "turnstile-secret")
+	require.NotContains(t, recorder.Body.String(), "geetest-secret")
+}
+
 func TestSettingHandler_GetPublicSettings_ExposesForceEmailOnThirdPartySignup(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

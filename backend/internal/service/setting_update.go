@@ -161,7 +161,8 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 
 	updates := make(map[string]string)
 
-	// 注册设置
+	// 注册与前端访问设置
+	updates[SettingKeyFrontendAccessVerificationEnabled] = strconv.FormatBool(settings.FrontendAccessVerificationEnabled)
 	updates[SettingKeyRegistrationEnabled] = strconv.FormatBool(settings.RegistrationEnabled)
 	updates[SettingKeyEmailVerifyEnabled] = strconv.FormatBool(settings.EmailVerifyEnabled)
 	registrationEmailSuffixWhitelistJSON, err := json.Marshal(settings.RegistrationEmailSuffixWhitelist)

@@ -156,6 +156,51 @@ func TestSettingService_ChannelMonitorHideUserRankingDefaultsToVisible(t *testin
 	}
 }
 
+func TestSettingService_GetPublicSettings_ExposesFrontendAccessVerificationState(t *testing.T) {
+	repo := &settingPublicRepoStub{
+		values: map[string]string{
+			SettingKeyFrontendAccessVerificationEnabled: "true",
+		},
+	}
+	svc := NewSettingService(repo, &config.Config{})
+
+	settings, err := svc.GetPublicSettings(context.Background())
+	require.NoError(t, err)
+	require.True(t, settings.FrontendAccessVerificationEnabled)
+}
+
+func TestSettingService_GetPublicSettingsForInjection_ExposesGateStateWithoutSecrets(t *testing.T) {
+	repo := &settingPublicRepoStub{
+		values: map[string]string{
+			SettingKeyFrontendAccessVerificationEnabled: "true",
+			SettingKeyTurnstileEnabled:                  "true",
+			SettingKeyTurnstileSiteKey:                  "turnstile-site",
+			SettingKeyTurnstileSecretKey:                "turnstile-secret",
+			SettingKeyGeetestEnabled:                    "true",
+			SettingKeyGeetestCaptchaID:                  "geetest-id",
+			SettingKeyGeetestCaptchaKey:                 "geetest-secret",
+		},
+	}
+	svc := NewSettingService(repo, &config.Config{})
+
+	value, err := svc.GetPublicSettingsForInjection(context.Background())
+	require.NoError(t, err)
+	payload, ok := value.(*PublicSettingsInjectionPayload)
+	require.True(t, ok)
+	require.True(t, payload.FrontendAccessVerificationEnabled)
+	require.True(t, payload.TurnstileEnabled)
+	require.Equal(t, "turnstile-site", payload.TurnstileSiteKey)
+	require.True(t, payload.GeetestEnabled)
+	require.Equal(t, "geetest-id", payload.GeetestCaptchaID)
+
+	encoded, err := json.Marshal(payload)
+	require.NoError(t, err)
+	require.NotContains(t, string(encoded), "turnstile_secret_key")
+	require.NotContains(t, string(encoded), "geetest_captcha_key")
+	require.NotContains(t, string(encoded), "turnstile-secret")
+	require.NotContains(t, string(encoded), "geetest-secret")
+}
+
 func TestSettingService_GetPublicSettings_ExposesForceEmailOnThirdPartySignup(t *testing.T) {
 	repo := &settingPublicRepoStub{
 		values: map[string]string{

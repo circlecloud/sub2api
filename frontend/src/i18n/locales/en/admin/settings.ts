@@ -14,6 +14,12 @@ export default {
         payment: 'Payment',
       },
       features: {
+        frontendAccessVerification: {
+          title: 'Frontend Access Verification',
+          description: 'Require visitors to pass the configured frontend verification gate before accessing the application.',
+          enabled: 'Enable Frontend Access Verification',
+          enabledHint: 'When enabled, unauthenticated frontend access must pass verification before continuing.'
+        },
         channelMonitor: {
           title: 'Channel Monitor',
           description: 'Choose either V1 active probes or V2 passive usage monitoring. When disabled, both background jobs stop and the user entry is hidden.',

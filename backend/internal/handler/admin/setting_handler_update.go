@@ -41,6 +41,8 @@ type UpdateSettingsRequest struct {
 	LoginAgreementUpdatedAt             string                       `json:"login_agreement_updated_at"`
 	LoginAgreementDocuments             []dto.LoginAgreementDocument `json:"login_agreement_documents"`
 
+	FrontendAccessVerificationEnabled *bool `json:"frontend_access_verification_enabled"` // 前端访问验证门禁（省略=保持现值）
+
 	// 邮件服务设置
 	SMTPHost     string `json:"smtp_host"`
 	SMTPPort     int    `json:"smtp_port"`
@@ -522,8 +524,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		return
 	}
 
-	// 两个安全开关的请求字段为指针：省略字段=保持现值，避免旧客户端/脚本
-	// 用不含新字段的全量 payload 保存设置时把安全开关静默重置。
+	// 安全与鉴权开关使用指针承接请求：省略字段=保持现值，避免旧客户端/脚本
+	// 用不含新字段的全量 payload 保存设置时静默关闭门禁、会话绑定、step-up 或 GeeTest。
+	frontendAccessVerificationEnabled := previousSettings.FrontendAccessVerificationEnabled
+	if req.FrontendAccessVerificationEnabled != nil {
+		frontendAccessVerificationEnabled = *req.FrontendAccessVerificationEnabled
+	}
 	sessionBindingEnabled := previousSettings.SessionBindingEnabled
 	if req.SessionBindingEnabled != nil {
 		sessionBindingEnabled = *req.SessionBindingEnabled
@@ -1597,6 +1603,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		DefaultPlatformQuotas:       req.DefaultPlatformQuotas,
 		AccountSchedulingThresholds: req.AccountSchedulingThresholds,
 
+		FrontendAccessVerificationEnabled:   frontendAccessVerificationEnabled,
 		RegistrationEnabled:                 req.RegistrationEnabled,
 		EmailVerifyEnabled:                  req.EmailVerifyEnabled,
 		RegistrationEmailSuffixWhitelist:    req.RegistrationEmailSuffixWhitelist,
@@ -2266,6 +2273,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	passkeyConfigured, passkeyRPID, passkeyRPOrigins := h.settingService.PasskeyConfiguration()
 
 	payload := dto.SystemSettings{
+		FrontendAccessVerificationEnabled:                      updatedSettings.FrontendAccessVerificationEnabled,
 		RegistrationEnabled:                                    updatedSettings.RegistrationEnabled,
 		EmailVerifyEnabled:                                     updatedSettings.EmailVerifyEnabled,
 		RegistrationEmailSuffixWhitelist:                       updatedSettings.RegistrationEmailSuffixWhitelist,
