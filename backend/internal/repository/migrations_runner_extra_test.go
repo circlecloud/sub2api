@@ -112,6 +112,16 @@ func TestMigrationChecksumCompatibilityRules_CoverEditedUpgradeCompatibilityMigr
 	}
 }
 
+func TestMigrationChecksumCompatibilityRules_MatchCurrentPlatformMigrationFiles(t *testing.T) {
+	for _, name := range []string{
+		"224_user_platform_quotas_add_cn_providers.sql",
+		"227_composite_routes_add_cn_providers.sql",
+	} {
+		content, err := fs.ReadFile(os.DirFS("../../migrations"), name)
+		require.NoError(t, err)
+		require.Equal(t, migrationChecksum(string(content)), migrationChecksumCompatibilityRules[name].fileChecksum)
+	}
+}
 func TestEnsureAtlasBaselineAligned(t *testing.T) {
 	t.Run("skip_when_no_legacy_table", func(t *testing.T) {
 		db, mock, err := sqlmock.New()

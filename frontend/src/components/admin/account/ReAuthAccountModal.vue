@@ -21,8 +21,10 @@
                   : isAntigravity
                     ? 'from-purple-500 to-purple-600'
                     : isGrok
-                      ? 'from-zinc-700 to-zinc-900'
-                      : 'from-orange-500 to-orange-600'
+                      ? 'from-slate-600 to-cyan-600'
+                      : isKiro
+                        ? 'from-[#b07fff] to-[#9f63ff]'
+                        : 'from-orange-500 to-orange-600'
             ]"
           >
             <Icon name="sparkles" size="md" class="text-white" />
@@ -41,7 +43,9 @@
                       ? t('admin.accounts.antigravityAccount')
                       : isGrok
                         ? t('admin.accounts.grokAccount')
-                        : t('admin.accounts.claudeCodeAccount')
+                        : isKiro
+                          ? t('platforms.kiro')
+                          : t('admin.accounts.claudeCodeAccount')
               }}
             </span>
           </div>
@@ -118,6 +122,48 @@
             </span>
           </div>
         </div>
+      </div>
+
+      <!-- Kiro Auth -->
+      <div v-else-if="isKiro" class="space-y-4">
+        <fieldset class="rounded-lg border border-[#b07fff] bg-[#211d25] p-4 text-[#ffffff]" data-testid="reauth-kiro-method-selector">
+          <legend class="px-1 text-sm font-medium text-[#c1bec6]">{{ t('admin.accounts.oauth.authMethod') }}</legend>
+          <div class="mt-2 grid gap-2 sm:grid-cols-2">
+            <label :class="kiroAuthMethodClass('oauth')" data-testid="reauth-kiro-oauth-method-label">
+              <input
+                v-model="kiroAuthMethod"
+                type="radio"
+                value="oauth"
+                class="accent-[#9f63ff] focus:ring-[#9f63ff]"
+                data-testid="reauth-kiro-oauth-method"
+              />
+              <span class="text-sm font-medium">{{ t('admin.accounts.oauth.kiro.oauthDeviceFlow') }}</span>
+            </label>
+            <label :class="kiroAuthMethodClass('import-token')">
+              <input
+                v-model="kiroAuthMethod"
+                type="radio"
+                value="import-token"
+                class="accent-[#9f63ff] focus:ring-[#9f63ff]"
+                data-testid="reauth-kiro-token-import-method"
+              />
+              <span class="text-sm font-medium">{{ t('admin.accounts.oauth.kiro.tokenImport') }}</span>
+            </label>
+          </div>
+        </fieldset>
+
+        <KiroOAuthPanel
+          v-if="kiroAuthMethod === 'oauth'"
+          v-model:credentials="kiroCredentials"
+          :proxy-id="props.account?.proxy_id ?? null"
+          @authorized="handleKiroAuthorized"
+        />
+        <KiroTokenImportPanel
+          v-if="kiroAuthMethod === 'import-token'"
+          v-model:credentials="kiroCredentials"
+          :proxy-id="props.account?.proxy_id ?? null"
+          @imported="handleKiroAuthorized"
+        />
       </div>
 
       <OAuthAuthorizationFlow
@@ -402,6 +448,8 @@ import type { Account, Proxy } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Icon from '@/components/icons/Icon.vue'
 import OAuthAuthorizationFlow from '@/components/account/OAuthAuthorizationFlow.vue'
+import KiroOAuthPanel from '@/components/account/KiroOAuthPanel.vue'
+import KiroTokenImportPanel from '@/components/account/KiroTokenImportPanel.vue'
 import OpenAILoginFlowLogModal from '@/components/admin/account/OpenAILoginFlowLogModal.vue'
 import OpenAILoginEmailCombobox from '@/components/account/OpenAILoginEmailCombobox.vue'
 import OpenAILoginCredentialFields from '@/components/account/OpenAILoginCredentialFields.vue'
@@ -481,6 +529,11 @@ watch(showOpenAILoginReauthFlow, (show) => {
 })
 const openAILoginReauthFlowPayload = ref<Record<string, unknown> | null>(null)
 
+// Kiro state
+type KiroReAuthMethod = 'oauth' | 'import-token'
+const kiroAuthMethod = ref<KiroReAuthMethod>('oauth')
+const kiroCredentials = ref<Record<string, unknown>>({})
+const kiroAuthorizing = ref(false)
 
 // Computed - check platform
 const isOpenAI = computed(() => props.account?.platform === 'openai')
@@ -537,6 +590,14 @@ const isGemini = computed(() => props.account?.platform === 'gemini')
 const isAnthropic = computed(() => props.account?.platform === 'anthropic')
 const isAntigravity = computed(() => props.account?.platform === 'antigravity')
 const isGrok = computed(() => props.account?.platform === 'grok')
+const isKiro = computed(() => props.account?.platform === 'kiro')
+
+const kiroAuthMethodClass = (method: KiroReAuthMethod) => [
+  'flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 transition-colors',
+  kiroAuthMethod.value === method
+    ? 'border-[#9f63ff] bg-[#352f3d] text-[#ffffff] shadow-[0_0_0_1px_rgba(176,127,255,0.3)]'
+    : 'border-[#b07fff]/30 bg-[#211d25]/40 text-[#c1bec6] hover:border-[#9f63ff]/70 hover:bg-[#352f3d]/70'
+]
 
 /**
  * Grok reauth default tab (password auth is hidden):
@@ -632,18 +693,9 @@ const currentError = computed(() => {
 
 // Computed — footer "complete auth" only for code-exchange flows, not SSO/password/RT.
 const isManualInputMethod = computed(() => {
-  const method = oauthFlowRef.value?.inputMethod
-  if (method === 'sso_cookie' || method === 'email_password' || method === 'refresh_token') {
-    return false
-  }
-  // OpenAI/Gemini/Antigravity/Grok use manual code paste by default (no cookie auth)
-  return (
-    isOpenAILike.value ||
-    isGemini.value ||
-    isAntigravity.value ||
-    isGrok.value ||
-    method === 'manual'
-  )
+  if (isKiro.value) return false
+  const method = oauthFlowRef.value?.inputMethod || oauthInputMethod.value
+  return method === 'manual'
 })
 
 const canExchangeCode = computed(() => {
@@ -749,6 +801,10 @@ watch(
               ? 'ai_studio'
               : 'code_assist'
       }
+      if (isKiro.value) {
+        kiroCredentials.value = { ...((props.account.credentials || {}) as Record<string, unknown>) }
+        kiroAuthMethod.value = 'oauth'
+      }
     } else {
       resetState()
     }
@@ -846,6 +902,9 @@ function resetState() {
   openAILoginConvertFlowPayload.value = null
   showOpenAILoginReauthFlow.value = false
   openAILoginReauthFlowPayload.value = null
+  kiroAuthMethod.value = 'oauth'
+  kiroCredentials.value = {}
+  kiroAuthorizing.value = false
   claudeOAuth.resetState()
   openaiOAuth.resetState()
   openaiLogin.reset()
@@ -1054,6 +1113,27 @@ const handleOpenAIOAuthEmailOTPReauth = () => {
     ...(isOpenAIWebCompatible.value ? { client_id: openAIWebOAuthClientId.value } : {})
   }
   showOpenAILoginReauthFlow.value = true
+}
+
+const handleKiroAuthorized = async (credentials: Record<string, unknown>) => {
+  if (!props.account) return
+  const mergedCredentials = { ...kiroCredentials.value, ...credentials }
+  kiroCredentials.value = mergedCredentials
+  kiroAuthorizing.value = true
+  try {
+    const updated = await adminAPI.accounts.update(props.account.id, {
+      type: 'oauth',
+      credentials: mergedCredentials
+    })
+    await adminAPI.accounts.clearError(props.account.id)
+    appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
+    emit('reauthorized', updated)
+    handleClose()
+  } catch (error: any) {
+    appStore.showError(error.response?.data?.message || error.message || 'Failed to update account')
+  } finally {
+    kiroAuthorizing.value = false
+  }
 }
 
 const handleGenerateUrl = async () => {

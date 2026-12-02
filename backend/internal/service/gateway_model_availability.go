@@ -83,11 +83,10 @@ func (s *GatewayService) DiagnoseModelAvailabilityForPlatform(
 		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
 	}
 
+	// useMixed controls the scheduler's group-scope rules; candidate platforms
+	// follow the model list projection.
 	useMixed := platform == PlatformAnthropic || platform == PlatformGemini
-	platforms := []string{platform}
-	if useMixed {
-		platforms = append(platforms, PlatformAntigravity)
-	}
+	platforms := modelListProjectionPlatforms(platform)
 
 	queryGroupID := groupID
 	includeGrouped := false
@@ -117,7 +116,7 @@ func (s *GatewayService) DiagnoseModelAvailabilityForPlatform(
 	// the pool-level hint must be omitted rather than inflated by a cooling peer.
 	hasUncooledCandidate := false
 	for i := range accounts {
-		if useMixed && accounts[i].Platform == PlatformAntigravity && !accounts[i].IsMixedSchedulingEnabled() {
+		if !modelInventoryAccountMatchesScheduler(&accounts[i], platform) {
 			continue
 		}
 		diag.HasAccountsInPool = true

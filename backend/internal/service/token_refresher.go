@@ -7,6 +7,8 @@ import (
 	"net"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
 
 // TokenRefresher 定义平台特定的token刷新策略接口
@@ -78,6 +80,7 @@ func (r *ClaudeTokenRefresher) Refresh(ctx context.Context, account *Account) (m
 type OpenAITokenRefresher struct {
 	openaiOAuthService *OpenAIOAuthService
 	accountRepo        AccountRepository
+	proxyResolver      *ProxyResolver
 }
 
 // NewOpenAITokenRefresher 创建 OpenAI token刷新器

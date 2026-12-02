@@ -12,10 +12,21 @@ func TestMiniMaxPlatformMigration(t *testing.T) {
 	require.NoError(t, err)
 
 	sql := strings.Join(strings.Fields(string(content)), " ")
+	for _, constraint := range []string{
+		"user_platform_quotas_platform_check",
+		"composite_model_routes_target_platform_check",
+		"channel_monitors_provider_check",
+		"channel_monitor_request_templates_provider_check",
+	} {
+		require.Contains(t, sql, "DROP CONSTRAINT IF EXISTS "+constraint)
+		require.Contains(t, sql, "ADD CONSTRAINT "+constraint)
+	}
+	require.Equal(t, 2, strings.Count(sql,
+		"IN ('anthropic', 'openai', 'gemini', 'antigravity', 'kiro', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax')"))
 	require.Contains(t, sql,
-		"CHECK (platform IN ('anthropic', 'openai', 'gemini', 'antigravity', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax'))")
+		"CHECK (platform IN ('anthropic', 'openai', 'gemini', 'antigravity', 'kiro', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax'))")
 	require.Contains(t, sql,
-		"CHECK (target_platform IN ('anthropic', 'openai', 'gemini', 'antigravity', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax'))")
+		"CHECK (target_platform IN ('anthropic', 'openai', 'gemini', 'antigravity', 'kiro', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax'))")
 	require.Contains(t, sql,
 		"CHECK (provider IN ('openai', 'anthropic', 'gemini', 'grok', 'antigravity', 'kimi', 'zhipu', 'deepseek', 'minimax'))")
 }

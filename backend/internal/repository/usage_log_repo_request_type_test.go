@@ -6,6 +6,8 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"reflect"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -1165,6 +1167,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullInt64{},   // upstream_latency_ms
 			sql.NullInt64{},   // stream_first_event_ms
 			sql.NullString{},  // upstream_request_id
+			sql.NullFloat64{}, // context_usage_percentage
 			sql.NullString{},  // session_id
 			false,             // native_compaction_v2
 			0,                 // cache_creation_30m_tokens
@@ -1243,6 +1246,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullInt64{},   // upstream_latency_ms
 			sql.NullInt64{},   // stream_first_event_ms
 			sql.NullString{},  // upstream_request_id
+			sql.NullFloat64{}, // context_usage_percentage
 			sql.NullString{},  // session_id
 			true,              // native_compaction_v2
 			0,                 // cache_creation_30m_tokens
@@ -1322,6 +1326,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullInt64{},   // upstream_latency_ms
 			sql.NullInt64{},   // stream_first_event_ms
 			sql.NullString{},  // upstream_request_id
+			sql.NullFloat64{}, // context_usage_percentage
 			sql.NullString{},  // session_id
 			false,             // native_compaction_v2
 			0,                 // cache_creation_30m_tokens

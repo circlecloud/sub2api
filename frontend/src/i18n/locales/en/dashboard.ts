@@ -440,6 +440,15 @@ export default {
     upstreamUsageRate: 'Rate',
     upstreamUsageUSDPerUnit: 'USD / unit',
     upstreamUsageSource: 'Source',
+    upstreamUsageUnits: {
+      kiro_credit: 'Credits'
+    },
+    upstreamUsageSources: {
+      metering_event: 'Kiro',
+      kiro_metering_event: 'Kiro',
+      usage_limits_delta: 'Kiro',
+      kiro_usage_limits_delta: 'Kiro'
+    },
     mapping: 'Mapping',
     path: 'Path',
     inboundEndpoint: 'Inbound Endpoint',

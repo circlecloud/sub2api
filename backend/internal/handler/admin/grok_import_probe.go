@@ -212,6 +212,9 @@ func ProvideAccountHandler(
 	rpmCache service.RPMCache,
 	tokenCacheInvalidator service.TokenCacheInvalidator,
 	grokQuotaService *service.GrokQuotaService,
+	kiroModelService *service.KiroModelService,
+	settingService *service.SettingService,
+	fireFlyAdobeAuth *service.FireFlyAdobeAuthService,
 ) *AccountHandler {
 	handler := NewAccountHandler(
 		adminService,
@@ -228,6 +231,7 @@ func ProvideAccountHandler(
 		sessionLimitCache,
 		rpmCache,
 		tokenCacheInvalidator,
+		kiroModelService,
 	)
 	handler.fireFlyAdobeAuth = fireFlyAdobeAuth
 	handler.grokImportProber = grokQuotaService

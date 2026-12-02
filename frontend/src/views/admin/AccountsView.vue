@@ -323,6 +323,7 @@
                   :oauth-flow="row.credentials?.oauth_flow"
                   :client-id="getOpenAIWebClientId(row.credentials)"
                   :plan-type="getAccountPlanType(row)"
+                  :kiro-overage-status="getKiroOverageStatus(row)"
                   :privacy-mode="row.extra?.privacy_mode || row.parent_privacy_mode"
                   :subscription-expires-at="row.credentials?.subscription_expires_at || row.parent_subscription_expires_at"
                   :compact-state="getOpenAICompactState(row)"
@@ -2245,13 +2246,19 @@ function grok45ResponsesPlanIsHeavy(snapshot: Record<string, any> | undefined): 
   )
 }
 
-// JWT / unambiguous credentials outrank snapshots. SuperGrokPro is ambiguous
-// (covers SuperGrok and Heavy). 8300/53M only upgrades when the window came
-// from grok-4.5 Responses (or a carried 4.5 hint).
-function getAccountPlanType(row: any): string | undefined {
+// Fresh provider metadata is authoritative. Imported credential tiers remain
+// fallbacks together with legacy plan_type fields. JWT / unambiguous credentials outrank snapshots.
+function getAccountPlanType(row: Account): string | undefined {
   if (!row) return undefined
+  const extra = (row.extra || {}) as Record<string, any>
+  if (row.platform === 'openai') {
+    return getAccountOpenAIPlanType(row) || undefined
+  }
+  if (row.platform === 'kiro') {
+    const title = extra.kiro_subscription_title
+    if (typeof title === 'string' && title.trim()) return title.trim()
+  }
   if (row.platform === 'grok') {
-    const extra = (row.extra || {}) as Record<string, any>
     const billing = extra.grok_billing_snapshot as Record<string, any> | undefined
     const usage = extra.grok_usage_snapshot as Record<string, any> | undefined
     const legacyQuota = extra.grok_quota_snapshot as Record<string, any> | undefined
@@ -2282,6 +2289,12 @@ function getAccountPlanType(row: any): string | undefined {
     )
   }
   return firstNonBlankString(row.credentials?.plan_type, row.parent_plan_type)
+}
+
+function getKiroOverageStatus(row: Account): string | undefined {
+  if (row.platform !== 'kiro') return undefined
+  const value = row.extra?.kiro_overage_status
+  return typeof value === 'string' && value.trim() ? value.trim().toUpperCase() : undefined
 }
 
 function getOpenAIAuthMode(row: any): string | undefined {

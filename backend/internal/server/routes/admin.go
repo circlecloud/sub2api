@@ -68,6 +68,9 @@ func RegisterAdminRoutes(
 		// 国产供应商（kimi/zhipu/deepseek）额度与余额
 		registerCNProviderRoutes(admin, h)
 
+		// Kiro OAuth
+		registerKiroOAuthRoutes(admin, h)
+
 		// 代理管理
 		registerProxyRoutes(admin, h, stepUpAuth)
 
@@ -443,6 +446,9 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		// Antigravity 默认模型映射
 		accounts.GET("/antigravity/default-model-mapping", h.Admin.Account.GetAntigravityDefaultModelMapping)
 
+		// Kiro 默认模型映射
+		accounts.GET("/kiro/default-model-mapping", h.Admin.Account.GetKiroDefaultModelMapping)
+
 		// Spark 影子账号
 		accounts.POST("/:id/shadow", h.Admin.OpenAIOAuth.CreateShadow)
 
@@ -592,6 +598,18 @@ func registerCNProviderRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	}
 }
 
+func registerKiroOAuthRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	kiro := admin.Group("/kiro")
+	{
+		kiro.POST("/oauth/device/start", h.Admin.KiroOAuth.StartDeviceAuth)
+		kiro.POST("/oauth/device/poll", h.Admin.KiroOAuth.PollDeviceAuth)
+		kiro.POST("/oauth/iam-sso/start", h.Admin.KiroOAuth.StartIAMSSOLogin)
+		kiro.POST("/oauth/iam-sso/complete", h.Admin.KiroOAuth.CompleteIAMSSOLogin)
+		kiro.POST("/oauth/refresh-token", h.Admin.KiroOAuth.RefreshToken)
+		kiro.POST("/oauth/import-token", h.Admin.KiroOAuth.ImportToken)
+	}
+}
+
 func registerProxyRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	proxies := admin.Group("/proxies")
 	{
@@ -662,6 +680,10 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 		// FireFly 原生匿名链路设置（独立的 GET/PUT，与 OpenAI-compatible 配置解耦）
 		adminSettings.GET("/firefly", h.Admin.Setting.GetFireFlySettings)
 		adminSettings.PUT("/firefly", h.Admin.Setting.UpdateFireFlySettings)
+		// Kiro 平台专用设置（独立的 GET/PUT，与 OpenAI 设置并列）
+		adminSettings.GET("/kiro", h.Admin.Setting.GetKiroSettings)
+		adminSettings.PUT("/kiro", h.Admin.Setting.UpdateKiroSettings)
+		adminSettings.POST("/kiro/model-lists/sync", h.Admin.Setting.SyncKiroModelList)
 		adminSettings.GET("/openai/stream-rectifier/adaptive-status", h.Admin.Setting.GetOpenAIStreamRectifierAdaptiveStatus)
 		adminSettings.GET("/openai/stream-rectifier/adaptive-model-statuses", h.Admin.Setting.GetOpenAIStreamRectifierAdaptiveModelStatuses)
 		adminSettings.POST("/openai/chat-image-object-storage/test", h.Admin.Setting.TestOpenAIChatImageObjectStorage)
@@ -885,6 +907,7 @@ func registerChannelRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		channels.GET("", h.Admin.Channel.List)
 		channels.GET("/model-pricing", h.Admin.Channel.GetModelDefaultPricing)
 		channels.GET("/pricing/sync-models", h.Admin.Channel.SyncPricingModels)
+		channels.POST("/model-mapping/import", h.Admin.Channel.ImportModelMapping)
 		channels.GET("/:id", h.Admin.Channel.GetByID)
 		channels.POST("", h.Admin.Channel.Create)
 		channels.PUT("/:id", h.Admin.Channel.Update)

@@ -4170,9 +4170,16 @@
                       </tr>
                     </thead>
                     <tbody class="space-y-2">
-                      <tr v-for="p in platformQuotaRows(form.default_platform_quotas)" :key="p" class="align-top">
+                      <tr
+                        v-for="p in platformQuotaRows(form.default_platform_quotas)"
+                        :key="p"
+                        :data-testid="`default-platform-quota-row-${p}`"
+                        class="align-top"
+                      >
                         <td class="pr-4 py-1">
-                          <span class="font-mono text-xs text-gray-700 dark:text-gray-300">{{ p }}</span>
+                          <span class="text-xs text-gray-700 dark:text-gray-300">
+                            {{ t(`admin.settings.platformQuota.platforms.${p}`, p) }}
+                          </span>
                         </td>
                         <td class="pr-4 py-1">
                           <input
@@ -4505,9 +4512,16 @@
                             </tr>
                           </thead>
                           <tbody>
-                            <tr v-for="p in platformQuotaRows(authSourceDefaults[authSource.source].platform_quotas)" :key="`${authSource.source}-pq-${p}`" class="align-top">
+                            <tr
+                              v-for="p in platformQuotaRows(authSourceDefaults[authSource.source].platform_quotas)"
+                              :key="`${authSource.source}-pq-${p}`"
+                              :data-testid="`auth-source-${authSource.source}-platform-quota-row-${p}`"
+                              class="align-top"
+                            >
                               <td class="pr-4 py-1">
-                                <span class="font-mono text-xs text-gray-700 dark:text-gray-300">{{ p }}</span>
+                                <span class="text-xs text-gray-700 dark:text-gray-300">
+                                  {{ t(`admin.settings.platformQuota.platforms.${p}`, p) }}
+                                </span>
                               </td>
                               <td class="pr-4 py-1">
                                 <input
@@ -6522,7 +6536,11 @@
         </div>
 
         <!-- Tab: Kiro -->
+        <div v-show="activeTab === 'kiro'" class="space-y-6">
+          <SettingsKiroExtension ref="settingsKiroExtensionRef" />
+        </div>
         <!-- /Tab: Kiro -->
+
         <!-- Tab: General -->
         <div v-show="activeTab === 'general'" class="space-y-6">
           <!-- Site Settings -->
@@ -9207,6 +9225,7 @@ import ProxySelector from "@/components/common/ProxySelector.vue";
 import ImageUpload from "@/components/common/ImageUpload.vue";
 import SettingsOpenAIExtension from "@/views/admin/SettingsOpenAIExtension.vue";
 import SettingsImageGeneration from "@/views/admin/SettingsImageGeneration.vue";
+import SettingsKiroExtension from "@/views/admin/SettingsKiroExtension.vue";
 import BackupSettings from "@/views/admin/BackupView.vue";
 import EmailTemplateEditor from "@/views/admin/settings/EmailTemplateEditor.vue";
 import RechargeBonusTierEditor from "@/components/admin/settings/RechargeBonusTierEditor.vue";
@@ -9303,6 +9322,11 @@ const settingsTabs = [
   {
     key: "firefly" as SettingsTab,
     icon: "photo" as const,
+  },
+  {
+    key: "kiro" as SettingsTab,
+    icon: "bolt" as const,
+    platform: "kiro" as const,
   },
   { key: "payment" as SettingsTab, icon: "creditCard" as const },
   { key: "email" as SettingsTab, icon: "mail" as const },
@@ -9405,6 +9429,9 @@ const openAIResponsesDeveloperPrefixModelOptions = computed(() => normalizeStrin
 ]));
 const settingsImageGenerationRef = ref<InstanceType<
   typeof SettingsImageGeneration
+> | null>(null);
+const settingsKiroExtensionRef = ref<InstanceType<
+  typeof SettingsKiroExtension
 > | null>(null);
 const testingSmtp = ref(false);
 const sendingTestEmail = ref(false);
@@ -12573,6 +12600,10 @@ async function saveSettings() {
     }
     if (activeTab.value === "firefly") {
       await settingsImageGenerationRef.value?.saveImageSettings();
+      return;
+    }
+    if (activeTab.value === "kiro") {
+      await settingsKiroExtensionRef.value?.saveKiroSettings();
       return;
     }
     const normalizedTableDefaultPageSize = Math.floor(

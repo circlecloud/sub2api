@@ -451,3 +451,196 @@ func TestDiagnoseModelAvailability_RetryAfterHint(t *testing.T) {
 		})
 	}
 }
+
+func kiroMappedAccountForModelInventoryTest(id int64) Account {
+	return Account{
+		ID:       id,
+		Platform: PlatformKiro,
+		Credentials: map[string]any{"model_mapping": map[string]any{
+			"claude-opus-4.6":   "claude-opus-4.6",
+			"claude-sonnet-5-5": "claude-sonnet-5.5",
+		}},
+	}
+}
+
+func TestGetAvailableModels_KiroTargetListsKiroMappedModels(t *testing.T) {
+	groupID := int64(51)
+	kiroAccount := kiroMappedAccountForModelInventoryTest(1)
+	svc := &GatewayService{accountRepo: &modelsListAccountRepoStub{byGroup: map[int64][]Account{groupID: {kiroAccount}}}}
+
+	kiroModels := svc.GetAvailableModels(context.Background(), &groupID, PlatformKiro)
+	expected := AccountAvailableModelIDs(context.Background(), nil, &kiroAccount)
+
+	require.NotEmpty(t, expected)
+	require.Contains(t, kiroModels, "claude-opus-4.6", "dotted Kiro mapping keys must be listed")
+	require.ElementsMatch(t, expected, kiroModels)
+	require.Empty(t, svc.GetAvailableModels(context.Background(), &groupID, PlatformAnthropic))
+	require.Empty(t, svc.GetAvailableModels(context.Background(), &groupID, PlatformOpenAI))
+}
+
+func TestGetAvailableModels_AnthropicGroupListsAnthropicModels(t *testing.T) {
+	groupID := int64(52)
+	kiroAccount := kiroMappedAccountForModelInventoryTest(2)
+	accounts := []Account{
+		{ID: 1, Platform: PlatformAnthropic, Credentials: map[string]any{"model_mapping": map[string]any{"anthropic-alias": "claude-sonnet-4-5"}}},
+		kiroAccount,
+	}
+	svc := &GatewayService{accountRepo: &modelsListAccountRepoStub{byGroup: map[int64][]Account{groupID: accounts}}}
+
+	models := svc.GetAvailableModels(context.Background(), &groupID, PlatformAnthropic)
+	require.Equal(t, []string{"anthropic-alias"}, models)
+}
+
+func TestGetAvailableModels_GeminiGroupExcludesKiroAccounts(t *testing.T) {
+	groupID := int64(53)
+	accounts := []Account{
+		{ID: 1, Platform: PlatformGemini, Credentials: map[string]any{"model_mapping": map[string]any{"gemini-alias": "gemini-3-flash"}}},
+		kiroMappedAccountForModelInventoryTest(2),
+	}
+	svc := &GatewayService{accountRepo: &modelsListAccountRepoStub{byGroup: map[int64][]Account{groupID: accounts}}}
+
+	models := svc.GetAvailableModels(context.Background(), &groupID, PlatformGemini)
+	require.Equal(t, []string{"gemini-alias"}, models)
+}
+
+func TestModelListProjectionPlatforms_UsesTargetAccountPools(t *testing.T) {
+	require.Equal(t, []string{PlatformAnthropic, PlatformAntigravity}, modelListProjectionPlatforms(PlatformAnthropic))
+	require.Equal(t, []string{PlatformGemini, PlatformAntigravity}, modelListProjectionPlatforms(PlatformGemini))
+	require.Equal(t, []string{PlatformOpenAI}, modelListProjectionPlatforms(PlatformOpenAI))
+	require.Equal(t, []string{PlatformKiro}, modelListProjectionPlatforms(PlatformKiro))
+}
+
+func diagnoseRepoForTest(groupID int64, accounts ...Account) *mockAccountRepoForPlatform {
+	repo := &mockAccountRepoForPlatform{accountsByID: map[int64]*Account{}}
+	for _, account := range accounts {
+		account.Status = StatusActive
+		account.Schedulable = true
+		account.AccountGroups = []AccountGroup{{GroupID: groupID}}
+		repo.accounts = append(repo.accounts, account)
+	}
+	for i := range repo.accounts {
+		repo.accountsByID[repo.accounts[i].ID] = &repo.accounts[i]
+	}
+	return repo
+}
+
+func TestDiagnoseModelAvailabilityForPlatform_AnthropicPoolIsIsolated(t *testing.T) {
+	groupID := int64(61)
+	svc := &GatewayService{accountRepo: diagnoseRepoForTest(groupID, kiroMappedAccountForModelInventoryTest(1)), cfg: testConfig()}
+
+	diag := svc.DiagnoseModelAvailabilityForPlatform(context.Background(), &groupID, "claude-opus-4.6", PlatformAnthropic)
+	require.False(t, diag.HasAccountsInPool)
+	require.False(t, diag.HasModelSupport)
+}
+
+func TestDiagnoseModelAvailabilityForPlatform_KiroTargetMatchesModelList(t *testing.T) {
+	groupID := int64(62)
+	kiroAccount := kiroMappedAccountForModelInventoryTest(1)
+	svc := &GatewayService{accountRepo: diagnoseRepoForTest(groupID, kiroAccount), cfg: testConfig()}
+
+	listed := AccountAvailableModelIDs(context.Background(), nil, &kiroAccount)
+	require.NotEmpty(t, listed)
+	for _, model := range listed {
+		require.True(t, svc.DiagnoseModelAvailabilityForPlatform(context.Background(), &groupID, model, PlatformKiro).HasModelSupport, model)
+	}
+	// claude-sonnet-5-5 is a mapping key whose target is outside the Kiro
+	// subscription catalog, so it is neither listed nor diagnosed as supported.
+	require.NotContains(t, listed, "claude-sonnet-5-5")
+	require.False(t, svc.DiagnoseModelAvailabilityForPlatform(context.Background(), &groupID, "claude-sonnet-5-5", PlatformKiro).HasModelSupport)
+}
+
+func TestDiagnoseModelAvailabilityForPlatform_GeminiGroupIgnoresKiro(t *testing.T) {
+	groupID := int64(63)
+	svc := &GatewayService{accountRepo: diagnoseRepoForTest(groupID, kiroMappedAccountForModelInventoryTest(1)), cfg: testConfig()}
+
+	diag := svc.DiagnoseModelAvailabilityForPlatform(context.Background(), &groupID, "claude-opus-4.6", PlatformGemini)
+	require.False(t, diag.HasAccountsInPool, "Gemini diagnosis must not see Kiro accounts")
+	require.False(t, diag.HasModelSupport)
+}
+
+func TestGatewaySchedulingKiroConfiguredCatalogModel(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		free      bool
+		mapping   map[string]any
+		requested string
+		supported bool
+	}{
+		{"unmapped", false, nil, "claude-sonnet-5.5", true},
+		{"empty mapping", false, map[string]any{}, "claude-sonnet-5.5", true},
+		{"free excludes paid", true, nil, "claude-sonnet-5.5", false},
+		{"explicit alias", false, map[string]any{"alias": "claude-sonnet-5.5"}, "alias", true},
+		{"explicit miss", false, map[string]any{"alias": "claude-sonnet-5.5"}, "claude-sonnet-5.5", false},
+		{"explicit invalid target", false, map[string]any{"alias": "missing"}, "alias", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			groupID := int64(51056)
+			account := Account{ID: 55002, Platform: PlatformKiro, Type: AccountTypeOAuth, Concurrency: 1, GroupIDs: []int64{groupID}}
+			if tt.free {
+				account.Extra = map[string]any{"kiro_subscription_title": "KIRO FREE"}
+			}
+			if tt.mapping != nil {
+				account.Credentials = map[string]any{"model_mapping": tt.mapping}
+			}
+			settings := newKiroTestSettingService(newKiroTestSettingRepo())
+			require.NoError(t, settings.UpdateKiroSettings(ctx, &KiroSystemSettings{
+				CreditUSDRate: 0.04, DefaultRegion: "us-east-1", FreeModelIDs: []string{"auto"}, PaidModelIDs: []string{"claude-sonnet-5.5"},
+			}))
+			concurrency, _ := newFakeFlowConcurrencyService()
+			svc := &GatewayService{
+				accountRepo: diagnoseRepoForTest(groupID, account), cfg: testConfig(), settingService: settings,
+				groupRepo: &mockGroupRepoForGateway{groups: map[int64]*Group{groupID: {ID: groupID, Platform: PlatformKiro, Status: StatusActive, Hydrated: true}}},
+				cache:     &schedulerTestGatewayCache{}, concurrencyService: concurrency,
+				kiroAccountFlowLimiter: testKiroFlowLimiter(newFakeKiroAccountFlowStore(), concurrency, defaultFlowOptions()),
+			}
+			diag := svc.DiagnoseModelAvailabilityForPlatform(ctx, &groupID, tt.requested, PlatformKiro)
+			require.True(t, diag.HasAccountsInPool)
+			require.Equal(t, tt.supported, diag.HasModelSupport)
+			require.Equal(t, tt.supported, svc.isModelSupportedByAccount(&account, tt.requested))
+			if tt.supported {
+				require.Contains(t, AccountAvailableModelIDs(ctx, settings, &account), tt.requested)
+			}
+			selected, err := svc.SelectAccountForModel(ctx, &groupID, "", tt.requested)
+			if tt.supported {
+				require.NoError(t, err)
+				require.Equal(t, account.ID, selected.ID)
+			} else {
+				require.ErrorIs(t, err, ErrNoAvailableAccounts)
+				require.Nil(t, selected)
+			}
+			selection, err := svc.SelectAccountWithLoadAwareness(ctx, &groupID, "", tt.requested, nil, "", 0)
+			if !tt.supported {
+				require.ErrorIs(t, err, ErrNoAvailableAccounts)
+				require.Nil(t, selection)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, selection)
+			require.Equal(t, account.ID, selection.Account.ID)
+			if selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+		})
+	}
+}
+
+func TestDiagnoseModelAvailabilityForPlatform_OpenAIPoolIsIsolated(t *testing.T) {
+	groupID := int64(64)
+	repo := diagnoseRepoForTest(groupID, kiroMappedAccountForModelInventoryTest(1))
+	svc := &GatewayService{accountRepo: repo, cfg: testConfig()}
+
+	diag := svc.DiagnoseModelAvailabilityForPlatform(context.Background(), &groupID, "claude-opus-4.6", PlatformOpenAI)
+	require.False(t, diag.HasAccountsInPool)
+	require.False(t, diag.HasModelSupport)
+
+	openAISvc := &OpenAIGatewayService{accountRepo: repo, cfg: testConfig()}
+	diag = openAISvc.DiagnoseModelAvailabilityForPlatform(context.Background(), &groupID, "claude-opus-4.6", PlatformOpenAI)
+	require.False(t, diag.HasAccountsInPool)
+	require.False(t, diag.HasModelSupport)
+	diag = openAISvc.DiagnoseModelAvailabilityForPlatform(context.Background(), &groupID, "claude-opus-4.6", PlatformKiro)
+	require.True(t, diag.HasAccountsInPool)
+	require.True(t, diag.HasModelSupport)
+	require.Equal(t, []string{PlatformOpenAI}, openAIModelAvailabilityCandidatePlatforms(PlatformOpenAI))
+	require.Equal(t, []string{PlatformKiro}, openAIModelAvailabilityCandidatePlatforms(PlatformKiro))
+}

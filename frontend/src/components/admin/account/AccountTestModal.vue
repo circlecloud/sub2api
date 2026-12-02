@@ -57,9 +57,29 @@
       </div>
 
       <div v-if="showModelSelect" class="space-y-1.5">
-        <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
-          {{ t('admin.accounts.selectTestModel') }}
-        </label>
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-1">
+            <label for="account-test-model" class="text-sm font-medium text-gray-700 dark:text-gray-300">
+              {{ t(isWebSVGOutput ? 'admin.accounts.imageSVGTextModel' : 'admin.accounts.selectTestModel') }}
+            </label>
+            <HelpTooltip v-if="isWebSVGOutput" :content="t('admin.accounts.imageSVGTextModelHint')" trigger="both" />
+          </div>
+          <button
+            v-if="canRefreshKiroUpstreamModels"
+            type="button"
+            @click="refreshKiroUpstreamModels"
+            :disabled="loadingModels || status === 'connecting'"
+            :class="[
+              'inline-flex items-center gap-1.5 rounded-lg border border-primary-200 px-2.5 py-1 text-xs font-medium text-primary-600 transition-colors dark:border-primary-500/30 dark:text-primary-400',
+              loadingModels || status === 'connecting'
+                ? 'cursor-not-allowed opacity-60'
+                : 'hover:bg-primary-50 dark:hover:bg-primary-500/10'
+            ]"
+          >
+            <Icon name="refresh" size="sm" :class="{ 'animate-spin': loadingModels }" :stroke-width="2" />
+            {{ t('admin.accounts.refreshUpstreamModels') }}
+          </button>
+        </div>
         <Select
           v-model="selectedModelId"
           :options="modelOptionsForMode"
@@ -513,6 +533,7 @@ const uploadAudioName = ref('')
 const audioFileInput = ref<HTMLInputElement | null>(null)
 const isOpenAIAccount = computed(() => props.account?.platform === 'openai')
 const isGrokAccount = computed(() => props.account?.platform === 'grok')
+const canRefreshKiroUpstreamModels = computed(() => props.account?.platform === 'kiro')
 const openAITestModeOptions = computed(() => [
   { value: 'default', label: t('admin.accounts.openai.testModeDefault') },
   { value: 'compact', label: t('admin.accounts.openai.testModeCompact') }
@@ -918,6 +939,11 @@ const loadAvailableModels = async (options: LoadAvailableModelsOptions = {}) => 
   } finally {
     if (generation === modelsGeneration) loadingModels.value = false
   }
+}
+
+const refreshKiroUpstreamModels = async () => {
+  if (!canRefreshKiroUpstreamModels.value || loadingModels.value || status.value === 'connecting') return
+  await loadAvailableModels({ refresh: true })
 }
 
 const resetState = () => {

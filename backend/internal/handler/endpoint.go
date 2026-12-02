@@ -33,6 +33,7 @@ const (
 	EndpointSeedanceTasks        = "/api/v3/contents/generations/tasks"
 	EndpointGeminiModels         = "/v1beta/models"
 	EndpointGeminiCachedContents = "/v1beta/cachedContents"
+	EndpointKiroGenerate         = "/kiro/generateAssistantResponse"
 )
 
 const EndpointAntigravityGenerateContent = "/v1internal:streamGenerateContent"
@@ -245,6 +246,9 @@ func DeriveUpstreamEndpoint(inbound, rawRequestPath, platform string) string {
 			return EndpointGeminiModels
 		}
 		return EndpointMessages
+
+	case service.PlatformKiro:
+		return EndpointKiroGenerate
 	}
 
 	// Unknown platform — fall back to inbound.

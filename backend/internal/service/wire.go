@@ -351,6 +351,51 @@ func ProvideCNProviderBalanceCheckService(
 	return svc
 }
 
+// ProvideKiroOAuthService creates KiroOAuthService with proxy-aware refresh support.
+func ProvideKiroOAuthService(proxyRepo ProxyRepository, proxyResolver *ProxyResolver) *KiroOAuthService {
+	return NewKiroOAuthServiceWithProxyRepository(nil, proxyRepo, proxyResolver)
+}
+
+func ProvideKiroTokenProvider(
+	accountRepo AccountRepository,
+	tokenCache GeminiTokenCache,
+	oauthService *KiroOAuthService,
+	refreshAPI *OAuthRefreshAPI,
+	tempUnschedCache TempUnschedCache,
+) *KiroTokenProvider {
+	provider := NewKiroTokenProvider(accountRepo, tokenCache)
+	provider.SetRefreshAPI(refreshAPI, NewKiroTokenRefresher(oauthService))
+	provider.SetRefreshPolicy(KiroProviderRefreshPolicy())
+	provider.SetTempUnschedCache(tempUnschedCache)
+	return provider
+}
+
+func ProvideKiroModelService(tokenProvider *KiroTokenProvider, fetcher KiroModelFetcher, proxyResolver *ProxyResolver) *KiroModelService {
+	return NewKiroModelService(tokenProvider, fetcher, proxyResolver)
+}
+
+func ProvideKiroGatewayService(
+	accountRepo AccountRepository,
+	cache GatewayCache,
+	tokenProvider *KiroTokenProvider,
+	rateLimitService *RateLimitService,
+	usageFetcher KiroUsageFetcher,
+	settingService *SettingService,
+	proxyResolver *ProxyResolver,
+	cfg *config.Config,
+) *KiroGatewayService {
+	return NewKiroGatewayService(KiroGatewayServiceDeps{
+		AccountRepo:      accountRepo,
+		Cache:            cache,
+		TokenProvider:    tokenProvider,
+		RateLimitService: rateLimitService,
+		UsageFetcher:     usageFetcher,
+		SettingService:   settingService,
+		ProxyResolver:    proxyResolver,
+		Config:           cfg,
+	})
+}
+
 // ProvideAccountTestServiceForWire exposes the current constructor dependencies without its variadic tail.
 func ProvideAccountTestServiceForWire(
 	accountRepo AccountRepository,
@@ -1314,6 +1359,7 @@ var ProviderSet = wire.NewSet(
 	ProvideGeminiMessagesCompatService,
 	ProvideAntigravityTokenProvider,
 	ProvideGrokTokenProvider,
+	ProvideKiroTokenProvider,
 	ProvideOpenAITokenProvider,
 	ProvideOpenAIQuotaService,
 	ProvideOpenAIQuotaAutoResetService,
@@ -1325,6 +1371,10 @@ var ProviderSet = wire.NewSet(
 	ProvideAntigravityGatewayService,
 	ProvideKiroGatewayService,
 	ProvideRateLimitService,
+	NewKiroUsageFetcher,
+	NewKiroModelFetcher,
+	ProvideKiroModelService,
+	NewKiroAccountFlowLimiter,
 	ProvideAccountUsageService,
 	NewQuotaPredictionService,
 	wire.Bind(new(openAIUsageProbeMethodReader), new(*SettingService)),

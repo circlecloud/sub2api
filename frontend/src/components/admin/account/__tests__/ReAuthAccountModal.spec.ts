@@ -10,7 +10,20 @@ const {
   listMailboxesMock,
   clearErrorMock,
   updateAccountMock,
+  applyOAuthCredentialsMock,
+  importCodexSessionMock,
+  createOpenAICodexPATMock,
+  openAIValidateRefreshTokenMock,
+  openAIGenerateAuthUrlMock,
+  openAIGenerateWebAuthUrlMock,
+  openAIExchangeAuthCodeMock,
+  openAIExchangeWebAuthCodeMock,
+  openAIBuildCredentialsMock,
+  openAIBuildExtraInfoMock,
   openAIResetStateMock,
+  openAIOAuthState,
+  claudeOAuthState,
+  OPENAI_WEB_PLATFORM_CLIENT_ID,
 } = vi.hoisted(() => ({
   refreshLoginMock: vi.fn(),
   reauthorizeLoginMock: vi.fn(),
@@ -19,6 +32,34 @@ const {
   listMailboxesMock: vi.fn(),
   clearErrorMock: vi.fn(),
   updateAccountMock: vi.fn(),
+  applyOAuthCredentialsMock: vi.fn(),
+  importCodexSessionMock: vi.fn(),
+  createOpenAICodexPATMock: vi.fn(),
+  openAIValidateRefreshTokenMock: vi.fn(),
+  openAIGenerateAuthUrlMock: vi.fn(),
+  openAIGenerateWebAuthUrlMock: vi.fn(),
+  openAIExchangeAuthCodeMock: vi.fn(),
+  openAIExchangeWebAuthCodeMock: vi.fn(),
+  openAIBuildCredentialsMock: vi.fn(),
+  openAIBuildExtraInfoMock: vi.fn(),
+  openAIResetStateMock: vi.fn(),
+  openAIOAuthState: {
+    authUrl: { value: '' },
+    sessionId: { value: '' },
+    oauthState: { value: '' },
+    state: { value: '' },
+    loading: { value: false },
+    error: { value: '' }
+  },
+  claudeOAuthState: {
+    authUrl: { value: '' },
+    sessionId: { value: '' },
+    oauthState: { value: '' },
+    state: { value: '' },
+    loading: { value: false },
+    error: { value: '' }
+  },
+  OPENAI_WEB_PLATFORM_CLIENT_ID: 'app_2SKx67EdpoN0G6j64rFvigXD',
 }))
 
 vi.mock('@/stores/app', () => ({
@@ -34,6 +75,9 @@ vi.mock('@/api/admin', () => ({
       update: updateAccountMock,
       applyOAuthCredentials: applyOAuthCredentialsMock,
       clearError: clearErrorMock,
+      exchangeCode: vi.fn(),
+      importCodexSession: importCodexSessionMock,
+      createOpenAICodexPAT: createOpenAICodexPATMock
     }
   }
 }))
@@ -340,6 +384,17 @@ function mountModal(account: any = makeOpenAILoginAccount(), props: Record<strin
         BaseDialog: BaseDialogStub,
         Icon: true,
         OAuthAuthorizationFlow: realFlow ? false : OAuthAuthorizationFlowStub,
+        ProxySelector: ProxySelectorStub,
+        KiroOAuthPanel: {
+          template: '<div data-testid="admin-kiro-oauth-panel"><button data-testid="admin-kiro-oauth-authorize" @click="$emit(\'authorized\', { region: \'us-east-1\', access_token: \'kiro-oauth-access\' })">authorize</button></div>',
+          props: ['credentials'],
+          emits: ['authorized', 'update:credentials']
+        },
+        KiroTokenImportPanel: {
+          template: '<div data-testid="admin-kiro-token-import-panel"><textarea data-testid="kiro-token-json-input"></textarea><button data-testid="admin-kiro-import-submit" @click="$emit(\'imported\', { region: \'us-east-1\', refresh_token: \'kiro-import-refresh\' })">import</button></div>',
+          props: ['credentials'],
+          emits: ['imported', 'update:credentials']
+        },
         OpenAILoginFlowLogModal: OpenAILoginFlowLogModalStub
       }
     }
@@ -356,8 +411,36 @@ describe('admin/account/ReAuthAccountModal', () => {
     listMailboxesMock.mockReset()
     clearErrorMock.mockReset()
     updateAccountMock.mockReset()
+    applyOAuthCredentialsMock.mockReset()
+    importCodexSessionMock.mockReset()
+    createOpenAICodexPATMock.mockReset()
+    openAIValidateRefreshTokenMock.mockReset()
+    openAIGenerateAuthUrlMock.mockReset()
+    openAIGenerateWebAuthUrlMock.mockReset()
+    openAIExchangeAuthCodeMock.mockReset()
+    openAIExchangeWebAuthCodeMock.mockReset()
+    openAIBuildCredentialsMock.mockReset()
+    openAIBuildExtraInfoMock.mockReset()
+    openAIResetStateMock.mockReset()
+    Object.assign(openAIOAuthState.authUrl, { value: '' })
+    Object.assign(openAIOAuthState.sessionId, { value: '' })
+    Object.assign(openAIOAuthState.oauthState, { value: '' })
+    Object.assign(openAIOAuthState.state, { value: '' })
+    Object.assign(openAIOAuthState.loading, { value: false })
+    Object.assign(openAIOAuthState.error, { value: '' })
+    openAIResetStateMock.mockImplementation(() => {
       openAIOAuthState.authUrl.value = ''
       openAIOAuthState.sessionId.value = ''
+      openAIOAuthState.oauthState.value = ''
+      openAIOAuthState.loading.value = false
+      openAIOAuthState.error.value = ''
+    })
+    Object.assign(claudeOAuthState.authUrl, { value: '' })
+    Object.assign(claudeOAuthState.sessionId, { value: '' })
+    Object.assign(claudeOAuthState.oauthState, { value: '' })
+    Object.assign(claudeOAuthState.state, { value: '' })
+    Object.assign(claudeOAuthState.loading, { value: false })
+    Object.assign(claudeOAuthState.error, { value: '' })
 
     listMailProvidersMock.mockResolvedValue([
       { id: 1, name: 'Inbucket', enabled: true, type: 'inbucket', is_default: true, config: {}, created_at: '', updated_at: '' }
@@ -368,6 +451,22 @@ describe('admin/account/ReAuthAccountModal', () => {
     refreshLoginMock.mockResolvedValue({ id: 42, name: 'OpenAI Login' })
     reauthorizeLoginMock.mockResolvedValue({ id: 42, name: 'OpenAI Login' })
     convertToOAuthMock.mockResolvedValue({ id: 42, name: 'OpenAI OAuth', type: 'oauth' })
+    applyOAuthCredentialsMock.mockResolvedValue({ id: 43, name: 'OpenAI OAuth', type: 'oauth' })
+    importCodexSessionMock.mockResolvedValue({ total: 1, created: 0, updated: 1, skipped: 0, failed: 0 })
+    createOpenAICodexPATMock.mockResolvedValue({ id: 43, name: 'OpenAI OAuth', type: 'oauth' })
+    openAIGenerateAuthUrlMock.mockResolvedValue(true)
+    openAIGenerateWebAuthUrlMock.mockResolvedValue(true)
+    openAIValidateRefreshTokenMock.mockResolvedValue({ access_token: 'new-access', expires_at: 123, email: 'oauth@example.com' })
+    openAIExchangeAuthCodeMock.mockResolvedValue({ access_token: 'code-access', refresh_token: 'code-refresh', email: 'oauth@example.com' })
+    openAIExchangeWebAuthCodeMock.mockResolvedValue({ access_token: 'web-access', refresh_token: 'web-refresh', email: 'web@example.com' })
+    openAIBuildCredentialsMock.mockImplementation((tokenInfo: Record<string, unknown>) => ({
+      access_token: tokenInfo.access_token,
+      expires_at: tokenInfo.expires_at,
+      ...(tokenInfo.refresh_token ? { refresh_token: tokenInfo.refresh_token } : {})
+    }))
+    openAIBuildExtraInfoMock.mockImplementation((tokenInfo: Record<string, unknown>) => ({
+      ...(tokenInfo.email ? { email: tokenInfo.email } : {})
+    }))
   })
 
   it.each([null, makeOpenAIOAuthAccount()])('mounts initially closed and resets OAuth state for account %j', async (account) => {
@@ -413,6 +512,64 @@ describe('admin/account/ReAuthAccountModal', () => {
     expect(wrapper.getComponent(OAuthAuthorizationFlowStub).vm.authCode).toBe('')
     expect(listMailProvidersMock).toHaveBeenCalledTimes(2)
     wrapper.unmount()
+  })
+
+  it('Kiro re-auth exposes Token Import and its input fields', async () => {
+    updateAccountMock.mockResolvedValue({})
+    clearErrorMock.mockResolvedValue({})
+    const wrapper = mountModal({
+      id: 77,
+      name: 'Kiro OAuth',
+      platform: 'kiro',
+      type: 'oauth',
+      proxy_id: null,
+      credentials: { region: 'us-east-1', refresh_token: 'old-refresh' }
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="base-dialog"]').attributes('data-width')).toBe('wide')
+    expect(wrapper.find('[data-testid="reauth-kiro-oauth-method"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="reauth-kiro-token-import-method"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="reauth-kiro-method-selector"]').classes()).toEqual(expect.arrayContaining(['border-[#b07fff]', 'bg-[#211d25]']))
+    expect(wrapper.get('[data-testid="reauth-kiro-oauth-method-label"]').classes()).toEqual(expect.arrayContaining(['border-[#9f63ff]', 'bg-[#352f3d]']))
+    expect(wrapper.find('[data-testid="admin-kiro-oauth-panel"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="admin-kiro-token-import-panel"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="reauth-kiro-token-import-method"]').setValue(true)
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="admin-kiro-oauth-panel"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="admin-kiro-token-import-panel"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="kiro-token-json-input"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="admin-kiro-import-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(updateAccountMock).toHaveBeenCalledWith(77, {
+      type: 'oauth',
+      credentials: { region: 'us-east-1', refresh_token: 'kiro-import-refresh' }
+    })
+    expect(clearErrorMock).toHaveBeenCalledWith(77)
+  })
+
+  it('reauthorizes the current Grok account from a single SSO token', async () => {
+    const credentials = { access_token: 'new-access', refresh_token: 'new-refresh' }
+    const updated = { ...account, credentials }
+    applyOAuthCredentialsMock.mockResolvedValue(updated)
+    const wrapper = mountModal(account)
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="oauth-flow"]').attributes('data-show-refresh-token-option')).toBe('true')
+    expect(wrapper.get('[data-testid="oauth-flow"]').attributes('data-show-sso-option')).toBe('true')
+    await wrapper.get('[data-testid="emit-import-sso"]').trigger('click')
+    await flushPromises()
+
+    expect(applyOAuthCredentialsMock).toHaveBeenCalledWith(55, {
+      type: 'oauth',
+      credentials,
+      extra
+    })
+    expect(wrapper.emitted('reauthorized')?.[0]?.[0]).toEqual(updated)
   })
 
   it('keeps only unbound or same-account mailboxes for OpenAI Login re-auth', async () => {

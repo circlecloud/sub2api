@@ -51,6 +51,8 @@ vi.mock('vue-i18n', async () => {
     'usage.totalTokens': 'Total Tokens',
     'usage.thinkingTokens': 'Thinking Tokens',
     'usage.thinkingTokensShort': 'Think',
+    'usage.contextUsagePercentage': 'Context Usage Percentage',
+    'usage.contextWindow': 'Current Model Context',
     'usage.cacheTtlOverriddenHint': 'Cache TTL Override enabled',
     'usage.cacheTtlOverriddenLabel': 'TTL Override',
     'usage.cacheTtlOverridden5m': 'Billed as 5m',
@@ -344,6 +346,95 @@ describe('UsageTokenCell', () => {
     expect(tooltip.classes()).not.toContain('-translate-x-full')
     expect(tooltip.classes()).not.toContain('-translate-y-1/2')
     wrapper.unmount()
+  })
+
+  it('shows Kiro context usage percentage and current model context in token details when present', async () => {
+    const wrapper = mount(UsageTokenCell, {
+      props: {
+        row: {
+          ...baseRow(),
+          input_tokens: 75_000,
+          cache_read_tokens: 0,
+          image_count: 0,
+          image_size: null,
+          billing_mode: 'token',
+          image_output_tokens: 0,
+          context_usage_percentage: 37.5,
+        },
+      },
+      global: {
+        stubs: {
+          Icon: true,
+          Teleport: true,
+        },
+      },
+    })
+
+    await wrapper.find('.group.relative').trigger('mouseenter')
+    await nextTick()
+
+    expect(wrapper.text()).toContain('Context Usage Percentage')
+    expect(wrapper.text()).toContain('37.5%')
+    expect(wrapper.text()).toContain('Current Model Context')
+    expect(wrapper.text()).toContain('200K')
+  })
+
+  it('formats current model context with M suffix when it reaches one million', async () => {
+    const wrapper = mount(UsageTokenCell, {
+      props: {
+        row: {
+          ...baseRow(),
+          input_tokens: 375_000,
+          image_count: 0,
+          image_size: null,
+          billing_mode: 'token',
+          image_output_tokens: 0,
+          context_usage_percentage: 37.5,
+        },
+      },
+      global: {
+        stubs: {
+          Icon: true,
+          Teleport: true,
+        },
+      },
+    })
+
+    await wrapper.find('.group.relative').trigger('mouseenter')
+    await nextTick()
+
+    expect(wrapper.text()).toContain('Current Model Context')
+    expect(wrapper.text()).toContain('1M')
+  })
+
+  it('includes cached input when deriving current model context from context usage percentage', async () => {
+    const wrapper = mount(UsageTokenCell, {
+      props: {
+        row: {
+          ...baseRow(),
+          input_tokens: 25_000,
+          cache_read_tokens: 50_000,
+          cache_creation_tokens: 0,
+          image_count: 0,
+          image_size: null,
+          billing_mode: 'token',
+          image_output_tokens: 0,
+          context_usage_percentage: 37.5,
+        },
+      },
+      global: {
+        stubs: {
+          Icon: true,
+          Teleport: true,
+        },
+      },
+    })
+
+    await wrapper.find('.group.relative').trigger('mouseenter')
+    await nextTick()
+
+    expect(wrapper.text()).toContain('Current Model Context')
+    expect(wrapper.text()).toContain('200K')
   })
 
   it('does not show route suffix for non-image rows', () => {

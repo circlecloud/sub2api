@@ -1047,6 +1047,9 @@ function isMissingDefaultPrice(value: unknown): boolean {
 }
 
 function pricingDefaultPriceError(entry: PricingFormEntry): string | null {
+  if (entry.billing_mode === 'credit' && isMissingDefaultPrice(entry.per_request_price)) {
+    return t('admin.channels.form.creditPriceRequired', 'credit 计费模式必须设置 USD / upstream credit 单价')
+  }
   if ((entry.billing_mode === 'per_request' || entry.billing_mode === 'image') &&
       isMissingDefaultPrice(entry.per_request_price) &&
       (!entry.intervals || entry.intervals.length === 0)) {

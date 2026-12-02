@@ -51,9 +51,21 @@
         <span>{{ webClientBadge.label }}</span>
       </span>
     </div>
-    <!-- Row 2: Plan type + Privacy mode (only if either exists) -->
-    <div v-if="planLabel || privacyBadge" class="inline-flex items-center overflow-hidden rounded-md">
-      <span v-if="planLabel" :class="['inline-flex items-center gap-1 px-1.5 py-1', planBadgeClass]">
+    <!-- Row 2: Plan type + Account attributes -->
+    <div
+      v-if="secondaryBadgeKeys.length > 0"
+      data-testid="account-attributes-row"
+      class="inline-flex items-center overflow-hidden rounded-md"
+    >
+      <span
+        v-if="planLabel"
+        data-testid="plan-badge"
+        :class="[
+          'inline-flex items-center gap-1 px-1.5 py-1',
+          planBadgeClass,
+          secondaryBadgeRoundClass('plan')
+        ]"
+      >
         <GrokFreeIcon
           v-if="isGrokFreePlan"
           data-testid="grok-free-plan-icon"
@@ -68,14 +80,42 @@
         <span>{{ planLabel }}</span>
       </span>
       <span
+        v-if="kiroOverageBadge"
+        data-testid="kiro-overage-badge"
+        :class="[
+          'inline-flex items-center gap-1 px-1.5 py-1',
+          kiroOverageBadge.class,
+          secondaryBadgeRoundClass('kiro-overage')
+        ]"
+        :title="kiroOverageBadge.title"
+      >
+        <span>{{ kiroOverageBadge.label }}</span>
+      </span>
+      <span
         v-if="privacyBadge"
-        :class="['inline-flex items-center gap-1 px-1.5 py-1', privacyBadge.class]"
+        :class="[
+          'inline-flex items-center gap-1 px-1.5 py-1',
+          privacyBadge.class,
+          secondaryBadgeRoundClass('privacy')
+        ]"
         :title="privacyBadge.title"
       >
         <svg class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
           <path stroke-linecap="round" stroke-linejoin="round" :d="privacyBadge.icon" />
         </svg>
         <span>{{ privacyBadge.label }}</span>
+      </span>
+      <span
+        v-if="type !== 'apikey' && compactState"
+        :class="[
+          'inline-flex items-center px-1.5 py-1',
+          compactClass,
+          secondaryBadgeRoundClass('compact')
+        ]"
+        :title="compactTitle"
+        aria-label="Compact"
+      >
+        Compact
       </span>
     </div>
     <!-- Row 3: Paid subscription expiration -->
@@ -121,6 +161,7 @@ interface Props {
   planType?: string
   privacyMode?: string
   subscriptionExpiresAt?: string
+  kiroOverageStatus?: string | null
   compactState?: 'supported' | 'unsupported' | 'unknown' | null
   compactClass?: string
   compactTitle?: string
@@ -179,6 +220,13 @@ const planLabel = computed(() => {
   if (props.platform === 'openai') {
     const label = openAIPlanTypeLabel(props.planType)
     if (label) return label
+  }
+  const lower = props.planType?.toLowerCase() || ''
+  if (props.platform === 'kiro') {
+    if (lower.includes('power')) return 'Power'
+    if (lower.includes('pro+')) return 'Pro+'
+    if (lower.includes('pro')) return 'Pro'
+    if (lower.includes('free')) return 'Free'
   }
   switch (normalizedPlanType.value) {
     case 'plus':
@@ -356,6 +404,32 @@ const planBadgeClass = computed(() => {
   return typeClass.value
 })
 
+const kiroOverageBadge = computed(() => {
+  if (props.platform !== 'kiro' || !props.kiroOverageStatus) {
+    return null
+  }
+  const status = props.kiroOverageStatus.trim().toUpperCase()
+  if (status === 'ENABLED') {
+    return {
+      label: t('admin.accounts.kiro.overage'),
+      title: t('admin.accounts.kiro.overageTitle'),
+      class: 'bg-purple-100 text-purple-600 dark:bg-purple-900/30 dark:text-purple-400'
+    }
+  }
+  if (status === 'DISABLED') {
+    return {
+      label: t('admin.accounts.kiro.overage'),
+      title: t('admin.accounts.kiro.overageNotStartedTitle'),
+      class: 'bg-gray-200 text-gray-600 dark:bg-gray-800 dark:text-gray-500'
+    }
+  }
+  return {
+    label: status,
+    title: status,
+    class: 'bg-gray-200 text-gray-600 dark:bg-gray-800 dark:text-gray-500'
+  }
+})
+
 const buildValidLocalDate = (year: number, month: number, day: number): Date | null => {
   const localDate = new Date(0)
   localDate.setHours(12, 0, 0, 0)
@@ -445,4 +519,23 @@ const privacyBadge = computed(() => {
       return null
   }
 })
+
+type SecondaryBadgeKey = 'plan' | 'kiro-overage' | 'privacy' | 'compact'
+
+const secondaryBadgeKeys = computed<SecondaryBadgeKey[]>(() => {
+  const keys: SecondaryBadgeKey[] = []
+  if (planLabel.value) keys.push('plan')
+  if (kiroOverageBadge.value) keys.push('kiro-overage')
+  if (privacyBadge.value) keys.push('privacy')
+  if (props.type !== 'apikey' && props.compactState) keys.push('compact')
+  return keys
+})
+
+const secondaryBadgeRoundClass = (key: SecondaryBadgeKey) => {
+  const keys = secondaryBadgeKeys.value
+  if (keys.length === 1) return 'rounded-md'
+  if (keys[0] === key) return 'rounded-l-md'
+  if (keys[keys.length - 1] === key) return 'rounded-r-md'
+  return ''
+}
 </script>

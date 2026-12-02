@@ -261,6 +261,13 @@ type AnthropicEventToResponsesState struct {
 	cacheCreationInputTokensFromDetails bool
 
 	StopReason string
+
+	ContextWindow          int
+	ContextUsagePercentage *float64
+	ContextUsageEstimated  bool
+	ContextWindowModel     string
+	ContextWindowSource    string
+	CreditCost             float64
 }
 
 // NewAnthropicEventToResponsesState returns an initialised stream state.
@@ -298,6 +305,10 @@ func AnthropicEventToResponsesEvents(
 	evt *AnthropicStreamEvent,
 	state *AnthropicEventToResponsesState,
 ) []ResponsesStreamEvent {
+	if evt == nil || state == nil {
+		return nil
+	}
+
 	switch evt.Type {
 	case "message_start":
 		return anthToResHandleMessageStart(evt, state)
@@ -319,7 +330,7 @@ func AnthropicEventToResponsesEvents(
 // FinalizeAnthropicResponsesStream emits synthetic termination events if the
 // stream ended without a proper message_stop.
 func FinalizeAnthropicResponsesStream(state *AnthropicEventToResponsesState) []ResponsesStreamEvent {
-	if !state.CreatedSent || state.CompletedSent {
+	if state == nil || !state.CreatedSent || state.CompletedSent {
 		return nil
 	}
 
@@ -509,7 +520,7 @@ func anthToResHandleContentBlockDelta(evt *AnthropicStreamEvent, state *Anthropi
 		})}
 
 	case "input_json_delta":
-		if evt.Delta.PartialJSON == "" {
+		if evt.Delta.PartialJSON == "" || state.CurrentItemType != "function_call" {
 			return nil
 		}
 		// A real delta supersedes whatever content_block_start carried; keeping
@@ -678,7 +689,7 @@ func seedToolArguments(input json.RawMessage) string {
 }
 
 func closeCurrentResponsesItem(state *AnthropicEventToResponsesState) []ResponsesStreamEvent {
-	if state.CurrentItemType == "" {
+	if state == nil || state.CurrentItemType == "" {
 		return nil
 	}
 
@@ -777,6 +788,24 @@ func makeResponsesCompletedEvent(
 		}
 	}
 	usage.OutputTokensDetails = responsesReasoningTokensDetails(state.ReasoningTokens, state.OutputTokens)
+	if state.ContextWindow > 0 {
+		usage.ContextWindow = state.ContextWindow
+	}
+	if state.ContextUsagePercentage != nil {
+		usage.ContextUsagePercentage = state.ContextUsagePercentage
+	}
+	if state.ContextUsageEstimated {
+		usage.ContextUsageEstimated = true
+	}
+	if state.ContextWindowModel != "" {
+		usage.ContextWindowModel = state.ContextWindowModel
+	}
+	if state.ContextWindowSource != "" {
+		usage.ContextWindowSource = state.ContextWindowSource
+	}
+	if state.CreditCost > 0 {
+		usage.CreditCost = state.CreditCost
+	}
 
 	eventType := "response.completed"
 	if status == "incomplete" {

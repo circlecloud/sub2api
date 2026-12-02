@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/stretchr/testify/require"
 )
 
@@ -185,6 +186,29 @@ WHERE ns.nspname = 'public'
 	requireColumn(t, tx, "user_allowed_groups", "created_at", "timestamp with time zone", 0, false)
 }
 
+func TestMigrationsRunner_CompositeRoutesUseApplicationPlatformCatalog(t *testing.T) {
+	tx := testTx(t)
+
+	var groupID int64
+	require.NoError(t, tx.QueryRowContext(context.Background(), "SELECT id FROM groups ORDER BY id LIMIT 1").Scan(&groupID))
+
+	var routeID int64
+	require.NoError(t, tx.QueryRowContext(context.Background(), `
+INSERT INTO composite_model_routes (group_id, public_model, target_platform, upstream_model)
+VALUES ($1, 'integration/kiro', 'kiro', 'claude-sonnet-4.6')
+RETURNING id
+`, groupID).Scan(&routeID))
+	require.Positive(t, routeID)
+
+	// The database permits platform identifiers; the application validates the catalog.
+	require.True(t, domain.IsConcretePlatform(domain.PlatformKiro))
+	require.False(t, domain.IsConcretePlatform("unknown"))
+	_, err := tx.ExecContext(context.Background(), `
+INSERT INTO composite_model_routes (group_id, public_model, target_platform, upstream_model)
+VALUES ($1, 'integration/unknown', 'unknown', 'unknown-model')
+`, groupID)
+	require.NoError(t, err)
+}
 func TestMigrationsRunner_AuthIdentityAndPaymentSchemaStayAligned(t *testing.T) {
 	tx := testTx(t)
 

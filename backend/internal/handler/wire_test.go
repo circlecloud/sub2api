@@ -78,3 +78,42 @@ func TestProvideAdminSettingHandlerInjectsOpenAIModelListService(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 	require.Equal(t, 0, resp.Code)
 }
+
+func TestProvideAdminSettingHandlerWithOpenAIStreamRectifierAdaptiveStatusProviderInjectsProvider(t *testing.T) {
+	provider := stubOpenAIStreamRectifierAdaptiveStatusProvider{decision: service.OpenAIStreamRectifierAdaptiveDecision{Source: "provider-test"}}
+	settingHandler := ProvideAdminSettingHandlerWithOpenAIStreamRectifierAdaptiveStatusProvider(
+		service.NewSettingService(nil, &config.Config{}),
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		provider,
+		nil,
+		nil,
+		nil,
+	)
+
+	require.NotNil(t, settingHandler)
+	router := gin.New()
+	router.GET("/adaptive-status", settingHandler.GetOpenAIStreamRectifierAdaptiveStatus)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/adaptive-status", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var resp response.Response
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	payloadBytes, err := json.Marshal(resp.Data)
+	require.NoError(t, err)
+	var status dto.OpenAIStreamRectifierAdaptiveStatus
+	require.NoError(t, json.Unmarshal(payloadBytes, &status))
+	require.Equal(t, "provider-test", status.Source)
+}

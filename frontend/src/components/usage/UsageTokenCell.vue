@@ -214,6 +214,14 @@
                 <span class="text-gray-400">{{ t('usage.imageOutputTokens') }}</span>
                 <span class="font-medium text-white">{{ formatInteger(row.image_output_tokens) }}</span>
               </div>
+              <div v-if="hasContextUsagePercentage" class="flex items-center justify-between gap-4">
+                <span class="text-gray-400">{{ t('usage.contextUsagePercentage') }}</span>
+                <span class="font-medium text-white">{{ formatPercentage(row.context_usage_percentage) }}</span>
+              </div>
+              <div v-if="hasCurrentModelContextWindow" class="flex items-center justify-between gap-4">
+                <span class="text-gray-400">{{ t('usage.contextWindow') }}</span>
+                <span class="font-medium text-white">{{ formatContextWindow(currentModelContextWindow) }}</span>
+              </div>
             </div>
           </div>
 
@@ -317,6 +325,7 @@ interface UsageTokenRow {
   billing_mode?: string | null
   upstream_endpoint?: string | null
   image_output_tokens: number
+  context_usage_percentage?: number | null
 }
 
 const props = defineProps<{
@@ -351,6 +360,19 @@ const outputTextTokens = computed(() => {
   )
 })
 const displayImageSize = computed(() => formatImageBillingSize(props.row, t))
+const hasContextUsagePercentage = computed(() => Number.isFinite(Number(props.row.context_usage_percentage)))
+const currentModelContextWindow = computed(() => {
+  const percentage = Number(props.row.context_usage_percentage)
+  // 上下文总量 = 非缓存输入 + 缓存读取 + 缓存写入（input_tokens 不含缓存部分）。
+  const contextTokens =
+    Number(props.row.input_tokens || 0) +
+    Number(props.row.cache_read_tokens || 0) +
+    Number(props.row.cache_creation_tokens || 0)
+  if (!Number.isFinite(percentage) || percentage <= 0 || !Number.isFinite(contextTokens) || contextTokens <= 0) return null
+  const window = Math.round((contextTokens * 100) / percentage)
+  return window > 0 ? window : null
+})
+const hasCurrentModelContextWindow = computed(() => currentModelContextWindow.value !== null)
 const totalTokens = computed(() =>
   (props.row.input_tokens || 0) +
   (props.row.output_tokens || 0) +
@@ -359,6 +381,19 @@ const totalTokens = computed(() =>
 )
 
 const formatInteger = (value: number | null | undefined): string => (value ?? 0).toLocaleString()
+const formatPercentage = (value: number | null | undefined): string => {
+  const numeric = Number(value)
+  if (!Number.isFinite(numeric)) return '-'
+  return `${numeric.toLocaleString(undefined, { maximumFractionDigits: 2 })}%`
+}
+const formatContextWindow = (value: number | null | undefined): string => {
+  const numeric = Number(value)
+  if (!Number.isFinite(numeric) || numeric <= 0) return '-'
+  const base = numeric >= 1_000_000 ? 1_000_000 : 1_000
+  const suffix = numeric >= 1_000_000 ? 'M' : 'K'
+  const compact = numeric / base
+  return `${compact.toLocaleString(undefined, { maximumFractionDigits: 1 })}${suffix}`
+}
 
 const showTokenTooltip = async (event: MouseEvent) => {
   const target = event.currentTarget as HTMLElement

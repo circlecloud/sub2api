@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/stretchr/testify/require"
 )
 
@@ -91,8 +92,62 @@ func TestAccountAvailableModelDescriptors_OpenAIOAuthUsesConfiguredPaidModelIDsF
 	}
 }
 
+func TestAccountAvailableModelDescriptors_OpenAIDefaultCatalogByTier(t *testing.T) {
+	ctx := context.Background()
+	svc := newKiroTestSettingService(newKiroTestSettingRepo())
+	defaults := defaultOpenAIModelListSettings()
+	for _, accountType := range []string{AccountTypeOAuth, AccountTypeWeb} {
+		for _, plan := range []string{"free", "plus", "unknown", ""} {
+			t.Run(accountType+"/"+plan, func(t *testing.T) {
+				account := &Account{Platform: PlatformOpenAI, Type: accountType, Credentials: map[string]any{"plan_type": plan}}
+				want := defaults.PaidModelIDs
+				if plan == "free" {
+					want = defaults.FreeModelIDs
+				}
+				if accountType == AccountTypeWeb {
+					want = []string{"gpt-image-2", "gpt-image-2.5"}
+				}
+				require.Equal(t, want, AccountAvailableModelIDs(ctx, svc, account))
+				require.Equal(t, want, accountAvailableModelDescriptorIDs(AccountModelCandidateDescriptors(ctx, svc, account)))
+			})
+		}
+	}
+}
 
+func TestAccountAvailableModelDescriptors_SetupTokenUsesDefaultPaidCatalog(t *testing.T) {
+	ctx := context.Background()
+	svc := newKiroTestSettingService(newKiroTestSettingRepo())
+	require.NoError(t, svc.UpdateOpenAIModelListSettings(ctx, &OpenAIModelListSettings{
+		FreeModelIDs: []string{"custom-free"}, PaidModelIDs: []string{"custom-paid"},
+	}))
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeSetupToken, Credentials: map[string]any{"plan_type": "free"}}
+	require.False(t, IsOpenAIModelListAccount(account))
+	want := defaultOpenAIModelListSettings().PaidModelIDs
+	got := svc.OpenAIModelIDsForAccount(ctx, account)
+	require.Equal(t, want, got)
+	got[0] = "mutated"
+	require.Equal(t, want, AccountAvailableModelIDs(ctx, svc, account))
+}
 
+func TestOpenAIImageBackendModelIDsForModelsList_DefaultsAndMappingRestrictions(t *testing.T) {
+	ctx := context.Background()
+	want := []string{"gpt-image-2", "gpt-image-2.5"}
+	require.Equal(t, want, OpenAIImageBackendModelIDsForModelsList(ctx, nil))
+	for _, mapping := range []string{`{}`, `{"gpt-image-*":"auto"}`, `{"custom-image":"auto","gpt-image-*":"auto"}`} {
+		repo := newKiroTestSettingRepo()
+		repo.data[SettingKeyOpenAIImageBackendModelMappingConfig] = `{"default_model":"auto","model_mapping":` + mapping + `}`
+		svc := newKiroTestSettingService(repo)
+		got := OpenAIImageBackendModelIDsForModelsList(ctx, svc)
+		if mapping == `{"custom-image":"auto","gpt-image-*":"auto"}` {
+			require.Equal(t, []string{"custom-image"}, got)
+		} else {
+			require.Equal(t, want, got)
+		}
+	}
+	items := availableModelDescriptorsFromOpenAIModelIDs([]string{"gpt-image-2.5", "gpt-reserve"})
+	require.Equal(t, genericAvailableModelDescriptor("gpt-image-2.5"), items[0])
+	require.Equal(t, genericAvailableModelDescriptor("gpt-reserve"), items[1])
+}
 
 func TestAccountAvailableModelDescriptors_OpenAIAPIKeyKeepsDefaultModels(t *testing.T) {
 	ctx := context.Background()

@@ -309,6 +309,17 @@ func TestSchedulerRebuildBatchSharesOpenAIPlatformQuery(t *testing.T) {
 	const groupID int64 = 209
 	single := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
 	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeForced}
+	cache := newBatchSnapshotCache()
+	repo := newBatchAccountQueryRepo()
+	svc := newBatchQueryTestService(cache, repo, config.RunModeStandard)
+
+	require.NoError(t, svc.rebuildBuckets(context.Background(), []SchedulerBucket{single, forced}, "candidate-scope"))
+	require.Zero(t, repo.callCount(batchAccountQueryKey{groupID: groupID, platform: PlatformOpenAI, mixed: true}))
+	require.Equal(t, 1, repo.callCount(batchAccountQueryKey{groupID: groupID, platform: PlatformOpenAI}))
+}
+
+func TestSchedulerRebuildBatchReusesAccountPayloadForSingleForced(t *testing.T) {
+	const groupID int64 = 211
 	single := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeSingle}
 	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeForced}
 	cache := newBatchSnapshotAccountIDCache()
@@ -529,7 +540,8 @@ func TestSchedulerRebuildBatchKeepsMixedAndDifferentKeysIndependent(t *testing.T
 	require.Equal(t, 2, repo.callCount(batchAccountQueryKey{groupID: groupID, platform: PlatformAnthropic, mixed: true}))
 	require.Equal(t, 1, repo.callCount(batchAccountQueryKey{groupID: groupID + 1, platform: PlatformAnthropic, mixed: true}))
 	require.Equal(t, 1, repo.callCount(batchAccountQueryKey{groupID: groupID, platform: PlatformGemini}))
-	require.Equal(t, 2, repo.callCount(batchAccountQueryKey{platform: PlatformOpenAI}), "group0 and a negative historical group must not share")
+	require.Zero(t, repo.callCount(batchAccountQueryKey{platform: PlatformOpenAI, mixed: true}))
+	require.Equal(t, 2, repo.callCount(batchAccountQueryKey{platform: PlatformOpenAI}))
 	for _, bucket := range buckets {
 		locks, attempts, version, _ := cache.bucketState(bucket)
 		require.Equal(t, 1, locks, bucket.String())
@@ -546,6 +558,7 @@ func TestSchedulerRebuildBatchKeepsSimpleModeBucketGroupsIndependent(t *testing.
 	svc := newBatchQueryTestService(cache, repo, config.RunModeSimple)
 
 	require.NoError(t, svc.rebuildBuckets(context.Background(), []SchedulerBucket{single, forced}, "test"))
+	require.Zero(t, repo.callCount(batchAccountQueryKey{platform: PlatformOpenAI, mixed: true}))
 	require.Equal(t, 2, repo.callCount(batchAccountQueryKey{platform: PlatformOpenAI}))
 }
 

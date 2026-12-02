@@ -496,6 +496,14 @@ export default {
         weekly:      '周限额 (USD)',
         monthly:     '月限额 (USD, 30天滚动)',
         placeholder: '不限',
+        platforms: {
+          anthropic: 'Anthropic',
+          openai: 'OpenAI',
+          gemini: 'Gemini',
+          antigravity: 'Antigravity',
+          grok: 'Grok',
+          kiro: 'Kiro',
+        },
       },
       claudeCode: {
         title: 'Claude Code 设置',

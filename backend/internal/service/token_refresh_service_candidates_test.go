@@ -297,6 +297,29 @@ func TestTokenRefreshService_RefreshFailureDoesNotCallPrivacy(t *testing.T) {
 	}
 }
 
+func TestTokenRefreshService_RegistersProxyAwareOpenAIAndKiroRefreshers(t *testing.T) {
+	resolver := &ProxyResolver{}
+	kiroOAuthService := NewKiroOAuthService(nil)
+	svc := NewTokenRefreshService(nil, nil, nil, nil, nil, kiroOAuthService, nil, nil, &config.Config{}, nil, nil, resolver)
+
+	require.Same(t, resolver, svc.proxyResolver)
+	require.Same(t, resolver, kiroOAuthService.proxyResolver)
+
+	var foundKiro bool
+	for _, registration := range svc.registrations {
+		switch refresher := registration.refresher.(type) {
+		case *OpenAITokenRefresher:
+			require.Same(t, resolver, refresher.proxyResolver)
+		case *KiroTokenRefresher:
+			foundKiro = true
+			require.Equal(t, PlatformKiro, registration.platform)
+			require.Same(t, refresher, registration.executor, "Kiro refresher and executor must share one registry entry")
+			require.Same(t, resolver, refresher.kiroOAuthService.proxyResolver)
+		}
+	}
+	require.True(t, foundKiro, "Kiro OAuth accounts must be included in background token refresh registry")
+}
+
 func TestTokenRefreshService_SetProxyResolverNilSafe(t *testing.T) {
 	var nilService *TokenRefreshService
 	require.NotPanics(t, func() { nilService.SetProxyResolver(nil) })

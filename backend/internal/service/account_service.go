@@ -195,6 +195,12 @@ type AccountListFilters struct {
 
 type AccountBulkFilter = AccountListFilters
 
+type BulkAccountTargetPreview struct {
+	Count        int64                          `json:"count"`
+	Platforms    []string                       `json:"platforms"`
+	Types        []string                       `json:"types"`
+	Capabilities *BulkAccountTargetCapabilities `json:"capabilities,omitempty"`
+}
 
 type BulkAccountTargetRef struct {
 	ID               int64  `json:"id"`

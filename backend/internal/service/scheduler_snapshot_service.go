@@ -858,16 +858,12 @@ func (s *SchedulerSnapshotService) handleBulkAccountEvent(ctx context.Context, p
 			continue
 		}
 		accountGroupIDs := s.normalizeGroupIDs(account.GroupIDs)
-		switch {
-		case account.Platform != PlatformAntigravity && isConcreteRequestPlatform(account.Platform):
-			addPlatformGroups(account.Platform, accountGroupIDs)
-		case account.Platform == PlatformAntigravity:
-			// 批量更新可能刚关闭 mixed_scheduling，仍需清理两个兼容平台的旧快照。
-			addPlatformGroups(PlatformAntigravity, accountGroupIDs)
-			addPlatformGroups(PlatformAnthropic, accountGroupIDs)
-			addPlatformGroups(PlatformGemini, accountGroupIDs)
-		default:
+		platforms, ok := bulkAccountEventRebuildPlatforms(account.Platform)
+		if !ok {
 			return s.rebuildByGroupIDs(ctx, rebuildGroupIDs, "account_bulk_change", seen)
+		}
+		for _, platform := range platforms {
+			addPlatformGroups(platform, accountGroupIDs)
 		}
 	}
 
@@ -897,6 +893,17 @@ func (s *SchedulerSnapshotService) handleBulkAccountEvent(ctx context.Context, p
 		buckets = append(buckets, s.bucketsForPlatform(platform, platformGroupIDs, seen)...)
 	}
 	return s.rebuildBuckets(ctx, buckets, "account_bulk_change")
+}
+
+func bulkAccountEventRebuildPlatforms(platform string) ([]string, bool) {
+	if platform == PlatformAntigravity {
+		// 批量更新可能刚关闭 mixed_scheduling，仍需清理两个兼容平台的旧快照。
+		return []string{PlatformAntigravity, PlatformAnthropic, PlatformGemini}, true
+	}
+	if isConcreteRequestPlatform(platform) {
+		return []string{platform}, true
+	}
+	return nil, false
 }
 
 func (s *SchedulerSnapshotService) handleAccountEvent(ctx context.Context, accountID *int64, payload map[string]any, seen map[batchSeenKey]struct{}) error {

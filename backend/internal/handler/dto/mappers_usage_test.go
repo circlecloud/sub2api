@@ -2,8 +2,10 @@ package dto
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )

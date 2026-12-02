@@ -38,6 +38,7 @@ const (
 	// PlatformCline 是 Cline API（多模型聚合，OpenAI 兼容 Chat Completions；按量积分计费，
 	// 另有 ClinePass 订阅）。
 	PlatformCline     = "cline"
+	PlatformKiro      = "kiro"
 	PlatformComposite = "composite"
 )
 
@@ -109,6 +110,35 @@ const (
 // AntigravityGemini31ProAgentModel is the upstream route for Gemini 3.1 Pro High.
 const AntigravityGemini31ProAgentModel = "gemini-pro-agent"
 
+// DefaultKiroFreeModelIDs 是 Kiro Free 当前上游返回的可用模型列表，保持上游顺序。
+var DefaultKiroFreeModelIDs = []string{
+	"auto",
+	"claude-sonnet-4.5",
+	"claude-sonnet-4",
+	"claude-haiku-4.5",
+	"deepseek-3.2",
+	"minimax-m2.5",
+	"minimax-m2.1",
+	"glm-5",
+	"qwen3-coder-next",
+}
+
+// DefaultKiroPaidModelIDs 是 Kiro Paid/未知账号默认可用模型列表，保持产品展示顺序。
+var DefaultKiroPaidModelIDs = []string{
+	"auto",
+	"claude-opus-4.7",
+	"claude-opus-4.6",
+	"claude-sonnet-4.6",
+	"claude-opus-4.5",
+	"claude-sonnet-4.5",
+	"claude-sonnet-4",
+	"claude-haiku-4.5",
+	"deepseek-3.2",
+	"minimax-m2.5",
+	"minimax-m2.1",
+	"glm-5",
+	"qwen3-coder-next",
+}
 
 // DefaultAntigravityModelMapping 是 Antigravity 平台的默认模型映射
 // 当账号未配置 model_mapping 时使用此默认值

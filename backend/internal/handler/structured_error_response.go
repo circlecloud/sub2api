@@ -13,6 +13,17 @@ const (
 	openAIStatusClientClosedRequest    = 499
 )
 
+func kiroAccountQueueErrorReason(err error) string {
+	switch {
+	case errors.Is(err, service.ErrKiroAccountQueueTooLong):
+		return errorReasonKiroAccountQueueFull
+	case errors.Is(err, service.ErrKiroAccountQueueTimeout):
+		return errorReasonKiroAccountQueueTimeout
+	default:
+		return ""
+	}
+}
+
 func structuredErrorPayload(errType, message, reason string, metadata gin.H) gin.H {
 	payload := gin.H{
 		"type":    errType,
@@ -231,6 +242,22 @@ func (h *OpenAIGatewayHandler) handleOpenAIAccountSelectRequestAbort(c *gin.Cont
 		return true
 	}
 	return h.handleOpenAIKiroQueueLimitError(c, err, streamStarted)
+}
+
+func (h *OpenAIGatewayHandler) handleOpenAIKiroQueueLimitError(c *gin.Context, err error, streamStarted bool) bool {
+	if !service.IsKiroAccountQueueLimitError(err) {
+		return false
+	}
+	h.handleStreamingAwareErrorWithMetadata(c, http.StatusTooManyRequests, "rate_limit_error", service.KiroAccountQueueTooLongClientMessage, kiroAccountQueueErrorReason(err), nil, streamStarted)
+	return true
+}
+
+func (h *OpenAIGatewayHandler) handleAnthropicKiroQueueLimitError(c *gin.Context, err error, streamStarted bool) bool {
+	if !service.IsKiroAccountQueueLimitError(err) {
+		return false
+	}
+	h.anthropicStreamingAwareErrorWithMetadata(c, http.StatusTooManyRequests, "rate_limit_error", service.KiroAccountQueueTooLongClientMessage, kiroAccountQueueErrorReason(err), nil, streamStarted)
+	return true
 }
 
 func (h *OpenAIGatewayHandler) anthropicErrorResponseWithMetadata(c *gin.Context, status int, errType, message, reason string, metadata gin.H) {

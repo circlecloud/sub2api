@@ -275,6 +275,44 @@ func resolveOpenAIUsageBillingRequestID(ctx context.Context, upstreamRequestID s
 	return resolveUsageBillingRequestID(ctx, upstreamRequestID)
 }
 
+func applyKiroUpstreamUsageRate(account *Account, metric *UpstreamUsageMetric, cost *CostBreakdown) {
+	if account == nil || account.Platform != PlatformKiro || metric == nil || cost == nil || metric.Quantity <= 0 {
+		return
+	}
+	metric.USDPerUnit = cost.TotalCost / metric.Quantity
+}
+
+func resolveKiroCreditCostBreakdown(ctx context.Context, resolver *ModelPricingResolver, settingService *SettingService, group *Group, billingModel string, creditCost *float64, multiplier float64) *CostBreakdown {
+	quantity := 0.0
+	if creditCost != nil {
+		quantity = *creditCost
+	}
+	if quantity < 0 {
+		quantity = 0
+	}
+	if multiplier < 0 {
+		multiplier = 0
+	}
+
+	usdPerUnit := 0.0
+	if resolver != nil && group != nil {
+		groupID := group.ID
+		if resolved := resolver.Resolve(ctx, PricingInput{Model: billingModel, GroupID: &groupID}); resolved != nil && resolved.Source == PricingSourceChannel && resolved.Mode == BillingModeCredit {
+			usdPerUnit = resolved.CreditUSDPerUnit
+		}
+	}
+	if usdPerUnit <= 0 {
+		usdPerUnit = defaultKiroCreditUSDRate
+		if settingService != nil {
+			usdPerUnit = settingService.GetKiroCreditUSDRate(ctx)
+		}
+	}
+
+	cost := creditCostBreakdown(quantity, usdPerUnit, multiplier)
+	cost.BillingMode = string(BillingModeCredit)
+	return cost
+}
+
 func resolveUsageBillingPayloadFingerprint(ctx context.Context, requestPayloadHash string) string {
 	if payloadHash := strings.TrimSpace(requestPayloadHash); payloadHash != "" {
 		return payloadHash
@@ -789,6 +827,11 @@ func logResponseModelBillingApplied(component string, account *Account, requestI
 // recordUsageCore 是 RecordUsage 的核心实现。
 func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsageCoreInput) error {
 	result := input.Result
+	if strings.TrimSpace(result.UpstreamModel) == "" {
+		if resolvedModel, ok := ResolvedUpstreamModelFromContext(ctx); ok {
+			result.UpstreamModel = resolvedModel
+		}
+	}
 	apiKey := input.APIKey
 	user := input.User
 	account := input.Account
@@ -823,8 +866,9 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		requestedModel = input.OriginalModel
 	}
 
-	// 计算费用
-	cost := s.calculateRecordUsageCost(ctx, result, apiKey, billingModel, multiplier, imageMultiplier, pricingAt)
+	// 计算费用。Kiro 始终走 credit 计费，并允许渠道 credit 单价覆盖全局 Kiro 单价；
+	// 其他平台继续使用 token、图片及媒体计费路径。
+	cost := s.calculateRecordUsageCost(ctx, result, apiKey, account, billingModel, multiplier, imageMultiplier, pricingAt)
 	// response_model：按上游成功响应自报的模型计费（渠道显式开启才生效）。
 	// 采纳条件见 responseModelBillingDeclaration + hasIdentifiedResponseModelPricing
 	// + responseModelBillingAdoptable。任一条件不满足都静默回落基线，即开启本模式前的
@@ -836,7 +880,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		result.ImageCount > 0 || result.AudioUsage != nil || result.SearchCount > 0 || result.CacheStorageTokenHours > 0,
 	); responseModel != "" && !strings.EqualFold(responseModel, strings.TrimSpace(billingModel)) {
 		if identified, responseChannelPriced := s.hasIdentifiedResponseModelPricing(ctx, responseModel, apiKey); identified {
-			responseCost := s.calculateRecordUsageCost(ctx, result, apiKey, responseModel, multiplier, imageMultiplier, pricingAt)
+			responseCost := s.calculateRecordUsageCost(ctx, result, apiKey, account, responseModel, multiplier, imageMultiplier, pricingAt)
 			baselineChannelPriced := s.resolveChannelPricing(ctx, billingModel, apiKey) != nil
 			if responseModelBillingAdoptable(cost, responseCost, baselineChannelPriced, responseChannelPriced) {
 				// billingModel 到此为止只是定价查表的入参，后续流程只消费 cost，
@@ -846,6 +890,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 			}
 		}
 	}
+	applyKiroUpstreamUsageRate(account, result.UpstreamUsage, cost)
 
 	// 判断计费方式：订阅模式 vs 余额模式
 	isSubscriptionBilling := subscription != nil && apiKey.Group != nil && apiKey.Group.IsSubscriptionType()
@@ -862,15 +907,24 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	// 计算账号统计定价费用（使用最终上游模型匹配自定义规则）。纯存储费不是一次模型请求，
 	// 账号统计成本回落 total_cost（官方存储价）。
 	if apiKey.GroupID != nil && !isCacheStorageOnlyResult(result) {
+		// Anthropic's input_tokens excludes cache_read and cache_creation (billed separately);
+		// OpenAI gateway uses actualInputTokens which also excludes cache_read for the same reason.
+		accountStatsTokens := result.Usage.billingUsageTokens()
+		// 强制缓存计费已把 Kiro 全部输入转为 cache_read，与拆分前一致，无需合并。
+		if !input.ForceCacheBilling {
+			accountStatsTokens = mergeKiroCacheReadForAccountStats(account, accountStatsTokens)
+		}
 		applyAccountStatsCost(ctx, usageLog, s.channelService, s.billingService,
 			account.ID, *apiKey.GroupID, result.UpstreamModel, result.Model,
-			// Anthropic's input_tokens excludes cache_read and cache_creation (billed separately);
-			// OpenAI gateway uses actualInputTokens which also excludes cache_read for the same reason.
-			result.Usage.billingUsageTokens(),
+			accountStatsTokens,
 			cost.TotalCost-cacheStorageCost, pricingAt,
 			accountStatsLongContextPricingEnabled(nil), result.upstreamPriceFactor(),
 		)
 		addCacheStorageToAccountStatsCost(usageLog, cacheStorageCost)
+	}
+	if account.Platform == PlatformKiro && result.CreditCost != nil && usageLog.AccountStatsCost == nil {
+		kiroCreditAccountCost := cost.TotalCost
+		usageLog.AccountStatsCost = &kiroCreditAccountCost
 	}
 
 	simpleModeKeyRateLimitOnly := simpleModeKeyRateLimitBillingEnabled(s.cfg, apiKey)
@@ -1003,7 +1057,7 @@ func (s *GatewayService) QuoteUsageCost(ctx context.Context, input *RecordUsageI
 	}
 	multiplier, imageMultiplier, pricingAt := s.recordUsageMultipliers(ctx, input.APIKey, user, input.PricingAt)
 	billingModel := s.recordUsageBillingModel(ctx, input.APIKey, input.Result, input.ChannelUsageFields)
-	cost := s.calculateRecordUsageCost(ctx, input.Result, input.APIKey, billingModel, multiplier, imageMultiplier, pricingAt)
+	cost := s.calculateRecordUsageCost(ctx, input.Result, input.APIKey, input.Account, billingModel, multiplier, imageMultiplier, pricingAt)
 	if cost == nil {
 		return 0
 	}
@@ -1042,11 +1096,19 @@ func (s *GatewayService) calculateRecordUsageCost(
 	ctx context.Context,
 	result *ForwardResult,
 	apiKey *APIKey,
+	account *Account,
 	billingModel string,
 	multiplier float64,
 	imageMultiplier float64,
 	pricingAt time.Time,
 ) *CostBreakdown {
+	if account != nil && account.Platform == PlatformKiro {
+		var group *Group
+		if apiKey != nil {
+			group = apiKey.Group
+		}
+		return resolveKiroCreditCostBreakdown(ctx, s.resolver, s.settingService, group, billingModel, result.CreditCost, multiplier)
+	}
 	// 图片生成：渠道定价为 token 计费时走 token 路径，否则走图片计费。
 	// 分组按张计费开关只对专用图片端点生效，混合请求不受该开关影响。
 	if result.ImageCount > 0 {

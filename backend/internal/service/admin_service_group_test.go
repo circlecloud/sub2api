@@ -4,10 +4,13 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/stretchr/testify/require"
@@ -39,6 +42,7 @@ type groupRepoStubForAdmin struct {
 	clearedGroupIDs      []int64
 	bindErr              error
 	boundAccounts        map[int64][]int64
+
 	listWithFiltersCalls       int
 	listWithFiltersParams      pagination.PaginationParams
 	listWithFiltersPlatform    string
@@ -1051,6 +1055,32 @@ func TestAdminService_UpdateGroup_RejectsNegativeVideoRateMultiplier(t *testing.
 	})
 	require.Error(t, err)
 	require.Nil(t, repo.updated)
+}
+
+func TestAdminService_UpdateGroup_InvalidatesAuthCacheOnStatusChange(t *testing.T) {
+	existingGroup := &Group{
+		ID:             42,
+		Name:           "route",
+		Platform:       PlatformAnthropic,
+		Status:         StatusActive,
+		RateMultiplier: 1,
+	}
+	repo := &groupRepoStubForAdmin{getByID: existingGroup}
+	invalidator := &authCacheInvalidatorStub{}
+	svc := &adminServiceImpl{
+		groupRepo:            repo,
+		authCacheInvalidator: invalidator,
+	}
+
+	group, err := svc.UpdateGroup(context.Background(), existingGroup.ID, &UpdateGroupInput{
+		Status: StatusDisabled,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, group)
+	require.NotNil(t, repo.updated)
+	require.Equal(t, StatusDisabled, repo.updated.Status)
+	require.Equal(t, StatusDisabled, group.Status)
+	require.Equal(t, []int64{existingGroup.ID}, invalidator.groupIDs, "分组 Status 写入 auth snapshot，变更后必须失效 API Key 认证缓存")
 }
 
 func TestAdminService_UpdateGroup_InvalidatesAuthCacheOnRPMLimitChange(t *testing.T) {
@@ -2467,6 +2497,187 @@ func TestAdminService_BulkUpdateGroups_UpdatesImageGenerationControls(t *testing
 		require.True(t, updated.ImageRateIndependent)
 		require.InDelta(t, 0.75, updated.ImageRateMultiplier, 1e-12)
 	}
+}
+
+func TestAdminService_BulkUpdateGroups_CopiesAccountsFromSourceGroups(t *testing.T) {
+	repo := &groupRepoStubForAdmin{
+		getByIDMap: map[int64]*Group{
+			1:  {ID: 1, Name: "target-one", Platform: PlatformAnthropic, RateMultiplier: 1, Status: StatusActive},
+			2:  {ID: 2, Name: "target-two", Platform: PlatformAnthropic, RateMultiplier: 1, Status: StatusActive},
+			10: {ID: 10, Name: "source-one", Platform: PlatformAnthropic, RateMultiplier: 1, Status: StatusActive},
+			11: {ID: 11, Name: "source-two", Platform: PlatformAnthropic, RateMultiplier: 1, Status: StatusActive},
+		},
+		accountIDsByGroupIDs: map[int64][]int64{
+			10: {101, 102},
+			11: {102, 103},
+		},
+	}
+	svc := &adminServiceImpl{groupRepo: repo}
+
+	result, err := svc.BulkUpdateGroups(context.Background(), &BulkUpdateGroupsInput{
+		GroupIDs:  []int64{1, 2},
+		FieldMask: []string{"copy_accounts_from_group_ids"},
+		Patch: BulkUpdateGroupPatch{
+			CopyAccountsFromGroupIDs: []int64{10, 11},
+		},
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, 2, result.Success)
+	require.Equal(t, 0, result.Failed)
+	require.Empty(t, repo.updates, "复制账号不是分组配置字段，不应额外写 group 记录")
+	require.Equal(t, [][]int64{{10, 11}, {10, 11}}, repo.accountIDLookups)
+	require.Equal(t, []int64{1, 2}, repo.clearedGroupIDs)
+	require.Equal(t, []int64{101, 102, 103}, repo.boundAccounts[1])
+	require.Equal(t, []int64{101, 102, 103}, repo.boundAccounts[2])
+}
+
+func TestAdminService_CreateGroup_KiroRequireOAuthOnlyFiltersAPIKeyAccounts(t *testing.T) {
+	repo := &groupRepoStubForAdmin{
+		getByIDMap: map[int64]*Group{
+			10: {ID: 10, Name: "source", Platform: PlatformKiro, RateMultiplier: 1, Status: StatusActive},
+		},
+		accountIDsByGroupIDs: map[int64][]int64{10: {101, 102}},
+	}
+	accountRepo := &accountRepoStubForBulkUpdate{
+		getByIDsAccounts: []*Account{
+			{ID: 101, Platform: PlatformKiro, Type: AccountTypeAPIKey},
+			{ID: 102, Platform: PlatformKiro, Type: AccountTypeOAuth},
+		},
+	}
+	svc := &adminServiceImpl{groupRepo: repo, accountRepo: accountRepo}
+
+	group, err := svc.CreateGroup(context.Background(), &CreateGroupInput{
+		Name:                     "target",
+		Platform:                 PlatformKiro,
+		RateMultiplier:           1,
+		RequireOAuthOnly:         true,
+		CopyAccountsFromGroupIDs: []int64{10},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, group)
+	require.True(t, accountRepo.getByIDsCalled)
+	require.Equal(t, []int64{101, 102}, accountRepo.getByIDsIDs)
+	require.Equal(t, []int64{102}, repo.boundAccounts[group.ID])
+	require.Equal(t, int64(1), group.AccountCount)
+}
+
+func TestAdminService_UpdateGroup_KiroRequireOAuthOnlyFiltersAPIKeyAccounts(t *testing.T) {
+	requireOAuthOnly := true
+	repo := &groupRepoStubForAdmin{
+		getByIDMap: map[int64]*Group{
+			1:  {ID: 1, Name: "target", Platform: PlatformKiro, RateMultiplier: 1, Status: StatusActive},
+			10: {ID: 10, Name: "source", Platform: PlatformKiro, RateMultiplier: 1, Status: StatusActive},
+		},
+		accountIDsByGroupIDs: map[int64][]int64{10: {101, 102}},
+	}
+	accountRepo := &accountRepoStubForBulkUpdate{
+		getByIDsAccounts: []*Account{
+			{ID: 101, Platform: PlatformKiro, Type: AccountTypeAPIKey},
+			{ID: 102, Platform: PlatformKiro, Type: AccountTypeOAuth},
+		},
+	}
+	svc := &adminServiceImpl{groupRepo: repo, accountRepo: accountRepo}
+
+	group, err := svc.UpdateGroup(context.Background(), 1, &UpdateGroupInput{
+		RequireOAuthOnly:         &requireOAuthOnly,
+		CopyAccountsFromGroupIDs: []int64{10},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, group)
+	require.True(t, accountRepo.getByIDsCalled)
+	require.Equal(t, []int64{101, 102}, accountRepo.getByIDsIDs)
+	require.Equal(t, []int64{1}, repo.clearedGroupIDs)
+	require.Equal(t, []int64{102}, repo.boundAccounts[1])
+}
+
+func TestAdminService_BulkUpdateGroups_KiroRequireOAuthOnlyFiltersAPIKeyAccounts(t *testing.T) {
+	repo := &groupRepoStubForAdmin{
+		getByIDMap: map[int64]*Group{
+			1:  {ID: 1, Name: "target", Platform: PlatformKiro, RateMultiplier: 1, Status: StatusActive, RequireOAuthOnly: true},
+			10: {ID: 10, Name: "source", Platform: PlatformKiro, RateMultiplier: 1, Status: StatusActive},
+		},
+		accountIDsByGroupIDs: map[int64][]int64{10: {101, 102}},
+	}
+	accountRepo := &accountRepoStubForBulkUpdate{
+		getByIDsAccounts: []*Account{
+			{ID: 101, Platform: PlatformKiro, Type: AccountTypeAPIKey},
+			{ID: 102, Platform: PlatformKiro, Type: AccountTypeOAuth},
+		},
+	}
+	svc := &adminServiceImpl{groupRepo: repo, accountRepo: accountRepo}
+
+	result, err := svc.BulkUpdateGroups(context.Background(), &BulkUpdateGroupsInput{
+		GroupIDs:  []int64{1},
+		FieldMask: []string{"copy_accounts_from_group_ids"},
+		Patch: BulkUpdateGroupPatch{
+			CopyAccountsFromGroupIDs: []int64{10},
+		},
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Success)
+	require.True(t, accountRepo.getByIDsCalled)
+	require.Equal(t, []int64{101, 102}, accountRepo.getByIDsIDs)
+	require.Equal(t, []int64{102}, repo.boundAccounts[1])
+}
+
+func TestAdminService_BulkUpdateGroups_CopyFailureDoesNotRecalculateSubscriptionConcurrency(t *testing.T) {
+	newConcurrency := 8
+	repo := &groupRepoStubForAdmin{
+		getByIDMap: map[int64]*Group{
+			1:  {ID: 1, Name: "target", Platform: PlatformAnthropic, RateMultiplier: 1, Status: StatusActive, SubscriptionConcurrency: 2},
+			10: {ID: 10, Name: "source", Platform: PlatformAnthropic, RateMultiplier: 1, Status: StatusActive},
+		},
+		accountIDsByGroupIDs: map[int64][]int64{10: {101}},
+		bindErr:              errors.New("bind failed"),
+	}
+	subRepo := &adminSubscriptionConcurrencySubRepoStub{activeUserIDsByGroup: map[int64][]int64{1: {201, 202}}}
+	recalculator := &adminSubscriptionConcurrencyRecalculatorStub{}
+	svc := &adminServiceImpl{groupRepo: repo, userSubRepo: subRepo, subscriptionConcurrencyRecalculator: recalculator}
+
+	result, err := svc.BulkUpdateGroups(context.Background(), &BulkUpdateGroupsInput{
+		GroupIDs:  []int64{1},
+		FieldMask: []string{"subscription_concurrency", "copy_accounts_from_group_ids"},
+		Patch: BulkUpdateGroupPatch{
+			SubscriptionConcurrency:  &newConcurrency,
+			CopyAccountsFromGroupIDs: []int64{10},
+		},
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, 0, result.Success)
+	require.Equal(t, 1, result.Failed)
+	require.Contains(t, result.Results[0].Error, "bind failed")
+	require.Empty(t, recalculator.userIDs, "copy 失败后事务应回滚，不应按已生效的订阅并发变更重算")
+}
+
+func TestAdminService_BulkUpdateGroups_ReportsPerGroupFailures(t *testing.T) {
+	rateMultiplier := 1.2
+	repo := &groupRepoStubForAdmin{
+		getByIDMap: map[int64]*Group{
+			1: {ID: 1, Name: "ok", Platform: PlatformAnthropic, RateMultiplier: 1, Status: StatusActive},
+		},
+	}
+	svc := &adminServiceImpl{groupRepo: repo}
+
+	result, err := svc.BulkUpdateGroups(context.Background(), &BulkUpdateGroupsInput{
+		GroupIDs:  []int64{1, 404},
+		FieldMask: []string{"rate_multiplier"},
+		Patch: BulkUpdateGroupPatch{
+			RateMultiplier: &rateMultiplier,
+		},
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Success)
+	require.Equal(t, 1, result.Failed)
+	require.Equal(t, []int64{1}, result.SuccessIDs)
+	require.Equal(t, []int64{404}, result.FailedIDs)
+	require.Len(t, result.Results, 2)
+	require.Len(t, repo.updates, 1)
 }
 
 func TestAdminServiceCreateGroupExtraWinsLegacyConcurrency(t *testing.T) {

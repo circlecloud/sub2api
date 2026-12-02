@@ -288,3 +288,35 @@ func TestAsyncImageHandlerDisabledReturns404(t *testing.T) {
 	// No task was created / persisted.
 	require.Empty(t, store.tasks)
 }
+
+func TestAsyncImageHandlerRejectsKiroOnlyKey(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := &asyncImageMemoryStore{tasks: make(map[string]*service.ImageTaskRecord)}
+	tasks := service.NewImageTaskServiceWithUploader(store, nil, time.Hour, time.Minute)
+	h := &AsyncImageHandler{tasks: tasks}
+
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		groupID := int64(4)
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
+			ID:      10,
+			UserID:  8,
+			GroupID: &groupID,
+			Group:   &service.Group{ID: groupID, Platform: service.PlatformKiro, AllowImageGeneration: true},
+		})
+		c.Next()
+	})
+	router.POST("/v1/images/generations/async", h.Submit)
+	router.POST("/images/generations/async", h.Submit)
+
+	for _, path := range []string{"/v1/images/generations/async", "/images/generations/async"} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"gpt-image-1","prompt":"cat"}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusNotFound, w.Code)
+		require.Contains(t, w.Body.String(), "Images API is not supported for this platform")
+	}
+	require.Empty(t, store.tasks)
+}

@@ -322,6 +322,42 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     wrapper.unmount()
   })
 
+  it('keeps platform rows on one line and all OpenAI account types together on desktop', async () => {
+    const wrapper = mountModal()
+    const primary = wrapper.get('[data-tour="account-form-platform"]')
+    const groups = primary.element.parentElement!.querySelectorAll(':scope > div')
+
+    expect(groups).toHaveLength(3)
+    expect(Array.from(groups, group => group.querySelectorAll(':scope > button').length)).toEqual([7, 4, 3])
+    for (const group of groups) {
+      expect(Array.from(group.classList)).toEqual(expect.arrayContaining([
+      ]))
+      expect(group.classList.contains('flex-wrap')).toBe(false)
+    }
+    wrapper.unmount()
+  })
+
+  it('preserves exclusive selection across all three platform groups', async () => {
+    const wrapper = mountModal()
+    const platformSection = wrapper.get('[data-tour="account-form-platform"]').element.parentElement!
+    const buttons = wrapper.findAll('button').filter((button) => platformSection.contains(button.element))
+    expect(buttons.map((button) => button.text())).toEqual([
+      'Anthropic', 'OpenAI', 'Gemini', 'Kiro', 'Antigravity', 'Grok', 'TypeSafe / Jev',
+      'Kimi', 'Zhipu GLM', 'DeepSeek', 'MiniMax',
+      'OpenCode', 'Command Code', 'Cline',
+    ])
+
+    for (const button of [...buttons, buttons[0]!]) {
+      expect(button.attributes('type')).toBe('button')
+      await button.trigger('click')
+      await flushPromises()
+      expect(button.classes()).toContain('bg-white')
+      expect(buttons.filter((candidate) => candidate.classes().includes('bg-white'))).toEqual([button])
+    }
+    expect(createAccountMock).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it.each(['oauth', 'apikey'])('matches upstream runtime field order and keeps unique controls for %s', async (type) => {
     const wrapper = mountModal()
     await selectButtonByText(wrapper, 'OpenAI')

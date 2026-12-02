@@ -150,6 +150,51 @@ func (r *gatewayModelsChannelRepoStub) GetGroupPlatforms(ctx context.Context, gr
 	return out, nil
 }
 
+func TestGatewayHandlerModels_KiroSingleGroupFallsBackToKiroDefaults(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(71000)
+	kiroGroup := &service.Group{ID: groupID, Platform: service.PlatformKiro, Status: service.StatusActive}
+	h := &GatewayHandler{gatewayService: newGatewayHandlerModelsTestService(openAIHandlerAccountRepoStub{})}
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/v1/models", nil)
+	apiKey := &service.APIKey{ID: 1, GroupID: &groupID, Group: kiroGroup}
+	c.Set(string(middleware.ContextKeyAPIKey), apiKey)
+
+	h.Models(c)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var resp struct {
+		Object string `json:"object"`
+		Data   []struct {
+			ID          string `json:"id"`
+			Object      string `json:"object"`
+			Created     int64  `json:"created"`
+			OwnedBy     string `json:"owned_by"`
+			Type        string `json:"type"`
+			DisplayName string `json:"display_name"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, "list", resp.Object)
+	ids := make([]string, 0, len(resp.Data))
+	for _, model := range resp.Data {
+		ids = append(ids, model.ID)
+		if model.ID == "claude-opus-4.7" {
+			require.Equal(t, "model", model.Object)
+			require.NotZero(t, model.Created)
+			require.Equal(t, "kiro", model.OwnedBy)
+			require.Equal(t, "model", model.Type)
+			require.Equal(t, "claude-opus-4.7", model.DisplayName)
+		}
+	}
+	require.Contains(t, ids, "claude-opus-4.7")
+	require.Contains(t, ids, "claude-sonnet-4.6")
+	require.NotContains(t, ids, "claude-opus-4-7-thinking")
+}
+
 func TestGatewayHandlerModels_ChannelRestrictedGroupIntersectsAccountInventory(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -251,6 +296,68 @@ func TestGatewayHandlerModels_ChannelRestrictedGroupDoesNotFallBackWithoutAccoun
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 	require.Empty(t, resp.Data)
+}
+
+func TestGatewayHandlerModels_KiroUsesUpdatedConfiguredPaidModels(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	ctx := context.Background()
+	settingsRepo := newGatewayModelsSettingRepoStub()
+	settingSvc := service.NewSettingService(settingsRepo, nil)
+	writeKiroModels := func(paid []string) {
+		require.NoError(t, settingSvc.UpdateKiroSettings(ctx, &service.KiroSystemSettings{
+			CreditUSDRate:        0.04,
+			DefaultRegion:        "us-east-1",
+			FreeModelIDs:         []string{"free-config-model"},
+			PaidModelIDs:         paid,
+			DefaultContextWindow: 200000,
+			ModelContextWindows:  map[string]int{},
+		}))
+	}
+	writeKiroModels([]string{"paid-old-model"})
+
+	groupID := int64(71010)
+	kiroGroup := &service.Group{ID: groupID, Platform: service.PlatformKiro, Status: service.StatusActive}
+	accountRepo := openAIHandlerAccountRepoStub{accounts: []service.Account{
+		{
+			ID:          101,
+			Platform:    service.PlatformKiro,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			GroupIDs:    []int64{groupID},
+			Extra:       map[string]any{"kiro_subscription_title": "KIRO POWER"},
+		},
+	}}
+	h := &GatewayHandler{gatewayService: newGatewayHandlerModelsTestServiceWithSettings(accountRepo, settingSvc)}
+
+	requestModelIDs := func() []string {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/models", nil)
+		apiKey := &service.APIKey{ID: 1, GroupID: &groupID, Group: kiroGroup}
+		c.Set(string(middleware.ContextKeyAPIKey), apiKey)
+
+		h.Models(c)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		var resp struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		ids := make([]string, 0, len(resp.Data))
+		for _, model := range resp.Data {
+			ids = append(ids, model.ID)
+		}
+		return ids
+	}
+
+	require.Equal(t, []string{"paid-old-model", "free-config-model"}, requestModelIDs())
+
+	writeKiroModels([]string{"paid-new-model"})
+
+	require.Equal(t, []string{"paid-new-model", "free-config-model"}, requestModelIDs())
 }
 
 func TestGatewayHandlerModels_MergesBillingCandidateModelsWhenSelectedKeyRouteGroupsAreMissing(t *testing.T) {
@@ -374,6 +481,112 @@ func TestGatewayHandlerModels_MergesBillingCandidateOpenAILoginImageDefaults(t *
 	require.Contains(t, ids, "claude-opus-4.7")
 	require.Contains(t, ids, "gpt-image-2")
 	require.NotContains(t, ids, "gpt-5.5")
+}
+
+type failingModelInventoryRepo struct{ openAIHandlerAccountRepoStub }
+
+func (failingModelInventoryRepo) ListSchedulableByGroupID(context.Context, int64) ([]service.Account, error) {
+	return nil, errors.New("inventory storage unavailable")
+}
+
+func TestGatewayModelsPropagatesInventoryErrors(t *testing.T) {
+	group := &service.Group{ID: 86001, Platform: service.PlatformOpenAI}
+	for _, grouped := range []bool{false, true} {
+		for _, codex := range []bool{false, true} {
+			h := &GatewayHandler{gatewayService: newGatewayHandlerModelsTestService(failingModelInventoryRepo{})}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodGet, "/models", nil)
+			c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: group, GroupID: &group.ID})
+			if grouped {
+				c.Set(string(middleware.ContextKeyBillingGroupCandidates), []*service.APIKeyGroupSelection{{Group: group}})
+			}
+			if codex {
+				h.CodexModels(c)
+			} else {
+				h.Models(c)
+			}
+			require.Equal(t, http.StatusInternalServerError, rec.Code, "grouped=%v codex=%v", grouped, codex)
+		}
+	}
+}
+
+func TestGatewayHandlerCodexModels_AuthorizedGroups(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	first := &service.Group{ID: 82001, Platform: service.PlatformOpenAI, ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"gpt-5.4"}}}
+	second := &service.Group{ID: 82002, Platform: service.PlatformKiro, ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"claude-sonnet-4.6"}}}
+	h := &GatewayHandler{gatewayService: newGatewayHandlerModelsTestService(openAIHandlerAccountRepoStub{})}
+	for _, tc := range []struct {
+		name       string
+		authorized bool
+		groups     []*service.APIKeyGroupSelection
+		want       []string
+	}{
+		{"two groups", true, []*service.APIKeyGroupSelection{{Group: first}, {Group: second}, {Group: first}}, []string{"gpt-5.4", "claude-sonnet-4.6"}},
+		{"only second authorized", true, []*service.APIKeyGroupSelection{{Group: second}}, []string{"claude-sonnet-4.6"}},
+		{"empty candidates", true, []*service.APIKeyGroupSelection{}, []string{}},
+		{"missing preview", false, nil, []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := func(etag string) *httptest.ResponseRecorder {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodGet, "/models?client_version=0.147.0", nil)
+				c.Request.Header.Set("If-None-Match", etag)
+				c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: first, GroupID: &first.ID, GroupRoute: &service.APIKeyGroupRoute{Groups: []*service.Group{first, second}}})
+				if tc.authorized {
+					c.Set(string(middleware.ContextKeyBillingGroupCandidates), tc.groups)
+				}
+				h.CodexModels(c)
+				return rec
+			}
+			firstResponse := request("")
+			require.Equal(t, http.StatusOK, firstResponse.Code, firstResponse.Body.String())
+			require.Equal(t, tc.want, codexHandlerManifestSlugs(t, firstResponse))
+			require.NotEmpty(t, firstResponse.Header().Get("ETag"))
+			again := request(firstResponse.Header().Get("ETag"))
+			require.Equal(t, http.StatusNotModified, again.Code)
+			require.Empty(t, again.Body.String())
+		})
+	}
+}
+
+func TestGatewayHandlerModels_AuthorizedGroupFallback(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	first := &service.Group{ID: 81001, Platform: service.PlatformOpenAI, ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"gpt-5.4"}}}
+	second := &service.Group{ID: 81002, Platform: service.PlatformKiro, ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"claude-sonnet-4.6"}}}
+	for _, tc := range []struct {
+		name       string
+		candidates []*service.APIKeyGroupSelection
+		want       []string
+	}{
+		{"per group defaults and allowlists", []*service.APIKeyGroupSelection{{Group: first}, {Group: second}, {Group: first}}, []string{"gpt-5.4", "claude-sonnet-4.6"}},
+		{"only second authorized", []*service.APIKeyGroupSelection{{Group: second}}, []string{"claude-sonnet-4.6"}},
+		{"empty authorized candidates", []*service.APIKeyGroupSelection{}, []string{}},
+		{"invalid authorized candidates", []*service.APIKeyGroupSelection{nil, {}}, []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &GatewayHandler{gatewayService: newGatewayHandlerModelsTestService(openAIHandlerAccountRepoStub{})}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: first, GroupID: &first.ID, GroupRoute: &service.APIKeyGroupRoute{Groups: []*service.Group{first, second}}})
+			c.Set(string(middleware.ContextKeyBillingGroupCandidates), tc.candidates)
+			h.Models(c)
+			require.Equal(t, http.StatusOK, rec.Code)
+			var body struct {
+				Data []struct {
+					ID string `json:"id"`
+				} `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+			ids := make([]string, 0, len(body.Data))
+			for _, model := range body.Data {
+				ids = append(ids, model.ID)
+			}
+			require.Equal(t, tc.want, ids)
+		})
+	}
 }
 
 func TestGatewayHandlerModels_MergesRouteGroupModels(t *testing.T) {

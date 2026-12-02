@@ -6,6 +6,82 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMiniMaxMigrationChecksumCompatibility(t *testing.T) {
+	const name = "237_add_minimax_platform.sql"
+	const historical = "f4c73d2dbce114ca7ade1aac51998c3465490f4f3c9b3e868e53590f3fa8601b"
+	content, err := migrations.FS.ReadFile(name)
+	require.NoError(t, err)
+	current := migrationChecksum(string(content))
+	require.Equal(t, "8fd3de30eeaca649e16e4f5168e178bbf0a6cc86932425417993c1b390c9fcd1", current)
+	require.True(t, isMigrationChecksumCompatible(name, historical, current))
+	require.True(t, isMigrationChecksumCompatible(name, current, historical))
+	require.False(t, isMigrationChecksumCompatible(name, "unknown", current))
+	require.False(t, isMigrationChecksumCompatible(name, historical, "unknown"))
+	require.False(t, isMigrationChecksumCompatible("238_purge_unlimited_user_platform_quotas.sql", historical, current))
+}
+
+func TestKiroOpenCodeMigrationChecksumCompatibility(t *testing.T) {
+	cases := []struct {
+		name       string
+		historical string
+		current    string
+	}{
+		{
+			"146_user_platform_quotas_add_kiro.sql",
+			"49762ef54696eef7df4f9abcce03bff2628dd5e08a245f3525bf57b34268265b",
+			"730c99f39c9f70994871fc614675fa1a6785f665d023583b69eaceaa6e2a2ba3",
+		},
+		{
+			"174_user_platform_quotas_restore_kiro.sql",
+			"bb7a2daacb88f64ab6f28c1f5c61ac48ad22dcaf18aa2b08a0b24fe723cd2a65",
+			"e8fdda188b1885212b41ac871fc3d072512a50cd1371348baade244ee34c52d9",
+		},
+		{
+			"191_allow_kiro_composite_target_platform.sql",
+			"1b16383738dfec24a439a383b3aa6cbaa586310c7e44b316098745307c0f0405",
+			"cd2c82b408d2e6a01f7831e9f485f8e3a5263fbfb5fc0a891398106b67415f3d",
+		},
+		{
+			"228_restore_kiro_platform_checks.sql",
+			"a4f14947e27625ae0a97484ab039c18467b6f30691fb6723a0068e7fd6361e0b",
+			"9c95427960c3134a82dd35d029384b74e6bcf14798cead0f4ab448f7174888cf",
+		},
+		{
+			"241_add_typesafe_platform.sql",
+			"b6559525bf8d0b5d7c617e7415944f0d1fae8c408e9131ace84139795f66dcd2",
+			"84216a1126525d33c669112f1153826a34f228bd1fc6c4ce1608af56fa1a4a7f",
+		},
+		{
+			"238_opencode_go_platform.sql",
+			"6f987e251519bd3759e60da44620a5d777494cceb333b6ce394aa0ea536ef5a2",
+			"9091d9f6a0cc01d2f52af6f5159dafae3be4042fdcc1a995b81f6d18a768488b",
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			content, err := migrations.FS.ReadFile(tt.name)
+			require.NoError(t, err)
+			current := migrationChecksum(string(content))
+			require.Equal(t, tt.current, current)
+			require.True(t, isMigrationChecksumCompatible(tt.name, tt.historical, current))
+			require.True(t, isMigrationChecksumCompatible(tt.name, current, tt.historical))
+			require.False(t, isMigrationChecksumCompatible(tt.name, "unknown", current))
+			require.False(t, isMigrationChecksumCompatible(tt.name, tt.historical, "unknown"))
+			require.False(t, isMigrationChecksumCompatible(tt.name, tt.historical, migrationChecksum(string(content)+"\n-- changed")))
+			for _, other := range cases {
+				if other.name == tt.name {
+					continue
+				}
+				require.False(t, isMigrationChecksumCompatible(other.name, tt.historical, current))
+				require.False(t, isMigrationChecksumCompatible(tt.name, other.historical, current))
+				require.False(t, isMigrationChecksumCompatible(tt.name, tt.historical, other.current))
+			}
+			for _, name := range []string{"237_add_minimax_platform.sql", "238_purge_unlimited_user_platform_quotas.sql"} {
+				require.False(t, isMigrationChecksumCompatible(name, tt.historical, current))
+			}
+		})
+	}
+}
 func TestIsMigrationChecksumCompatible(t *testing.T) {
 	t.Run("054历史checksum可兼容", func(t *testing.T) {
 		ok := isMigrationChecksumCompatible(

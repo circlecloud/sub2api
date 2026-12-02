@@ -26,6 +26,7 @@ func ProvideAdminHandlers(
 	antigravityOAuthHandler *admin.AntigravityOAuthHandler,
 	grokOAuthHandler *admin.GrokOAuthHandler,
 	cnProviderHandler *admin.CNProviderHandler,
+	kiroOAuthHandler *admin.KiroOAuthHandler,
 	proxyHandler *admin.ProxyHandler,
 	redeemHandler *admin.RedeemHandler,
 	promoHandler *admin.PromoHandler,
@@ -75,6 +76,7 @@ func ProvideAdminHandlers(
 		AntigravityOAuth:       antigravityOAuthHandler,
 		GrokOAuth:              grokOAuthHandler,
 		CNProvider:             cnProviderHandler,
+		KiroOAuth:              kiroOAuthHandler,
 		Proxy:                  proxyHandler,
 		Redeem:                 redeemHandler,
 		Promo:                  promoHandler,
@@ -108,6 +110,7 @@ func ProvideGatewayHandler(
 	openAIGatewayService *service.OpenAIGatewayService,
 	geminiCompatService *service.GeminiMessagesCompatService,
 	antigravityGatewayService *service.AntigravityGatewayService,
+	kiroGatewayService *service.KiroGatewayService,
 	userService *service.UserService,
 	concurrencyService *service.ConcurrencyService,
 	billingCacheService *service.BillingCacheService,
@@ -123,8 +126,8 @@ func ProvideGatewayHandler(
 	geminiCachedContentService *service.GeminiCachedContentService,
 ) *GatewayHandler {
 	h := NewGatewayHandler(gatewayService, openAIGatewayService, geminiCompatService, antigravityGatewayService,
-		userService, concurrencyService, billingCacheService, usageService, apiKeyService, usageRecordWorkerPool,
-		errorPassthroughService, contentModerationService, userMsgQueueService, cfg, settingService)
+		kiroGatewayService, userService, concurrencyService, billingCacheService, usageService, apiKeyService,
+		usageRecordWorkerPool, errorPassthroughService, contentModerationService, userMsgQueueService, cfg, settingService)
 	h.securityAuditCoordinator = coordinator
 	h.geminiCachedContentService = geminiCachedContentService
 	h.antigravityIDEGatewayService = antigravityIDEGatewayService
@@ -151,6 +154,7 @@ func ProvideSettingHandler(settingService *service.SettingService, buildInfo Bui
 func ProvideOpenAIGatewayHandler(
 	gatewayService *service.OpenAIGatewayService,
 	pluginManager *service.PluginManager,
+	kiroGatewayService *service.KiroGatewayService,
 	concurrencyService *service.ConcurrencyService,
 	billingCacheService *service.BillingCacheService,
 	usageService *service.UsageService,
@@ -189,19 +193,105 @@ func ProvideSystemHandler(updateService *service.UpdateService, lockService *ser
 	return admin.NewSystemHandler(updateService, lockService)
 }
 
-// ProvideSettingHandler creates SettingHandler with version from BuildInfo
-func ProvideSettingHandler(settingService *service.SettingService, buildInfo BuildInfo, notificationEmailService *service.NotificationEmailService) *SettingHandler {
-	h := NewSettingHandler(settingService, buildInfo.Version)
-	h.SetNotificationEmailService(notificationEmailService)
+// ProvideAdminProxyHandler creates ProxyHandler with pool observability support.
+func ProvideAdminProxyHandler(adminService service.AdminService, obs *service.ProxyPoolObservabilityService) *admin.ProxyHandler {
+	return admin.NewProxyHandler(adminService, obs)
+}
+
+// ProvideAdminGroupHandler creates GroupHandler with the concrete capacity service.
+func ProvideAdminGroupHandler(adminService service.AdminService, dashboardService *service.DashboardService, groupCapacityService *service.GroupCapacityService, cfg *config.Config) *admin.GroupHandler {
+	return admin.NewGroupHandlerWithConfig(adminService, dashboardService, groupCapacityService, cfg)
+}
+
+// ProvideAdminChannelHandler creates ChannelHandler with pricing and account model import support.
+func ProvideAdminChannelHandler(
+	channelService *service.ChannelService,
+	billingService *service.BillingService,
+	pricingService *service.PricingService,
+	adminService service.AdminService,
+	settingService *service.SettingService,
+) *admin.ChannelHandler {
+	h := admin.NewChannelHandler(channelService, billingService, pricingService, adminService)
+	h.SetSettingService(settingService)
 	return h
 }
 
-// ProvideAdminSettingHandler creates admin.SettingHandler with notification template APIs.
-func ProvideAdminSettingHandler(settingService *service.SettingService, emailService *service.EmailService, turnstileService *service.TurnstileService, aliyunCaptchaService *service.AliyunCaptchaService, opsService *service.OpsService, paymentConfigService *service.PaymentConfigService, paymentService *service.PaymentService, userAttributeService *service.UserAttributeService, notificationEmailService *service.NotificationEmailService, totpService *service.TotpService, userService *service.UserService) *admin.SettingHandler {
-	h := admin.NewSettingHandler(settingService, emailService, turnstileService, opsService, paymentConfigService, paymentService, userAttributeService)
+// ProvideAdminSettingHandler creates admin.SettingHandler with captcha validation, notification, step-up,
+// image storage, OpenAI runtime/model-list, and Kiro model-sync APIs.
+func ProvideAdminSettingHandler(
+	settingService *service.SettingService,
+	emailService *service.EmailService,
+	turnstileService *service.TurnstileService,
+	aliyunCaptchaService *service.AliyunCaptchaService,
+	opsService *service.OpsService,
+	paymentConfigService *service.PaymentConfigService,
+	paymentService *service.PaymentService,
+	userAttributeService *service.UserAttributeService,
+	notificationEmailService *service.NotificationEmailService,
+	totpService *service.TotpService,
+	userService *service.UserService,
+	imageObjectStorage *service.OpenAIChatImageObjectStorageService,
+	openAIGatewayService *service.OpenAIGatewayService,
+	openAIModelListService *service.OpenAIModelListService,
+	adminService service.AdminService,
+	kiroModelService *service.KiroModelService,
+	openAIExcelModelListService *service.OpenAIExcelModelListService,
+	imageUpscaleService *service.ImageUpscaleService,
+	googleModelListService *service.GoogleModelListService,
+	googleQuotaBucketService *service.GoogleQuotaBucketService,
+) *admin.SettingHandler {
+	h := ProvideAdminSettingHandlerWithOpenAIStreamRectifierAdaptiveStatusProvider(
+		settingService,
+		emailService,
+		turnstileService,
+		aliyunCaptchaService,
+		opsService,
+		paymentConfigService,
+		paymentService,
+		userAttributeService,
+		notificationEmailService,
+		totpService,
+		userService,
+		imageObjectStorage,
+		openAIGatewayService,
+		openAIModelListService,
+		adminService,
+		kiroModelService,
+	)
+	h.SetOpenAIExcelModelListService(openAIExcelModelListService)
+	h.SetImageUpscaleService(imageUpscaleService)
+	h.SetGoogleModelListService(googleModelListService)
+	h.SetGoogleQuotaBucketService(googleQuotaBucketService)
+	return h
+}
+
+// ProvideAdminSettingHandlerWithOpenAIStreamRectifierAdaptiveStatusProvider is the
+// testable provider variant for adaptive status implementations.
+func ProvideAdminSettingHandlerWithOpenAIStreamRectifierAdaptiveStatusProvider(
+	settingService *service.SettingService,
+	emailService *service.EmailService,
+	turnstileService *service.TurnstileService,
+	aliyunCaptchaService *service.AliyunCaptchaService,
+	opsService *service.OpsService,
+	paymentConfigService *service.PaymentConfigService,
+	paymentService *service.PaymentService,
+	userAttributeService *service.UserAttributeService,
+	notificationEmailService *service.NotificationEmailService,
+	totpService *service.TotpService,
+	userService *service.UserService,
+	imageObjectStorage *service.OpenAIChatImageObjectStorageService,
+	openAIGatewayService admin.OpenAIStreamRectifierAdaptiveStatusProvider,
+	openAIModelListService *service.OpenAIModelListService,
+	adminService service.AdminService,
+	kiroModelService *service.KiroModelService,
+) *admin.SettingHandler {
+	h := admin.NewSettingHandlerWithOpenAIChatImageObjectStorage(settingService, emailService, turnstileService, opsService, paymentConfigService, paymentService, userAttributeService, imageObjectStorage)
 	h.SetNotificationEmailService(notificationEmailService)
 	h.SetAliyunCaptchaService(aliyunCaptchaService)
 	h.SetStepUpDeps(totpService, userService)
+	h.SetOpenAIGatewayService(openAIGatewayService)
+	h.SetOpenAIModelListService(openAIModelListService)
+	h.SetKiroModelSyncDeps(adminService, kiroModelService)
 	return h
 }
 
@@ -318,7 +408,8 @@ var ProviderSet = wire.NewSet(
 	admin.NewAntigravityOAuthHandler,
 	admin.NewGrokOAuthHandler,
 	admin.NewCNProviderHandler,
-	admin.NewProxyHandler,
+	admin.NewKiroOAuthHandler,
+	ProvideAdminProxyHandler,
 	admin.NewRedeemHandler,
 	admin.NewPromoHandler,
 	ProvideAdminSettingHandler,
@@ -332,7 +423,7 @@ var ProviderSet = wire.NewSet(
 	admin.NewPluginHandler,
 	admin.NewAdminAPIKeyHandler,
 	admin.NewScheduledTestHandler,
-	admin.NewChannelHandler,
+	ProvideAdminChannelHandler,
 	admin.NewChannelMonitorHandler,
 	admin.NewChannelMonitorRequestTemplateHandler,
 	admin.NewContentModerationHandler,

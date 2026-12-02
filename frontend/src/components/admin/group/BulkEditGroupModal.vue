@@ -826,6 +826,7 @@ const singlePlatform = computed(() => selectedPlatforms.value.length === 1 ? sel
 const allSubscriptionGroups = computed(() => props.selectedGroups.length > 0 && props.selectedGroups.every((group) => group.subscription_type === 'subscription'))
 const allStandardGroups = computed(() => props.selectedGroups.length > 0 && props.selectedGroups.every((group) => group.subscription_type !== 'subscription'))
 const supportsImagePricing = computed(() => ['openai', 'gemini', 'antigravity'].includes(singlePlatform.value))
+const supportsAccountFilters = computed(() => ['openai', 'antigravity', 'anthropic', 'gemini', 'kiro'].includes(singlePlatform.value))
 const supportsInvalidRequestFallback = computed(() => ['anthropic', 'antigravity'].includes(singlePlatform.value) && allStandardGroups.value)
 
 const statusOptions = computed(() => [

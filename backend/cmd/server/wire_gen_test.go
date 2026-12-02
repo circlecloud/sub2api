@@ -38,6 +38,7 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		openAIOAuthSvc,
 		geminiOAuthSvc,
 		antigravityOAuthSvc,
+		kiroOAuthSvc,
 		nil,
 		nil,
 		cfg,

@@ -188,7 +188,7 @@
                   ? 'bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400'
                   : value === 'openai'
                     ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400'
-                    : value === 'antigravity'
+                    : value === 'antigravity' || value === 'kiro'
                       ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400'
                       : value === 'grok'
                         ? 'bg-zinc-200 text-zinc-800 dark:bg-zinc-700 dark:text-zinc-100'
@@ -1954,7 +1954,7 @@
         <!-- 账号过滤控制（OAuth 过滤支持全部账号平台；Privacy 仅支持现有四个平台） -->
         <div
           v-if="
-            ['openai', 'antigravity', 'anthropic', 'gemini'].includes(
+            ['openai', 'antigravity', 'anthropic', 'gemini', 'grok', 'kiro'].includes(
               createForm.platform,
             )
           "
@@ -3626,7 +3626,7 @@
         <!-- 账号过滤控制（OAuth 过滤支持全部账号平台；Privacy 仅支持现有四个平台） -->
         <div
           v-if="
-            ['openai', 'antigravity', 'anthropic', 'gemini'].includes(
+            ['openai', 'antigravity', 'anthropic', 'gemini', 'grok', 'kiro'].includes(
               editForm.platform,
             )
           "
@@ -3959,7 +3959,7 @@
                       ? 'bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400'
                       : group.platform === 'openai'
                         ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400'
-                        : group.platform === 'antigravity'
+                        : group.platform === 'antigravity' || group.platform === 'kiro'
                           ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400'
                           : group.platform === 'grok'
                             ? 'bg-zinc-200 text-zinc-800 dark:bg-zinc-700 dark:text-zinc-100'
@@ -7417,7 +7417,11 @@ watch(
       newVal,
     );
     createReasoningEffortPolicyRef.value?.resetValidation();
-    if (!["openai", "antigravity", "anthropic", "gemini"].includes(newVal)) {
+    if (
+      !["openai", "antigravity", "anthropic", "gemini", "grok", "kiro"].includes(
+        newVal,
+      )
+    ) {
       createForm.require_oauth_only = false;
     }
     if (!["openai", "antigravity", "anthropic", "gemini"].includes(newVal)) {
@@ -7478,7 +7482,11 @@ watch(
       newVal,
     );
     editReasoningEffortPolicyRef.value?.resetValidation();
-    if (!["openai", "antigravity", "anthropic", "gemini"].includes(newVal)) {
+    if (
+      !["openai", "antigravity", "anthropic", "gemini", "grok", "kiro"].includes(
+        newVal,
+      )
+    ) {
       editForm.require_oauth_only = false;
     }
     if (!["openai", "antigravity", "anthropic", "gemini"].includes(newVal)) {

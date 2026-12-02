@@ -98,6 +98,21 @@ var migrationChecksumCompatibilityRules = map[string]migrationChecksumCompatibil
 	"220_clear_non_grok_video_generation_config.sql": newMigrationChecksumCompatibilityRule("85e320b9ec64f2d3fcd8cf705b2b4e76a7b49f7a57140c14bff97f32691c818b", "3da48c8fdffe6390325f43d08b8e353e0a365df43d44a78dbbe655d0deb18402"),
 	"219_group_search_price_per_1k.sql":              newMigrationChecksumCompatibilityRule("e86786ebcc3b14206fd2d321380a4e50e80cdadbfcf4962c639255e6a14008db", "df6ffd71b97e30ec2c8fe7b95e15783042dea58c553e32701ee7c42a5619af80"),
 	"218_group_audio_voice_pricing.sql":              newMigrationChecksumCompatibilityRule("40ee9f3a2af0e0a5e99dabc878fd0fe98be1011f26bcfcefcac7197f7081f0e7", "c2a5e5b4ffd6968ad1c10593289fbc11192cdea19fec3ed9bce3a84eff9a8351"),
+	"224_user_platform_quotas_add_cn_providers.sql":  newMigrationChecksumCompatibilityRule("fb996848ce69b36fce9f967257c4a45156beae54f72efdffd3c59748fac197f1", "21d81a064828e8a544992f98e949053e45e9a135bc011f129147675d94612ddf", "5227db3c1a6a1e2e422a9f9ba9d1f490c708b6c6dd91ce89f3c48115421a3e55"),
+	"227_composite_routes_add_cn_providers.sql":      newMigrationChecksumCompatibilityRule("70079b462105687c174ac72bd3458aa497222f6cfc18486a13f4291536c848be", "a80bf4129f12d09818c495b804c81d2ed2a4ea2bbb87fdd39f59fa336c6e0886", "ff6e3323b4bcb195a4f11bfa9b1b22286e77169f551b5c4294ab3d31828d8ff8"),
+	// 上游 238 已部署后，本地 146/174/191/228 仍可能待执行；仅兼容这些文件的
+	// 精确历史版本，已部署记录保持原 checksum，由后续修复迁移收敛约束。
+	"146_user_platform_quotas_add_kiro.sql":        newMigrationChecksumCompatibilityRule("730c99f39c9f70994871fc614675fa1a6785f665d023583b69eaceaa6e2a2ba3", "49762ef54696eef7df4f9abcce03bff2628dd5e08a245f3525bf57b34268265b"),
+	"174_user_platform_quotas_restore_kiro.sql":    newMigrationChecksumCompatibilityRule("e8fdda188b1885212b41ac871fc3d072512a50cd1371348baade244ee34c52d9", "bb7a2daacb88f64ab6f28c1f5c61ac48ad22dcaf18aa2b08a0b24fe723cd2a65"),
+	"191_allow_kiro_composite_target_platform.sql": newMigrationChecksumCompatibilityRule("cd2c82b408d2e6a01f7831e9f485f8e3a5263fbfb5fc0a891398106b67415f3d", "1b16383738dfec24a439a383b3aa6cbaa586310c7e44b316098745307c0f0405"),
+	"228_restore_kiro_platform_checks.sql":         newMigrationChecksumCompatibilityRule("9c95427960c3134a82dd35d029384b74e6bcf14798cead0f4ab448f7174888cf", "a4f14947e27625ae0a97484ab039c18467b6f30691fb6723a0068e7fd6361e0b"),
+	// 237 must preserve existing Kiro rows before 238 can run. Already-applied
+	// upstream 237 is skipped with its original checksum; 238 repairs its checks.
+	"237_add_minimax_platform.sql": newMigrationChecksumCompatibilityRule("8fd3de30eeaca649e16e4f5168e178bbf0a6cc86932425417993c1b390c9fcd1", "f4c73d2dbce114ca7ade1aac51998c3465490f4f3c9b3e868e53590f3fa8601b"),
+	// Applied upstream 238 retains its checksum; the local 238 repair restores Kiro.
+	"238_opencode_go_platform.sql": newMigrationChecksumCompatibilityRule("9091d9f6a0cc01d2f52af6f5159dafae3be4042fdcc1a995b81f6d18a768488b", "6f987e251519bd3759e60da44620a5d777494cceb333b6ce394aa0ea536ef5a2"),
+	// 241 合并本地 Kiro；仅兼容上游原版与保留 Kiro 的精确版本。
+	"241_add_typesafe_platform.sql": newMigrationChecksumCompatibilityRule("84216a1126525d33c669112f1153826a34f228bd1fc6c4ce1608af56fa1a4a7f", "b6559525bf8d0b5d7c617e7415944f0d1fae8c408e9131ace84139795f66dcd2"),
 }
 
 // ApplyMigrations 将嵌入的 SQL 迁移文件应用到指定的数据库。
@@ -263,8 +278,13 @@ func applyMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
 			return fmt.Errorf("begin migration %s: %w", name, err)
 		}
 
-		// 执行迁移 SQL
-		if _, err := tx.ExecContext(ctx, content); err != nil {
+		// 只对已知跨分支升级路径调整执行时的 CHECK；文件及其记账 checksum 保持原样。
+		executionContent, err := kiroPlatformUpgradeSQL(ctx, tx, name, content, checksum)
+		if err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("prepare migration %s: %w", name, err)
+		}
+		if _, err := tx.ExecContext(ctx, executionContent); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("apply migration %s: %w", name, err)
 		}
@@ -285,6 +305,80 @@ func applyMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
 	return nil
 }
 
+// kiroPlatformUpgradeSQL handles local CHECK-only migrations first encountered after
+// upstream 237/238/241. Executing their original, narrower CHECK would reject rows
+// those upstream migrations legitimately admitted. Keep the published files and
+// source checksums immutable; adapt only their known CHECK lists, inside the same
+// transaction as execution and recording. Already-applied migrations never enter
+// this path. New databases (without these upstream records) execute original SQL.
+func kiroPlatformUpgradeSQL(ctx context.Context, tx *sql.Tx, name, content, checksum string) (string, error) {
+	var oldList string
+	switch name {
+	case "146_user_platform_quotas_add_kiro.sql",
+		"174_user_platform_quotas_restore_kiro.sql",
+		"191_allow_kiro_composite_target_platform.sql":
+		oldList = "'grok', 'kiro'"
+	case "228_restore_kiro_platform_checks.sql":
+		oldList = "'kimi', 'zhipu', 'deepseek'"
+	default:
+		return content, nil
+	}
+
+	rows, err := tx.QueryContext(ctx, `SELECT filename, checksum FROM schema_migrations
+WHERE filename IN ('237_add_minimax_platform.sql', '238_opencode_go_platform.sql', '241_add_typesafe_platform.sql')`)
+	if err != nil {
+		return "", fmt.Errorf("read upstream platform migrations: %w", err)
+	}
+	defer rows.Close()
+	var minimax, opencode, typesafe bool
+	for rows.Next() {
+		var upstream, existing string
+		if err := rows.Scan(&upstream, &existing); err != nil {
+			return "", err
+		}
+		rule := migrationChecksumCompatibilityRules[upstream]
+		if !isMigrationChecksumCompatible(upstream, existing, rule.fileChecksum) {
+			return "", fmt.Errorf("migration %s checksum mismatch (db=%s): unknown upstream platform revision", upstream, existing)
+		}
+		minimax = true
+		if upstream == "238_opencode_go_platform.sql" || upstream == "241_add_typesafe_platform.sql" {
+			opencode = true
+		}
+		if upstream == "241_add_typesafe_platform.sql" {
+			typesafe = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if !minimax {
+		return content, nil
+	}
+
+	rule := migrationChecksumCompatibilityRules[name]
+	if !isMigrationChecksumCompatible(name, checksum, rule.fileChecksum) {
+		return "", fmt.Errorf("migration %s checksum mismatch (file=%s): unknown Kiro platform revision", name, checksum)
+	}
+	if checksum != rule.fileChecksum {
+		// The accepted historical version includes all eleven pre-TypeSafe platforms.
+		if typesafe {
+			return strings.ReplaceAll(content, "'opencode_go'", "'opencode_go', 'typesafe'"), nil
+		}
+		return content, nil
+	}
+
+	extra := ", 'minimax'"
+	if name != "228_restore_kiro_platform_checks.sql" {
+		extra = ", 'kimi', 'zhipu', 'deepseek'" + extra
+	}
+	if opencode {
+		extra += ", 'opencode_go'"
+	}
+	if typesafe {
+		extra += ", 'typesafe'"
+	}
+	return strings.ReplaceAll(content, oldList, oldList+extra), nil
+}
 type migrationConnection interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)

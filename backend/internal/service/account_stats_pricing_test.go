@@ -1250,6 +1250,80 @@ func TestOpenAIGatewayServiceRecordUsage_AccountStatsLongContextFollowsAccountGa
 	}
 }
 
+func TestRecordUsage_KiroCacheReadSplitKeepsCostsAndAccountStats(t *testing.T) {
+	const model = "claude-sonnet-4.6"
+	groupID := int64(507)
+	creditCost := 2.0
+	split := ClaudeUsage{InputTokens: 400, CacheReadInputTokens: 600, OutputTokens: 100}
+	unsplit := ClaudeUsage{InputTokens: 1000, OutputTokens: 100}
+
+	// 账号统计成本走模型定价文件；缓存读取单价更低，合并与否会得出不同成本。
+	billing := NewBillingService(&config.Config{}, nil)
+	merged := tryModelFilePricing(billing, model, UsageTokens{InputTokens: 1000, OutputTokens: 100}, "", time.Time{}, true)
+	require.NotNil(t, merged)
+	unmerged := tryModelFilePricing(billing, model, UsageTokens{InputTokens: 400, CacheReadTokens: 600, OutputTokens: 100}, "", time.Time{}, true)
+	require.NotNil(t, unmerged)
+	require.NotEqual(t, *merged, *unmerged)
+
+	newAPIKey := func() *APIKey {
+		return &APIKey{ID: 7, UserID: 9, GroupID: i64p(groupID), Group: &Group{ID: groupID, Platform: PlatformKiro, RateMultiplier: 1}}
+	}
+	paths := []struct {
+		name   string
+		record func(t *testing.T, usage ClaudeUsage) *UsageLog
+	}{
+		{name: "gateway", record: func(t *testing.T, usage ClaudeUsage) *UsageLog {
+			usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+			billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
+			svc := newKiroClaudeRecordUsageServiceForTest(usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{})
+			svc.channelService = newTestChannelServiceForStats(t, &Channel{ID: 1, Status: StatusActive}, groupID, PlatformKiro)
+			svc.resolver = NewModelPricingResolver(svc.channelService, svc.billingService)
+			cost := creditCost
+			require.NoError(t, svc.RecordUsage(context.Background(), &RecordUsageInput{
+				Result:  &ForwardResult{Model: model, CreditCost: &cost, Usage: usage},
+				APIKey:  newAPIKey(),
+				User:    &User{ID: 9},
+				Account: &Account{ID: 42, Platform: PlatformKiro},
+			}))
+			require.NotNil(t, usageRepo.lastLog)
+			return usageRepo.lastLog
+		}},
+		{name: "openai", record: func(t *testing.T, usage ClaudeUsage) *UsageLog {
+			usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+			billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
+			svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+			svc.channelService = newTestChannelServiceForStats(t, &Channel{ID: 1, Status: StatusActive}, groupID, PlatformKiro)
+			svc.resolver = NewModelPricingResolver(svc.channelService, svc.billingService)
+			cost := creditCost
+			require.NoError(t, svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+				Result:  OpenAIForwardResultFromGatewayForwardResult(&ForwardResult{Model: model, CreditCost: &cost, Usage: usage}),
+				APIKey:  newAPIKey(),
+				User:    &User{ID: 9},
+				Account: &Account{ID: 42, Platform: PlatformKiro},
+			}))
+			require.NotNil(t, usageRepo.lastLog)
+			return usageRepo.lastLog
+		}},
+	}
+	for _, p := range paths {
+		t.Run(p.name, func(t *testing.T) {
+			baseline := p.record(t, unsplit)
+			got := p.record(t, split)
+
+			// 展示分项按拆分记录。
+			require.Equal(t, split.InputTokens, got.InputTokens)
+			require.Equal(t, split.CacheReadInputTokens, got.CacheReadTokens)
+			// 计费与账号统计成本与拆分前一致。
+			require.InDelta(t, baseline.TotalCost, got.TotalCost, 1e-12)
+			require.InDelta(t, baseline.ActualCost, got.ActualCost, 1e-12)
+			require.NotNil(t, baseline.AccountStatsCost)
+			require.NotNil(t, got.AccountStatsCost)
+			require.InDelta(t, *merged, *baseline.AccountStatsCost, 1e-12)
+			require.InDelta(t, *baseline.AccountStatsCost, *got.AccountStatsCost, 1e-12)
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // helpers for resolveAccountStatsCost tests
 // ---------------------------------------------------------------------------

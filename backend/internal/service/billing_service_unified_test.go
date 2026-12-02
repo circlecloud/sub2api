@@ -318,6 +318,98 @@ func TestApplyCostBreakdownMultiplierScalesAllMonetaryFields(t *testing.T) {
 	require.True(t, cost.LongContextBillingApplied)
 }
 
+func TestCalculateCostUnified_CreditMode(t *testing.T) {
+	bs := newTestBillingService()
+	resolver := NewModelPricingResolver(nil, bs)
+	resolved := &ResolvedPricing{
+		Mode:             BillingModeCredit,
+		CreditUSDPerUnit: 0.25,
+	}
+
+	cost, err := bs.CalculateCostUnified(CostInput{
+		Ctx:                   context.Background(),
+		Model:                 "claude-sonnet-4",
+		UpstreamUsageQuantity: 8,
+		RateMultiplier:        1.5,
+		Resolver:              resolver,
+		Resolved:              resolved,
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, cost)
+	require.InDelta(t, 2.0, cost.TotalCost, 1e-12)
+	require.InDelta(t, 3.0, cost.ActualCost, 1e-12)
+	require.Equal(t, string(BillingModeCredit), cost.BillingMode)
+}
+
+func TestCalculateCostUnified_CreditModeClampsNegativeInputs(t *testing.T) {
+	bs := newTestBillingService()
+	resolver := NewModelPricingResolver(nil, bs)
+	resolved := &ResolvedPricing{
+		Mode:             BillingModeCredit,
+		CreditUSDPerUnit: 0.25,
+	}
+
+	cost, err := bs.CalculateCostUnified(CostInput{
+		Ctx:                   context.Background(),
+		Model:                 "claude-sonnet-4",
+		UpstreamUsageQuantity: -8,
+		RateMultiplier:        -1,
+		Resolver:              resolver,
+		Resolved:              resolved,
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, cost)
+	require.Zero(t, cost.TotalCost)
+	require.Zero(t, cost.ActualCost)
+	require.Equal(t, string(BillingModeCredit), cost.BillingMode)
+}
+
+func TestCalculateCostUnified_CreditModeUsesPreResolvedPricingWithoutResolver(t *testing.T) {
+	bs := newTestBillingService()
+	resolved := &ResolvedPricing{
+		Mode:             BillingModeCredit,
+		CreditUSDPerUnit: 0.25,
+	}
+
+	cost, err := bs.CalculateCostUnified(CostInput{
+		Ctx:                   context.Background(),
+		Model:                 "claude-sonnet-4",
+		UpstreamUsageQuantity: 8,
+		RateMultiplier:        1.5,
+		Resolved:              resolved,
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, cost)
+	require.InDelta(t, 2.0, cost.TotalCost, 1e-12)
+	require.InDelta(t, 3.0, cost.ActualCost, 1e-12)
+	require.Equal(t, string(BillingModeCredit), cost.BillingMode)
+}
+
+func TestCalculateCostUnified_TokenModeUsesPreResolvedPricingWithoutResolver(t *testing.T) {
+	bs := newTestBillingService()
+	resolved := &ResolvedPricing{
+		Mode:        BillingModeToken,
+		BasePricing: &ModelPricing{InputPricePerToken: 1e-6},
+	}
+
+	cost, err := bs.CalculateCostUnified(CostInput{
+		Ctx:            context.Background(),
+		Model:          "claude-sonnet-4",
+		Tokens:         UsageTokens{InputTokens: 1000},
+		RateMultiplier: 1,
+		Resolved:       resolved,
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, cost)
+	require.InDelta(t, 0.001, cost.TotalCost, 1e-12)
+	require.InDelta(t, 0.001, cost.ActualCost, 1e-12)
+	require.Equal(t, string(BillingModeToken), cost.BillingMode)
+}
+
 // TestCalculateCostUnified_RateMultiplierZeroProducesZero 锁定新行为：
 // 保存时强制 > 0；若 0 仍泄漏到计费层，按 0 计费（而非历史上的 1.0）。
 func TestCalculateCostUnified_RateMultiplierZeroProducesZero(t *testing.T) {

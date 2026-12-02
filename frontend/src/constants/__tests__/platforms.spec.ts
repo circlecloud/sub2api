@@ -4,7 +4,11 @@ import { CONCRETE_PLATFORM_OPTIONS, GROUP_PLATFORM_OPTIONS } from '@/constants/p
 import {
   BUILTIN_PLATFORM_CATALOG,
   compositePrecedencePlatformIds,
+  getPlatformSpec,
   listPlatformIds,
+  platformUsesGateway,
+  supportsPricingModelSync,
+  supportsUpstreamModelSync,
   platformDisplayName,
   resetPlatformCatalog,
   setPlatformCatalog
@@ -18,6 +22,7 @@ const concretePlatforms = [
   'anthropic',
   'openai',
   'gemini',
+  'kiro',
   'antigravity',
   'grok',
   'kimi',
@@ -59,16 +64,30 @@ describe('platform catalog with a newly registered platform', () => {
   it('keeps the built-in catalog equal to the legacy literals', () => {
     expect(listPlatformIds()).toEqual(concretePlatforms)
     expect(compositePrecedencePlatformIds()).toEqual([
-      'anthropic', 'gemini', 'openai', 'antigravity', 'grok',
+      'anthropic', 'gemini', 'openai', 'kiro', 'antigravity', 'grok',
       'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'typesafe', 'command_code', 'cline'
     ])
     expect(CONCRETE_PLATFORM_OPTIONS.map((option) => option.label)).toEqual([
-      'Anthropic', 'OpenAI', 'Gemini', 'Antigravity', 'Grok',
+      'Anthropic', 'OpenAI', 'Gemini', 'Kiro', 'Antigravity', 'Grok',
       'Kimi', 'Zhipu GLM', 'DeepSeek', 'MiniMax', 'OpenCode', 'TypeSafe / Jev', 'Command Code', 'Cline'
     ])
     expect(platformLabel('zhipu')).toBe('Zhipu GLM')
     expect(platformLabel('composite')).toBe('Composite')
     expect(platformLabel('')).toBe('API')
+  })
+
+  it('registers Kiro with its dedicated gateway and supported catalog capabilities', () => {
+    expect(getPlatformSpec('kiro')).toEqual({
+      id: 'kiro', display_name: 'Kiro', gateway: 'kiro', cn_provider: false
+    })
+    expect(platformLabel('kiro')).toBe('Kiro')
+    expect(platformUsesGateway('kiro', 'kiro')).toBe(true)
+    expect(platformUsesGateway('kiro', 'anthropic')).toBe(false)
+    expect(platformUsesGateway('kiro', 'openai')).toBe(false)
+    expect(supportsPricingModelSync('kiro')).toBe(false)
+    expect(supportsUpstreamModelSync('kiro')).toBe(false)
+    expect(platformQuotaPlatforms()).toContain('kiro')
+    expect(Object.keys(normalizePlatformQuotasMap())).toContain('kiro')
   })
 
   it('adds newly registered platforms to options, labels and quota lists reactively', () => {

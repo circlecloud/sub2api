@@ -501,6 +501,14 @@ export default {
         weekly:      'Weekly (USD)',
         monthly:     'Monthly (USD, 30d rolling)',
         placeholder: 'Unlimited',
+        platforms: {
+          anthropic: 'Anthropic',
+          openai: 'OpenAI',
+          gemini: 'Gemini',
+          antigravity: 'Antigravity',
+          grok: 'Grok',
+          kiro: 'Kiro',
+        },
       },
       claudeCode: {
         title: 'Claude Code Settings',

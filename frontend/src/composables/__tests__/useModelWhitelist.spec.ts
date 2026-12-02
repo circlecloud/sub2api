@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, ref } from 'vue'
 
 vi.mock('@/api/admin/accounts', () => ({
-  getAntigravityDefaultModelMapping: vi.fn()
+  getAntigravityDefaultModelMapping: vi.fn(),
+  getKiroDefaultModelMapping: vi.fn()
 }))
 
 import { getAntigravityDefaultModelMapping, getKiroDefaultModelMapping } from '@/api/admin/accounts'
@@ -25,6 +26,11 @@ const importFreshModelWhitelist = async () => {
 }
 
 describe('useModelWhitelist', () => {
+  beforeEach(() => {
+    vi.mocked(getAntigravityDefaultModelMapping).mockReset()
+    vi.mocked(getKiroDefaultModelMapping).mockReset()
+  })
+
   it('Kimi Coding Plan model options include exact K3.1 IDs', () => {
     for (const platform of ['kimi', 'moonshot']) {
       const models = getModelsByPlatform(platform)
@@ -55,7 +61,7 @@ describe('useModelWhitelist', () => {
     try {
       expect(getModelsByPlatform('acme_router')).toEqual([])
       expect(getModelsByPlatform('kimi').length).toBeGreaterThan(0)
-      // 非多协议供应商的未知平台维持原有回退。
+      // Bedrock 保持 Anthropic 模型兼容；真正未知的平台在独立用例中验证。
       expect(getModelsByPlatform('bedrock')).toEqual(getModelsByPlatform('anthropic'))
     } finally {
       resetPlatformCatalog()
@@ -135,6 +141,119 @@ describe('useModelWhitelist', () => {
     expect(models).toContain('gpt-5.5')
     expect(models).toContain('gpt-5.4-nano')
     expect(models).toContain('gpt-image-2')
+  })
+
+  it('kiro 模型列表包含当前 Kiro 上游模型 ID', () => {
+    const models = getModelsByPlatform('kiro')
+
+    expect(models.some((model) => /20\d{6}/.test(model))).toBe(false)
+    expect(models).toEqual([
+      'auto',
+      'claude-opus-4.7',
+      'claude-opus-4.6',
+      'claude-sonnet-4.6',
+      'claude-opus-4.5',
+      'claude-sonnet-4.5',
+      'claude-sonnet-4',
+      'claude-haiku-4.5',
+      'deepseek-3.2',
+      'minimax-m2.5',
+      'minimax-m2.1',
+      'glm-5',
+      'qwen3-coder-next'
+    ])
+  })
+
+  it('kiro 预设映射会把请求模型映射到当前 Kiro 模型 ID', () => {
+    const presets = getPresetMappingsByPlatform('kiro')
+
+    expect(presets.some((preset) => /20\d{6}/.test(preset.from) || /20\d{6}/.test(preset.to))).toBe(false)
+    expect(presets).toEqual(expect.arrayContaining([
+      expect.objectContaining({ label: 'Auto', from: 'auto', to: 'auto' }),
+      expect.objectContaining({ label: 'Opus 4.7', from: 'claude-opus-4.7', to: 'claude-opus-4.7' }),
+      expect.objectContaining({ label: 'Sonnet 4.6', from: 'claude-sonnet-4.6', to: 'claude-sonnet-4.6' }),
+      expect.objectContaining({ label: 'Opus 4.5', from: 'claude-opus-4.5', to: 'claude-opus-4.5' }),
+      expect.objectContaining({ label: 'Sonnet 4', from: 'claude-sonnet-4', to: 'claude-sonnet-4' }),
+      expect.objectContaining({ label: 'DeepSeek 3.2', from: 'deepseek-3.2', to: 'deepseek-3.2' }),
+      expect.objectContaining({ label: 'MiniMax M2.5', from: 'minimax-m2.5', to: 'minimax-m2.5' }),
+      expect.objectContaining({ label: 'GLM 5', from: 'glm-5', to: 'glm-5' }),
+      expect.objectContaining({ label: 'MiniMax M2.1', from: 'minimax-m2.1', to: 'minimax-m2.1' }),
+      expect.objectContaining({ label: 'Qwen3 Coder Next', from: 'qwen3-coder-next', to: 'qwen3-coder-next' })
+    ]))
+  })
+
+  it('kiro 默认映射从后端接口拉取', async () => {
+    vi.mocked(getKiroDefaultModelMapping).mockResolvedValueOnce({
+      'claude-sonnet-4.6': 'claude-sonnet-4.6'
+    })
+
+    await expect(fetchKiroDefaultMappings()).resolves.toEqual([
+      { from: 'claude-sonnet-4.6', to: 'claude-sonnet-4.6' }
+    ])
+    expect(getKiroDefaultModelMapping).toHaveBeenCalledTimes(1)
+  })
+
+  it('kiro 默认映射失败时返回空数组，下一次调用会重新请求', async () => {
+    const { fetchKiroDefaultMappings: fetchFreshKiroDefaultMappings } = await importFreshModelWhitelist()
+    vi.mocked(getKiroDefaultModelMapping)
+      .mockRejectedValueOnce(new Error('temporary failure'))
+      .mockResolvedValueOnce({
+        'claude-sonnet-4.6': 'claude-sonnet-4.6'
+      })
+
+    await expect(fetchFreshKiroDefaultMappings()).resolves.toEqual([])
+    await expect(fetchFreshKiroDefaultMappings()).resolves.toEqual([
+      { from: 'claude-sonnet-4.6', to: 'claude-sonnet-4.6' }
+    ])
+    expect(getKiroDefaultModelMapping).toHaveBeenCalledTimes(2)
+  })
+
+  it('kiro 默认映射每次调用都请求接口，返回后台订阅目录的最新结果', async () => {
+    const { fetchKiroDefaultMappings: fetchFreshKiroDefaultMappings } = await importFreshModelWhitelist()
+    vi.mocked(getKiroDefaultModelMapping)
+      .mockResolvedValueOnce({
+        'claude-sonnet-4.6': 'claude-sonnet-4.6'
+      })
+      .mockResolvedValueOnce({
+        'claude-sonnet-4.6': 'claude-sonnet-4.6',
+        'claude-opus-4.7': 'claude-opus-4.7'
+      })
+
+    const first = await fetchFreshKiroDefaultMappings()
+    expect(first).toEqual([
+      { from: 'claude-sonnet-4.6', to: 'claude-sonnet-4.6' }
+    ])
+    first.push({ from: 'polluted', to: 'polluted' })
+
+    await expect(fetchFreshKiroDefaultMappings()).resolves.toEqual([
+      { from: 'claude-sonnet-4.6', to: 'claude-sonnet-4.6' },
+      { from: 'claude-opus-4.7', to: 'claude-opus-4.7' }
+    ])
+    expect(getKiroDefaultModelMapping).toHaveBeenCalledTimes(2)
+  })
+
+  it('antigravity 默认映射失败后会重试且缓存返回拷贝', async () => {
+    const { fetchAntigravityDefaultMappings: fetchFreshAntigravityDefaultMappings } = await importFreshModelWhitelist()
+    vi.mocked(getAntigravityDefaultModelMapping)
+      .mockRejectedValueOnce(new Error('temporary failure'))
+      .mockResolvedValueOnce({
+        'claude-*': 'claude-sonnet-4-5'
+      })
+
+    await expect(fetchFreshAntigravityDefaultMappings()).resolves.toEqual([])
+    const successful = await fetchFreshAntigravityDefaultMappings()
+    successful.push({ from: 'polluted', to: 'polluted' })
+
+    await expect(fetchFreshAntigravityDefaultMappings()).resolves.toEqual([
+      { from: 'claude-*', to: 'claude-sonnet-4-5' }
+    ])
+    expect(getAntigravityDefaultModelMapping).toHaveBeenCalledTimes(2)
+  })
+
+  it('unknown platform does not fall back to Claude models or Anthropic presets', () => {
+    expect(getModelsByPlatform('custom-upstream')).toEqual([])
+    expect(getDefaultModelSelection('custom-upstream')).toEqual([])
+    expect(getPresetMappingsByPlatform('custom-upstream')).toEqual([])
   })
 
   it('antigravity 模型列表包含图片模型兼容项', () => {

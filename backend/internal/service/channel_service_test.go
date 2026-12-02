@@ -2099,9 +2099,12 @@ func TestIsPlatformPricingMatch(t *testing.T) {
 		{"gemini does NOT match anthropic", PlatformGemini, PlatformAnthropic, false},
 		{"composite matches openai pricing", PlatformComposite, PlatformOpenAI, true},
 		{"composite matches gemini pricing", PlatformComposite, PlatformGemini, true},
+		{"composite matches kiro pricing", PlatformComposite, PlatformKiro, true},
 		{"composite matches kimi pricing", PlatformComposite, PlatformKimi, true},
 		{"composite matches zhipu pricing", PlatformComposite, PlatformZhipu, true},
 		{"composite matches deepseek pricing", PlatformComposite, PlatformDeepseek, true},
+		{"kiro does NOT match anthropic pricing", PlatformKiro, PlatformAnthropic, false},
+		{"kiro matches kiro pricing", PlatformKiro, PlatformKiro, true},
 		{"empty string matches nothing", "", PlatformAnthropic, false},
 		{"empty string matches empty", "", "", true},
 	}
@@ -2127,7 +2130,7 @@ func TestMatchingPlatforms(t *testing.T) {
 		{"anthropic returns itself", PlatformAnthropic, []string{PlatformAnthropic}},
 		{"gemini returns itself", PlatformGemini, []string{PlatformGemini}},
 		{"openai returns itself", PlatformOpenAI, []string{PlatformOpenAI}},
-		{"composite returns concrete platforms", PlatformComposite, []string{PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformAntigravity, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformTypeSafe, PlatformCommandCode, PlatformCline}},
+		{"composite returns concrete platforms", PlatformComposite, []string{PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformKiro, PlatformAntigravity, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformTypeSafe, PlatformCommandCode, PlatformCline}},
 	}
 
 	for _, tt := range tests {
@@ -2150,6 +2153,7 @@ func TestCompositeChannelLookupUsesResolvedTargetPlatform(t *testing.T) {
 		ModelPricing: []ChannelModelPricing{
 			{Platform: PlatformOpenAI, Models: []string{"gpt-*"}},
 			{Platform: PlatformAnthropic, Models: []string{"claude-*"}},
+			{Platform: PlatformKiro, Models: []string{"kiro-*"}, BillingMode: BillingModeCredit, PerRequestPrice: testPtrFloat64(0.08)},
 		},
 		ModelMapping: map[string]map[string]string{
 			PlatformOpenAI: {
@@ -2157,6 +2161,9 @@ func TestCompositeChannelLookupUsesResolvedTargetPlatform(t *testing.T) {
 			},
 			PlatformAnthropic: {
 				"claude-*": "claude-sonnet-4-5",
+			},
+			PlatformKiro: {
+				"kiro-*": "claude-sonnet-4.6",
 			},
 		},
 	}
@@ -2177,6 +2184,15 @@ func TestCompositeChannelLookupUsesResolvedTargetPlatform(t *testing.T) {
 	anthropicResult := svc.ResolveChannelMapping(anthropicCtx, 99, "claude-3-5-sonnet")
 	require.True(t, anthropicResult.Mapped)
 	require.Equal(t, "claude-sonnet-4-5", anthropicResult.MappedModel)
+
+	kiroCtx := WithResolvedTargetPlatform(context.Background(), PlatformKiro)
+	kiroPricing := svc.GetChannelModelPricing(kiroCtx, 99, "kiro-sonnet")
+	require.NotNil(t, kiroPricing)
+	require.Equal(t, BillingModeCredit, kiroPricing.BillingMode)
+	require.Nil(t, svc.GetChannelModelPricing(kiroCtx, 99, "claude-sonnet-4-5"))
+	kiroResult := svc.ResolveChannelMapping(kiroCtx, 99, "kiro-sonnet")
+	require.True(t, kiroResult.Mapped)
+	require.Equal(t, "claude-sonnet-4.6", kiroResult.MappedModel)
 }
 
 // ===========================================================================
@@ -2435,6 +2451,19 @@ func TestToUsageFields_WithChannelMapping(t *testing.T) {
 	require.Equal(t, "claude-sonnet-4→claude-sonnet-4-20250514", fields.ModelMappingChain)
 }
 
+func TestToUsageFields_SuppressesDuplicateMappingStep(t *testing.T) {
+	r := ChannelMappingResult{
+		MappedModel:        "claude-sonnet-4.5",
+		ChannelID:          2,
+		Mapped:             true,
+		BillingModelSource: BillingModelSourceChannelMapped,
+	}
+	fields := r.ToUsageFields("claude-sonnet-4.5", "claude-sonnet-4.5")
+	require.Equal(t, "claude-sonnet-4.5", fields.OriginalModel)
+	require.Equal(t, "claude-sonnet-4.5", fields.ChannelMappedModel)
+	require.Empty(t, fields.ModelMappingChain)
+}
+
 func TestToUsageFields_WithUpstreamDifference(t *testing.T) {
 	r := ChannelMappingResult{
 		MappedModel:        "claude-sonnet-4",
@@ -2476,6 +2505,28 @@ func TestValidatePricingBillingMode(t *testing.T) {
 				BillingMode: BillingModePerRequest,
 				Intervals:   []PricingInterval{{MinTokens: 0, MaxTokens: testPtrInt(1000), PerRequestPrice: testPtrFloat64(0.1)}},
 			}},
+		},
+		{
+			name: "credit with per_request_price - valid",
+			pricing: []ChannelModelPricing{{
+				BillingMode:     BillingModeCredit,
+				PerRequestPrice: testPtrFloat64(0.25),
+			}},
+		},
+		{
+			name:    "credit no per_request_price - invalid",
+			pricing: []ChannelModelPricing{{BillingMode: BillingModeCredit}},
+			wantErr: true,
+			errMsg:  "credit billing mode requires per_request_price",
+		},
+		{
+			name: "credit negative per_request_price - invalid",
+			pricing: []ChannelModelPricing{{
+				BillingMode:     BillingModeCredit,
+				PerRequestPrice: testPtrFloat64(-0.25),
+			}},
+			wantErr: true,
+			errMsg:  "per_request_price must be >= 0",
 		},
 		{
 			name:    "per_request no price no intervals - invalid",

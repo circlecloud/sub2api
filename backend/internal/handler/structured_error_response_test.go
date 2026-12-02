@@ -311,6 +311,64 @@ func TestOpenAIResponsesAcquireAccountSlotNoSelectionUsesStructuredError(t *test
 	require.EqualValues(t, 789, errPayload["metadata"].(map[string]any)["group_id"])
 }
 
+func TestOpenAIAccountSelectFailure_KiroQueueTooLongMapsTo429(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+
+	h := &OpenAIGatewayHandler{}
+	handled := h.handleOpenAIAccountSelectFailureAbort(c, nil, "openai.account_select_failed", nil, nil, "claude-sonnet-4.6", service.OpenAIAccountScheduleDecision{}, service.ErrKiroAccountQueueTooLong, 0, false)
+
+	require.True(t, handled)
+	require.Equal(t, http.StatusTooManyRequests, w.Code)
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &payload))
+	errPayload := payload["error"].(map[string]any)
+	require.Equal(t, "rate_limit_error", errPayload["type"])
+	require.Equal(t, "当前请求队列过长 无法处理该请求", errPayload["message"])
+	require.Equal(t, "kiro_account_queue_full", errPayload["reason"])
+}
+
+func TestOpenAIAccountSelectFailure_KiroQueueTimeoutMapsTo429(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	h := &OpenAIGatewayHandler{}
+	handled := h.handleOpenAIAccountSelectFailureAbort(c, nil, "openai.account_select_failed", nil, nil, "claude-sonnet-4.6", service.OpenAIAccountScheduleDecision{}, service.ErrKiroAccountQueueTimeout, 0, false)
+
+	require.True(t, handled)
+	require.Equal(t, http.StatusTooManyRequests, w.Code)
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &payload))
+	errPayload := payload["error"].(map[string]any)
+	require.Equal(t, "rate_limit_error", errPayload["type"])
+	require.Equal(t, "当前请求队列过长 无法处理该请求", errPayload["message"])
+	require.Equal(t, "kiro_account_queue_timeout", errPayload["reason"])
+}
+
+func TestOpenAIMessagesAccountSelectFailure_KiroQueueLimitMapsToAnthropic429(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+	h := &OpenAIGatewayHandler{}
+	handled := h.handleAnthropicAccountSelectFailureAbort(c, nil, "openai_messages.account_select_failed", nil, nil, "claude-sonnet-4.6", service.OpenAIAccountScheduleDecision{}, service.ErrKiroAccountQueueTooLong, 0, false)
+
+	require.True(t, handled)
+	require.Equal(t, http.StatusTooManyRequests, w.Code)
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &payload))
+	require.Equal(t, "error", payload["type"])
+	errPayload := payload["error"].(map[string]any)
+	require.Equal(t, "rate_limit_error", errPayload["type"])
+	require.Equal(t, "当前请求队列过长 无法处理该请求", errPayload["message"])
+	require.Equal(t, "kiro_account_queue_full", errPayload["reason"])
+}
+
 func TestOpenAIStreamingAwareErrorWithMetadata_ResponsesRouteWritesResponseFailed(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()

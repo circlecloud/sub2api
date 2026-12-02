@@ -15,6 +15,7 @@ import {
   headerOverrideVariableToken,
   parseHeaderOverrideTemplate,
   buildPlanTypeOptions,
+  clearHeaderOverride,
   cloneOpenCodeGoProtocolRules,
   cnQuotaCellVisible,
   defaultCNBaseUrl,
@@ -439,7 +440,19 @@ describe('buildHeaderOverridesObject / splitHeaderOverridesObject', () => {
   })
 })
 
-describe('applyHeaderOverride', () => {
+describe('clearHeaderOverride / applyHeaderOverride', () => {
+  it('clears existing header override fields', () => {
+    const creds: Record<string, unknown> = {
+      api_key: 'sk',
+      [HEADER_OVERRIDE_ENABLED_CREDENTIAL_KEY]: true,
+      [HEADER_OVERRIDES_CREDENTIAL_KEY]: { 'user-agent': 'ua' }
+    }
+    clearHeaderOverride(creds)
+    expect(HEADER_OVERRIDE_ENABLED_CREDENTIAL_KEY in creds).toBe(false)
+    expect(HEADER_OVERRIDES_CREDENTIAL_KEY in creds).toBe(false)
+    expect(creds.api_key).toBe('sk')
+  })
+
   it('create + enabled: writes enabled flag and overrides object', () => {
     const creds: Record<string, unknown> = { api_key: 'sk' }
     applyHeaderOverride(creds, true, [{ name: 'User-Agent', value: 'ua' }], 'create')

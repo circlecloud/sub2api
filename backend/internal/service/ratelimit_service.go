@@ -605,6 +605,16 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			shouldDisable = true
 			break
 		}
+		if account.Platform == PlatformKiro && isKiroMonthlyRequestLimitBody(responseBody) {
+			now := time.Now()
+			resetAt := kiroQuotaExceededCooldownUntil(account, now)
+			s.notifyAccountSchedulingBlocked(account, resetAt, "kiro_402_quota")
+			if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetAt); err != nil {
+				slog.Warn("kiro_quota_exceeded_set_rate_limited_failed", "account_id", account.ID, "error", err)
+			}
+			shouldDisable = true
+			break
+		}
 		// OpenAI: deactivated_workspace 表示工作区已停用，直接标记 error
 		if account.Platform == PlatformOpenAI && extractUpstreamErrorCode(responseBody) == "deactivated_workspace" {
 			msg := "Workspace deactivated (402): workspace has been deactivated"
@@ -657,6 +667,16 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 	}
 
 	return shouldDisable
+}
+
+func kiroQuotaExceededCooldownUntil(account *Account, now time.Time) time.Time {
+	if account != nil {
+		resetAt := account.getExtraTime("kiro_credit_resets_at")
+		if !resetAt.IsZero() && resetAt.After(now) {
+			return resetAt
+		}
+	}
+	return now.Add(24 * time.Hour)
 }
 
 // PreCheckUsage proactively checks local quota before dispatching a request.

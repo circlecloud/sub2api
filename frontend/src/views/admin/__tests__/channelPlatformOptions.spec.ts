@@ -13,7 +13,7 @@ describe('Composite channel platform options', () => {
     expect(CONCRETE_PLATFORM_OPTIONS.map(option => option.value)).toEqual(listPlatformIds())
 
     expect(listPlatformIds()).toEqual(
-      expect.arrayContaining(['kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go'])
+      expect.arrayContaining(['kiro', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'command_code', 'cline'])
     )
   })
 })

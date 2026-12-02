@@ -104,8 +104,9 @@ func NewAccountHandler(
 	sessionLimitCache service.SessionLimitCache,
 	rpmCache service.RPMCache,
 	tokenCacheInvalidator service.TokenCacheInvalidator,
+	kiroModelServices ...kiroLiveModelService,
 ) *AccountHandler {
-	return &AccountHandler{
+	h := &AccountHandler{
 		adminService:            adminService,
 		oauthService:            oauthService,
 		openaiOAuthService:      openaiOAuthService,
@@ -121,6 +122,10 @@ func NewAccountHandler(
 		rpmCache:                rpmCache,
 		tokenCacheInvalidator:   tokenCacheInvalidator,
 	}
+	if len(kiroModelServices) > 0 {
+		h.kiroModelService = kiroModelServices[0]
+	}
+	return h
 }
 
 // CreateAccountRequest represents create account request
@@ -3285,27 +3290,8 @@ func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service
 			response.Success(c, geminicli.DefaultModels)
 			return
 		}
-
-		var models []geminicli.Model
-		for requestedModel := range mapping {
-			var found bool
-			for _, dm := range geminicli.DefaultModels {
-				if dm.ID == requestedModel {
-					models = append(models, dm)
-					found = true
-					break
-				}
-			}
-			if !found {
-				models = append(models, geminicli.Model{
-					ID:          requestedModel,
-					Type:        "model",
-					DisplayName: requestedModel,
-					CreatedAt:   "",
-				})
-			}
-		}
-		response.Success(c, models)
+		items := service.KiroAvailableModelDescriptorsFromModels(c.Request.Context(), h.settingService, account, models)
+		response.Success(c, availableModelItemsFromDescriptors(items))
 		return
 	}
 
@@ -3744,6 +3730,22 @@ func (h *AccountHandler) BatchRefreshTier(c *gin.Context) {
 // GET /api/v1/admin/accounts/antigravity/default-model-mapping
 func (h *AccountHandler) GetAntigravityDefaultModelMapping(c *gin.Context) {
 	response.Success(c, domain.DefaultAntigravityModelMapping)
+}
+
+// GetKiroDefaultModelMapping returns identity rules from the configured Kiro
+// subscription catalog for the admin mapping editor.
+// GET /api/v1/admin/accounts/kiro/default-model-mapping
+func (h *AccountHandler) GetKiroDefaultModelMapping(c *gin.Context) {
+	response.Success(c, kiroDefaultModelMappingResponse(c.Request.Context(), h.settingService))
+}
+
+func kiroDefaultModelMappingResponse(ctx context.Context, settings *service.SettingService) map[string]string {
+	ids := settings.KiroModelIDsForAccount(ctx, nil)
+	mapping := make(map[string]string, len(ids))
+	for _, id := range ids {
+		mapping[id] = id
+	}
+	return mapping
 }
 
 // sanitizeExtraBaseRPM 对 extra map 中的 base_rpm 值进行范围校验和归一化。

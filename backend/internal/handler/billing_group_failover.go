@@ -294,15 +294,32 @@ func rebindBillingGroupRequestModel(c *gin.Context, apiKey *service.APIKey, clie
 }
 
 func billingGroupUsesCurrentDispatch(c *gin.Context, currentPlatform string, candidate *service.Group) bool {
+	if state := compositePlatformState(c); state != nil && state.active && candidate != nil {
+		key, _ := middleware2.GetAPIKeyFromContext(c)
+		involved := state.scope != nil || candidate.Platform == service.PlatformComposite || (key != nil && key.Group != nil && key.Group.Platform == service.PlatformComposite) ||
+			!billingGroupDispatchFamilyMatches(c, currentPlatform, candidate.Platform)
+		if involved {
+			if service.StopOpenAICompactSSEKeepaliveCommitted(c) || !compositePlatformReplaySafe(c, false, false, false) {
+				return false
+			}
+			return candidate.Platform == service.PlatformComposite || CompositePlatformDecisionCompatible(state.endpoint, service.CompositeRouteDecision{Matched: true, TargetPlatform: candidate.Platform, UpstreamModel: state.model})
+		}
+	}
 	if c == nil || c.Request == nil || candidate == nil || middleware2.HasForcePlatform(c) || currentPlatform == service.PlatformComposite || candidate.Platform == service.PlatformComposite {
 		return true
 	}
+	return billingGroupDispatchFamilyMatches(c, currentPlatform, candidate.Platform)
+}
+
+func billingGroupDispatchFamilyMatches(c *gin.Context, first, second string) bool {
 	path := c.Request.URL.Path
 	if !strings.HasSuffix(path, "/messages") && !strings.HasSuffix(path, "/chat/completions") && !strings.Contains(path, "/responses") {
 		return true
 	}
 	openAI := func(platform string) bool {
+		return domain.UsesOpenAIGateway(platform) || (platform == service.PlatformKiro && !strings.HasSuffix(path, "/messages"))
 	}
+	return openAI(first) == openAI(second)
 }
 
 func uniqueBillingGroupCandidateIndex(candidates []*service.APIKeyGroupSelection, matches func(*service.APIKeyGroupSelection) bool) int {

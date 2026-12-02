@@ -293,7 +293,11 @@ type OpenAIForwardResult struct {
 	FirstTokenMs          *int
 	StreamFirstEventMs    *int
 	ClientDisconnect      bool
-	ImageCount            int
+	// CreditCost records Kiro's provider-reported credit quantity.
+	CreditCost      *float64
+	ImageCount      int
+	ImageInputCount int
+	FileInputCount  int
 	// ImageEndpoint 标记请求来自专用图片端点；分组 image_count_billing 开关
 	// 只对这类请求生效，混合 Responses/Chat/WS 请求仍按 token 计费。
 	ImageEndpoint          bool
@@ -621,6 +625,7 @@ func NewOpenAIGatewayService(
 	var settingService *SettingService
 	var userPlatformQuotaRepo UserPlatformQuotaRepository
 	var openAIChatImageObjectStorage OpenAIChatImageMaterializer
+	var kiroAccountFlowLimiter *KiroAccountFlowLimiter
 	var proxyResolver *ProxyResolver
 	var fireFlyAnonymousPool *FireFlyAnonymousPool
 	for _, dep := range optionalDeps {
@@ -637,6 +642,8 @@ func NewOpenAIGatewayService(
 			userPlatformQuotaRepo = v
 		case OpenAIChatImageMaterializer:
 			openAIChatImageObjectStorage = v
+		case *KiroAccountFlowLimiter:
+			kiroAccountFlowLimiter = v
 		case *ProxyResolver:
 			proxyResolver = v
 		case *FireFlyAnonymousPool:

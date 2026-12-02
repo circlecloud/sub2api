@@ -54,9 +54,9 @@ const (
 	PlatformCommandCode = domain.PlatformCommandCode
 	PlatformCline       = domain.PlatformCline
 	PlatformComposite   = domain.PlatformComposite
-	// PlatformKiro is retained for unsupported-platform threshold tests and legacy
-	// account rows. Scheduling-threshold evaluation never pauses kiro accounts.
-	PlatformKiro = "kiro"
+	// PlatformKiro 是 domain.PlatformKiro 的 service 层兼容别名。
+	// Kiro 不属于 AllowedSchedulingThresholdPlatforms。
+	PlatformKiro = domain.PlatformKiro
 )
 
 const (
@@ -849,6 +849,20 @@ const (
 	SettingKeyOpenAIWarmPoolProbeFailureCooldownSeconds  = "openai_warm_pool_probe_failure_cooldown_seconds"
 	SettingKeyOpenAIWarmPoolStartupGroupIDs              = "openai_warm_pool_startup_group_ids"
 	SettingKeyOpenAIWarmPoolReleaseInactiveStartupGroups = "openai_warm_pool_release_inactive_startup_groups"
+
+	// Kiro 平台设置（独立的 /admin/settings/kiro 接口）
+	SettingKeyKiroCreditUSDRate                 = "kiro_credit_usd_rate"                  // Kiro 上游每 1 credit 折算 USD 价格，用于 BillingMode=credit 路径计费换算
+	SettingKeyKiroDefaultRegion                 = "kiro_default_region"                   // 默认 Kiro AWS region，例如 us-east-1
+	SettingKeyKiroDefaultProfileARN             = "kiro_default_profile_arn"              // 默认 Kiro CodeWhisperer profile ARN
+	SettingKeyKiroFreeModelIDs                  = "kiro_free_model_ids"                   // Kiro Free 账号允许使用的模型 ID 列表（JSON array）
+	SettingKeyKiroPaidModelIDs                  = "kiro_paid_model_ids"                   // Kiro Paid/未知账号允许使用的模型 ID 列表（JSON array）
+	SettingKeyKiroDefaultContextWindow          = "kiro_default_context_window"           // Kiro 默认模型上下文窗口大小
+	SettingKeyKiroModelContextWindows           = "kiro_model_context_windows"            // Kiro 模型上下文窗口配置（JSON object: model -> window）
+	SettingKeyKiroAccountRequestIntervalSeconds = "kiro_account_request_interval_seconds" // Kiro 账号请求间隔秒数（0=不限制）
+	SettingKeyKiroAccountQueueTimeoutSeconds    = "kiro_account_queue_timeout_seconds"    // Kiro 账号队列等待超时秒数
+	SettingKeyKiroAccountQueueMaxSize           = "kiro_account_queue_max_size"           // Kiro 账号队列最大长度（0=不排队）
+	SettingKeyKiroKeepHistoryImagesEnabled      = "kiro_keep_history_images_enabled"      // Kiro 保留所有历史图片开关（默认关闭：历史工具结果图片替换为占位文本）
+	SettingKeyKiroManyImageDownscaleEnabled     = "kiro_many_image_downscale_enabled"     // Kiro 图片超过 20 张时把宽或高 > 3000px 的图片等比缩小（默认关闭，仅在保留历史图片开启时生效）
 )
 
 // SettingKeyDefaultPlatformQuotas —— 系统全局：每用户 × 平台日/周/月 USD 上限（JSON）。

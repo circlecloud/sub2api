@@ -2396,3 +2396,45 @@ func TestOpsErrorLoggerMiddleware_RecordsClientClosedWhenIgnoreContextCanceledDi
 	job := <-opsErrorLogQueue
 	require.Equal(t, statusClientClosedRequest, job.entry.StatusCode)
 }
+
+func TestOpsErrorLoggerMiddleware_FailoverExhaustedStreamFrameKeepsSpecificUpstreamMessage(t *testing.T) {
+	tests := []struct {
+		name        string
+		frame       string
+		wantMessage string
+	}{
+		{
+			name:        "failover exhausted keeps service message",
+			frame:       `event: response.failed` + "\n" + `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"rate_limit_exceeded","message":"Upstream rate limit exceeded, please retry later","reason":"failover_exhausted"}}}` + "\n\n",
+			wantMessage: "ThrottlingException: Too many requests",
+		},
+		{
+			name:        "upstream terminal error still wins",
+			frame:       `event: response.failed` + "\n" + `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"rate_limit_exceeded","message":"provider terminal message"}}}` + "\n\n",
+			wantMessage: "provider terminal message",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setupOpsErrorLogTestQueue(t, 2)
+			gin.SetMode(gin.TestMode)
+			ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+			router := gin.New()
+			router.Use(OpsErrorLoggerMiddleware(ops))
+			router.POST("/v1/responses", func(c *gin.Context) {
+				service.SetOpsUpstreamError(c, http.StatusTooManyRequests, "ThrottlingException: Too many requests", "")
+				c.Header("Content-Type", "text/event-stream")
+				c.Status(http.StatusOK)
+				_, _ = c.Writer.WriteString(tt.frame)
+			})
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/responses", nil))
+
+			require.Equal(t, int64(1), OpsErrorLogQueueLength())
+			job := <-opsErrorLogQueue
+			require.NotNil(t, job.entry.UpstreamErrorMessage)
+			require.Equal(t, tt.wantMessage, *job.entry.UpstreamErrorMessage)
+			require.Contains(t, recorder.Body.String(), "rate_limit_exceeded")
+		})
+	}
+}

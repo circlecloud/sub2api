@@ -242,12 +242,91 @@ func TestGatewayCompositeRouteModelsAppearInBothCatalogs(t *testing.T) {
 	}
 }
 
-func TestDefaultModelIDsForCompositeIncludesAntigravityDefaults(t *testing.T) {
+func TestDefaultModelIDsForCompositeIncludesAntigravityAndKiroDefaults(t *testing.T) {
 	antigravityIDs := defaultModelIDsForPlatform(service.PlatformAntigravity)
 	require.NotEmpty(t, antigravityIDs)
+	kiroIDs := defaultModelIDsForPlatform(service.PlatformKiro)
+	require.NotEmpty(t, kiroIDs)
 
 	compositeIDs := defaultModelIDsForPlatform(service.PlatformComposite)
 	require.Contains(t, compositeIDs, antigravityIDs[0])
+	require.Contains(t, compositeIDs, kiroIDs[0])
+}
+
+func TestGatewayModels_CompositeAggregatesKiroAccountModels(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(21)
+	h := newGatewayModelsHandlerForTest(
+		&gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{
+				groupID: {
+					{
+						ID:       1,
+						Platform: service.PlatformKiro,
+						Credentials: map[string]any{
+							"model_mapping": map[string]any{"kiro-public": "claude-sonnet-4.6"},
+						},
+					},
+				},
+			},
+		},
+	)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
+		Group: &service.Group{ID: groupID, Platform: service.PlatformComposite},
+	})
+
+	h.Models(c)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var got gatewayModelsResponseForTest
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	require.Contains(t, modelIDsForTest(got.Data), "kiro-public")
+}
+
+func TestGatewayModels_AnthropicGroupUsesAnthropicCatalog(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(22)
+	h := newGatewayModelsHandlerForTest(
+		&gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{
+				groupID: {
+					{
+						ID:       1,
+						Platform: service.PlatformKiro,
+						Credentials: map[string]any{
+							"model_mapping": map[string]any{
+								"kiro-opus-public":   "claude-opus-4.6",
+								"kiro-sonnet-public": "claude-sonnet-4.6",
+							},
+						},
+					},
+				},
+			},
+		},
+	)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
+		Group: &service.Group{ID: groupID, Platform: service.PlatformAnthropic},
+	})
+
+	h.Models(c)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var got gatewayModelsResponseForTest
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	ids := modelIDsForTest(got.Data)
+	require.ElementsMatch(t, claude.DefaultModelIDs(), ids)
+	require.NotContains(t, ids, "kiro-opus-public")
+	require.NotContains(t, ids, "kiro-sonnet-public")
 }
 
 // Scenario: Anthropic defaults contain only Claude while Antigravity keeps its own Gemini models.
@@ -612,6 +691,7 @@ func TestGatewayModels_OpenAIOAuthConfiguredInventory(t *testing.T) {
 		})
 	}
 }
+
 func TestGatewayCodexModels_GeneratedManifestUsesFinalBodyETag(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const groupID int64 = 122

@@ -30,7 +30,7 @@ func newSessionIDUsageLog(sessionID *string) *service.UsageLog {
 
 // TestPrepareUsageLogInsert_SessionIDArgWiring pins the session_id column to the
 // arg slice / arg-type table so the five INSERT column lists stay in sync. session_id
-// is immediately before native_compaction_v2; created_at is always last.
+// is immediately before native_compaction_v2, followed by the TTL counters and created_at.
 func TestPrepareUsageLogInsert_SessionIDArgWiring(t *testing.T) {
 	require.Len(t, usageLogInsertArgTypes, len(expectedUsageLogInsertColumns()),
 		"arg-type table must match the complete insert column contract")

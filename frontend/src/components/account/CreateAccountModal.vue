@@ -150,6 +150,20 @@
           </button>
           <button
             type="button"
+            data-testid="kiro-platform-option"
+            @click="form.platform = 'kiro'"
+            :class="[
+              'flex min-w-[7.5rem] flex-none items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all sm:flex-1',
+              form.platform === 'kiro'
+                ? 'bg-white text-purple-600 shadow-sm dark:bg-dark-600 dark:text-purple-400'
+                : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
+            ]"
+          >
+            <Icon name="sparkles" size="sm" />
+            Kiro
+          </button>
+          <button
+            type="button"
             @click="form.platform = 'antigravity'"
             :class="[
               'flex min-w-[7.5rem] flex-none items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all sm:flex-1',
@@ -279,6 +293,87 @@
           </button>
         </div>
       </div>
+
+      <div v-if="form.platform === 'kiro'">
+        <label class="input-label">{{ t('admin.accounts.accountType') }}</label>
+        <div class="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2" data-tour="account-form-type">
+          <button
+            type="button"
+            data-testid="kiro-oauth-type-option"
+            @click="accountCategory = 'oauth-based'"
+            :class="[
+              'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
+              accountCategory === 'oauth-based'
+                ? 'border-purple-500 bg-purple-50 dark:bg-purple-900/20'
+                : 'border-gray-200 hover:border-purple-300 dark:border-dark-600 dark:hover:border-purple-700'
+            ]"
+          >
+            <div
+              :class="[
+                'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg',
+                accountCategory === 'oauth-based'
+                  ? 'bg-purple-500 text-white'
+                  : 'bg-gray-100 text-gray-500 dark:bg-dark-600 dark:text-gray-400'
+              ]"
+            >
+              <Icon name="key" size="sm" />
+            </div>
+            <div class="min-w-0 flex-1">
+              <span class="block break-words text-sm font-medium text-gray-900 dark:text-white">
+                {{ t('admin.accounts.kiro.accountType.oauthTitle') }}
+              </span>
+              <span class="text-xs text-gray-500 dark:text-gray-400">
+                {{ t('admin.accounts.kiro.accountType.oauthDesc') }}
+              </span>
+            </div>
+          </button>
+          <button
+            type="button"
+            data-testid="kiro-api-key-type-option"
+            @click="accountCategory = 'apikey'"
+            :class="[
+              'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
+              accountCategory === 'apikey'
+                ? 'border-purple-500 bg-purple-50 dark:bg-purple-900/20'
+                : 'border-gray-200 hover:border-purple-300 dark:border-dark-600 dark:hover:border-purple-700'
+            ]"
+          >
+            <div
+              :class="[
+                'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg',
+                accountCategory === 'apikey'
+                  ? 'bg-purple-500 text-white'
+                  : 'bg-gray-100 text-gray-500 dark:bg-dark-600 dark:text-gray-400'
+              ]"
+            >
+              <Icon name="key" size="sm" />
+            </div>
+            <div class="min-w-0 flex-1">
+              <span class="block break-words text-sm font-medium text-gray-900 dark:text-white">
+                {{ t('admin.accounts.kiro.accountType.apiKeyTitle') }}
+              </span>
+              <span class="text-xs text-gray-500 dark:text-gray-400">
+                {{ t('admin.accounts.kiro.accountType.apiKeyDesc') }}
+              </span>
+            </div>
+          </button>
+        </div>
+        <p
+          v-if="accountCategory === 'oauth-based'"
+          data-testid="kiro-oauth-next-hint"
+          class="mt-2 rounded-lg border border-purple-200 bg-purple-50 px-3 py-2 text-xs leading-relaxed text-purple-800 dark:border-purple-800/40 dark:bg-purple-900/20 dark:text-purple-200"
+        >
+          {{ t('admin.accounts.kiro.createOAuthNextHint') }}
+        </p>
+      </div>
+
+      <KiroAccountFields
+        v-if="form.platform === 'kiro' && form.type === 'apikey'"
+        v-model:credentials="form.credentials"
+        v-model:extra="form.extra"
+        :proxy-id="form.proxy_id"
+        :account-type="form.type === 'apikey' ? 'apikey' : 'oauth'"
+      />
 
       <!-- Account Type Selection (Anthropic) -->
       <div v-if="form.platform === 'anthropic'">
@@ -1602,8 +1697,8 @@
         </div>
       </div>
 
-      <!-- API Key input (only for apikey type, excluding Antigravity which has its own fields) -->
-      <div v-if="form.type === 'apikey' && form.platform !== 'antigravity'" class="space-y-4">
+      <!-- API Key input (only for generic apikey type; Kiro and Antigravity have dedicated fields) -->
+      <div v-if="form.type === 'apikey' && form.platform !== 'antigravity' && form.platform !== 'kiro'" class="space-y-4">
         <div v-if="!isMultiProtocolPlatform || apiProtocol !== 'adaptive'">
           <label class="input-label">{{ t('admin.accounts.baseUrl') }}</label>
           <input
@@ -1897,6 +1992,7 @@
             <button
               type="button"
               @click="poolModeEnabled = !poolModeEnabled"
+              data-testid="pool-mode-toggle"
               :class="[
                 'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
                 poolModeEnabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
@@ -1940,6 +2036,7 @@
             <input
               v-model="poolModeRetryStatusCodesInput"
               type="text"
+              data-testid="pool-mode-retry-status-codes"
               class="input"
               :placeholder="DEFAULT_POOL_MODE_RETRY_STATUS_CODES.join(', ')"
             />
@@ -4530,6 +4627,9 @@ import { buildOpenAILoginCreatePayload, type OpenAILoginCreateMode, type OpenAIL
 import AccountBulkLoginCredentialForm from '@/components/admin/account/AccountBulkLoginCredentialForm.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
 import OpenAILoginFlowLogModal from '@/components/admin/account/OpenAILoginFlowLogModal.vue'
+import KiroAccountFields from '@/components/account/KiroAccountFields.vue'
+import KiroOAuthPanel from '@/components/account/KiroOAuthPanel.vue'
+import { sanitizeKiroCredentialsForAccountType } from '@/components/account/kiroCredentialCleanup'
 import {
   applyAntigravityProjectID,
   applyHeaderOverride,
@@ -4630,6 +4730,7 @@ const oauthStepTitle = computed(() => {
   if (form.platform === 'gemini') return t('admin.accounts.oauth.gemini.title')
   if (form.platform === 'antigravity') return t('admin.accounts.oauth.antigravity.title')
   if (form.platform === 'grok') return t('admin.accounts.oauth.grok.title')
+  if (form.platform === 'kiro') return t('admin.accounts.oauth.kiro.title')
   return t('admin.accounts.oauth.title')
 })
 
@@ -5645,6 +5746,9 @@ const isOAuthFlow = computed(() => {
   if (form.platform === 'anthropic' && accountCategory.value === 'bedrock') {
     return false
   }
+  if (form.platform === 'kiro') {
+    return accountCategory.value === 'oauth-based'
+  }
   return accountCategory.value === 'oauth-based'
 })
 
@@ -5710,6 +5814,10 @@ watch(
     }
     if (form.platform === 'openai' && category === 'firefly') {
       form.type = 'firefly'
+      return
+    }
+    if (form.platform === 'kiro') {
+      form.type = category === 'apikey' ? 'apikey' : 'oauth'
       return
     }
     // Antigravity upstream 类型（实际创建为 apikey）
@@ -5787,6 +5895,9 @@ watch(
       modelRestrictionMode.value = 'mapping'
       form.concurrency = 1
       form.load_factor = null
+    }
+    if (newPlatform === 'kiro') {
+      accountCategory.value = 'oauth-based'
     }
     if (newPlatform !== 'gemini' && newPlatform !== 'anthropic' && accountCategory.value === 'service_account') {
       accountCategory.value = 'oauth-based'
@@ -6402,6 +6513,7 @@ const resetForm = () => {
   form.platform = 'anthropic'
   form.type = 'oauth'
   form.credentials = {}
+  form.extra = {}
   form.proxy_id = null
   form.proxy_pool_config = null
   form.concurrency = 10
@@ -6876,7 +6988,27 @@ const handleOpenAILoginFlowCompleted = () => {
   handleClose()
 }
 
+const buildKiroCredentialsForType = (type: 'oauth' | 'apikey') =>
+  sanitizeKiroCredentialsForAccountType(form.credentials, type)
+
 const handleSubmit = async () => {
+  if (form.platform === 'kiro' && form.type === 'apikey') {
+    if (!form.name.trim()) {
+      appStore.showError(t('admin.accounts.pleaseEnterAccountName'))
+      return
+    }
+
+    const credentials = buildKiroCredentialsForType('apikey')
+    const kiroApiKey = typeof credentials.api_key === 'string' ? credentials.api_key.trim() : ''
+    if (!kiroApiKey) {
+      appStore.showError(t('admin.accounts.pleaseEnterApiKey'))
+      return
+    }
+
+    await createAccountAndFinish('kiro', 'apikey', credentials, { ...form.extra })
+    return
+  }
+
   if (isOpenAIFireFlyFlow.value) {
     if (!form.name.trim()) {
       appStore.showError(t('admin.accounts.pleaseEnterAccountName'))
@@ -7241,6 +7373,12 @@ const handleValidateSessionToken = (_sessionToken: string) => {
 }
 
 // Create account and handle success/failure
+const handleKiroAuthorized = async (credentials: Record<string, unknown>) => {
+  const mergedCredentials = sanitizeKiroCredentialsForAccountType({ ...form.credentials, ...credentials }, 'oauth')
+  form.credentials = mergedCredentials
+  await createAccountAndFinish('kiro', 'oauth', mergedCredentials, { ...form.extra })
+}
+
 const createAccountAndFinish = async (
   platform: AccountPlatform,
   type: AccountType,

@@ -34,7 +34,6 @@ export interface PlatformQuotaLimits {
 /** 全平台默认限额 map（key = PlatformType） */
 export type DefaultPlatformQuotasMap = Partial<Record<PlatformType, PlatformQuotaLimits>>
 
-
 export type SchedulingThresholdPlatformType =
   | "openai"
   | "anthropic"
@@ -1984,6 +1983,48 @@ export async function resetWebSearchUsage(payload: {
   );
 }
 
+// Kiro Settings
+export interface KiroSettings {
+  credit_usd_rate: number;
+  default_region: string;
+  default_profile_arn: string;
+  free_model_ids: string[];
+  paid_model_ids: string[];
+  default_context_window: number;
+  account_request_interval_seconds: number;
+  account_queue_timeout_seconds: number;
+  account_queue_max_size: number;
+  model_context_windows: Record<string, number>;
+  keep_history_images_enabled: boolean;
+  many_image_downscale_enabled: boolean;
+}
+
+export async function getKiroSettings(): Promise<KiroSettings> {
+  const { data } = await apiClient.get<KiroSettings>("/admin/settings/kiro");
+  return data;
+}
+
+export async function updateKiroSettings(
+  payload: Partial<KiroSettings>,
+): Promise<KiroSettings> {
+  const { data } = await apiClient.put<KiroSettings>(
+    "/admin/settings/kiro",
+    payload,
+  );
+  return data;
+}
+
+export async function syncKiroModelList(payload: {
+  tier: "free" | "paid";
+  account_id: number;
+}): Promise<KiroSettings> {
+  const { data } = await apiClient.post<KiroSettings>(
+    "/admin/settings/kiro/model-lists/sync",
+    payload,
+  );
+  return data;
+}
+
 // FireFly Settings
 export interface FireFlyModelMapping {
   model_id: string;
@@ -2149,6 +2190,9 @@ export const settingsAPI = {
   updateWebSearchEmulationConfig,
   testWebSearchEmulation,
   resetWebSearchUsage,
+  getKiroSettings,
+  updateKiroSettings,
+  syncKiroModelList,
   getFireFlySettings,
   updateFireFlySettings,
 };

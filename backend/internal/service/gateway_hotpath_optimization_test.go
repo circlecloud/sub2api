@@ -624,6 +624,57 @@ func TestWithWindowCostPrefetch_BatchErrorFallbackSingleQuery(t *testing.T) {
 	require.Equal(t, int64(1), errCount)
 }
 
+func TestGetAvailableModels_UsesModelProjectionWhenRepositorySupportsIt(t *testing.T) {
+	resetGatewayHotpathStatsForTest()
+
+	groupID := int64(10)
+	repo := &modelsListProjectionAccountRepoStub{
+		modelsListAccountRepoStub: modelsListAccountRepoStub{
+			byGroup: map[int64][]Account{
+				groupID: {
+					{
+						ID:       1,
+						Platform: PlatformAnthropic,
+						Credentials: map[string]any{
+							"model_mapping": map[string]any{"heavy-path-model": "heavy-path-model"},
+						},
+					},
+				},
+			},
+		},
+		projectionByGroup: map[int64][]Account{
+			groupID: {
+				{
+					ID:       2,
+					Platform: PlatformAnthropic,
+					Credentials: map[string]any{
+						"model_mapping": map[string]any{"projection-model": "projection-model"},
+					},
+				},
+				{
+					ID:       3,
+					Platform: PlatformOpenAI,
+					Credentials: map[string]any{
+						"model_mapping": map[string]any{"wrong-platform-model": "wrong-platform-model"},
+					},
+				},
+			},
+		},
+	}
+	svc := &GatewayService{
+		accountRepo:        repo,
+		modelsListCache:    gocache.New(time.Minute, time.Minute),
+		modelsListCacheTTL: time.Minute,
+	}
+
+	models := svc.GetAvailableModels(context.Background(), &groupID, PlatformAnthropic)
+
+	require.Equal(t, []string{"projection-model"}, models)
+	require.Equal(t, []string{PlatformAnthropic, PlatformAntigravity}, repo.lastProjectionPlatforms)
+	require.Equal(t, int64(1), repo.projectionByGroupCalls.Load())
+	require.Equal(t, int64(0), repo.listByGroupCalls.Load())
+}
+
 func TestGetAvailableModels_UsesShortCacheAndSupportsInvalidation(t *testing.T) {
 	resetGatewayHotpathStatsForTest()
 
@@ -733,6 +784,202 @@ func TestResolveCompositeModelOwnershipUsesModelsCacheInvalidation(t *testing.T)
 	refreshed, err := svc.resolveCompositeModelOwnership(context.Background(), groupID, "company-model")
 	require.NoError(t, err)
 	require.Equal(t, CompositeModelOwnership{TargetPlatform: PlatformOpenAI, Matched: true}, refreshed)
+	require.Equal(t, int64(2), repo.listByGroupCalls.Load())
+}
+
+func TestGetAvailableModels_KiroFallsBackToDefaultModelMapping(t *testing.T) {
+	resetGatewayHotpathStatsForTest()
+
+	groupID := int64(20)
+	repo := &modelsListAccountRepoStub{
+		byGroup: map[int64][]Account{
+			groupID: {
+				{ID: 1, Platform: PlatformKiro, Type: AccountTypeOAuth},
+			},
+		},
+	}
+	svc := &GatewayService{
+		accountRepo:        repo,
+		modelsListCache:    gocache.New(time.Minute, time.Minute),
+		modelsListCacheTTL: time.Minute,
+	}
+
+	models := svc.GetAvailableModels(context.Background(), &groupID, PlatformKiro)
+
+	require.Contains(t, models, "claude-sonnet-4.6")
+	require.Contains(t, models, "claude-opus-4.7")
+	require.NotContains(t, models, "claude-opus-4.7-thinking")
+	require.NotContains(t, models, "claude-3-5-sonnet-20241022")
+}
+
+func TestIsModelAvailableInGroup_KiroBypassesCachedMembershipSet(t *testing.T) {
+	resetGatewayHotpathStatsForTest()
+
+	groupID := int64(41)
+	repo := &modelsListAccountRepoStub{
+		byGroup: map[int64][]Account{
+			groupID: {
+				{
+					ID:          1,
+					Platform:    PlatformKiro,
+					Status:      StatusActive,
+					Schedulable: true,
+					Credentials: map[string]any{
+						"model_mapping": map[string]any{"claude-sonnet-4.6": "claude-sonnet-4.6"},
+					},
+				},
+			},
+		},
+	}
+	svc := &GatewayService{
+		accountRepo:        repo,
+		modelsListCache:    gocache.New(time.Minute, time.Minute),
+		modelsListCacheTTL: time.Minute,
+	}
+	group := &Group{ID: groupID, Platform: PlatformKiro}
+
+	// Explicit Kiro inventory is dynamic, so every membership query reloads it.
+	require.True(t, svc.IsModelAvailableInGroup(context.Background(), group, "claude-sonnet-4.6"))
+	require.False(t, svc.IsModelAvailableInGroup(context.Background(), group, "claude-opus-4.7"))
+	require.Equal(t, int64(2), repo.listByGroupCalls.Load())
+}
+
+func TestSelectFirstRouteGroupSupportingModel_UsesFirstMatchingGroupAndChannelRestrictions(t *testing.T) {
+	resetGatewayHotpathStatsForTest()
+
+	cheapGroupID := int64(31)
+	opusGroupID := int64(33)
+	repo := &modelsListAccountRepoStub{
+		byGroup: map[int64][]Account{
+			cheapGroupID: {
+				{
+					ID:          1,
+					Platform:    PlatformKiro,
+					Status:      StatusActive,
+					Schedulable: true,
+					Credentials: map[string]any{
+						"model_mapping": map[string]any{
+							"claude-sonnet-4.6": "claude-sonnet-4.6",
+							"claude-opus-4.7":   "claude-opus-4.7",
+						},
+					},
+				},
+			},
+			opusGroupID: {
+				{
+					ID:          3,
+					Platform:    PlatformKiro,
+					Status:      StatusActive,
+					Schedulable: true,
+					Credentials: map[string]any{
+						"model_mapping": map[string]any{
+							"claude-opus-4.7": "claude-opus-4.7",
+						},
+					},
+				},
+			},
+		},
+	}
+	channelCache := newEmptyChannelCache()
+	channelCache.loadedAt = time.Now()
+	cheapChannel := &Channel{
+		ID:                 1,
+		Status:             StatusActive,
+		GroupIDs:           []int64{cheapGroupID},
+		RestrictModels:     true,
+		BillingModelSource: BillingModelSourceRequested,
+		ModelPricing: []ChannelModelPricing{
+			{Platform: PlatformKiro, Models: []string{"claude-sonnet-*"}},
+		},
+	}
+	opusChannel := &Channel{
+		ID:                 3,
+		Status:             StatusActive,
+		GroupIDs:           []int64{opusGroupID},
+		RestrictModels:     true,
+		BillingModelSource: BillingModelSourceRequested,
+		ModelPricing: []ChannelModelPricing{
+			{Platform: PlatformKiro, Models: []string{"claude-opus-*"}},
+		},
+	}
+	for _, fixture := range []struct {
+		groupID  int64
+		channel  *Channel
+		platform string
+	}{
+		{cheapGroupID, cheapChannel, PlatformKiro},
+		{opusGroupID, opusChannel, PlatformKiro},
+	} {
+		channelCache.byID[fixture.channel.ID] = fixture.channel
+		channelCache.channelByGroupID[fixture.groupID] = fixture.channel
+		channelCache.groupPlatform[fixture.groupID] = fixture.platform
+		expandPricingToCache(channelCache, fixture.channel, fixture.groupID, fixture.platform)
+	}
+	channelService := &ChannelService{}
+	channelService.cache.Store(channelCache)
+	svc := &GatewayService{
+		accountRepo:        repo,
+		channelService:     channelService,
+		modelsListCache:    gocache.New(time.Minute, time.Minute),
+		modelsListCacheTTL: time.Minute,
+	}
+	groups := []*Group{
+		{ID: cheapGroupID, Platform: PlatformKiro},
+		{ID: opusGroupID, Platform: PlatformKiro},
+	}
+
+	sonnet := svc.SelectFirstRouteGroupSupportingModel(context.Background(), groups, "claude-sonnet-4.6")
+	opus := svc.SelectFirstRouteGroupSupportingModel(context.Background(), groups, "claude-opus-4.7")
+
+	require.NotNil(t, sonnet)
+	require.Equal(t, cheapGroupID, sonnet.ID)
+	require.NotNil(t, opus)
+	require.Equal(t, opusGroupID, opus.ID)
+}
+
+func TestGetAvailableModelsForRouteGroups_MergesModelsAcrossGroups(t *testing.T) {
+	resetGatewayHotpathStatsForTest()
+
+	kiroGroupID := int64(21)
+	openAIGroupID := int64(22)
+	repo := &modelsListAccountRepoStub{
+		byGroup: map[int64][]Account{
+			kiroGroupID: {
+				{
+					ID:       1,
+					Platform: PlatformKiro,
+					Credentials: map[string]any{
+						"model_mapping": map[string]any{
+							"claude-sonnet-4.6": "claude-sonnet-4.6",
+						},
+					},
+				},
+			},
+			openAIGroupID: {
+				{
+					ID:       2,
+					Platform: PlatformOpenAI,
+					Credentials: map[string]any{
+						"model_mapping": map[string]any{
+							"gpt-5.4": "gpt-5.4",
+						},
+					},
+				},
+			},
+		},
+	}
+	svc := &GatewayService{
+		accountRepo:        repo,
+		modelsListCache:    gocache.New(time.Minute, time.Minute),
+		modelsListCacheTTL: time.Minute,
+	}
+
+	models := svc.GetAvailableModelsForRouteGroups(context.Background(), []*Group{
+		{ID: kiroGroupID, Platform: PlatformKiro},
+		{ID: openAIGroupID, Platform: PlatformOpenAI},
+	})
+
+	require.Equal(t, []string{"claude-sonnet-4.6", "gpt-5.4"}, models)
 	require.Equal(t, int64(2), repo.listByGroupCalls.Load())
 }
 
