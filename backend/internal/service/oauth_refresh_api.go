@@ -36,7 +36,7 @@ type GrokOAuthRefreshSuccessRepository interface {
 }
 
 type OpenAIOAuthRefreshSuccessRepository interface {
-	UpdateOpenAIOAuthCredentialsIfUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, credentials map[string]any) (bool, error)
+	UpdateOpenAIOAuthCredentialsIfUnchanged(ctx context.Context, id int64, expectedType string, expectedCredentials map[string]any, expectedProxyID *int64, credentials map[string]any) (bool, error)
 }
 
 const (
@@ -122,7 +122,11 @@ func snapshotOAuthRefreshAccount(account *Account) *Account {
 		return nil
 	}
 	snapshot := *account
-	snapshot.Credentials = shallowCopyMap(account.Credentials)
+	if IsOpenAIWebAccount(account) {
+		snapshot.Credentials = cloneOpenAIWebCredentials(account.Credentials)
+	} else {
+		snapshot.Credentials = shallowCopyMap(account.Credentials)
+	}
 	if account.ProxyID != nil {
 		proxyID := *account.ProxyID
 		snapshot.ProxyID = &proxyID
@@ -213,7 +217,7 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 			return &OAuthRefreshResult{LockHeld: true}, nil
 		} else {
 			defer api.releaseRefreshLock(ctx, cacheKey)
-			if account.Platform == PlatformOpenAI && account.Type == AccountTypeOAuth {
+			if account.Platform == PlatformOpenAI && (account.Type == AccountTypeOAuth || IsOpenAIWebAccount(account)) {
 				// Reserve lease time for the irreversible rotation's detached save,
 				// cache invalidation and lock release, including request-path calls.
 				budget := api.lockTTL - defaultOpenAIRefreshPersistTimeout - defaultRefreshRepositorySyncTimeout - defaultRefreshPostPersistCleanupTimeout - defaultRefreshLockReleaseTimeout - maxTokenRefreshLockSafetyMargin
@@ -244,7 +248,8 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 	if freshAccount.ID != account.ID {
 		return nil, fmt.Errorf("%w: account identity mismatch", errOAuthRefreshAccountRereadFailed)
 	}
-	if !freshAccount.IsActive() {
+	_, manualWeb := executor.(manualOpenAIWebRefresher)
+	if !freshAccount.IsActive() && !manualWeb && !isAntigravityIDEManualRefresh(ctx, freshAccount) {
 		if requestPath {
 			return nil, fmt.Errorf("%w: account is not active", errOAuthRefreshAccountStateChanged)
 		}
@@ -304,7 +309,7 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 		// 竞争恢复：invalid_grant 可能是另一个 worker 已消费了旧 refresh_token
 		// 重新读取 DB，如果 refresh_token 已更新则说明是竞争，返回成功
 		if isInvalidGrantError(refreshErr) {
-			if recoveredAccount, recovered := api.tryRecoverFromRefreshRace(ctx, freshAccount); recovered {
+			if recoveredAccount, recovered := api.tryRecoverFromRefreshRace(ctx, attemptedAccount); recovered {
 				if requestPath && recoveredAccount.Platform == PlatformGrok {
 					if eligibilityErr := grokOAuthRequestAccountEligibilityError(recoveredAccount); eligibilityErr != nil {
 						return nil, withGrokCredentialFailureSnapshot(eligibilityErr, recoveredAccount)
@@ -412,13 +417,14 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 }
 
 func hasOpenAIRefreshCredentials(account *Account, credentials map[string]any) bool {
-	if account == nil || account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth ||
-		account.IsCredentialShadow() || account.IsOpenAIPersonalAccessToken() {
+	if account == nil || account.Platform != PlatformOpenAI ||
+		(account.Type != AccountTypeOAuth && !IsOpenAIWebAccount(account)) ||
+		account.IsShadow() || account.IsOpenAIPersonalAccessToken() {
 		return false
 	}
 	accessToken, _ := credentials["access_token"].(string)
 	refreshToken, _ := credentials["refresh_token"].(string)
-	return strings.TrimSpace(accessToken) != "" && strings.TrimSpace(refreshToken) != ""
+	return strings.TrimSpace(accessToken) != "" && (IsOpenAIWebAccount(account) || strings.TrimSpace(refreshToken) != "")
 }
 
 func persistOpenAIRefreshCredentials(parent context.Context, repo AccountRepository, attempted *Account, credentials map[string]any) (*Account, bool, error) {
@@ -428,11 +434,11 @@ func persistOpenAIRefreshCredentials(parent context.Context, repo AccountReposit
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), defaultOpenAIRefreshPersistTimeout)
 	defer cancel()
-	credentials["_token_version"] = time.Now().UnixMilli()
+	credentials["_token_version"] = nextManualTokenVersion(attempted.Credentials)
 	expected := attempted
 	replacement := credentials
 	for saveAttempt := 0; saveAttempt < 3; saveAttempt++ {
-		applied, err := conditionalRepo.UpdateOpenAIOAuthCredentialsIfUnchanged(ctx, attempted.ID, expected.Credentials, expected.ProxyID, replacement)
+		applied, err := conditionalRepo.UpdateOpenAIOAuthCredentialsIfUnchanged(ctx, attempted.ID, attempted.Type, expected.Credentials, expected.ProxyID, replacement)
 		if err != nil {
 			return nil, false, &providerCycleContainmentRefreshError{err: fmt.Errorf("%w: %v", errOAuthRefreshCredentialPersist, err)}
 		}
@@ -445,10 +451,11 @@ func persistOpenAIRefreshCredentials(parent context.Context, repo AccountReposit
 		if applied {
 			return current, true, nil
 		}
-		if current.Platform != PlatformOpenAI || current.Type != AccountTypeOAuth ||
-			current.IsCredentialShadow() || current.IsOpenAIPersonalAccessToken() ||
-			current.GetCredential("refresh_token") != attempted.GetCredential("refresh_token") ||
-			current.GetCredential("access_token") != attempted.GetCredential("access_token") ||
+		if current.Platform != PlatformOpenAI || current.Type != attempted.Type ||
+			current.IsShadow() || current.IsOpenAISiwc() || current.IsOpenAIPersonalAccessToken() ||
+			openAIRefreshTokenForProvider(current) != openAIRefreshTokenForProvider(attempted) ||
+			openAIAccessTokenForProvider(current) != openAIAccessTokenForProvider(attempted) ||
+			openAIRefreshClientID(current) != openAIRefreshClientID(attempted) ||
 			current.GetCredentialAsInt64("_token_version") != attempted.GetCredentialAsInt64("_token_version") {
 			return current, false, nil
 		}
@@ -459,6 +466,12 @@ func persistOpenAIRefreshCredentials(parent context.Context, repo AccountReposit
 		for key, value := range credentials {
 			previous, exists := attempted.Credentials[key]
 			if !exists || !reflect.DeepEqual(previous, value) {
+				if key == openAILoginCredentialSessionKey && IsOpenAIWebAccount(attempted) {
+					if session, ok := mergeRefreshedOpenAIWebSession(previous, value, current.Credentials[key]); ok {
+						replacement[key] = session
+						continue
+					}
+				}
 				replacement[key] = value
 			}
 		}
@@ -469,6 +482,34 @@ func persistOpenAIRefreshCredentials(parent context.Context, repo AccountReposit
 		}
 	}
 	return nil, false, &providerCycleContainmentRefreshError{err: fmt.Errorf("%w: OpenAI credentials changed repeatedly during persistence", errOAuthRefreshCredentialPersist)}
+}
+
+func openAIRefreshClientID(account *Account) string {
+	if IsOpenAIWebAccount(account) {
+		return OpenAIWebClientIDFromAccount(account)
+	}
+	return account.GetCredential("client_id")
+}
+
+func mergeRefreshedOpenAIWebSession(previous, replacement, current any) (map[string]any, bool) {
+	old, oldOK := previous.(map[string]any)
+	updated, updatedOK := replacement.(map[string]any)
+	latest, latestOK := current.(map[string]any)
+	if !oldOK || !updatedOK || !latestOK {
+		return nil, false
+	}
+	merged := shallowCopyMap(latest)
+	for key, value := range updated {
+		if before, exists := old[key]; !exists || !reflect.DeepEqual(before, value) {
+			merged[key] = value
+		}
+	}
+	for key := range old {
+		if _, exists := updated[key]; !exists {
+			delete(merged, key)
+		}
+	}
+	return merged, true
 }
 
 func (api *OAuthRefreshAPI) releaseRefreshLock(parent context.Context, cacheKey string) {
@@ -514,7 +555,7 @@ func isInvalidGrantError(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "invalid_grant") || strings.Contains(msg, "refresh_token_reused")
+	return strings.Contains(msg, "invalid_grant") || isOpenAIRefreshTokenReusedError(err)
 }
 
 // tryRecoverFromRefreshRace 在 invalid_grant 错误后尝试竞争恢复
@@ -525,6 +566,19 @@ func (api *OAuthRefreshAPI) tryRecoverFromRefreshRace(ctx context.Context, usedA
 	}
 	reReadAccount, err := api.accountRepo.GetByID(ctx, usedAccount.ID)
 	if err != nil || reReadAccount == nil {
+		return nil, false
+	}
+	if IsOpenAIWebAccount(usedAccount) {
+		if reReadAccount.ID != usedAccount.ID || !IsOpenAIWebAccount(reReadAccount) || !reReadAccount.IsActive() {
+			return nil, false
+		}
+		usedRT := OpenAIWebRefreshTokenFromAccount(usedAccount)
+		currentRT := OpenAIWebRefreshTokenFromAccount(reReadAccount)
+		if usedRT != "" && ((currentRT != "" && currentRT != usedRT) ||
+			(reReadAccount.GetCredentialAsInt64("_token_version") != usedAccount.GetCredentialAsInt64("_token_version") &&
+				openAIAccessTokenForProvider(reReadAccount) != "")) {
+			return reReadAccount, true
+		}
 		return nil, false
 	}
 	usedRT := usedAccount.GetCredential("refresh_token")

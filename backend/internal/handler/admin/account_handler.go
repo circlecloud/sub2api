@@ -48,26 +48,39 @@ func NewOAuthHandler(oauthService *service.OAuthService) *OAuthHandler {
 
 // AccountHandler handles admin account management
 type AccountHandler struct {
-	claudeResetCredits      claudeResetReader
-	adminService            service.AdminService
-	oauthService            *service.OAuthService
-	openaiOAuthService      *service.OpenAIOAuthService
-	geminiOAuthService      *service.GeminiOAuthService
-	antigravityOAuthService *service.AntigravityOAuthService
-	grokOAuthService        service.GrokOAuthTokenService
-	rateLimitService        *service.RateLimitService
-	accountUsageService     *service.AccountUsageService
-	accountTestService      *service.AccountTestService
-	concurrencyService      *service.ConcurrencyService
-	crsSyncService          *service.CRSSyncService
-	sessionLimitCache       service.SessionLimitCache
-	rpmCache                service.RPMCache
-	tokenCacheInvalidator   service.TokenCacheInvalidator
-	grokImportProber        grokImportProber
-	upstreamBillingProbe    *service.UpstreamBillingProbeService
-	ollamaCloudUsage        *service.OllamaCloudUsageService
-	cfg                     *config.Config
-	opencodeGoUsage         *service.OpenCodeGoUsageService
+	claudeResetCredits          claudeResetReader
+	fireFlyAdobeAuth            *service.FireFlyAdobeAuthService
+	adminService                service.AdminService
+	oauthService                *service.OAuthService
+	openaiOAuthService          *service.OpenAIOAuthService
+	geminiOAuthService          *service.GeminiOAuthService
+	antigravityOAuthService     *service.AntigravityOAuthService
+	antigravityIDETokenProvider *service.AntigravityIDETokenProvider
+	grokOAuthService            service.GrokOAuthTokenService
+	rateLimitService            *service.RateLimitService
+	accountUsageService         *service.AccountUsageService
+	accountTestService          *service.AccountTestService
+	concurrencyService          *service.ConcurrencyService
+	proxyResolver               *service.ProxyResolver
+	crsSyncService              *service.CRSSyncService
+	sessionLimitCache           service.SessionLimitCache
+	rpmCache                    service.RPMCache
+	tokenCacheInvalidator       service.TokenCacheInvalidator
+	grokImportProber            grokImportProber
+	upstreamBillingProbe        *service.UpstreamBillingProbeService
+	ollamaCloudUsage            *service.OllamaCloudUsageService
+	cfg                         *config.Config
+	opencodeGoUsage             *service.OpenCodeGoUsageService
+	kiroModelService            kiroLiveModelService
+	settingService              *service.SettingService
+	intelligenceStore           *service.IntelligenceStore
+	intelligenceService         *service.OpenAIIntelligenceService
+	accountBatchDeleteSecret    []byte
+}
+
+// SetIntelligenceStore supplies the shared read-only account status projection.
+func (h *AccountHandler) SetIntelligenceStore(store *service.IntelligenceStore) {
+	h.intelligenceStore = store
 }
 
 // SetUpstreamBillingProbeService attaches the optional remote billing probe service.
@@ -1356,6 +1369,9 @@ func (h *AccountHandler) Create(c *gin.Context) {
 	var createdAccount *service.Account
 
 	result, err := executeAdminIdempotent(c, "admin.accounts.create", req, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
+		if req.Platform == service.PlatformOpenAI && (req.Type == service.AccountTypeOAuth || req.Type == service.AccountTypeWeb) {
+			ctx = h.openaiOAuthService.WithRememberedAuthorizedIdentity(ctx, req.Credentials)
+		}
 		account, execErr := h.adminService.CreateAccount(ctx, &service.CreateAccountInput{
 			Name:                  req.Name,
 			Notes:                 req.Notes,
@@ -1505,7 +1521,8 @@ func (h *AccountHandler) Update(c *gin.Context) {
 	// 确定是否跳过混合渠道检查
 	skipCheck := req.ConfirmMixedChannelRisk != nil && *req.ConfirmMixedChannelRisk
 
-	account, err := h.adminService.UpdateAccount(c.Request.Context(), accountID, &service.UpdateAccountInput{
+	ctx := h.openaiOAuthService.WithRememberedAuthorizedIdentity(c.Request.Context(), req.Credentials)
+	account, err := h.adminService.UpdateAccount(ctx, accountID, &service.UpdateAccountInput{
 		Name:                  req.Name,
 		Notes:                 req.Notes,
 		Type:                  req.Type,
@@ -1852,6 +1869,20 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 			"cannot refresh spark shadow account; its credentials are managed by the parent account")
 	}
 
+	if account.UsesAntigravityIDE() {
+		return h.refreshAntigravityIDEAccount(ctx, account)
+	}
+	if service.IsOpenAIWebAccount(account) {
+		updated, err := h.openaiOAuthService.RefreshWebAccountToken(ctx, account)
+		service.AfterAccountCommit(ctx, func(committed context.Context) {
+			if updated != nil {
+				h.adminService.EnsureOpenAIPrivacy(committed, updated)
+			} else {
+				h.adminService.EnsureOpenAIPrivacy(committed, account)
+			}
+		})
+		return updated, "", err
+	}
 	var newCredentials map[string]any
 
 	if account.IsOpenAI() {
@@ -1871,6 +1902,7 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 			}
 		}
 		newCredentials = service.NormalizeOpenAIPersonalAccessTokenCredentials(account, tokenInfo, newCredentials)
+		ctx = service.WithOpenAIOAuthAuthorizedIdentity(ctx, tokenInfo, newCredentials)
 	} else if account.Platform == service.PlatformGemini {
 		tokenInfo, err := h.geminiOAuthService.RefreshAccountToken(ctx, account)
 		if err != nil {
@@ -2115,14 +2147,21 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		return
 	}
 
-	// Re-auth only returns authentication fields. Preserve account configuration
-	// stored alongside them (for example model_mapping), while allowing the new
-	// OAuth values to replace their existing counterparts. Sanitize the merged
-	// snapshot so SSO/password residue is never retained on disk.
-	req.Credentials = service.MergeCredentials(existing.Credentials, req.Credentials)
-	req.Credentials = service.SanitizeStoredCredentials(existing.Platform, req.Credentials)
-	credentialKeysToDelete := []string{
-		"password", "sso_token", "sso", "sso-rw", "clearTextPassword", "cookie",
+	credentialKeysToDelete := []string{"sso_token", "sso", "sso-rw", "clearTextPassword", "cookie"}
+	if isWebAccount {
+		// Older clients include a redacted account snapshot in the token patch.
+		// Apply the grant fields to the authoritative document inside the row lock.
+		grant := make(map[string]any)
+		for _, key := range []string{"access_token", "refresh_token", "id_token", "expires_at", "token_type", "client_id", "email", "chatgpt_account_id", "chatgpt_user_id", "organization_id", "chatgpt_plan_type", "subscription_expires_at", "chatgpt_account_is_fedramp"} {
+			if value, ok := req.Credentials[key]; ok {
+				grant[key] = value
+			}
+		}
+		req.Credentials = grant
+	} else if !existing.IsOpenAIOAuth() || existing.IsOpenAISiwc() {
+		req.Credentials = service.MergeCredentials(existing.Credentials, req.Credentials)
+		req.Credentials = service.SanitizeStoredCredentials(existing.Platform, req.Credentials)
+		credentialKeysToDelete = append(credentialKeysToDelete, "password")
 	}
 
 	extra := make(map[string]any, len(req.Extra)+3)

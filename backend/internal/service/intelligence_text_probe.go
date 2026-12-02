@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravityide"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proberequest"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -57,6 +58,21 @@ func resolveIntelligenceGeminiThinkingVariant(account *Account, model string) (s
 	return resolveGeminiThinkingVariantInOrder(account, model, []string{"minimal", "low", "medium", "high", "xhigh", "max", "tiered"})
 }
 
+// Resolve account aliases once, then apply only IDE wire normalization. Both
+// target identity and sampling use this result from the same catalog snapshot.
+func resolveIntelligenceAntigravityRoute(account *Account, requested string) antigravityIDEResolvedRoute {
+	logical, variant := resolveIntelligenceGeminiThinkingVariant(account, requested)
+	if !variant {
+		logical = mapAntigravityModel(account, requested)
+	}
+	route := antigravityIDEResolvedRoute{account: account, accountID: account.ID, requestedModel: requested, logicalModel: logical, physicalModel: logical}
+	if account.UsesAntigravityIDE() && logical != "" {
+		route.logicalModel = antigravityide.NormalizeModelID(logical)
+		route.physicalModel = antigravityide.PhysicalModelID(route.logicalModel)
+	}
+	return route
+}
+
 func intelligenceUpstreamModel(account *Account, model string, compact bool) string {
 	if account == nil {
 		return ""
@@ -65,6 +81,7 @@ func intelligenceUpstreamModel(account *Account, model string, compact bool) str
 		return resolveOpenAIAccountUpstreamModelForRequest(account, model, compact)
 	}
 	if account.Platform == PlatformAntigravity {
+		return resolveIntelligenceAntigravityRoute(account, model).physicalModel
 	}
 	if account.IsBedrock() {
 		if resolved, ok := ResolveBedrockModelID(account, model); ok {
@@ -159,6 +176,8 @@ func (s *AccountTestService) sampleIntelligenceAccountText(ctx context.Context, 
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest("POST", "/internal/intelligence", nil).WithContext(ctx)
 	c.Set(accountTestBackgroundKey, true)
+	options.accountSnapshot = account
+	err := s.TestAccountConnection(c, account.ID, model, prompt, AccountTestModeDefault, options)
 	if requestBudget := proberequest.FromContext(ctx); requestBudget != nil {
 		status, headers := requestBudget.LastResponse()
 		observed.httpStatus, observed.retryAfter = status, headers.Get("Retry-After")

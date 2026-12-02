@@ -56,16 +56,20 @@ type GrokOAuthRefreshMutationRepository interface {
 // TokenRefreshService OAuth token自动刷新服务
 // 定期检查并刷新即将过期的token
 type TokenRefreshService struct {
-	accountRepo      AccountRepository
-	candidatePager   OAuthRefreshCandidatePager
-	registrations    []tokenRefreshRegistration
-	refreshPolicy    BackgroundRefreshPolicy
-	cfg              *config.TokenRefreshConfig
-	cacheInvalidator TokenCacheInvalidator
-	schedulerCache   SchedulerCache   // 用于同步更新调度器缓存，解决 token 刷新后缓存不一致问题
-	tempUnschedCache TempUnschedCache // 用于清除 Redis 中的临时不可调度缓存
-	refreshAPI       *OAuthRefreshAPI // 统一刷新 API
-	runtimeBlocker   AccountRuntimeBlocker
+	antigravityIDEManagement *AntigravityIDEManagement
+	accountRepo              AccountRepository
+	candidatePager           OAuthRefreshCandidatePager
+	registrations            []tokenRefreshRegistration
+	refreshers               []TokenRefresher       // compatibility view derived from registrations
+	executors                []OAuthRefreshExecutor // compatibility view derived from registrations
+	refreshPolicy            BackgroundRefreshPolicy
+	cfg                      *config.TokenRefreshConfig
+	cacheInvalidator         TokenCacheInvalidator
+	schedulerCache           SchedulerCache   // 用于同步更新调度器缓存，解决 token 刷新后缓存不一致问题
+	tempUnschedCache         TempUnschedCache // 用于清除 Redis 中的临时不可调度缓存
+	refreshAPI               *OAuthRefreshAPI // 统一刷新 API
+	runtimeBlocker           AccountRuntimeBlocker
+	openAIOAuthRecovery      OpenAIOAuthRecoveryScheduler
 
 	// OpenAI privacy: 刷新成功后检查并设置 training opt-out
 	privacyClientFactory PrivacyClientFactory
@@ -154,10 +158,9 @@ func NewTokenRefreshService(
 
 	claudeRefresher := NewClaudeTokenRefresher(oauthService)
 	geminiRefresher := NewGeminiTokenRefresher(geminiOAuthService)
-	agRefresher := NewAntigravityTokenRefresher(antigravityOAuthService)
-	var grokOAuthService *GrokOAuthService
-	if len(grokOAuthServices) > 0 {
-		grokOAuthService = grokOAuthServices[0]
+	var agRefresher OAuthRefreshExecutor = NewAntigravityTokenRefresher(antigravityOAuthService)
+	if ideOAuthService != nil {
+		agRefresher = NewAntigravityModeTokenRefresher(antigravityOAuthService, ideOAuthService)
 	}
 	if kiroOAuthService != nil {
 		kiroOAuthService.proxyResolver = proxyResolver
@@ -1622,7 +1625,7 @@ func (s *TokenRefreshService) ensureAntigravityPrivacy(ctx context.Context, acco
 		return
 	}
 
-	mode := setAntigravityPrivacy(ctx, token, projectID, proxyURL)
+	mode := setAntigravityAccountPrivacy(ctx, account, token, projectID, proxyURL, s.antigravityIDEManagement)
 	if mode == "" {
 		return
 	}

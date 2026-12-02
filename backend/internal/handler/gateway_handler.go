@@ -44,18 +44,20 @@ var gatewayCompatibilityMetricsLogCounter atomic.Uint64
 
 // GatewayHandler handles API gateway requests
 type GatewayHandler struct {
-	gatewayService            *service.GatewayService
-	openAIGatewayService      *service.OpenAIGatewayService
-	geminiCompatService       *service.GeminiMessagesCompatService
-	antigravityGatewayService *service.AntigravityGatewayService
-	userService               *service.UserService
-	billingCacheService       *service.BillingCacheService
-	usageService              *service.UsageService
-	apiKeyService             *service.APIKeyService
-	usageRecordWorkerPool     *service.UsageRecordWorkerPool
-	errorPassthroughService   *service.ErrorPassthroughService
-	contentModerationService  *service.ContentModerationService
-	securityAuditCoordinator  *securityaudit.Coordinator
+	gatewayService               *service.GatewayService
+	openAIGatewayService         *service.OpenAIGatewayService
+	geminiCompatService          *service.GeminiMessagesCompatService
+	antigravityGatewayService    *service.AntigravityGatewayService
+	antigravityIDEGatewayService antigravityForwarder
+	kiroGatewayService           *service.KiroGatewayService
+	userService                  *service.UserService
+	billingCacheService          *service.BillingCacheService
+	usageService                 *service.UsageService
+	apiKeyService                *service.APIKeyService
+	usageRecordWorkerPool        *service.UsageRecordWorkerPool
+	errorPassthroughService      *service.ErrorPassthroughService
+	contentModerationService     *service.ContentModerationService
+	securityAuditCoordinator     *securityaudit.Coordinator
 	// geminiCachedContentService 管理 Gemini 显式缓存；为 nil 时相关接口不可用。
 	geminiCachedContentService *service.GeminiCachedContentService
 	concurrencyHelper          *ConcurrencyHelper
@@ -1151,6 +1153,7 @@ billingGroupLoop:
 					kiroParsedReq := kiro.AnthropicRequest{Model: attemptParsedReq.Model, OriginalModel: reqModel, MaxTokens: attemptParsedReq.MaxTokens}
 					result, err = h.kiroGatewayService.ForwardAnthropic(service.WithKiroCacheKey(requestCtx, sessionHash), c, account, attemptBody, kiroParsedReq, hasBoundSession)
 				} else if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
+					result, err = h.antigravityForwarder(account).Forward(antigravityForwardContext(requestCtx, account, currentAPIKey.GroupID), c, account, attemptBody, hasBoundSession)
 				} else {
 					result, err = h.gatewayService.Forward(requestCtx, c, account, attemptParsedReq)
 				}

@@ -412,6 +412,7 @@ function buildOpenAIOAuthParentAccount() {
 
 function mountModal(account = buildAccount(), proxies: any[] = [], renderGroupSelector = false, realModels = false, realSelect = false, realDialog = false, idPrefix?: string) {
   return mount(EditAccountModal, {
+    attachTo: realSelect ? document.body : undefined,
     props: {
       show: true,
       account,
@@ -420,8 +421,8 @@ function mountModal(account = buildAccount(), proxies: any[] = [], renderGroupSe
     },
     global: {
       stubs: {
-        BaseDialog: BaseDialogStub,
-        Select: SelectStub,
+        BaseDialog: realDialog ? false : BaseDialogStub,
+        Select: realSelect ? false : SelectStub,
         Icon: true,
         ProxySelector: ProxySelectorStub,
         GroupSelector: renderGroupSelector ? false : GroupSelectorStub,
@@ -429,6 +430,12 @@ function mountModal(account = buildAccount(), proxies: any[] = [], renderGroupSe
       }
     }
   })
+}
+
+async function settleDialogTransitions() {
+  await flushPromises()
+  await new Promise<void>(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve())))
+  await nextTick()
 }
 
 const openAIEndpointCapabilities = [
@@ -461,6 +468,153 @@ function expectOpenAICapabilitySelection(
 }
 
 describe('EditAccountModal', () => {
+  it.each(['mixed-scheduling', 'allow-overages'])('keeps Antigravity %s help and drafts through focus, pinning and layered dismissal', async testId => {
+    const wrapper = mountModal(buildAntigravityAccount(), [], false, false, true, true)
+    try {
+      await wrapper.setProps({ onClose: () => { void wrapper.setProps({ show: false }) } })
+      await flushPromises()
+      const name = new DOMWrapper(document.querySelector<HTMLInputElement>('[data-tour="edit-account-form-name"]')!)
+      await name.setValue('Unsaved help draft')
+      const trigger = new DOMWrapper(document.querySelector<HTMLButtonElement>(`[data-testid="antigravity-${testId}-help"]`)!)
+      const container = new DOMWrapper(trigger.element.parentElement!)
+      expect(trigger.attributes('type')).toBe('button')
+      const tooltip = document.getElementById(trigger.attributes('aria-controls'))!
+      expect(tooltip.closest('#edit-account-form')).toBeNull()
+      trigger.element.focus()
+      await nextTick()
+      await container.trigger('mouseenter')
+      await container.trigger('mouseleave')
+      expect(tooltip.style.display).not.toBe('none')
+      await trigger.trigger('keydown', { key: 'Escape' })
+      expect(tooltip.style.display).toBe('none')
+      expect(name.element.value).toBe('Unsaved help draft')
+      expect(wrapper.emitted('close')).toBeUndefined()
+      // JSDOM 不合成触摸后的 click，显式回放轻触和兼容 click。
+      for (const open of [true, false, true]) {
+        await trigger.trigger('touchstart')
+        await trigger.trigger('touchend')
+        await trigger.trigger('click')
+        expect(tooltip.style.display !== 'none').toBe(open)
+      }
+      await container.trigger('mouseenter')
+      await container.trigger('mouseleave')
+      expect(tooltip.style.display).not.toBe('none')
+      await trigger.trigger('keydown', { key: 'Escape' })
+      expect(tooltip.style.display).toBe('none')
+      expect(name.element.value).toBe('Unsaved help draft')
+      expect(wrapper.emitted('close')).toBeUndefined()
+      await trigger.trigger('keydown', { key: 'Escape' })
+      await settleDialogTransitions()
+      expect(wrapper.emitted('close')).toHaveLength(1)
+      expect(document.querySelector('[aria-modal="true"]')).toBeNull()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps the edited account draft when Escape dismisses request-mode options before the real dialog', async () => {
+    const account = buildAntigravityAccount()
+    updateAccountMock.mockClear()
+    const wrapper = mountModal(account, [], false, false, true, true)
+    try {
+      await wrapper.setProps({ onClose: () => { void wrapper.setProps({ show: false }) } })
+      await flushPromises()
+      const name = new DOMWrapper(document.querySelector<HTMLInputElement>('[data-tour="edit-account-form-name"]')!)
+      await name.setValue('Unsaved account draft')
+      const trigger = new DOMWrapper(document.querySelector<HTMLButtonElement>('#edit-antigravity-request-mode')!)
+      await trigger.trigger('click')
+      await nextTick()
+      expect(document.activeElement?.getAttribute('role')).toBe('listbox')
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      await settleDialogTransitions()
+      expect(document.querySelector('[role="listbox"]')).toBeNull()
+      expect(document.querySelector('[aria-modal="true"]')).not.toBeNull()
+      expect(wrapper.emitted('close')).toBeUndefined()
+      expect(name.element.value).toBe('Unsaved account draft')
+      expect(document.activeElement).toBe(trigger.element)
+      expect(account.name).toBe('Antigravity OAuth')
+      expect(updateAccountMock).not.toHaveBeenCalled()
+
+      await trigger.trigger('keydown', { key: 'Escape' })
+      await settleDialogTransitions()
+      expect(wrapper.emitted('close')).toHaveLength(1)
+      expect(document.querySelector('[aria-modal="true"]')).toBeNull()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('saves the default request mode selected by touch through the shared Select and preserves account data', async () => {
+    const account = buildAntigravityAccount()
+    account.extra = { antigravity_request_mode: 'ide', keep_me: { retained: true } }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account, [], false, false, true)
+    const tap = async (element: HTMLElement) => {
+      const target = new DOMWrapper(element)
+      // JSDOM 不合成触摸后的 click，显式回放轻触和兼容 click。
+      await target.trigger('touchstart')
+      await target.trigger('touchend')
+      await target.trigger('click')
+      await flushPromises()
+    }
+    try {
+      await flushPromises()
+      await tap(wrapper.get<HTMLButtonElement>('button#edit-antigravity-request-mode').element)
+      await tap(document.querySelector<HTMLElement>('[role="listbox"] [role="option"]')!)
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      const saved = updateAccountMock.mock.calls.at(-1)![1]
+      expect(saved.extra).toMatchObject({ keep_me: { retained: true } })
+      expect(saved.extra).not.toHaveProperty('antigravity_request_mode')
+      expect(saved.credentials).toMatchObject(account.credentials)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it.each([undefined, '', 'default', 'ide'])('loads Antigravity request mode %s and preserves other extra on save', async mode => {
+    const account = buildAntigravityAccount()
+    account.extra = { keep_me: { retained: true }, ...(mode === undefined ? {} : { antigravity_request_mode: mode }) }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await flushPromises()
+    const selector = () => wrapper.get<HTMLSelectElement>('[data-testid="antigravity-request-mode"]')
+    expect(selector().element.value).toBe(mode === 'ide' ? 'ide' : 'default')
+    wrapper.getComponent('[data-testid="antigravity-request-mode"]').vm.$emit('update:modelValue', 'unsupported')
+    await nextTick()
+    expect(selector().element.value).toBe(mode === 'ide' ? 'ide' : 'default')
+    await selector().setValue('ide')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const firstSave = updateAccountMock.mock.calls.at(-1)![1]
+    expect(firstSave.extra).toMatchObject({ keep_me: { retained: true }, antigravity_request_mode: 'ide' })
+    expect(firstSave.credentials).toMatchObject(account.credentials)
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true, account: { ...account, extra: firstSave.extra } })
+    expect(selector().element.value).toBe('ide')
+    await selector().setValue('default')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const secondSave = updateAccountMock.mock.calls.at(-1)![1]
+    expect(secondSave.extra).toMatchObject({ keep_me: { retained: true } })
+    expect(secondSave.extra).not.toHaveProperty('antigravity_request_mode')
+    wrapper.unmount()
+  })
+
+  it('shows request mode only for Antigravity OAuth accounts', async () => {
+    const account = buildAntigravityAccount()
+    const wrapper = mountModal(account)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="antigravity-request-mode"]').exists()).toBe(true)
+    await wrapper.setProps({ account: { ...account, type: 'apikey' } })
+    expect(wrapper.find('[data-testid="antigravity-request-mode"]').exists()).toBe(false)
+    await wrapper.setProps({ account: { ...account, platform: 'gemini' } })
+    expect(wrapper.find('[data-testid="antigravity-request-mode"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it.each(['loaded', 'failed'])('preserves Antigravity account mappings with a %s display catalog', async mode => {
     const account = buildAntigravityAccount()
     account.credentials.model_mapping = { 'custom-*': 'upstream-target', 'hidden-old': 'hidden-target' }
@@ -476,6 +630,16 @@ describe('EditAccountModal', () => {
     expect(load).toHaveBeenCalledWith({ force: true })
     expect(getAvailableModelsMock).toHaveBeenCalledWith(account.id, { refresh: true })
     expect(wrapper.findAll('button').some(button => button.text() === '+ tier-candidate')).toBe(true)
+    const setup = (wrapper.vm as any).$.setupState
+    const mappings = { ...account.credentials.model_mapping }
+    const catalogCalls = getAvailableModelsMock.mock.calls.length
+    for (const requestMode of ['ide', 'default'] as const) {
+      await wrapper.get('[data-testid="antigravity-request-mode"]').setValue(requestMode)
+      expect(setup.antigravityModelDraft.serialize()).toEqual(mappings)
+    }
+    expect(wrapper.findAll('button').some(button => button.text() === '+ tier-candidate')).toBe(true)
+    expect(getAvailableModelsMock).toHaveBeenCalledTimes(catalogCalls)
+    expect(getAntigravityDefaultModelMapping).not.toHaveBeenCalled()
     vi.mocked(updateGoogleSettings).mockResolvedValueOnce({
       antigravity_model_ids: ['saved-custom'], antigravity_hidden_quota_windows: []
     })

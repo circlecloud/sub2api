@@ -593,6 +593,14 @@ const openAILoginReauthFlowMode = computed(() => isOpenAILike.value ? 'reauthori
 const isGemini = computed(() => props.account?.platform === 'gemini')
 const isAnthropic = computed(() => props.account?.platform === 'anthropic')
 const isAntigravity = computed(() => props.account?.platform === 'antigravity')
+const antigravityRequestMode = computed(() =>
+  isAntigravity.value && props.account?.type === 'oauth' && props.account.extra?.antigravity_request_mode === 'ide'
+    ? 'ide' : 'default'
+)
+watch([() => isAntigravity.value ? props.account?.id : null, antigravityRequestMode], () => {
+  antigravityOAuth.resetState()
+  oauthFlowRef.value?.reset()
+})
 const isGrok = computed(() => props.account?.platform === 'grok')
 const isKiro = computed(() => props.account?.platform === 'kiro')
 
@@ -1165,7 +1173,7 @@ const handleGenerateUrl = async () => {
     const projectId = geminiOAuthType.value === 'code_assist' ? oauthFlowRef.value?.projectId : undefined
     await geminiOAuth.generateAuthUrl(props.account.proxy_id, projectId, geminiOAuthType.value, tierId)
   } else if (isAntigravity.value) {
-    await antigravityOAuth.generateAuthUrl(props.account.proxy_id)
+    await antigravityOAuth.generateAuthUrl(props.account.proxy_id, antigravityRequestMode.value)
   } else if (isGrok.value) {
     await grokOAuth.generateAuthUrl(props.account.proxy_id)
   } else {

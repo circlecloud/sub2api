@@ -493,6 +493,12 @@ func ResolveOpenAIAccountCreateName(platform, name string, credentials, extra ma
 }
 
 func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]any) (*Account, error) {
+	if err := validateOpenAISiwcCredentialEdit(nil, input.Platform, input.Type, input.Credentials, false); err != nil {
+		return nil, err
+	}
+	if err := ValidateAntigravityRequestMode(input.Platform, input.Type, accountExtra); err != nil {
+		return nil, err
+	}
 	if input.Platform == PlatformTypeSafe && input.Type != AccountTypeAPIKey {
 		return nil, errors.New("typesafe accounts only support apikey credentials")
 	}
@@ -1697,6 +1703,9 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	}
 	// Guard the caller's Extra, not the typed proxy patch synthesized below.
 	callerExtra := maps.Clone(input.Extra)
+	if err := ValidateAntigravityRequestMode(PlatformAntigravity, AccountTypeOAuth, callerExtra); err != nil {
+		return nil, err
+	}
 	if err := validateIntelligenceAccountPolicyPatch(callerExtra); err != nil {
 		return nil, err
 	}
@@ -1822,6 +1831,15 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 			return nil, err
 		}
 		cachedTargets = loaded
+	}
+	if _, selected := input.Extra[AntigravityRequestModeExtraKey]; selected {
+		for _, account := range cachedTargets {
+			if account != nil {
+				if err := ValidateAntigravityRequestMode(account.Platform, account.Type, input.Extra); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 	targetsByID := make(map[int64]*Account, len(cachedTargets))
 	for _, account := range cachedTargets {
@@ -2702,7 +2720,7 @@ func (s *adminServiceImpl) EnsureAntigravityPrivacy(ctx context.Context, account
 		return ""
 	}
 
-	mode := setAntigravityPrivacy(ctx, token, projectID, proxyURL)
+	mode := setAntigravityAccountPrivacy(ctx, account, token, projectID, proxyURL, s.antigravityIDEManagement)
 	if mode == "" {
 		return ""
 	}
@@ -2734,7 +2752,7 @@ func (s *adminServiceImpl) ForceAntigravityPrivacy(ctx context.Context, account 
 		return ""
 	}
 
-	mode := setAntigravityPrivacy(ctx, token, projectID, proxyURL)
+	mode := setAntigravityAccountPrivacy(ctx, account, token, projectID, proxyURL, s.antigravityIDEManagement)
 	if mode == "" {
 		return ""
 	}

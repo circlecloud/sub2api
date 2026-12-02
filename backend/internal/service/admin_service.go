@@ -854,6 +854,8 @@ var ErrRPMStatusUnavailable = infraerrors.New(http.StatusNotImplemented, "RPM_ST
 
 // adminServiceImpl implements AdminService
 type adminServiceImpl struct {
+	antigravityIDEManagement *AntigravityIDEManagement
+
 	tokenCacheInvalidator TokenCacheInvalidator
 
 	cfg                  *config.Config
@@ -1010,6 +1012,7 @@ func ProvideAdminService(
 	channelCacheInvalidator ChannelCacheInvalidator,
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 	fireFlyAdobeAuth *FireFlyAdobeAuthService,
+	ideManagement *AntigravityIDEManagement,
 ) AdminService {
 	svc := NewAdminService(
 		cfg,
@@ -1042,5 +1045,6 @@ func ProvideAdminService(
 	).(*adminServiceImpl)
 	svc.fireFlyAdobeAuth = fireFlyAdobeAuth
 	svc.tokenCacheInvalidator = tokenCacheInvalidator
+	svc.antigravityIDEManagement = ideManagement
 	return svc
 }

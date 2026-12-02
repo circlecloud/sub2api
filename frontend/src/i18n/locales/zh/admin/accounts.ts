@@ -587,6 +587,9 @@ export default {
         upstream: '对接上游',
         upstreamDesc: '通过 Base URL + API Key 连接上游'
       },
+      antigravityRequestMode: '调用方式',
+      antigravityRequestModeDefault: '默认',
+      antigravityRequestModeIDE: 'IDE',
       antigravityProjectIdLabel: 'GCP Project ID（可选）',
       antigravityProjectIdPlaceholder: 'your-gcp-project-id',
       antigravityProjectIdHint:

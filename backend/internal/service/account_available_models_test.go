@@ -3,9 +3,11 @@ package service
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -569,6 +571,143 @@ func TestAccountAvailableModels_AntigravityWildcardAndSignature(t *testing.T) {
 	require.Equal(t, inherited, AccountAvailableModelsSignature(free))
 	free.Credentials["model_mapping"] = map[string]any{"hydrogen-free": "hydrogen-free"}
 	require.NotEqual(t, inherited, AccountAvailableModelsSignature(free))
+}
+
+func TestAntigravityCatalogModesUseConfiguredDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name, plan, free, paid string
+		mapping                any
+		want                   []string
+	}{
+		{name: "shared", want: []string{"gemini-4-hydrogen-low", "gemini-4-neon-high"}},
+		{name: "free", plan: "Free", free: `["gemini-4-hydrogen-high"]`, want: []string{"gemini-4-hydrogen-high"}},
+		{name: "paid", plan: "Pro", paid: `["gemini-4-neon-low"]`, want: []string{"gemini-4-neon-low"}},
+		{name: "null-inherits", plan: "Free", free: `null`, want: []string{"gemini-4-hydrogen-low", "gemini-4-neon-high"}},
+		{name: "empty-clears", plan: "Pro", paid: `[]`, want: []string{}},
+		{name: "empty-mapping-inherits", mapping: map[string]any{}, want: []string{"gemini-4-hydrogen-low", "gemini-4-neon-high"}},
+		{name: "null-mapping-inherits", mapping: nil, want: []string{"gemini-4-hydrogen-low", "gemini-4-neon-high"}},
+		{name: "explicit-alias", mapping: map[string]any{"public": "gemini-4-hydrogen-high"}, want: []string{"public"}},
+		{name: "wildcards", mapping: map[string]any{"gemini-4-*": "gemini-4-hydrogen-low", "public": "gemini-4-neon-high"}, want: []string{"gemini-4-hydrogen-low", "gemini-4-neon-high", "public"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := newKiroTestSettingRepo()
+			repo.data[SettingKeyAntigravityModelIDs] = `["gemini-4-hydrogen-low","gemini-4-neon-high"]`
+			if tc.free != "" {
+				repo.data[SettingKeyAntigravityFreeModelIDs] = tc.free
+			}
+			if tc.paid != "" {
+				repo.data[SettingKeyAntigravityPaidModelIDs] = tc.paid
+			}
+			settings := newKiroTestSettingService(repo)
+			ctx := WithAntigravityModelRequestSnapshot(t.Context())
+			var baseline, candidates []AvailableModelDescriptor
+			for _, mode := range []string{"default", "ide"} {
+				account := &Account{ID: 1, Platform: PlatformAntigravity, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": tc.plan, "model_mapping": tc.mapping}, Extra: map[string]any{AntigravityRequestModeExtraKey: mode}}
+				items, err := AccountDiscoveryModelDescriptors(ctx, settings, account)
+				require.NoError(t, err)
+				require.ElementsMatch(t, tc.want, accountAvailableModelDescriptorIDs(items))
+				refreshed, err := AntigravityModelCandidateDescriptors(ctx, settings, account)
+				require.NoError(t, err)
+				if mode == "default" {
+					baseline, candidates = items, refreshed
+				} else {
+					require.Equal(t, baseline, items)
+					require.Equal(t, candidates, refreshed)
+				}
+				require.ElementsMatch(t, tc.want, intelligenceSupportedModels(ctx, settings, account))
+				for _, id := range tc.want {
+					claimed, dependent, err := (&GatewayService{settingService: settings}).accountModelOwnershipClaims(ctx, account, id)
+					require.NoError(t, err)
+					mapping, explicit, err := antigravityExplicitModelMapping(account)
+					require.NoError(t, err)
+					require.Equal(t, !explicit, dependent)
+					_, exact := mapping[id]
+					require.Equal(t, !explicit || exact, claimed, mode+"/"+id)
+				}
+				claimed, _, err := (&GatewayService{settingService: settings}).accountModelOwnershipClaims(ctx, account, "gemini-4-*")
+				require.NoError(t, err)
+				require.False(t, claimed)
+				require.Nil(t, account.antigravityResolvedModelMapping)
+				require.Equal(t, tc.mapping, account.Credentials["model_mapping"])
+			}
+		})
+	}
+	for _, mode := range []string{"default", "ide"} {
+		account := &Account{Platform: PlatformAntigravity, Type: AccountTypeOAuth, Extra: map[string]any{AntigravityRequestModeExtraKey: mode}}
+		items, err := AccountDiscoveryModelDescriptors(t.Context(), nil, account)
+		require.NoError(t, err)
+		for _, id := range accountAvailableModelDescriptorIDs(items) {
+			require.NotContains(t, id, "hydrogen")
+			require.NotContains(t, id, "neon")
+		}
+	}
+}
+
+func TestAntigravityCatalogModesSnapshotConcurrent(t *testing.T) {
+	repo := newKiroTestSettingRepo()
+	repo.data[SettingKeyAntigravityModelIDs] = `["gemini-4-hydrogen-low"]`
+	settings := newKiroTestSettingService(repo)
+	ctx := WithAntigravityModelRequestSnapshot(t.Context())
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Go(func() {
+			mode := "default"
+			if i%2 == 0 {
+				mode = "ide"
+			}
+			account := &Account{Platform: PlatformAntigravity, Type: AccountTypeOAuth, Extra: map[string]any{AntigravityRequestModeExtraKey: mode}}
+			items, err := AccountDiscoveryModelDescriptors(ctx, settings, account)
+			if !assert.NoError(t, err) {
+				return
+			}
+			assert.Equal(t, []string{"gemini-4-hydrogen-low"}, accountAvailableModelDescriptorIDs(items))
+			assert.Nil(t, account.antigravityResolvedModelMapping)
+		})
+	}
+	wg.Wait()
+	require.EqualValues(t, 1, repo.getMultipleCalls.Load())
+	ids := []string{"gemini-4-neon-high"}
+	_, err := settings.UpdateGoogleSettings(t.Context(), &GoogleSettingsPatch{AntigravityModelIDs: &ids})
+	require.NoError(t, err)
+	account := &Account{Platform: PlatformAntigravity, Type: AccountTypeOAuth, Extra: map[string]any{AntigravityRequestModeExtraKey: "ide"}}
+	old, err := AccountDiscoveryModelDescriptors(ctx, settings, account)
+	require.NoError(t, err)
+	require.Equal(t, []string{"gemini-4-hydrogen-low"}, accountAvailableModelDescriptorIDs(old))
+	fresh, err := AccountDiscoveryModelDescriptors(t.Context(), settings, account)
+	require.NoError(t, err)
+	require.Equal(t, ids, accountAvailableModelDescriptorIDs(fresh))
+	claimed, dependent, err := (&GatewayService{settingService: settings}).accountModelOwnershipClaims(t.Context(), account, ids[0])
+	require.NoError(t, err)
+	require.True(t, claimed)
+	require.True(t, dependent)
+}
+
+func TestAntigravityCatalogModesConfigurationFailures(t *testing.T) {
+	for _, mode := range []string{"default", "ide"} {
+		t.Run(mode, func(t *testing.T) {
+			repo := newKiroTestSettingRepo()
+			repo.getMultipleErr = errors.New("catalog unavailable")
+			settings := newKiroTestSettingService(repo)
+			account := &Account{ID: 1, Platform: PlatformAntigravity, Type: AccountTypeOAuth, Credentials: map[string]any{}, Extra: map[string]any{AntigravityRequestModeExtraKey: mode}}
+			_, err := AccountDiscoveryModelDescriptors(t.Context(), settings, account)
+			require.ErrorContains(t, err, "catalog unavailable")
+			_, _, err = (&GatewayService{settingService: settings}).accountModelOwnershipClaims(t.Context(), account, "gemini-4-hydrogen-low")
+			require.ErrorContains(t, err, "catalog unavailable")
+			account.Credentials["model_mapping"] = map[string]any{"public": "gemini-4-hydrogen-low"}
+			items, err := AccountDiscoveryModelDescriptors(t.Context(), settings, account)
+			require.NoError(t, err)
+			require.Equal(t, []string{"public"}, accountAvailableModelDescriptorIDs(items))
+			_, err = AntigravityModelCandidateDescriptors(t.Context(), settings, account)
+			require.ErrorContains(t, err, "catalog unavailable")
+			for _, raw := range []any{"broken", map[string]any{"public": 1}, map[string]any{"public": ""}, map[string]any{"bad key": "gemini-4-hydrogen-low"}} {
+				account.Credentials["model_mapping"] = raw
+				_, err := AccountDiscoveryModelDescriptors(t.Context(), settings, account)
+				require.Error(t, err)
+				_, _, err = (&GatewayService{settingService: settings}).accountModelOwnershipClaims(t.Context(), account, "public")
+				require.Error(t, err)
+			}
+		})
+	}
 }
 
 func accountAvailableModelDescriptorIDs(items []AvailableModelDescriptor) []string {

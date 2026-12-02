@@ -105,6 +105,7 @@ const (
 	upstreamProtocolModeOpenAIH2         = "openai_h2"
 	upstreamProtocolModeOpenAIH1Fallback = "openai_h1_fallback"
 	upstreamProtocolModeGrok             = "grok"
+	upstreamProtocolModeAntigravityIDEH1 = "antigravity_ide_h1"
 )
 
 var errUpstreamClientLimitReached = errors.New("upstream client cache limit reached")
@@ -1158,6 +1159,10 @@ func (s *httpUpstreamService) getClientEntryWithResponseHeaderTimeout(proxyURL s
 func (s *httpUpstreamService) getClientEntryWithProfileResponseHeaderTimeout(proxyURL string, accountID int64, poolGroupID int64, accountConcurrency int, profile service.HTTPUpstreamProfile, responseHeaderTimeoutOverride time.Duration, markInFlight bool, enforceLimit bool, poolPolicy ...upstreamPoolPolicySnapshot) (*upstreamClientEntry, error) {
 	// 获取隔离模式
 	isolation := s.getIsolationMode()
+	if profile == service.HTTPUpstreamProfileAntigravityIDE {
+		isolation = config.ConnectionPoolIsolationAccountProxy
+		poolGroupID = 0
+	}
 	// 标准化代理 URL 并解析
 	proxyKey, parsedProxy, err := normalizeProxyURL(proxyURL)
 	if err != nil {
@@ -1508,6 +1513,9 @@ func (s *httpUpstreamService) resolveOpenAIHTTP2Settings() openAIHTTP2Settings {
 }
 
 func (s *httpUpstreamService) resolveProtocolMode(profile service.HTTPUpstreamProfile, proxyKey string, parsedProxy *url.URL) string {
+	if profile == service.HTTPUpstreamProfileAntigravityIDE {
+		return upstreamProtocolModeAntigravityIDEH1
+	}
 	if profile == service.HTTPUpstreamProfileLongStream {
 		return upstreamProtocolModeLongStreamH2
 	}
@@ -1849,7 +1857,7 @@ func buildUpstreamTransport(settings poolSettings, proxyURL *url.URL, protocolMo
 		if _, err := enableHTTP2KeepAlive(transport, protocolMode); err != nil {
 			return nil, err
 		}
-	case upstreamProtocolModeOpenAIH1:
+	case upstreamProtocolModeOpenAIH1, upstreamProtocolModeAntigravityIDEH1:
 		transport.ForceAttemptHTTP2 = false
 		transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
 

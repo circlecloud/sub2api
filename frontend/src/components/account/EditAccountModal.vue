@@ -1620,6 +1620,18 @@
         </div>
       </div>
 
+      <div v-if="account.platform === 'antigravity' && account.type === 'oauth'">
+        <label for="edit-antigravity-request-mode" class="input-label">{{ t('admin.accounts.antigravityRequestMode') }}</label>
+        <Select
+          id="edit-antigravity-request-mode"
+          :model-value="antigravityRequestMode"
+          :options="antigravityRequestModeOptions"
+          :aria-label="t('admin.accounts.antigravityRequestMode')"
+          data-testid="antigravity-request-mode"
+          @update:model-value="setAntigravityRequestMode"
+        />
+      </div>
+
       <div
         v-if="account.platform === 'antigravity' && account.type === 'oauth'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
@@ -3383,13 +3395,28 @@
               {{ t('admin.accounts.mixedScheduling') }}
             </span>
           </label>
-          <HelpTooltip :content="t('admin.accounts.mixedSchedulingTooltip')" width-class="w-72">
-            <template #trigger>
-              <span
+          <HelpTooltip
+            :content="t('admin.accounts.mixedSchedulingTooltip')"
+            trigger="both"
+            trigger-class="inline-flex shrink-0"
+            width-class="w-72"
+            constrain-to-viewport
+            @visibility-change="antigravityHelpOpen.mixedScheduling = $event"
+          >
+            <template #trigger="{ expanded, tooltipId, toggle }">
+              <button
+                type="button"
+                data-testid="antigravity-mixed-scheduling-help"
+                :aria-label="t('admin.accounts.mixedScheduling')"
+                :aria-controls="tooltipId"
+                :aria-describedby="expanded ? tooltipId : undefined"
+                :aria-expanded="expanded"
                 class="inline-flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-gray-200 text-xs text-gray-500 hover:bg-gray-300 dark:bg-dark-600 dark:text-gray-400 dark:hover:bg-dark-500"
+                @click.stop="toggle"
+                @keydown.esc="closeAntigravityHelp($event, 'mixedScheduling', toggle)"
               >
                 ?
-              </span>
+              </button>
             </template>
           </HelpTooltip>
         </div>
@@ -3404,13 +3431,28 @@
               {{ t('admin.accounts.allowOverages') }}
             </span>
           </label>
-          <HelpTooltip :content="t('admin.accounts.allowOveragesTooltip')" width-class="w-72">
-            <template #trigger>
-              <span
+          <HelpTooltip
+            :content="t('admin.accounts.allowOveragesTooltip')"
+            trigger="both"
+            trigger-class="inline-flex shrink-0"
+            width-class="w-72"
+            constrain-to-viewport
+            @visibility-change="antigravityHelpOpen.allowOverages = $event"
+          >
+            <template #trigger="{ expanded, tooltipId, toggle }">
+              <button
+                type="button"
+                data-testid="antigravity-allow-overages-help"
+                :aria-label="t('admin.accounts.allowOverages')"
+                :aria-controls="tooltipId"
+                :aria-describedby="expanded ? tooltipId : undefined"
+                :aria-expanded="expanded"
                 class="inline-flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-gray-200 text-xs text-gray-500 hover:bg-gray-300 dark:bg-dark-600 dark:text-gray-400 dark:hover:bg-dark-500"
+                @click.stop="toggle"
+                @keydown.esc="closeAntigravityHelp($event, 'allowOverages', toggle)"
               >
                 ?
-              </span>
+              </button>
             </template>
           </HelpTooltip>
         </div>
@@ -4252,6 +4294,14 @@ function setUpstreamGroupSync(enabled: boolean) {
 const upstreamBillingAutoProbeEnabled = ref(false)
 const upstreamBillingRateSyncEnabled = ref(false)
 const mixedScheduling = ref(false) // For antigravity accounts: enable mixed scheduling
+const antigravityHelpOpen = reactive({ mixedScheduling: false, allowOverages: false })
+const closeAntigravityHelp = (event: KeyboardEvent, help: keyof typeof antigravityHelpOpen, toggle: () => void) => {
+  if (!antigravityHelpOpen[help]) return
+  event.stopPropagation()
+  toggle()
+  // 悬停或焦点打开的提示尚未固定，首次切换会先固定，再切换即可关闭。
+  if (antigravityHelpOpen[help]) toggle()
+}
 // 上游ID：直接上游声明请求标识的响应头名，留空不记录。
 const upstreamRequestIdHeader = ref('')
 const readUpstreamRequestIdHeader = (extra: unknown): string => {
@@ -5013,6 +5063,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     typeof credentials?.antigravity_project_id === 'string'
       ? credentials.antigravity_project_id.trim()
       : ''
+
+  antigravityRequestMode.value = newAccount.platform === 'antigravity' && newAccount.type === 'oauth' &&
+    newAccount.extra?.antigravity_request_mode === 'ide' ? 'ide' : 'default'
 
   // Load mixed scheduling setting (only for antigravity accounts)
   mixedScheduling.value = false
@@ -6467,6 +6520,11 @@ const handleSubmit = async () => {
     if (props.account.platform === 'antigravity') {
       const currentExtra = (props.account.extra as Record<string, unknown>) || {}
       const newExtra: Record<string, unknown> = { ...currentExtra }
+      if (props.account.type === 'oauth' && antigravityRequestMode.value === 'ide') {
+        newExtra.antigravity_request_mode = 'ide'
+      } else {
+        delete newExtra.antigravity_request_mode
+      }
       if (mixedScheduling.value) {
         newExtra.mixed_scheduling = true
       } else {

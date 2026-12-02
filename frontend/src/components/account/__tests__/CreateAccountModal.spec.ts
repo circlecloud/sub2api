@@ -22,6 +22,7 @@ const {
   syncUpstreamModelsMock,
   syncUpstreamModelsPreviewMock,
   showWarningMock,
+  showSuccessMock,
   importCodexSessionMock,
   createOpenAICodexPATMock,
   authIsSimpleMode,
@@ -32,6 +33,7 @@ const {
   syncUpstreamModelsMock: vi.fn(),
   syncUpstreamModelsPreviewMock: vi.fn(),
   showWarningMock: vi.fn(),
+  showSuccessMock: vi.fn(),
   importCodexSessionMock: vi.fn(),
   createOpenAICodexPATMock: vi.fn(),
   authIsSimpleMode: { value: true },
@@ -40,7 +42,8 @@ const {
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({
     showError: vi.fn(),
-    showSuccess: vi.fn(),
+    showSuccess: showSuccessMock,
+    showInfo: vi.fn(),
     showWarning: showWarningMock,
   }),
 }))
@@ -55,6 +58,12 @@ vi.mock('@/stores/auth', () => ({
 
 vi.mock('@/api/admin', () => ({
   adminAPI: {
+    antigravity: {
+      generateAuthUrl: vi.fn().mockResolvedValue({ auth_url: 'https://auth.example', session_id: 'ag-session', state: 'ag-state' }),
+      exchangeCode: vi.fn().mockResolvedValue({ access_token: 'ag-access' }),
+      refreshAntigravityToken: vi.fn().mockResolvedValue({ access_token: 'ag-access' }),
+    },
+    grok: { createFromSSO: createAccountMock },
     accounts: {
       create: createAccountMock,
       exchangeCode: vi.fn().mockResolvedValue({ access_token: 'cookie-access' }),
@@ -64,9 +73,6 @@ vi.mock('@/api/admin', () => ({
       checkMixedChannelRisk: vi.fn().mockResolvedValue({ has_risk: false }),
       importCodexSession: importCodexSessionMock,
       createOpenAICodexPAT: createOpenAICodexPATMock,
-    },
-    antigravity: {
-      refreshAntigravityToken: vi.fn().mockResolvedValue({ access_token: 'test-access-token' }),
     },
     settings: {
       getWebSearchEmulationConfig: vi.fn().mockResolvedValue({ enabled: false, providers: [] }),
@@ -111,9 +117,15 @@ vi.mock('@/api/admin/accounts', () => ({
 
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
+  const { ref } = await vi.importActual<typeof import('vue')>('vue')
+  const locale = ref('en')
   return {
     ...actual,
-    useI18n: () => ({ t: (key: string) => key }),
+    useI18n: () => ({
+      locale,
+      t: (key: string) => key.startsWith('admin.accounts.antigravityRequestMode') && locale.value !== 'en'
+        ? `${locale.value}:${key}` : key,
+    }),
   }
 })
 
@@ -216,7 +228,7 @@ function mountModal(groups: any[] = [], proxies: any[] = [], realModels = false,
         BaseDialog: BaseDialogStub,
         OAuthAuthorizationFlow: OAuthAuthorizationFlowStub,
         ConfirmDialog: true,
-        Select: true,
+        Select: !realSelect,
         Icon: true,
         PlatformIcon: true,
         ProxySelector: ProxySelectorStub,
@@ -227,6 +239,11 @@ function mountModal(groups: any[] = [], proxies: any[] = [], realModels = false,
       },
     },
   })
+}
+
+async function selectAntigravityRequestMode(wrapper: ReturnType<typeof mountModal>, mode: 'default' | 'ide') {
+  wrapper.getComponent('[data-testid="antigravity-request-mode"]').vm.$emit('update:modelValue', mode)
+  await nextTick()
 }
 
 async function selectButtonByText(wrapper: ReturnType<typeof mountModal>, text: string) {
@@ -289,6 +306,39 @@ async function openCodexImportStep(toggleClicks = 0) {
 }
 
 describe('CreateAccountModal OpenAI long-context billing', () => {
+
+  it('selects IDE through the shared request-mode Select keyboard controls and updates translated labels', async () => {
+    const wrapper = mountModal([], [], false, true)
+    const { locale } = useI18n()
+    try {
+      await selectButtonByText(wrapper, 'Antigravity')
+      await flushPromises()
+      const trigger = wrapper.get<HTMLButtonElement>('button#create-antigravity-request-mode')
+      expect(trigger.attributes('aria-label')).toBe('admin.accounts.antigravityRequestMode')
+      trigger.element.focus()
+      await trigger.trigger('keydown', { key: 'ArrowDown' })
+      await flushPromises()
+      const listbox = document.querySelector<HTMLElement>('[role="listbox"]')!
+      listbox.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+      listbox.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+      await nextTick()
+      expect((wrapper.vm as any).$.setupState.buildAntigravityExtra()).toEqual({ antigravity_request_mode: 'ide' })
+
+      locale.value = 'zh-CN'
+      await nextTick()
+      expect(trigger.text()).toBe('zh-CN:admin.accounts.antigravityRequestModeIDE')
+      await trigger.trigger('keydown', { key: 'ArrowDown' })
+      await flushPromises()
+      const options = document.querySelectorAll<HTMLElement>('[role="listbox"] [role="option"]')
+      expect(Array.from(options, option => option.textContent?.trim())).toEqual([
+        'zh-CN:admin.accounts.antigravityRequestModeDefault', 'zh-CN:admin.accounts.antigravityRequestModeIDE'
+      ])
+    } finally {
+      locale.value = 'en'
+      wrapper.unmount()
+    }
+  })
+
   it('creates a Claude account with its lm-detector detection policy', async () => {
     const wrapper = mountModal()
     try {
@@ -307,6 +357,250 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
       expect(createAccountMock.mock.calls[0][0]).toMatchObject({ platform: 'anthropic', extra: { [key]: { mode: 'disabled' } } })
       expect(createAccountMock.mock.calls[0][0].extra).not.toHaveProperty(other)
     } finally { wrapper.unmount() }
+  })
+
+  it.each([
+    ['code', 'default'], ['code', 'ide'], ['refresh', 'default'], ['refresh', 'ide']
+  ] as const)('saves %s Antigravity OAuth accounts using %s mode', async (path, mode) => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'Antigravity')
+    await flushPromises()
+    const setup = (wrapper.vm as any).$.setupState
+    setup.form.name = 'AG mode'
+    if (path === 'code') {
+      setup.mixedScheduling = true
+      setup.allowOverages = true
+    }
+    await selectAntigravityRequestMode(wrapper, mode)
+    if (path === 'code') {
+      await setup.handleGenerateUrl()
+      expect(adminAPI.antigravity.generateAuthUrl).toHaveBeenLastCalledWith(mode === 'ide' ? { request_mode: 'ide' } : {})
+      await setup.handleAntigravityExchange('auth-code')
+      expect(adminAPI.antigravity.exchangeCode).toHaveBeenLastCalledWith({
+        code: 'auth-code', session_id: 'ag-session', state: 'ag-state',
+        ...(mode === 'ide' ? { request_mode: 'ide' } : {})
+      })
+    } else {
+      await setup.handleAntigravityValidateRT('refresh-one\nrefresh-two')
+      expect(adminAPI.antigravity.refreshAntigravityToken).toHaveBeenLastCalledWith('refresh-two', null, mode)
+    }
+    expect(createAccountMock).toHaveBeenCalledTimes(path === 'refresh' ? 2 : 1)
+    for (const [payload] of createAccountMock.mock.calls) {
+      expect(payload).toMatchObject({ platform: 'antigravity', type: 'oauth' })
+      if (path === 'code') expect(payload.extra).toMatchObject({ mixed_scheduling: true, allow_overages: true })
+      if (mode === 'ide') expect(payload.extra.antigravity_request_mode).toBe('ide')
+      else expect(payload.extra?.antigravity_request_mode).toBeUndefined()
+    }
+    wrapper.unmount()
+  })
+
+  it.each(['default', 'ide'] as const)('preserves options in the %s batch refresh-token payload', async mode => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'Antigravity')
+    await flushPromises()
+    const setup = (wrapper.vm as any).$.setupState
+    setup.form.name = 'AG batch'
+    await selectAntigravityRequestMode(wrapper, mode)
+    for (const key of ['mixedScheduling', 'allowOverages']) {
+      const label = wrapper.findAll('label').find(candidate => candidate.text() === `admin.accounts.${key}`)
+      expect(label).toBeDefined()
+      await label!.get('input[type="checkbox"]').setValue(true)
+    }
+    await wrapper.get('[data-testid="upstream-request-id-header"]').setValue('x-trace-id')
+    await setup.handleAntigravityValidateRT('refresh-one\nrefresh-two')
+    expect(createAccountMock).toHaveBeenCalledTimes(2)
+    for (const [payload] of createAccountMock.mock.calls) {
+      expect(payload.extra).toEqual({
+        mixed_scheduling: true,
+        allow_overages: true,
+        upstream_request_id_header: 'x-trace-id',
+        ...(mode === 'ide' ? { antigravity_request_mode: 'ide' } : {}),
+      })
+    }
+    wrapper.unmount()
+  })
+
+  it.each(['mode', 'platform', 'close'] as const)('reports accounts already created when a batch is interrupted by %s', async interrupt => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'Antigravity')
+    await flushPromises()
+    const setup = (wrapper.vm as any).$.setupState
+    setup.form.name = 'AG batch'
+    let resolveSecond!: (value: { access_token: string }) => void
+    vi.mocked(adminAPI.antigravity.refreshAntigravityToken)
+      .mockResolvedValueOnce({ access_token: 'first-access' })
+      .mockReturnValueOnce(new Promise(resolve => { resolveSecond = resolve }))
+    const batch = setup.handleAntigravityValidateRT('first\nsecond\nthird')
+    await flushPromises()
+    expect(createAccountMock).toHaveBeenCalledTimes(1)
+    expect(adminAPI.antigravity.refreshAntigravityToken).toHaveBeenCalledTimes(2)
+    if (interrupt === 'mode') await selectAntigravityRequestMode(wrapper, 'ide')
+    else if (interrupt === 'platform') await selectButtonByText(wrapper, 'OpenAI')
+    else await wrapper.setProps({ show: false })
+    resolveSecond({ access_token: 'second-access' })
+    await batch
+    expect(adminAPI.antigravity.refreshAntigravityToken).toHaveBeenCalledTimes(2)
+    expect(createAccountMock).toHaveBeenCalledTimes(1)
+    expect(wrapper.emitted('created')).toHaveLength(1)
+    expect(showSuccessMock).toHaveBeenCalledWith('admin.accounts.oauth.batchSuccess')
+    expect(wrapper.emitted('close')).toBeUndefined()
+    expect(setup.antigravityOAuth.error.value).toBe('')
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['code', 'generate'], ['code', 'exchange'], ['refresh', 'generate'], ['refresh', 'exchange']
+  ] as const)('preserves new %s/%s loading when an older mode completes', async (oldPath, newOperation) => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'Antigravity')
+    await flushPromises()
+    const setup = (wrapper.vm as any).$.setupState
+    setup.form.name = 'AG concurrent'
+    let resolveOld!: (value: { access_token: string }) => void
+    const oldResponse = new Promise<{ access_token: string }>(resolve => { resolveOld = resolve })
+    let oldRequest: Promise<void>
+    if (oldPath === 'code') {
+      await setup.handleGenerateUrl()
+      vi.mocked(adminAPI.antigravity.exchangeCode).mockReturnValueOnce(oldResponse)
+      oldRequest = setup.handleAntigravityExchange('old-code')
+    } else {
+      vi.mocked(adminAPI.antigravity.refreshAntigravityToken).mockReturnValueOnce(oldResponse)
+      oldRequest = setup.handleAntigravityValidateRT('old-refresh')
+    }
+    expect(setup.antigravityOAuth.loading.value).toBe(true)
+    await selectAntigravityRequestMode(wrapper, 'ide')
+    let resolveNew!: () => void
+    let newRequest: Promise<void>
+    if (newOperation === 'generate') {
+      vi.mocked(adminAPI.antigravity.generateAuthUrl).mockReturnValueOnce(new Promise(resolve => {
+        resolveNew = () => resolve({ auth_url: 'https://new-auth.example', session_id: 'new-session', state: 'new-state' })
+      }))
+      newRequest = setup.handleGenerateUrl()
+    } else {
+      await setup.handleGenerateUrl()
+      vi.mocked(adminAPI.antigravity.exchangeCode).mockReturnValueOnce(new Promise(resolve => {
+        resolveNew = () => resolve({ access_token: 'new-access' })
+      }))
+      newRequest = setup.handleAntigravityExchange('new-code')
+    }
+    expect(setup.antigravityOAuth.loading.value).toBe(true)
+    resolveOld({ access_token: 'old-access' })
+    await oldRequest
+    expect(setup.antigravityOAuth.loading.value).toBe(true)
+    expect(createAccountMock).not.toHaveBeenCalled()
+    resolveNew()
+    await newRequest
+    expect(setup.antigravityOAuth.loading.value).toBe(false)
+    expect(createAccountMock).toHaveBeenCalledTimes(newOperation === 'exchange' ? 1 : 0)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['default', 'ide', 'generate'], ['ide', 'default', 'generate'],
+    ['default', 'ide', 'exchange'], ['ide', 'default', 'exchange'],
+    ['default', 'ide', 'create'], ['ide', 'default', 'create']
+  ] as const)('keeps %s-to-%s %s authorization active when an older account creation finishes', async (oldMode, newMode, newOperation) => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'Antigravity')
+    await flushPromises()
+    const setup = (wrapper.vm as any).$.setupState
+    setup.form.name = 'AG delayed creation'
+    await selectAntigravityRequestMode(wrapper, oldMode)
+    await setup.handleGenerateUrl()
+    let resolveOldCreate!: (value: any) => void
+    createAccountMock.mockReturnValueOnce(new Promise(resolve => { resolveOldCreate = resolve }))
+    const oldRequest = setup.handleAntigravityExchange('old-code')
+    await flushPromises()
+    expect(createAccountMock).toHaveBeenCalledTimes(1)
+    expect(setup.submitting).toBe(true)
+    await selectAntigravityRequestMode(wrapper, newMode)
+    let resolveNew!: () => void
+    let newRequest: Promise<void>
+    if (newOperation === 'generate') {
+      vi.mocked(adminAPI.antigravity.generateAuthUrl).mockReturnValueOnce(new Promise(resolve => {
+        resolveNew = () => resolve({ auth_url: 'https://new-auth.example', session_id: 'new-session', state: 'new-state' })
+      }))
+      newRequest = setup.handleGenerateUrl()
+    } else {
+      await setup.handleGenerateUrl()
+      if (newOperation === 'exchange') {
+        vi.mocked(adminAPI.antigravity.exchangeCode).mockReturnValueOnce(new Promise(resolve => {
+          resolveNew = () => resolve({ access_token: 'new-access' })
+        }))
+      } else {
+        createAccountMock.mockReturnValueOnce(new Promise(resolve => {
+          resolveNew = () => resolve({ id: 102, platform: 'antigravity', type: 'oauth' })
+        }))
+      }
+      newRequest = setup.handleAntigravityExchange('new-code')
+      await flushPromises()
+    }
+    const currentLoading = setup.antigravityOAuth.loading.value
+    const currentSubmitting = setup.submitting
+    const currentSession = setup.antigravityOAuth.sessionId.value
+    const currentState = setup.antigravityOAuth.state.value
+    expect(newOperation === 'create' ? currentSubmitting : currentLoading).toBe(true)
+    resolveOldCreate({ id: 101, platform: 'antigravity', type: 'oauth' })
+    await oldRequest
+    expect(showSuccessMock).toHaveBeenCalledWith('admin.accounts.accountCreated')
+    expect(wrapper.emitted('created')).toHaveLength(1)
+    expect(wrapper.emitted('close')).toBeUndefined()
+    expect(setup.antigravityRequestMode).toBe(newMode)
+    expect(setup.antigravityOAuth.loading.value).toBe(currentLoading)
+    expect(setup.submitting).toBe(currentSubmitting)
+    expect(setup.antigravityOAuth.sessionId.value).toBe(currentSession)
+    expect(setup.antigravityOAuth.state.value).toBe(currentState)
+    resolveNew()
+    await newRequest
+    expect(setup.antigravityOAuth.loading.value).toBe(false)
+    expect(setup.submitting).toBe(false)
+    expect(wrapper.emitted('created')).toHaveLength(newOperation === 'generate' ? 1 : 2)
+    expect(wrapper.emitted('close')?.length ?? 0).toBe(newOperation === 'generate' ? 0 : 1)
+    wrapper.unmount()
+  })
+
+  it('resets the authorization session when the request mode changes', async () => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'Antigravity')
+    const setup = (wrapper.vm as any).$.setupState
+    await setup.handleGenerateUrl()
+    expect(setup.antigravityOAuth.sessionId.value).toBe('ag-session')
+    wrapper.getComponent('[data-testid="antigravity-request-mode"]').vm.$emit('update:modelValue', 'unsupported')
+    await nextTick()
+    expect(setup.antigravityRequestMode).toBe('default')
+    expect(setup.antigravityOAuth.sessionId.value).toBe('ag-session')
+    await selectAntigravityRequestMode(wrapper, 'ide')
+    expect(setup.antigravityOAuth.sessionId.value).toBe('')
+    expect(setup.antigravityOAuth.state.value).toBe('')
+    await setup.handleAntigravityExchange('old-code')
+    expect(createAccountMock).not.toHaveBeenCalled()
+    await setup.handleGenerateUrl()
+    expect(adminAPI.antigravity.generateAuthUrl).toHaveBeenLastCalledWith({ request_mode: 'ide' })
+    wrapper.unmount()
+  })
+
+  it('clears IDE mode across platform, authentication and modal changes', async () => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'Antigravity')
+    const selector = () => wrapper.getComponent('[data-testid="antigravity-request-mode"]')
+    await selectAntigravityRequestMode(wrapper, 'ide')
+    await selectButtonByText(wrapper, 'admin.accounts.types.antigravityApikey')
+    expect(wrapper.find('[data-testid="antigravity-request-mode"]').exists()).toBe(false)
+    expect((wrapper.vm as any).$.setupState.buildAntigravityExtra()?.antigravity_request_mode).toBeUndefined()
+    await selectButtonByText(wrapper, 'admin.accounts.types.antigravityOauth')
+    expect(selector().props('modelValue')).toBe('default')
+    await selectAntigravityRequestMode(wrapper, 'ide')
+    await selectButtonByText(wrapper, 'OpenAI')
+    expect(wrapper.find('[data-testid="antigravity-request-mode"]').exists()).toBe(false)
+    await selectButtonByText(wrapper, 'Antigravity')
+    expect(selector().props('modelValue')).toBe('default')
+    await selectAntigravityRequestMode(wrapper, 'ide')
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true })
+    await selectButtonByText(wrapper, 'Antigravity')
+    expect(selector().props('modelValue')).toBe('default')
+    wrapper.unmount()
+
   })
 
   it('creates Antigravity accounts with inherited models until a model is selected', async () => {
@@ -331,6 +625,14 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     await wrapper.get('input[placeholder="admin.accounts.requestModel"]').setValue('custom-*')
     await wrapper.get('input[placeholder="admin.accounts.actualModel"]').setValue('upstream-target')
     const mappings = ['custom-*']
+    const setup = (wrapper.vm as any).$.setupState
+    for (const mode of ['ide', 'default'] as const) {
+      await selectAntigravityRequestMode(wrapper, mode)
+      expect(setup.antigravityModelDraft.serialize()).toEqual({ 'custom-*': 'upstream-target' })
+    }
+    expect(wrapper.findAll('button').some(button => button.text() === '+ configured-ag')).toBe(true)
+    expect(getGoogleSettings).toHaveBeenCalledTimes(1)
+    expect(getAntigravityDefaultModelMapping).not.toHaveBeenCalled()
     vi.mocked(updateGoogleSettings).mockResolvedValueOnce({
       antigravity_model_ids: ['saved-custom'], antigravity_hidden_quota_windows: []
     })
@@ -546,6 +848,12 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     syncUpstreamModelsPreviewMock.mockReset().mockResolvedValue({ models: ['upstream-new'], metadata: {} })
     vi.mocked(getAntigravityDefaultModelMapping).mockReset().mockResolvedValue({ 'configured-ag': 'default-target', hidden: 'hidden-target' })
     showWarningMock.mockReset()
+    showSuccessMock.mockReset()
+    vi.mocked(adminAPI.antigravity.generateAuthUrl).mockReset().mockResolvedValue({
+      auth_url: 'https://auth.example', session_id: 'ag-session', state: 'ag-state'
+    })
+    vi.mocked(adminAPI.antigravity.exchangeCode).mockReset().mockResolvedValue({ access_token: 'ag-access' })
+    vi.mocked(adminAPI.antigravity.refreshAntigravityToken).mockReset().mockResolvedValue({ access_token: 'ag-access' })
     importCodexSessionMock.mockReset().mockResolvedValue({
       created: 1,
       updated: 0,

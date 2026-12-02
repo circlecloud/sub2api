@@ -80,6 +80,7 @@ func observeAccountTestModelExchange(req *http.Request, send func() (*http.Respo
 		audit.mu.Lock()
 		audit.sent = ""
 		audit.observer = upstreamResponseModelObserver{}
+		audit.usage = IntelligenceUsage{}
 		if req.GetBody != nil {
 			if body, err := req.GetBody(); err == nil {
 				payload, err := io.ReadAll(io.LimitReader(body, 16<<20))

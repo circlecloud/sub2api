@@ -31,8 +31,10 @@ const (
 
 // AntigravityQuotaFetcher 从 Antigravity API 获取额度
 type AntigravityQuotaFetcher struct {
-	proxyRepo ProxyRepository
-	cfg       *config.Config
+	ideTokens     *AntigravityIDETokenProvider
+	ideManagement *AntigravityIDEManagement
+	proxyRepo     ProxyRepository
+	cfg           *config.Config
 }
 
 // NewAntigravityQuotaFetcher 创建 AntigravityQuotaFetcher
@@ -51,6 +53,9 @@ func (f *AntigravityQuotaFetcher) CanFetch(account *Account) bool {
 
 // FetchQuota 获取 Antigravity 账户额度信息
 func (f *AntigravityQuotaFetcher) FetchQuota(ctx context.Context, account *Account, proxyURL string) (*QuotaResult, error) {
+	if account.UsesAntigravityIDE() {
+		return f.fetchIDEQuota(ctx, account, proxyURL)
+	}
 	accessToken := account.GetCredential("access_token")
 	projectID := account.GetCredential("project_id")
 

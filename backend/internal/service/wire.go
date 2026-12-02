@@ -217,10 +217,14 @@ func ProvideTokenRefreshService(
 	proxyRepo ProxyRepository,
 	refreshAPI *OAuthRefreshAPI,
 	runtimeBlocker AccountRuntimeBlocker,
+	openAIOAuthRecoveryQueue *OpenAIOAuthRecoveryQueue,
+	ideOAuthService *AntigravityIDEOAuthService,
+	ideManagement *AntigravityIDEManagement,
 ) *TokenRefreshService {
 	svc := NewTokenRefreshService(accountRepo, oauthService, openaiOAuthService, geminiOAuthService, antigravityOAuthService, kiroOAuthService, cacheInvalidator, schedulerCache, cfg, tempUnschedCache, grokOAuthService, proxyResolver, ideOAuthService)
 	// 注入 OpenAI privacy opt-out 依赖
 	svc.SetPrivacyDeps(privacyClientFactory, proxyRepo)
+	svc.antigravityIDEManagement = ideManagement
 	// 注入统一 OAuth 刷新 API（消除 TokenRefreshService 与 TokenProvider 之间的竞争条件）
 	svc.SetRefreshAPI(refreshAPI)
 	// 调用侧显式注入后台刷新策略，避免策略漂移
@@ -453,7 +457,17 @@ func ProvideOpenAIModelListService(adminService AdminService, settingService *Se
 	return NewOpenAIModelListService(adminService, settingService, accountTestService)
 }
 
+func ProvideGoogleModelListService(adminService AdminService, settingService *SettingService, accountTestService *AccountTestService, tokenProvider *AntigravityTokenProvider, proxyResolver *ProxyResolver, ideTokens *AntigravityIDETokenProvider, ideManagement *AntigravityIDEManagement) *GoogleModelListService {
+	svc := NewGoogleModelListService(adminService, settingService, accountTestService, &AntigravityModeTokenProvider{legacy: tokenProvider, ide: ideTokens}, proxyResolver)
+	svc.ideManagement = ideManagement
+	return svc
+}
 
+func ProvideGoogleQuotaBucketService(adminService AdminService, tokenProvider *AntigravityTokenProvider, proxyResolver *ProxyResolver, ideTokens *AntigravityIDETokenProvider, ideManagement *AntigravityIDEManagement) *GoogleQuotaBucketService {
+	svc := NewGoogleQuotaBucketService(adminService, &AntigravityModeTokenProvider{legacy: tokenProvider, ide: ideTokens}, proxyResolver)
+	svc.ideManagement = ideManagement
+	return svc
+}
 
 func ProvideOpenAIExcelModelListService(adminService AdminService, settingService *SettingService, accountTestService *AccountTestService) *OpenAIExcelModelListService {
 	return NewOpenAIExcelModelListService(adminService, settingService, accountTestService)
@@ -524,9 +538,10 @@ func ProvideAntigravityTokenProvider(
 	antigravityOAuthService *AntigravityOAuthService,
 	refreshAPI *OAuthRefreshAPI,
 	tempUnschedCache TempUnschedCache,
+	ideOAuthService *AntigravityIDEOAuthService,
 ) *AntigravityTokenProvider {
 	p := NewAntigravityTokenProvider(accountRepo, tokenCache, antigravityOAuthService)
-	executor := NewAntigravityTokenRefresher(antigravityOAuthService)
+	executor := NewAntigravityModeTokenRefresher(antigravityOAuthService, ideOAuthService)
 	p.SetRefreshAPI(refreshAPI, executor)
 	p.SetRefreshPolicy(AntigravityProviderRefreshPolicy())
 	p.SetTempUnschedCache(tempUnschedCache)
@@ -1449,7 +1464,11 @@ var ProviderSet = wire.NewSet(
 	NewGeminiQuotaService,
 	NewCompositeTokenCacheInvalidator,
 	wire.Bind(new(TokenCacheInvalidator), new(*CompositeTokenCacheInvalidator)),
-	NewAntigravityOAuthService,
+	ProvideAntigravityOAuthService,
+	NewAntigravityIDEManagement,
+	NewAntigravityIDEOAuthService,
+	NewAntigravityIDETokenProvider,
+	ProvideAntigravityIDEGatewayService,
 	ProvideOAuthRefreshAPI,
 	ProvideOpenAIOAuthRecoveryQueue,
 	ProvideGeminiTokenProvider,
@@ -1520,7 +1539,7 @@ var ProviderSet = wire.NewSet(
 	ProvideDashboardAggregationService,
 	ProvideUsageCleanupService,
 	ProvideDeferredService,
-	NewAntigravityQuotaFetcher,
+	ProvideAntigravityQuotaFetcher,
 	NewGrokQuotaFetcher,
 	NewUserAttributeService,
 	NewUsageCache,

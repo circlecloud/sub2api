@@ -1369,6 +1369,18 @@
         </div>
       </div>
 
+      <div v-if="form.platform === 'antigravity' && form.type === 'oauth'">
+        <label for="create-antigravity-request-mode" class="input-label">{{ t('admin.accounts.antigravityRequestMode') }}</label>
+        <Select
+          id="create-antigravity-request-mode"
+          :model-value="antigravityRequestMode"
+          :options="antigravityRequestModeOptions"
+          :aria-label="t('admin.accounts.antigravityRequestMode')"
+          data-testid="antigravity-request-mode"
+          @update:model-value="setAntigravityRequestMode"
+        />
+      </div>
+
       <div v-if="form.platform === 'antigravity' && antigravityAccountType === 'oauth'">
         <label class="input-label">{{ t('admin.accounts.antigravityProjectIdLabel') }}</label>
         <input
@@ -4623,6 +4635,7 @@ import type {
   AccountProxyPoolConfig,
   AccountPlatform,
   AccountType,
+  AntigravityRequestMode,
   CheckMixedChannelResponse,
   CreateAccountRequest,
   CodexSessionImportMessage,
@@ -5414,6 +5427,22 @@ const mixedScheduling = ref(false) // For antigravity accounts: enable mixed sch
 const allowOverages = ref(false) // For antigravity accounts: enable AI Credits overages
 const antigravityAccountType = ref<'oauth' | 'upstream'>('oauth') // For antigravity: oauth or upstream
 const antigravityProjectId = ref('')
+const antigravityRequestMode = ref<AntigravityRequestMode>('default')
+const antigravityRequestModeOptions = computed(() => [
+  { value: 'default', label: t('admin.accounts.antigravityRequestModeDefault') },
+  { value: 'ide', label: t('admin.accounts.antigravityRequestModeIDE') }
+])
+const setAntigravityRequestMode = (value: string | number | boolean | null) => {
+  if (value === 'default' || value === 'ide') antigravityRequestMode.value = value
+}
+watch([() => form.platform, () => form.type], ([platform, type]) => {
+  if (platform !== 'antigravity' || type !== 'oauth') antigravityRequestMode.value = 'default'
+})
+watch(antigravityRequestMode, () => {
+  antigravityOAuth.resetState()
+  submitting.value = false
+  oauthFlowRef.value?.reset()
+}, { flush: 'sync' })
 const upstreamBaseUrl = ref('') // For upstream type: base URL
 const upstreamApiKey = ref('') // For upstream type: API key
 const antigravityModelDraftKey = computed(() => JSON.stringify([
@@ -5544,6 +5573,9 @@ const applyOpenAIEndpointCapabilities = (credentials: Record<string, unknown>) =
 
 function buildAntigravityExtra(): Record<string, unknown> | undefined {
   const extra: Record<string, unknown> = {}
+  if (form.platform === 'antigravity' && form.type === 'oauth' && antigravityRequestMode.value === 'ide') {
+    extra.antigravity_request_mode = antigravityRequestMode.value
+  }
   if (mixedScheduling.value) extra.mixed_scheduling = true
   if (allowOverages.value) extra.allow_overages = true
   return Object.keys(extra).length > 0 ? extra : undefined
@@ -6491,7 +6523,8 @@ const ensureAntigravityMixedChannelConfirmed = async (onConfirm: () => Promise<v
   }
 }
 
-const submitCreateAccount = async (payload: CreateAccountRequest) => {
+const submitCreateAccount = async (payload: CreateAccountRequest, isCurrentContext?: () => boolean) => {
+  if (payload.platform === 'antigravity' && antigravityModelsPending.value) return
   submitting.value = true
   try {
     const account = await adminAPI.accounts.create(withAntigravityConfirmFlag({
@@ -6530,21 +6563,21 @@ const submitCreateAccount = async (payload: CreateAccountRequest) => {
     }
     appStore.showSuccess(t('admin.accounts.accountCreated'))
     emit('created')
-    handleClose()
+    if (!isCurrentContext || isCurrentContext()) handleClose()
   } catch (error: any) {
     if (error.response?.status === 409 && error.response?.data?.error === 'mixed_channel_warning' && needsMixedChannelCheck(form.platform)) {
       openMixedChannelDialog({
         message: error.response?.data?.message,
         onConfirm: async () => {
           antigravityMixedChannelConfirmed.value = true
-          await submitCreateAccount(payload)
+          await submitCreateAccount(payload, isCurrentContext)
         }
       })
       return
     }
     appStore.showError(error.response?.data?.message || error.response?.data?.detail || t('admin.accounts.failedToCreate'))
   } finally {
-    submitting.value = false
+    if (!isCurrentContext || isCurrentContext()) submitting.value = false
   }
 }
 
@@ -6679,6 +6712,7 @@ const resetForm = () => {
   customBaseUrl.value = ''
   allowOverages.value = false
   antigravityAccountType.value = 'oauth'
+  antigravityRequestMode.value = 'default'
   antigravityProjectId.value = ''
   upstreamBaseUrl.value = ''
   upstreamApiKey.value = ''
@@ -6874,12 +6908,12 @@ const doCreateAccount = async (payload: CreateAccountRequest, isCurrentContext?:
     payload.name = resolveAccountCreateName(payload.name, payload.credentials, payload.extra)
   }
   const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {
-    await submitCreateAccount(payload)
+    await submitCreateAccount(payload, isCurrentContext)
   })
   if (!canContinue) {
     return
   }
-  await submitCreateAccount(payload)
+  await submitCreateAccount(payload, isCurrentContext)
 }
 
 // Handle mixed channel warning confirmation
@@ -7397,7 +7431,7 @@ const handleGenerateUrl = async () => {
       geminiSelectedTier.value
     )
   } else if (form.platform === 'antigravity') {
-    await antigravityOAuth.generateAuthUrl(form.proxy_id)
+    await antigravityOAuth.generateAuthUrl(form.proxy_id, antigravityRequestMode.value)
   } else if (form.platform === 'grok') {
     await grokOAuth.generateAuthUrl(form.proxy_id)
   } else {
@@ -7444,7 +7478,8 @@ const createAccountAndFinish = async (
   platform: AccountPlatform,
   type: AccountType,
   credentials: Record<string, unknown>,
-  extra?: Record<string, unknown>
+  extra?: Record<string, unknown>,
+  isCurrentContext?: () => boolean
 ) => {
   if (type !== 'firefly' && !applyTempUnschedConfig(credentials)) {
     return
@@ -7519,7 +7554,7 @@ const createAccountAndFinish = async (
     upstream_billing_probe_enabled: type === 'apikey' ? upstreamBillingAutoProbeEnabled.value : undefined,
     upstream_billing_group_sync_enabled: type === 'apikey' ? upstreamGroupSyncEnabled.value : undefined,
     auto_pause_on_expired: autoPauseOnExpired.value
-  })
+  }, isCurrentContext)
 }
 
 // Grok 手动 RT 批量验证和创建
@@ -8285,7 +8320,13 @@ const handleOpenAIValidateMobileRT = (rt: string) => {
 
 // Antigravity 手动 RT 批量验证和创建
 const handleAntigravityValidateRT = async (refreshTokenInput: string) => {
-  if (!refreshTokenInput.trim()) return
+  if (antigravityModelsPending.value || !refreshTokenInput.trim()) return
+
+  const requestMode = antigravityRequestMode.value
+  const extra = buildAntigravityExtra()
+  const isCurrentAuthContext = antigravityOAuth.captureContext()
+  const isCurrentBatch = () => isCurrentAuthContext() && props.show &&
+    form.platform === 'antigravity' && form.type === 'oauth' && antigravityRequestMode.value === requestMode
 
   // Parse multiple refresh tokens (one per line)
   const refreshTokens = refreshTokenInput
@@ -8304,14 +8345,24 @@ const handleAntigravityValidateRT = async (refreshTokenInput: string) => {
   let successCount = 0
   let failedCount = 0
   const errors: string[] = []
+  let stopped = false
 
   try {
     for (let i = 0; i < refreshTokens.length; i++) {
+      if (!isCurrentBatch()) {
+        stopped = true
+        break
+      }
       try {
         const tokenInfo = await antigravityOAuth.validateRefreshToken(
           refreshTokens[i],
-          form.proxy_id
+          form.proxy_id,
+          requestMode
         )
+        if (!isCurrentBatch()) {
+          stopped = true
+          break
+        }
         if (!tokenInfo) {
           failedCount++
           errors.push(`#${i + 1}: ${antigravityOAuth.error.value || 'Validation failed'}`)
@@ -8320,6 +8371,11 @@ const handleAntigravityValidateRT = async (refreshTokenInput: string) => {
         }
 
         const credentials = antigravityOAuth.buildCredentials(tokenInfo, refreshTokens[i])
+        applyAntigravityModelConfig(credentials)
+        if (!applyTempUnschedConfig(credentials)) {
+          stopped = true
+          break
+        }
         applyAntigravityProjectID(credentials, antigravityProjectId.value, 'create')
         
         // Generate account name with index for batch
@@ -8331,7 +8387,7 @@ const handleAntigravityValidateRT = async (refreshTokenInput: string) => {
           platform: 'antigravity',
           type: 'oauth',
           credentials,
-          extra: withAccountExtra(buildAntigravityExtra()),
+          extra: withAccountExtra(extra),
           proxy_id: form.proxy_id,
           proxy_pool_config: effectiveProxyPoolConfig.value,
           concurrency: form.concurrency,
@@ -8359,19 +8415,19 @@ const handleAntigravityValidateRT = async (refreshTokenInput: string) => {
           : t('admin.accounts.accountCreated')
       )
       emit('created')
-      handleClose()
+      if (!stopped && isCurrentBatch()) handleClose()
     } else if (successCount > 0 && failedCount > 0) {
       appStore.showWarning(
         t('admin.accounts.oauth.batchPartialSuccess', { success: successCount, failed: failedCount })
       )
-      antigravityOAuth.error.value = errors.join('\n')
+      if (isCurrentBatch()) antigravityOAuth.error.value = errors.join('\n')
       emit('created')
-    } else {
+    } else if (!stopped && isCurrentBatch()) {
       antigravityOAuth.error.value = errors.join('\n')
       appStore.showError(t('admin.accounts.oauth.batchFailed'))
     }
   } finally {
-    antigravityOAuth.loading.value = false
+    if (isCurrentAuthContext()) antigravityOAuth.loading.value = false
   }
 }
 
@@ -8444,10 +8500,11 @@ const handleAntigravityExchange = async (authCode: string) => {
 		applyAntigravityModelConfig(credentials)
 		await createAccountAndFinish('antigravity', 'oauth', credentials, extra, isCurrentAuthContext)
   } catch (error: any) {
+    if (!isCurrentAuthContext()) return
     antigravityOAuth.error.value = error.response?.data?.detail || t('admin.accounts.oauth.authFailed')
     appStore.showError(antigravityOAuth.error.value)
   } finally {
-    antigravityOAuth.loading.value = false
+    if (isCurrentAuthContext()) antigravityOAuth.loading.value = false
   }
 }
 

@@ -8,6 +8,7 @@ import (
 
 type AntigravityOAuthHandler struct {
 	antigravityOAuthService *service.AntigravityOAuthService
+	ideOAuthService         *service.AntigravityIDEOAuthService
 }
 
 func NewAntigravityOAuthHandler(antigravityOAuthService *service.AntigravityOAuthService) *AntigravityOAuthHandler {
@@ -15,7 +16,8 @@ func NewAntigravityOAuthHandler(antigravityOAuthService *service.AntigravityOAut
 }
 
 type AntigravityGenerateAuthURLRequest struct {
-	ProxyID *int64 `json:"proxy_id"`
+	ProxyID     *int64 `json:"proxy_id"`
+	RequestMode string `json:"request_mode"`
 }
 
 // GenerateAuthURL generates Google OAuth authorization URL
@@ -27,7 +29,12 @@ func (h *AntigravityOAuthHandler) GenerateAuthURL(c *gin.Context) {
 		return
 	}
 
-	result, err := h.antigravityOAuthService.GenerateAuthURL(c.Request.Context(), req.ProxyID)
+	oauth, err := h.oauthForRequestMode(req.RequestMode)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	result, err := oauth.GenerateAuthURL(c.Request.Context(), req.ProxyID)
 	if err != nil {
 		response.InternalError(c, "生成授权链接失败: "+err.Error())
 		return
@@ -37,10 +44,11 @@ func (h *AntigravityOAuthHandler) GenerateAuthURL(c *gin.Context) {
 }
 
 type AntigravityExchangeCodeRequest struct {
-	SessionID string `json:"session_id" binding:"required"`
-	State     string `json:"state" binding:"required"`
-	Code      string `json:"code" binding:"required"`
-	ProxyID   *int64 `json:"proxy_id"`
+	SessionID   string `json:"session_id" binding:"required"`
+	State       string `json:"state" binding:"required"`
+	Code        string `json:"code" binding:"required"`
+	ProxyID     *int64 `json:"proxy_id"`
+	RequestMode string `json:"request_mode"`
 }
 
 // ExchangeCode 用 authorization code 交换 token
@@ -52,7 +60,12 @@ func (h *AntigravityOAuthHandler) ExchangeCode(c *gin.Context) {
 		return
 	}
 
-	tokenInfo, err := h.antigravityOAuthService.ExchangeCode(c.Request.Context(), &service.AntigravityExchangeCodeInput{
+	oauth, err := h.oauthForRequestMode(req.RequestMode)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	tokenInfo, err := oauth.ExchangeCode(c.Request.Context(), &service.AntigravityExchangeCodeInput{
 		SessionID: req.SessionID,
 		State:     req.State,
 		Code:      req.Code,
@@ -70,6 +83,7 @@ func (h *AntigravityOAuthHandler) ExchangeCode(c *gin.Context) {
 type AntigravityRefreshTokenRequest struct {
 	RefreshToken string `json:"refresh_token" binding:"required"`
 	ProxyID      *int64 `json:"proxy_id"`
+	RequestMode  string `json:"request_mode"`
 }
 
 // RefreshToken validates an Antigravity refresh token and returns full token info
@@ -81,7 +95,12 @@ func (h *AntigravityOAuthHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 
-	tokenInfo, err := h.antigravityOAuthService.ValidateRefreshToken(c.Request.Context(), req.RefreshToken, req.ProxyID)
+	oauth, err := h.oauthForRequestMode(req.RequestMode)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	tokenInfo, err := oauth.ValidateRefreshToken(c.Request.Context(), req.RefreshToken, req.ProxyID)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return

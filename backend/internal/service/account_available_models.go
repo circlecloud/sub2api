@@ -222,6 +222,15 @@ func antigravityEffectiveModelMapping(account *Account) map[string]string {
 }
 
 func hydrateAntigravityModelDefaults(ctx context.Context, settings *SettingService, account *Account) (*Account, error) {
+	if account.UsesAntigravityIDE() {
+		return account, nil
+	}
+	return hydrateAntigravityCatalogDefaults(ctx, settings, account)
+}
+
+// Catalogs and detection share configuration in both request modes. Ordinary IDE
+// transport keeps its independent explicit-mapping/pass-through admission rules.
+func hydrateAntigravityCatalogDefaults(ctx context.Context, settings *SettingService, account *Account) (*Account, error) {
 	if account == nil || account.Platform != PlatformAntigravity {
 		return account, nil
 	}
@@ -250,6 +259,7 @@ func hydrateAntigravityModelAccounts(ctx context.Context, settings *SettingServi
 	ctx = WithAntigravityModelRequestSnapshot(ctx)
 	out := append([]Account(nil), accounts...)
 	for i := range out {
+		account, err := hydrateAntigravityCatalogDefaults(ctx, settings, &out[i])
 		if err != nil {
 			return nil, err
 		}
@@ -297,6 +307,7 @@ func antigravitySelectionError(ctx context.Context, err error) error {
 // AntigravityDiscoveryModelIDs exposes explicit keys, or the inherited tier
 // catalog. Global candidates only expand wildcard rules on explicit accounts.
 func AntigravityDiscoveryModelIDs(ctx context.Context, settings *SettingService, account *Account, interfacePlatform string) ([]string, error) {
+	account, err := hydrateAntigravityCatalogDefaults(ctx, settings, account)
 	if err != nil {
 		return nil, err
 	}
@@ -447,6 +458,11 @@ func AccountAvailableModelsSignature(account *Account) string {
 		if err != nil {
 			mode = "invalid"
 		}
+		requestMode := ""
+		if account.UsesAntigravityIDE() {
+			requestMode = "request_mode=ide|"
+		}
+		return PlatformAntigravity + "|" + requestMode + mode + "|tier=" + antigravityModelListTier(account) + "|mapping=" + stableAccountModelMappingSignature(mapping)
 	}
 	if account.Platform == PlatformKiro {
 		return PlatformKiro + "|subscription=" + stableKiroSubscriptionSignature(account) + "|mapping=" + stableAccountModelMappingSignature(account.GetModelMapping())
