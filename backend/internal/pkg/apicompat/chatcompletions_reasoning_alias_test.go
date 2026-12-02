@@ -51,7 +51,11 @@ func TestChatReasoningAlias_ResponsesSharedPaths(t *testing.T) {
 
 	var chunk ChatCompletionsChunk
 	readIssue5302Fixture(t, "stream_reasoning.json", &chunk)
-	events := ChatCompletionsChunkToResponsesEvents(&chunk, NewChatCompletionsToResponsesStreamState("reasoning-model"))
+	reasoning := chunk.Choices[0].Delta.reasoningText()
+	require.NotNil(t, reasoning)
+	chunk.Choices[0].Delta.ReasoningContent = reasoning
+	state := NewChatCompletionsToResponsesState()
+	events := ChatCompletionsChunkToResponsesEvents(&chunk, state)
 	var deltas []string
 	for _, event := range events {
 		if event.Type == "response.reasoning_summary_text.delta" {
@@ -64,8 +68,12 @@ func TestChatReasoningAlias_ResponsesSharedPaths(t *testing.T) {
 func TestChatReasoningAlias_ReasoningContentTakesPrecedence(t *testing.T) {
 	var chunk ChatCompletionsChunk
 	readIssue5302Fixture(t, "reasoning_content_precedence.json", &chunk)
+	reasoning := chunk.Choices[0].Delta.reasoningText()
+	require.NotNil(t, reasoning)
+	chunk.Choices[0].Delta.ReasoningContent = reasoning
 
-	events := ChatCompletionsChunkToResponsesEvents(&chunk, NewChatCompletionsToResponsesStreamState("reasoning-model"))
+	state := NewChatCompletionsToResponsesState()
+	events := ChatCompletionsChunkToResponsesEvents(&chunk, state)
 	var deltas []string
 	for _, event := range events {
 		if event.Type == "response.reasoning_summary_text.delta" {

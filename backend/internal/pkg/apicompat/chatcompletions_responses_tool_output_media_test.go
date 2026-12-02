@@ -257,7 +257,7 @@ func TestResponsesToolOutputMedia_DuplicateCallIDIsLastWins(t *testing.T) {
 	})
 }
 
-func TestResponsesToChatCompletionsRequest_ToolContentNeverContainsExtractedMedia(t *testing.T) {
+func TestResponsesToChatCompletionsBridgeRequest_ToolContentNeverContainsExtractedMedia(t *testing.T) {
 	req := &ResponsesRequest{
 		Model: "vision-model",
 		Input: json.RawMessage(`[
@@ -270,7 +270,7 @@ func TestResponsesToChatCompletionsRequest_ToolContentNeverContainsExtractedMedi
 		]`),
 	}
 
-	out, err := ResponsesToChatCompletionsRequest(req)
+	out, err := ResponsesToChatCompletionsBridgeRequest(req)
 	require.NoError(t, err)
 	assertChatInvariants(t, out.Messages)
 

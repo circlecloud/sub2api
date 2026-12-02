@@ -55,6 +55,17 @@ func (e ResponsesStreamEvent) MarshalJSON() ([]byte, error) {
 		}
 		return json.Marshal(m)
 
+	case "response.reasoning_text.delta", "response.reasoning_text.done":
+		m := e.wireBase()
+		e.putItemID(m)
+		m["output_index"] = e.OutputIndex
+		if e.Type == "response.reasoning_text.done" {
+			m["text"] = e.Text
+		} else {
+			m["delta"] = e.Delta
+		}
+		return json.Marshal(m)
+
 	case "response.reasoning_summary_part.added", "response.reasoning_summary_part.done":
 		m := e.wireBase()
 		e.putItemID(m)

@@ -163,6 +163,52 @@ func TestForwardResponses_PassthroughFlagWithUnsupportedResponsesUsesAccountMapp
 	}
 }
 
+func TestForwardResponses_ForceChatCompletionsPreservesBridgeToolSemantics(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	body := []byte(`{
+		"model":"gpt-5.4",
+		"input":"use tools",
+		"stream":false,
+		"parallel_tool_calls":false,
+		"text":{"format":{"type":"json_object"}},
+		"tools":[
+			{"type":"custom","name":"exec","description":"Run code"},
+			{"type":"tool_search"},
+			{"type":"namespace","name":"gmail","tools":[{"type":"function","name":"send","parameters":{"type":"object"}}]}
+		],
+		"tool_choice":{"type":"custom","name":"exec"}
+	}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}, "x-request-id": []string{"rid_resp_chat_tools"}},
+		Body: io.NopCloser(strings.NewReader(
+			`{"id":"chatcmpl_tools","object":"chat.completion","model":"gpt-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`,
+		)),
+	}}
+	svc := &OpenAIGatewayService{
+		cfg:          rawChatCompletionsTestConfig(),
+		httpUpstream: upstream,
+	}
+
+	result, err := svc.Forward(context.Background(), c, forceChatResponsesFallbackAccount(), body)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, "exec", gjson.GetBytes(upstream.lastBody, "tools.0.function.name").String())
+	require.Equal(t, "tool_search", gjson.GetBytes(upstream.lastBody, "tools.1.function.name").String())
+	require.Equal(t, "gmail__send", gjson.GetBytes(upstream.lastBody, "tools.2.function.name").String())
+	require.Equal(t, "exec", gjson.GetBytes(upstream.lastBody, "tool_choice.function.name").String())
+	require.Equal(t, "json_object", gjson.GetBytes(upstream.lastBody, "response_format.type").String())
+	parallel := gjson.GetBytes(upstream.lastBody, "parallel_tool_calls")
+	require.True(t, parallel.Exists())
+	require.False(t, parallel.Bool())
+}
+
 func TestForwardResponses_ForceChatCompletionsRoutesStreamingToChatCompletions(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

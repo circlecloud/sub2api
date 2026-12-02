@@ -53,8 +53,8 @@ func TestChatCacheWritePresenceAcrossAnthropicConverters(t *testing.T) {
 				if adapter {
 					responsesState := NewChatCompletionsToResponsesStreamState("claude-sonnet-4")
 					anthropicState := NewResponsesEventToAnthropicState()
-					responseEvents := ChatCompletionsChunkToResponsesEvents(chunk, responsesState)
-					responseEvents = append(responseEvents, FinalizeChatCompletionsResponsesStream(responsesState)...)
+					responseEvents := ChatCompletionsStreamChunkToResponsesEvents(chunk, responsesState)
+					responseEvents = append(responseEvents, FinalizeChatCompletionsStreamToResponses(responsesState)...)
 					for _, event := range responseEvents {
 						events = append(events, ResponsesEventToAnthropicEvents(&event, anthropicState)...)
 					}

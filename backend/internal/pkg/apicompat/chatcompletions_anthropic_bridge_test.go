@@ -751,7 +751,7 @@ func TestDirectBridge_NonStreamingMatchesDoubleConversion(t *testing.T) {
 
 // TestDirectBridge_RequestMatchesDoubleConversion verifies that
 // AnthropicToChatCompletionsRequest produces an equivalent Chat Completions
-// request as the AnthropicToResponses + ResponsesToChatCompletionsRequest chain.
+// request as the normalized AnthropicToResponses + fallback bridge chain.
 func TestDirectBridge_RequestMatchesDoubleConversion(t *testing.T) {
 	temp := 0.5
 	req := &AnthropicRequest{
@@ -777,7 +777,8 @@ func TestDirectBridge_RequestMatchesDoubleConversion(t *testing.T) {
 	// Double-conversion bridge
 	responsesReq, err := AnthropicToResponses(req)
 	require.NoError(t, err)
-	double, err := ResponsesToChatCompletionsRequest(responsesReq)
+	NormalizeResponsesRequestForChatCompletionsCompat(responsesReq)
+	double, err := ResponsesToChatCompletionsBridgeRequest(responsesReq)
 	require.NoError(t, err)
 
 	// Compare key fields
@@ -1005,7 +1006,8 @@ func TestDirectBridge_RequestMatchesDoubleConversion_ArrayUserContent(t *testing
 
 	responsesReq, err := AnthropicToResponses(req)
 	require.NoError(t, err)
-	double, err := ResponsesToChatCompletionsRequest(responsesReq)
+	NormalizeResponsesRequestForChatCompletionsCompat(responsesReq)
+	double, err := ResponsesToChatCompletionsBridgeRequest(responsesReq)
 	require.NoError(t, err)
 
 	require.Len(t, direct.Messages, len(double.Messages), "message count mismatch")

@@ -136,7 +136,7 @@ func TestChatCompletionsChunkToResponsesEvents_PreservesServiceTier(t *testing.T
 			Delta: ChatDelta{Content: strPtr("hi")},
 		}},
 	}
-	events := ChatCompletionsChunkToResponsesEvents(chunk, state)
+	events := ChatCompletionsStreamChunkToResponsesEvents(chunk, state)
 	require.NotEmpty(t, events)
 
 	// response.created 携带 service_tier。
@@ -146,7 +146,7 @@ func TestChatCompletionsChunkToResponsesEvents_PreservesServiceTier(t *testing.T
 	require.Equal(t, "flex", created.Response.ServiceTier)
 
 	// 终止事件同样携带。
-	final := FinalizeChatCompletionsResponsesStream(state)
+	final := FinalizeChatCompletionsStreamToResponses(state)
 	completed := findEvent(final, "response.completed")
 	require.NotNil(t, completed)
 	require.NotNil(t, completed.Response)
@@ -156,7 +156,7 @@ func TestChatCompletionsChunkToResponsesEvents_PreservesServiceTier(t *testing.T
 func TestChatCompletionsChunkToResponsesEvents_NoTierStaysClean(t *testing.T) {
 	state := NewChatCompletionsToResponsesStreamState("gpt-5.5")
 	chunk := &ChatCompletionsChunk{ID: "chatcmpl-3", Model: "gpt-5.5"}
-	events := ChatCompletionsChunkToResponsesEvents(chunk, state)
+	events := ChatCompletionsStreamChunkToResponsesEvents(chunk, state)
 	created := findEvent(events, "response.created")
 	require.NotNil(t, created)
 	require.Empty(t, created.Response.ServiceTier)

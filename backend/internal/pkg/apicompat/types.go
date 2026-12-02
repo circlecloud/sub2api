@@ -342,6 +342,7 @@ type ResponsesRequest struct {
 	Model              string              `json:"model"`
 	Instructions       string              `json:"instructions,omitempty"`
 	Input              json.RawMessage     `json:"input"` // string or []ResponsesInputItem
+	PreviousResponseID string              `json:"previous_response_id,omitempty"`
 	MaxOutputTokens    *int                `json:"max_output_tokens,omitempty"`
 	Temperature        *float64            `json:"temperature,omitempty"`
 	TopP               *float64            `json:"top_p,omitempty"`
@@ -355,7 +356,6 @@ type ResponsesRequest struct {
 	ToolChoice         json.RawMessage     `json:"tool_choice,omitempty"`
 	ServiceTier        string              `json:"service_tier,omitempty"`
 	PromptCacheKey     string              `json:"prompt_cache_key,omitempty"`
-	PreviousResponseID string              `json:"previous_response_id,omitempty"`
 	// Stop 在 Chat Completions 里是原生字段，Responses 协议本身没有。这里保留原样
 	// （string 或 []string），仅在降级到 Chat Completions 时透传，避免客户端设的
 	// 停止序列在转换层被静默丢弃。

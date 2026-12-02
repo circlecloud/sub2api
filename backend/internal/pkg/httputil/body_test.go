@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"compress/zlib"
+	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -139,5 +142,97 @@ func TestReadRequestBodyWithPrealloc_RespectsIdentityEncoding(t *testing.T) {
 	}
 	if string(got) != samplePayload {
 		t.Fatalf("body mismatch: got %q", got)
+	}
+}
+
+type trackingReadCloser struct {
+	io.Reader
+	closeCalls int
+}
+
+func (r *trackingReadCloser) Close() error {
+	r.closeCalls++
+	return nil
+}
+
+func TestPeekRequestBodyWithPrealloc_DecodesAndRestoresWireRequest(t *testing.T) {
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	if _, err := writer.Write([]byte(samplePayload)); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+
+	originalBody := &trackingReadCloser{Reader: bytes.NewReader(compressed.Bytes())}
+	req := newRequestWithBody(t, compressed.Bytes(), "gzip")
+	req.Body = originalBody
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	originalLength := req.ContentLength
+	originalContentLength := req.Header.Get("Content-Length")
+
+	got, err := PeekRequestBodyWithPrealloc(req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if string(got) != samplePayload {
+		t.Fatalf("decoded body mismatch: got %q", got)
+	}
+	if req.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("Content-Encoding changed: %q", req.Header.Get("Content-Encoding"))
+	}
+	if req.Header.Get("Content-Type") != "application/json; charset=utf-8" {
+		t.Fatalf("Content-Type changed: %q", req.Header.Get("Content-Type"))
+	}
+	if req.ContentLength != originalLength {
+		t.Fatalf("ContentLength changed: got %d want %d", req.ContentLength, originalLength)
+	}
+	if req.Header.Get("Content-Length") != originalContentLength {
+		t.Fatalf("Content-Length changed: got %q want %q", req.Header.Get("Content-Length"), originalContentLength)
+	}
+
+	restored, err := io.ReadAll(req.Body)
+	if err != nil {
+		t.Fatalf("read restored body: %v", err)
+	}
+	if !bytes.Equal(restored, compressed.Bytes()) {
+		t.Fatalf("wire body mismatch: got %x want %x", restored, compressed.Bytes())
+	}
+	if err := req.Body.Close(); err != nil {
+		t.Fatalf("close restored body: %v", err)
+	}
+	if originalBody.closeCalls != 1 {
+		t.Fatalf("original body close calls: got %d want 1", originalBody.closeCalls)
+	}
+}
+
+func TestPeekRequestBodyWithPrealloc_PreservesMaxBytesErrorAndClose(t *testing.T) {
+	originalBody := &trackingReadCloser{Reader: strings.NewReader("12345")}
+	req := httptest.NewRequest(http.MethodPost, "/images/generations", nil)
+	req.Body = http.MaxBytesReader(httptest.NewRecorder(), originalBody, 4)
+	req.ContentLength = 5
+
+	_, err := PeekRequestBodyWithPrealloc(req)
+	if err == nil {
+		t.Fatal("expected body limit error")
+	}
+	var maxErr *http.MaxBytesError
+	if !errors.As(err, &maxErr) {
+		t.Fatalf("expected MaxBytesError, got %T: %v", err, err)
+	}
+
+	_, err = ReadRequestBodyWithPrealloc(req)
+	if err == nil {
+		t.Fatal("expected replayed body limit error")
+	}
+	if !errors.As(err, &maxErr) {
+		t.Fatalf("expected replayed MaxBytesError, got %T: %v", err, err)
+	}
+	if err := req.Body.Close(); err != nil {
+		t.Fatalf("close replayed body: %v", err)
+	}
+	if originalBody.closeCalls != 1 {
+		t.Fatalf("original body close calls: got %d want 1", originalBody.closeCalls)
 	}
 }

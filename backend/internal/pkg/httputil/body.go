@@ -61,6 +61,15 @@ func (p *PrereadBody) Bytes() []byte {
 	return p.body
 }
 
+type replayRequestBody struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (b *replayRequestBody) Close() error {
+	return b.closer.Close()
+}
+
 // ReadRequestBodyWithPrealloc reads request body with preallocated buffer based
 // on content length, transparently decoding any Content-Encoding the upstream
 // client used to compress the body (zstd, gzip, deflate).
@@ -139,15 +148,31 @@ func readRequestBodyWithBudget(req *http.Request) (requestBodyBuffer, error) {
 // Read bounded chunks as bytes arrive, then assemble the exact-size result.
 // This avoids doubling large buffers or eagerly allocating an untrusted
 // Content-Length before the corresponding bytes have arrived.
-func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, initialCapacity int, contentLength int64) (result requestBodyBuffer, err error) {
+func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, initialCapacity int, contentLength int64) (requestBodyBuffer, error) {
+	return readRequestBodyChunksWithReplay(ctx, reader, initialCapacity, contentLength, nil)
+}
+
+func readRequestBodyChunksWithReplay(ctx context.Context, reader io.Reader, initialCapacity int, contentLength int64, replay *replayRequestBody) (result requestBodyBuffer, err error) {
 	var reserved int64
+	var chunks [][]byte
 	defer func() {
-		// Chunks and the EOF probe are temporary once the final buffer is
-		// assembled. On failure there is no result, so refund all allocations.
-		releaseRequestBodyMemory(ctx, reserved-result.charged)
+		var retained int64
+		if err != nil && replay != nil && len(chunks) > 0 {
+			// Keep already consumed bytes replayable without another allocation of
+			// their contents, including when cancellation or the budget stops us.
+			readers := make([]io.Reader, 0, len(chunks)+1)
+			for _, chunk := range chunks {
+				readers = append(readers, bytes.NewReader(chunk))
+				retained += int64(cap(chunk))
+			}
+			readers = append(readers, replay.Reader)
+			replay.Reader = io.MultiReader(readers...)
+		}
+		// Only the returned buffer or error-replay chunks remain live. Retain
+		// their charges until handler cleanup and refund temporary allocations.
+		releaseRequestBodyMemory(ctx, reserved-result.charged-retained)
 	}()
 	capacity := initialCapacity
-	var chunks [][]byte
 	total := 0
 	for {
 		chunkCapacity := capacity
@@ -163,23 +188,24 @@ func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, init
 		var err error
 		for n < len(chunk) && err == nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return requestBodyBuffer{}, &RequestBodyReadError{Err: ctxErr, BytesRead: int64(total + n)}
+				err = ctxErr
+				break
 			}
 			var read int
 			read, err = reader.Read(chunk[n:])
 			n += read
 		}
-		// Report the read error before the context: on HTTP/1 a read deadline
-		// also cancels the request context, which would hide the timeout.
-		if err != nil && err != io.EOF {
-			return requestBodyBuffer{}, &RequestBodyReadError{Err: err, BytesRead: int64(total + n)}
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return requestBodyBuffer{}, &RequestBodyReadError{Err: ctxErr, BytesRead: int64(total + n)}
-		}
 		if n > 0 {
 			chunks = append(chunks, chunk[:n])
 			total += n
+		}
+		// Report the read error before the context: on HTTP/1 a read deadline
+		// also cancels the request context, which would hide the timeout.
+		if err != nil && err != io.EOF {
+			return requestBodyBuffer{}, &RequestBodyReadError{Err: err, BytesRead: int64(total)}
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return requestBodyBuffer{}, &RequestBodyReadError{Err: ctxErr, BytesRead: int64(total)}
 		}
 		if err != nil {
 			if len(chunks) == 0 {
@@ -206,6 +232,78 @@ func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, init
 			}
 		}
 	}
+}
+
+// PeekRequestBodyWithPrealloc returns the decoded request body while restoring
+// the exact wire bytes and leaving request metadata unchanged for downstream
+// consumers. The replacement body forwards Close to the original body. If a
+// body limit interrupts the read, the bytes already returned are replayed
+// before the original reader so the downstream consumer observes the same
+// MaxBytesError instead of a truncated successful body.
+func PeekRequestBodyWithPrealloc(req *http.Request) ([]byte, error) {
+	if req == nil || req.Body == nil {
+		return nil, nil
+	}
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	if preread, ok := req.Body.(*PrereadBody); ok {
+		enc := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding")))
+		if enc == "" || enc == "identity" {
+			// Borrow the complete immutable payload without moving its reader
+			// or charging the already-buffered body to the budget again.
+			return preread.Bytes(), nil
+		}
+	}
+
+	originalBody := req.Body
+	replay := &replayRequestBody{Reader: originalBody, closer: originalBody}
+	raw, readErr := readRequestWireBodyWithPrealloc(req, replay)
+	if readErr != nil {
+		req.Body = replay
+		return nil, readErr
+	}
+	replay.Reader = bytes.NewReader(raw.data)
+	req.Body = replay
+
+	enc := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding")))
+	if enc == "" || enc == "identity" {
+		return raw.data, nil
+	}
+	// Both the wire body retained by req.Body and the decoded result stay live
+	// for downstream consumers, so both reservations belong to handler cleanup.
+	decoded, err := decompressRequestBodyWithBudget(req.Context(), enc, raw.data)
+	if err != nil {
+		return nil, fmt.Errorf("decode Content-Encoding %q: %w", enc, err)
+	}
+	return decoded.data, nil
+}
+
+func readRequestWireBodyWithPrealloc(req *http.Request, replay *replayRequestBody) (requestBodyBuffer, error) {
+	if err := req.Context().Err(); err != nil {
+		return requestBodyBuffer{}, err
+	}
+	capHint := requestBodyReadInitCap
+	if req.ContentLength > 0 {
+		switch {
+		case req.ContentLength < int64(requestBodyReadInitCap):
+			capHint = requestBodyReadInitCap
+		case req.ContentLength > int64(requestBodyReadMaxInitCap):
+			capHint = requestBodyReadMaxInitCap
+		default:
+			capHint = int(req.ContentLength)
+		}
+	}
+
+	startedAt := time.Now()
+	body, err := readRequestBodyChunksWithReplay(req.Context(), req.Body, capHint, req.ContentLength, replay)
+	if err != nil {
+		var readErr *RequestBodyReadError
+		if errors.As(err, &readErr) {
+			readErr.Elapsed = time.Since(startedAt)
+		}
+	}
+	return body, err
 }
 
 // ReadLenientJSONRequestBodyWithPrealloc reads a request body and normalizes

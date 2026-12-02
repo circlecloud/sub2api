@@ -2,11 +2,12 @@ package service
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -919,16 +920,19 @@ func applyOpenAIResponsesToolSchemaEdits(
 ) ([]byte, bool, error) {
 	// Order by start; at equal starts keep zero-width insertions ahead of the
 	// span they precede, then put wider spans first so an enclosing edit is
-	// seen before the edits nested inside it.
-	sort.Slice(edits, func(i, j int) bool {
-		if edits[i].start != edits[j].start {
-			return edits[i].start < edits[j].start
+	// seen before the edits nested inside it. Typed sorting avoids slice boxing.
+	slices.SortFunc(edits, func(a, b openAIResponsesToolSchemaEdit) int {
+		if order := cmp.Compare(a.start, b.start); order != 0 {
+			return order
 		}
-		iEmpty, jEmpty := edits[i].start == edits[i].end, edits[j].start == edits[j].end
-		if iEmpty != jEmpty {
-			return iEmpty
+		aEmpty, bEmpty := a.start == a.end, b.start == b.end
+		if aEmpty != bEmpty {
+			if aEmpty {
+				return -1
+			}
+			return 1
 		}
-		return edits[i].end > edits[j].end
+		return cmp.Compare(b.end, a.end)
 	})
 
 	merged := edits[:0]

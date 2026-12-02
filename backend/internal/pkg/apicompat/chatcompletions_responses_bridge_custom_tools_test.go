@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestResponsesToChatCompletionsRequest_CustomToolBecomesFunctionTool(t *testing.T) {
+func TestResponsesToChatCompletionsBridgeRequest_CustomToolBecomesFunctionTool(t *testing.T) {
 	req := &ResponsesRequest{
 		Model: "glm-5.2",
 		Input: json.RawMessage(`"run dir"`),
@@ -22,7 +22,7 @@ func TestResponsesToChatCompletionsRequest_CustomToolBecomesFunctionTool(t *test
 		},
 	}
 
-	out, err := ResponsesToChatCompletionsRequest(req)
+	out, err := ResponsesToChatCompletionsBridgeRequest(req)
 	require.NoError(t, err)
 	require.Len(t, out.Tools, 2)
 
@@ -88,7 +88,7 @@ func TestChatCompletionsResponseToResponses_ExplicitFunctionOwnsCustomAliasColli
 	assert.Equal(t, `{"path":"/tmp"}`, out.Output[0].Arguments)
 }
 
-func TestResponsesToChatCompletionsRequest_AdditionalToolsItem(t *testing.T) {
+func TestResponsesToChatCompletionsBridgeRequest_AdditionalToolsItem(t *testing.T) {
 	req := &ResponsesRequest{
 		Model: "gpt-test",
 		Input: json.RawMessage(`[
@@ -110,7 +110,7 @@ func TestResponsesToChatCompletionsRequest_AdditionalToolsItem(t *testing.T) {
 	assert.True(t, CustomToolNames(effective)["exec"])
 	assert.Equal(t, NamespacedToolName{Namespace: "collaboration", Name: "send_message"}, NamespaceToolNames(effective)["collaboration__send_message"])
 
-	out, err := ResponsesToChatCompletionsRequest(req)
+	out, err := ResponsesToChatCompletionsBridgeRequest(req)
 	require.NoError(t, err)
 	require.Len(t, out.Tools, 3)
 	assert.Equal(t, "exec", out.Tools[0].Function.Name)
@@ -158,7 +158,7 @@ func TestEffectiveResponsesTools_RejectsMalformedAdditionalTools(t *testing.T) {
 	assert.Empty(t, tools)
 }
 
-func TestResponsesToChatCompletionsRequest_DropsToolChoiceWhenNoConvertibleTools(t *testing.T) {
+func TestResponsesToChatCompletionsBridgeRequest_DropsToolChoiceWhenNoConvertibleTools(t *testing.T) {
 	req := &ResponsesRequest{
 		Model: "glm-5.2",
 		Input: json.RawMessage(`"hi"`),
@@ -169,14 +169,14 @@ func TestResponsesToChatCompletionsRequest_DropsToolChoiceWhenNoConvertibleTools
 		ToolChoice: json.RawMessage(`"auto"`),
 	}
 
-	out, err := ResponsesToChatCompletionsRequest(req)
+	out, err := ResponsesToChatCompletionsBridgeRequest(req)
 	require.NoError(t, err)
 
 	assert.Empty(t, out.Tools)
 	assert.Empty(t, out.ToolChoice, "tools 为空时转发 tool_choice 会被上游 400 拒绝")
 }
 
-func TestResponsesToChatCompletionsRequest_CustomToolChoiceMapsToFunctionChoice(t *testing.T) {
+func TestResponsesToChatCompletionsBridgeRequest_CustomToolChoiceMapsToFunctionChoice(t *testing.T) {
 	req := &ResponsesRequest{
 		Model:      "glm-5.2",
 		Input:      json.RawMessage(`"run dir"`),
@@ -184,7 +184,7 @@ func TestResponsesToChatCompletionsRequest_CustomToolChoiceMapsToFunctionChoice(
 		ToolChoice: json.RawMessage(`{"type":"custom","name":"exec"}`),
 	}
 
-	out, err := ResponsesToChatCompletionsRequest(req)
+	out, err := ResponsesToChatCompletionsBridgeRequest(req)
 	require.NoError(t, err)
 
 	assert.JSONEq(t, `{"type":"function","function":{"name":"exec"}}`, string(out.ToolChoice))
@@ -249,7 +249,7 @@ func TestExtractCustomToolCallInput_FallsBackToRawArguments(t *testing.T) {
 	assert.Equal(t, "", extractCustomToolCallInput(""))
 }
 
-func TestChatCompletionsChunkToResponsesEvents_CustomToolCallStream(t *testing.T) {
+func TestChatCompletionsStreamChunkToResponsesEvents_CustomToolCallStream(t *testing.T) {
 	state := NewChatCompletionsToResponsesStreamState("glm-5.2")
 	state.CustomTools = map[string]bool{"exec": true}
 
@@ -267,8 +267,8 @@ func TestChatCompletionsChunkToResponsesEvents_CustomToolCallStream(t *testing.T
 		}},
 	}
 
-	events := ChatCompletionsChunkToResponsesEvents(chunk, state)
-	events = append(events, FinalizeChatCompletionsResponsesStream(state)...)
+	events := ChatCompletionsStreamChunkToResponsesEvents(chunk, state)
+	events = append(events, FinalizeChatCompletionsStreamToResponses(state)...)
 
 	var added, inputDone, itemDone *ResponsesStreamEvent
 	for i := range events {
@@ -329,8 +329,8 @@ func TestChatCompletionsChunkToResponsesEvents_MixedCustomNamespaceAliasStream(t
 	chunk := &ChatCompletionsChunk{Choices: []ChatChunkChoice{{Delta: ChatDelta{ToolCalls: []ChatToolCall{{
 		Index: &idx, ID: "call_alias", Function: ChatFunctionCall{Name: "functions__exec", Arguments: `not-json`},
 	}}}}}}
-	events := ChatCompletionsChunkToResponsesEvents(chunk, state)
-	events = append(events, FinalizeChatCompletionsResponsesStream(state)...)
+	events := ChatCompletionsStreamChunkToResponsesEvents(chunk, state)
+	events = append(events, FinalizeChatCompletionsStreamToResponses(state)...)
 
 	for _, evt := range events {
 		if evt.Type == "response.output_item.added" && evt.Item != nil && evt.Item.Type == "custom_tool_call" {
@@ -366,8 +366,8 @@ func TestChatCompletionsChunkToResponsesEvents_ExplicitFunctionOwnsCustomAliasCo
 	chunk := &ChatCompletionsChunk{Choices: []ChatChunkChoice{{Delta: ChatDelta{ToolCalls: []ChatToolCall{{
 		Index: &idx, ID: "call_function", Function: ChatFunctionCall{Name: "functions__exec", Arguments: `{"path":"/tmp"}`},
 	}}}}}}
-	events := ChatCompletionsChunkToResponsesEvents(chunk, state)
-	events = append(events, FinalizeChatCompletionsResponsesStream(state)...)
+	events := ChatCompletionsStreamChunkToResponsesEvents(chunk, state)
+	events = append(events, FinalizeChatCompletionsStreamToResponses(state)...)
 
 	for _, evt := range events {
 		assert.NotEqual(t, "response.custom_tool_call_input.done", evt.Type)
@@ -380,14 +380,14 @@ func TestChatCompletionsChunkToResponsesEvents_ExplicitFunctionOwnsCustomAliasCo
 	assert.Equal(t, `{"path":"/tmp"}`, final.Response.Output[0].Arguments)
 }
 
-func TestResponsesToChatCompletionsRequest_ToolSearchToolBecomesProxyFunction(t *testing.T) {
+func TestResponsesToChatCompletionsBridgeRequest_ToolSearchToolBecomesProxyFunction(t *testing.T) {
 	req := &ResponsesRequest{
 		Model: "glm-5.2",
 		Input: json.RawMessage(`"hi"`),
 		Tools: []ResponsesTool{{Type: "tool_search"}},
 	}
 
-	out, err := ResponsesToChatCompletionsRequest(req)
+	out, err := ResponsesToChatCompletionsBridgeRequest(req)
 	require.NoError(t, err)
 	require.Len(t, out.Tools, 1)
 
@@ -461,7 +461,7 @@ func TestChatCompletionsResponseToResponses_ToolSearchNotDeclaredKeepsFunctionCa
 	assert.Equal(t, "function_call", out.Output[0].Type)
 }
 
-func TestChatCompletionsChunkToResponsesEvents_ToolSearchCallStream(t *testing.T) {
+func TestChatCompletionsStreamChunkToResponsesEvents_ToolSearchCallStream(t *testing.T) {
 	state := NewChatCompletionsToResponsesStreamState("glm-5.2")
 	state.ToolSearchDeclared = true
 
@@ -479,8 +479,8 @@ func TestChatCompletionsChunkToResponsesEvents_ToolSearchCallStream(t *testing.T
 		}},
 	}
 
-	events := ChatCompletionsChunkToResponsesEvents(chunk, state)
-	events = append(events, FinalizeChatCompletionsResponsesStream(state)...)
+	events := ChatCompletionsStreamChunkToResponsesEvents(chunk, state)
+	events = append(events, FinalizeChatCompletionsStreamToResponses(state)...)
 
 	var added, itemDone *ResponsesStreamEvent
 	for i := range events {
@@ -533,7 +533,7 @@ func TestHasToolSearchTool(t *testing.T) {
 	assert.False(t, HasToolSearchTool(nil))
 }
 
-func TestResponsesToChatCompletionsRequest_NamespaceToolFlattensChildren(t *testing.T) {
+func TestResponsesToChatCompletionsBridgeRequest_NamespaceToolFlattensChildren(t *testing.T) {
 	req := &ResponsesRequest{
 		Model: "glm-5.2",
 		Input: json.RawMessage(`"hi"`),
@@ -547,7 +547,7 @@ func TestResponsesToChatCompletionsRequest_NamespaceToolFlattensChildren(t *test
 		}},
 	}
 
-	out, err := ResponsesToChatCompletionsRequest(req)
+	out, err := ResponsesToChatCompletionsBridgeRequest(req)
 	require.NoError(t, err)
 	require.Len(t, out.Tools, 1, "namespace 子工具中仅 function 类型被摊平")
 
@@ -670,7 +670,7 @@ func TestResponsesInputToChatMessages_NamespacedFunctionCallHistory(t *testing.T
 	assert.Equal(t, "gmail__send", messages[0].ToolCalls[0].Function.Name)
 }
 
-func TestChatCompletionsChunkToResponsesEvents_CustomToolNameArrivesLate(t *testing.T) {
+func TestChatCompletionsStreamChunkToResponsesEvents_CustomToolNameArrivesLate(t *testing.T) {
 	state := NewChatCompletionsToResponsesStreamState("glm-5.2")
 	state.CustomTools = map[string]bool{"exec": true}
 
@@ -683,9 +683,9 @@ func TestChatCompletionsChunkToResponsesEvents_CustomToolNameArrivesLate(t *test
 	}}}}
 
 	var events []ResponsesStreamEvent
-	events = append(events, ChatCompletionsChunkToResponsesEvents(chunk1, state)...)
-	events = append(events, ChatCompletionsChunkToResponsesEvents(chunk2, state)...)
-	events = append(events, FinalizeChatCompletionsResponsesStream(state)...)
+	events = append(events, ChatCompletionsStreamChunkToResponsesEvents(chunk1, state)...)
+	events = append(events, ChatCompletionsStreamChunkToResponsesEvents(chunk2, state)...)
+	events = append(events, FinalizeChatCompletionsStreamToResponses(state)...)
 
 	addedCount := 0
 	for _, evt := range events {
@@ -705,7 +705,7 @@ func TestChatCompletionsChunkToResponsesEvents_CustomToolNameArrivesLate(t *test
 	assert.Equal(t, 1, addedCount, "工具调用只宣告一次")
 }
 
-func TestChatCompletionsChunkToResponsesEvents_FunctionToolNameArrivesLate(t *testing.T) {
+func TestChatCompletionsStreamChunkToResponsesEvents_FunctionToolNameArrivesLate(t *testing.T) {
 	state := NewChatCompletionsToResponsesStreamState("glm-5.2")
 	state.CustomTools = map[string]bool{"exec": true}
 
@@ -718,9 +718,9 @@ func TestChatCompletionsChunkToResponsesEvents_FunctionToolNameArrivesLate(t *te
 	}}}}
 
 	var events []ResponsesStreamEvent
-	events = append(events, ChatCompletionsChunkToResponsesEvents(chunk1, state)...)
-	events = append(events, ChatCompletionsChunkToResponsesEvents(chunk2, state)...)
-	events = append(events, FinalizeChatCompletionsResponsesStream(state)...)
+	events = append(events, ChatCompletionsStreamChunkToResponsesEvents(chunk1, state)...)
+	events = append(events, ChatCompletionsStreamChunkToResponsesEvents(chunk2, state)...)
+	events = append(events, FinalizeChatCompletionsStreamToResponses(state)...)
 
 	deltas := ""
 	argsDone := ""
@@ -796,9 +796,9 @@ func TestNamespaceToolNames_MapsFlattenedNames(t *testing.T) {
 // 内置 tool_search 降级后的代理 function 与客户端声明的同名工具无法区分：回程会把
 // 普通工具的调用劫持成 tool_search_call，必须显式拒绝（代理不能改名，codex 的模型
 // 侧按 tool_search 这个名字调用）。
-func TestResponsesToChatCompletionsRequest_RejectsToolSearchNameConflict(t *testing.T) {
+func TestResponsesToChatCompletionsBridgeRequest_RejectsToolSearchNameConflict(t *testing.T) {
 	// 与顶层 function 工具同名。
-	_, err := ResponsesToChatCompletionsRequest(&ResponsesRequest{
+	_, err := ResponsesToChatCompletionsBridgeRequest(&ResponsesRequest{
 		Model: "glm-5.2",
 		Input: json.RawMessage(`"hi"`),
 		Tools: []ResponsesTool{
@@ -810,7 +810,7 @@ func TestResponsesToChatCompletionsRequest_RejectsToolSearchNameConflict(t *test
 	assert.Contains(t, err.Error(), "tool_search")
 
 	// 与顶层 custom 工具同名。
-	_, err = ResponsesToChatCompletionsRequest(&ResponsesRequest{
+	_, err = ResponsesToChatCompletionsBridgeRequest(&ResponsesRequest{
 		Model: "glm-5.2",
 		Input: json.RawMessage(`"hi"`),
 		Tools: []ResponsesTool{
@@ -821,7 +821,7 @@ func TestResponsesToChatCompletionsRequest_RejectsToolSearchNameConflict(t *test
 	require.Error(t, err, "与内置 tool_search 代理撞名的 custom 工具必须拒绝")
 
 	// 重复声明 type=tool_search 去重后只产出一个代理，不拒绝。
-	out, err := ResponsesToChatCompletionsRequest(&ResponsesRequest{
+	out, err := ResponsesToChatCompletionsBridgeRequest(&ResponsesRequest{
 		Model: "glm-5.2",
 		Input: json.RawMessage(`"hi"`),
 		Tools: []ResponsesTool{{Type: "tool_search"}, {Type: "tool_search"}},
@@ -850,9 +850,9 @@ func TestResponsesToChatCompletionsRequest_RejectsDuplicateTopLevelExecutableNam
 
 // tool_choice 指向被转换丢弃的工具（如 web_search）或不存在的名字时不能原样转发，
 // chat 上游会因选择项指向未声明工具而 400；字符串形式与指向幸存工具的选择保持转发。
-func TestResponsesToChatCompletionsRequest_DropsToolChoiceForDroppedTool(t *testing.T) {
+func TestResponsesToChatCompletionsBridgeRequest_DropsToolChoiceForDroppedTool(t *testing.T) {
 	// 强制选择被丢弃的 web_search：工具没了，选择项也必须丢。
-	out, err := ResponsesToChatCompletionsRequest(&ResponsesRequest{
+	out, err := ResponsesToChatCompletionsBridgeRequest(&ResponsesRequest{
 		Model: "glm-5.2",
 		Input: json.RawMessage(`"hi"`),
 		Tools: []ResponsesTool{
@@ -880,7 +880,7 @@ func TestResponsesToChatCompletionsRequest_DropsToolChoiceForDroppedTool(t *test
 	assert.Empty(t, out.ToolChoice, "surviving x_search must not keep a function tool_choice named web_search")
 
 	// 具名选择指向不存在的工具名。
-	out, err = ResponsesToChatCompletionsRequest(&ResponsesRequest{
+	out, err = ResponsesToChatCompletionsBridgeRequest(&ResponsesRequest{
 		Model:      "glm-5.2",
 		Input:      json.RawMessage(`"hi"`),
 		Tools:      []ResponsesTool{{Type: "function", Name: "wait"}},
@@ -890,7 +890,7 @@ func TestResponsesToChatCompletionsRequest_DropsToolChoiceForDroppedTool(t *test
 	assert.Empty(t, out.ToolChoice, "指向不存在工具名的 tool_choice 必须丢弃")
 
 	// 字符串形式与指向幸存工具的选择保持原有转发行为。
-	out, err = ResponsesToChatCompletionsRequest(&ResponsesRequest{
+	out, err = ResponsesToChatCompletionsBridgeRequest(&ResponsesRequest{
 		Model:      "glm-5.2",
 		Input:      json.RawMessage(`"hi"`),
 		Tools:      []ResponsesTool{{Type: "function", Name: "wait"}},
@@ -899,7 +899,7 @@ func TestResponsesToChatCompletionsRequest_DropsToolChoiceForDroppedTool(t *test
 	require.NoError(t, err)
 	assert.JSONEq(t, `"auto"`, string(out.ToolChoice))
 
-	out, err = ResponsesToChatCompletionsRequest(&ResponsesRequest{
+	out, err = ResponsesToChatCompletionsBridgeRequest(&ResponsesRequest{
 		Model:      "glm-5.2",
 		Input:      json.RawMessage(`"hi"`),
 		Tools:      []ResponsesTool{{Type: "function", Name: "wait"}},
@@ -912,8 +912,8 @@ func TestResponsesToChatCompletionsRequest_DropsToolChoiceForDroppedTool(t *test
 // tool_search 工具没有被丢弃而是降级为同名 function 代理，强制选择它的 tool_choice
 // 必须同步降级为指向代理的 function 选择，不能静默丢弃（丢弃会把强制搜索退化为
 // 自动选择，模型可以不执行搜索）。
-func TestResponsesToChatCompletionsRequest_ToolSearchToolChoiceMapsToProxy(t *testing.T) {
-	out, err := ResponsesToChatCompletionsRequest(&ResponsesRequest{
+func TestResponsesToChatCompletionsBridgeRequest_ToolSearchToolChoiceMapsToProxy(t *testing.T) {
+	out, err := ResponsesToChatCompletionsBridgeRequest(&ResponsesRequest{
 		Model:      "glm-5.2",
 		Input:      json.RawMessage(`"hi"`),
 		Tools:      []ResponsesTool{{Type: "tool_search"}},
@@ -923,7 +923,7 @@ func TestResponsesToChatCompletionsRequest_ToolSearchToolChoiceMapsToProxy(t *te
 	assert.JSONEq(t, `{"type":"function","function":{"name":"tool_search"}}`, string(out.ToolChoice))
 
 	// 未声明 type=tool_search 时强制选择它没有可指向的代理，丢弃选择项。
-	out, err = ResponsesToChatCompletionsRequest(&ResponsesRequest{
+	out, err = ResponsesToChatCompletionsBridgeRequest(&ResponsesRequest{
 		Model:      "glm-5.2",
 		Input:      json.RawMessage(`"hi"`),
 		Tools:      []ResponsesTool{{Type: "function", Name: "wait"}},
@@ -936,9 +936,9 @@ func TestResponsesToChatCompletionsRequest_ToolSearchToolChoiceMapsToProxy(t *te
 // 客户端请求在原生 Responses API 上合法（namespace 子工具按 namespace+name 路由），
 // 是摊平转换让名字产生歧义；歧义无法消除时必须显式拒绝整个请求（400），而不是
 // 静默降级——否则重复声明发给上游、回程还原到错误工具，问题只能靠抓包定位。
-func TestResponsesToChatCompletionsRequest_RejectsAmbiguousFlattenedNames(t *testing.T) {
+func TestResponsesToChatCompletionsBridgeRequest_RejectsAmbiguousFlattenedNames(t *testing.T) {
 	// 摊平名与顶层 function 工具撞名。
-	_, err := ResponsesToChatCompletionsRequest(&ResponsesRequest{
+	_, err := ResponsesToChatCompletionsBridgeRequest(&ResponsesRequest{
 		Model: "glm-5.2",
 		Input: json.RawMessage(`"hi"`),
 		Tools: []ResponsesTool{
@@ -950,7 +950,7 @@ func TestResponsesToChatCompletionsRequest_RejectsAmbiguousFlattenedNames(t *tes
 	assert.Contains(t, err.Error(), "gmail__send")
 
 	// 不同 namespace 组合产生相同摊平名。
-	_, err = ResponsesToChatCompletionsRequest(&ResponsesRequest{
+	_, err = ResponsesToChatCompletionsBridgeRequest(&ResponsesRequest{
 		Model: "glm-5.2",
 		Input: json.RawMessage(`"hi"`),
 		Tools: []ResponsesTool{
@@ -963,8 +963,8 @@ func TestResponsesToChatCompletionsRequest_RejectsAmbiguousFlattenedNames(t *tes
 }
 
 // 完全相同的 (namespace, 子工具) 重复声明不构成歧义：去重后正常转换，不拒绝。
-func TestResponsesToChatCompletionsRequest_DedupesIdenticalNamespaceChildren(t *testing.T) {
-	out, err := ResponsesToChatCompletionsRequest(&ResponsesRequest{
+func TestResponsesToChatCompletionsBridgeRequest_DedupesIdenticalNamespaceChildren(t *testing.T) {
+	out, err := ResponsesToChatCompletionsBridgeRequest(&ResponsesRequest{
 		Model: "glm-5.2",
 		Input: json.RawMessage(`"hi"`),
 		Tools: []ResponsesTool{
@@ -1023,7 +1023,7 @@ func TestChatCompletionsResponseToResponses_NamespacedToolCallRestored(t *testin
 	assert.NotContains(t, string(b2), `"namespace"`)
 }
 
-func TestChatCompletionsChunkToResponsesEvents_NamespacedToolCallStream(t *testing.T) {
+func TestChatCompletionsStreamChunkToResponsesEvents_NamespacedToolCallStream(t *testing.T) {
 	state := NewChatCompletionsToResponsesStreamState("glm-5.2")
 	state.NamespaceTools = map[string]NamespacedToolName{
 		"mcp__svc__echo": {Namespace: "mcp__svc", Name: "echo"},
@@ -1043,8 +1043,8 @@ func TestChatCompletionsChunkToResponsesEvents_NamespacedToolCallStream(t *testi
 		}},
 	}
 
-	events := ChatCompletionsChunkToResponsesEvents(chunk, state)
-	events = append(events, FinalizeChatCompletionsResponsesStream(state)...)
+	events := ChatCompletionsStreamChunkToResponsesEvents(chunk, state)
+	events = append(events, FinalizeChatCompletionsStreamToResponses(state)...)
 
 	var added, itemDone *ResponsesStreamEvent
 	for i := range events {
@@ -1096,7 +1096,7 @@ func TestChatCompletionsChunkToResponsesEvents_NamespacedToolCallStream(t *testi
 	assert.True(t, found, "response.completed 缺少还原后的 namespace 调用项")
 }
 
-func TestChatCompletionsChunkToResponsesEvents_NamespacedToolNameArrivesLate(t *testing.T) {
+func TestChatCompletionsStreamChunkToResponsesEvents_NamespacedToolNameArrivesLate(t *testing.T) {
 	state := NewChatCompletionsToResponsesStreamState("glm-5.2")
 	state.NamespaceTools = map[string]NamespacedToolName{
 		"mcp__svc__echo": {Namespace: "mcp__svc", Name: "echo"},
@@ -1111,9 +1111,9 @@ func TestChatCompletionsChunkToResponsesEvents_NamespacedToolNameArrivesLate(t *
 	}}}}
 
 	var events []ResponsesStreamEvent
-	events = append(events, ChatCompletionsChunkToResponsesEvents(chunk1, state)...)
-	events = append(events, ChatCompletionsChunkToResponsesEvents(chunk2, state)...)
-	events = append(events, FinalizeChatCompletionsResponsesStream(state)...)
+	events = append(events, ChatCompletionsStreamChunkToResponsesEvents(chunk1, state)...)
+	events = append(events, ChatCompletionsStreamChunkToResponsesEvents(chunk2, state)...)
+	events = append(events, FinalizeChatCompletionsStreamToResponses(state)...)
 
 	addedCount := 0
 	deltas := ""
@@ -1133,7 +1133,7 @@ func TestChatCompletionsChunkToResponsesEvents_NamespacedToolNameArrivesLate(t *
 	assert.Equal(t, `{"text":"hi"}`, deltas, "宣告前累积的参数需在宣告时补发")
 }
 
-func TestChatCompletionsChunkToResponsesEvents_FunctionToolStreamUnaffected(t *testing.T) {
+func TestChatCompletionsStreamChunkToResponsesEvents_FunctionToolStreamUnaffected(t *testing.T) {
 	state := NewChatCompletionsToResponsesStreamState("glm-5.2")
 	state.CustomTools = map[string]bool{"exec": true}
 
@@ -1150,8 +1150,8 @@ func TestChatCompletionsChunkToResponsesEvents_FunctionToolStreamUnaffected(t *t
 		}},
 	}
 
-	events := ChatCompletionsChunkToResponsesEvents(chunk, state)
-	events = append(events, FinalizeChatCompletionsResponsesStream(state)...)
+	events := ChatCompletionsStreamChunkToResponsesEvents(chunk, state)
+	events = append(events, FinalizeChatCompletionsStreamToResponses(state)...)
 
 	sawArgsDelta := false
 	for _, evt := range events {

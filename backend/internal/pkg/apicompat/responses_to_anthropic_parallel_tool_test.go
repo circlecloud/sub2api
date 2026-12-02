@@ -20,7 +20,7 @@ func strPtr(s string) *string { return &s }
 // "Content block not found".
 //
 // This test drives the full finalize path: CC chunks with two parallel
-// tool_calls → ChatCompletionsChunkToResponsesEvents → FinalizeChatCompletionsResponsesStream
+// tool_calls → ChatCompletionsStreamChunkToResponsesEvents → FinalizeChatCompletionsStreamToResponses
 // → ResponsesEventToAnthropicEvents, and asserts every content_block_delta
 // targets a block that was previously content_block_start'ed.
 func TestStreamingParallelToolUseNoGhostDelta(t *testing.T) {
@@ -82,14 +82,14 @@ func TestStreamingParallelToolUseNoGhostDelta(t *testing.T) {
 	// Feed chunks through the CC→Responses bridge, then through Responses→Anthropic.
 	var allAnthropicEvents []AnthropicStreamEvent
 	for _, chunk := range []*ChatCompletionsChunk{chatChunk1, chatChunk2, chatChunk3} {
-		responsesEvents := ChatCompletionsChunkToResponsesEvents(chunk, ccState)
+		responsesEvents := ChatCompletionsStreamChunkToResponsesEvents(chunk, ccState)
 		for _, rEvent := range responsesEvents {
 			allAnthropicEvents = append(allAnthropicEvents, ResponsesEventToAnthropicEvents(&rEvent, anthropicState)...)
 		}
 	}
 
 	// Finalize: closeChatToolItems emits function_call_arguments.done for each tool.
-	finalResponsesEvents := FinalizeChatCompletionsResponsesStream(ccState)
+	finalResponsesEvents := FinalizeChatCompletionsStreamToResponses(ccState)
 	for _, rEvent := range finalResponsesEvents {
 		allAnthropicEvents = append(allAnthropicEvents, ResponsesEventToAnthropicEvents(&rEvent, anthropicState)...)
 	}

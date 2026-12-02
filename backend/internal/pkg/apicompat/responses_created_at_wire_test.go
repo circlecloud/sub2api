@@ -83,8 +83,8 @@ func TestChatCompletionsToResponsesStream_CreatedAtStableAcrossEvents(t *testing
 	require.NoError(t, json.Unmarshal(
 		[]byte(`{"choices":[{"index":0,"delta":{"content":"hi"}}]}`), &chunk))
 
-	events := ChatCompletionsChunkToResponsesEvents(&chunk, state)
-	events = append(events, FinalizeChatCompletionsResponsesStream(state)...)
+	events := ChatCompletionsStreamChunkToResponsesEvents(&chunk, state)
+	events = append(events, FinalizeChatCompletionsStreamToResponses(state)...)
 
 	seen := map[string]int64{}
 	for _, evt := range events {

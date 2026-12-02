@@ -110,7 +110,7 @@ func TestResponsesInputToChatMessages_LeadingDeveloperRolesMergeIntoOneSystem(t 
 	assert.JSONEq(t, `"one\n\ntwo"`, string(messages[0].Content))
 }
 
-func TestResponsesToChatCompletionsRequest_InstructionsAndInputDeveloperRole(t *testing.T) {
+func TestResponsesToChatCompletionsBridgeRequest_InstructionsAndInputDeveloperRole(t *testing.T) {
 	req := &ResponsesRequest{
 		Model:        "gpt-4o",
 		Instructions: "Use concise answers.",
@@ -120,7 +120,7 @@ func TestResponsesToChatCompletionsRequest_InstructionsAndInputDeveloperRole(t *
 		]`),
 	}
 
-	out, err := ResponsesToChatCompletionsRequest(req)
+	out, err := ResponsesToChatCompletionsBridgeRequest(req)
 	require.NoError(t, err)
 	require.Len(t, out.Messages, 2)
 
@@ -147,7 +147,7 @@ func TestResponsesInputToChatMessages_MidConversationDeveloperBecomesUser(t *tes
 	assert.JSONEq(t, `"be terse"`, string(messages[3].Content))
 }
 
-func TestResponsesToChatCompletionsRequest_TextFormatJsonObject(t *testing.T) {
+func TestResponsesToChatCompletionsBridgeRequest_TextFormatJsonObject(t *testing.T) {
 	req := &ResponsesRequest{
 		Model: "gpt-4o",
 		Input: json.RawMessage(`[
@@ -158,12 +158,12 @@ func TestResponsesToChatCompletionsRequest_TextFormatJsonObject(t *testing.T) {
 		},
 	}
 
-	out, err := ResponsesToChatCompletionsRequest(req)
+	out, err := ResponsesToChatCompletionsBridgeRequest(req)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"type":"json_object"}`, string(out.ResponseFormat))
 }
 
-func TestResponsesToChatCompletionsRequest_TextFormatJsonSchema(t *testing.T) {
+func TestResponsesToChatCompletionsBridgeRequest_TextFormatJsonSchema(t *testing.T) {
 	req := &ResponsesRequest{
 		Model: "gpt-4o",
 		Input: json.RawMessage(`[
@@ -184,7 +184,7 @@ func TestResponsesToChatCompletionsRequest_TextFormatJsonSchema(t *testing.T) {
 		},
 	}
 
-	out, err := ResponsesToChatCompletionsRequest(req)
+	out, err := ResponsesToChatCompletionsBridgeRequest(req)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
 		"type":"json_schema",
@@ -201,7 +201,7 @@ func TestResponsesToChatCompletionsRequest_TextFormatJsonSchema(t *testing.T) {
 	}`, string(out.ResponseFormat))
 }
 
-func TestResponsesToChatCompletionsRequest_ParallelToolCalls(t *testing.T) {
+func TestResponsesToChatCompletionsBridgeRequest_ParallelToolCalls(t *testing.T) {
 	parallel := false
 	req := &ResponsesRequest{
 		Model: "gpt-4o",
@@ -211,7 +211,7 @@ func TestResponsesToChatCompletionsRequest_ParallelToolCalls(t *testing.T) {
 		ParallelToolCalls: &parallel,
 	}
 
-	out, err := ResponsesToChatCompletionsRequest(req)
+	out, err := ResponsesToChatCompletionsBridgeRequest(req)
 	require.NoError(t, err)
 	require.NotNil(t, out.ParallelToolCalls)
 	assert.False(t, *out.ParallelToolCalls)

@@ -15,9 +15,9 @@ func collectStreamEvents(t *testing.T, chunks []string) []ResponsesStreamEvent {
 	for _, payload := range chunks {
 		var chunk ChatCompletionsChunk
 		require.NoError(t, json.Unmarshal([]byte(payload), &chunk))
-		events = append(events, ChatCompletionsChunkToResponsesEvents(&chunk, state)...)
+		events = append(events, ChatCompletionsStreamChunkToResponsesEvents(&chunk, state)...)
 	}
-	events = append(events, FinalizeChatCompletionsResponsesStream(state)...)
+	events = append(events, FinalizeChatCompletionsStreamToResponses(state)...)
 	return events
 }
 
@@ -241,7 +241,24 @@ func TestStream_InvalidToolArgumentsAreRejectedBeforeFinalize(t *testing.T) {
 			},
 		},
 	}
-	ChatCompletionsChunkToResponsesEvents(chunk, state)
+	ChatCompletionsStreamChunkToResponsesEvents(chunk, state)
+	// Neither a transition back to text nor finish_reason + usage may close
+	// tools before the gateway has a chance to reject truncated arguments.
+	for _, payload := range []string{
+		`{"choices":[{"delta":{"content":"after tool"}}]}`,
+		`{"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":17,"completion_tokens":5}}`,
+	} {
+		var next ChatCompletionsChunk
+		require.NoError(t, json.Unmarshal([]byte(payload), &next))
+		for _, event := range ChatCompletionsStreamChunkToResponsesEvents(&next, state) {
+			require.NotEqual(t, "response.function_call_arguments.done", event.Type)
+			require.Nil(t, event.Response, "terminal response must wait for validation")
+			if event.Item != nil && event.Item.Type == "function_call" {
+				require.NotEqual(t, "response.output_item.done", event.Type)
+			}
+		}
+	}
+	require.False(t, state.CompletedSent)
 
 	err := state.ValidateToolCallArguments()
 	require.ErrorContains(t, err, "invalid JSON")
@@ -270,11 +287,11 @@ func TestStream_ValidToolCallAtOutputLimitKeepsIncompleteResponse(t *testing.T) 
 			},
 		},
 	}
-	ChatCompletionsChunkToResponsesEvents(chunk, state)
+	ChatCompletionsStreamChunkToResponsesEvents(chunk, state)
 	state.FinishReason = "length"
 
 	require.NoError(t, state.ValidateToolCallArguments())
-	events := FinalizeChatCompletionsResponsesStream(state)
+	events := FinalizeChatCompletionsStreamToResponses(state)
 	var sawArgsDone, sawIncomplete bool
 	for _, event := range events {
 		switch event.Type {

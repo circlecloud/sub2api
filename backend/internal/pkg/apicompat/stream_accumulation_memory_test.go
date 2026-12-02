@@ -146,7 +146,7 @@ func TestStreamAccumulationChatResponsesToolIsolation(t *testing.T) {
 	state := NewChatCompletionsToResponsesStreamState("model")
 	appendDelta := func(idx int, name, delta, want string) {
 		t.Helper()
-		ChatCompletionsChunkToResponsesEvents(streamAccumulationChatToolChunk(idx, name, delta), state)
+		ChatCompletionsStreamChunkToResponsesEvents(streamAccumulationChatToolChunk(idx, name, delta), state)
 		require.Equal(t, want, state.ToolCalls[idx].Function.Arguments)
 	}
 	appendDelta(0, "first", `{"a":`, `{"a":`)

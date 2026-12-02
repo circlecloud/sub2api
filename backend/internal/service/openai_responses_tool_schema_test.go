@@ -841,14 +841,18 @@ func buildToolSchemaNullTypeBody(t *testing.T, hits int) []byte {
 // 构造请求可以塞进百万级命中，会被放大成 TB 级 memcpy。这里用分配次数锁死该行为：
 // 命中数放大 500 倍，分配次数不得随之增长。
 func TestSanitizeOpenAIResponsesToolParameterTypes_RewriteCountIndependentOfHits(t *testing.T) {
+	// AllocsPerRun reads process-wide runtime.MemStats.Mallocs. GOMAXPROCS=1
+	// does not stop background goroutines left by other tests from allocating.
+	// Measure in a fresh process, following TestTurnStateAdminRoundRedactsLogsAndResponse.
 	const isolatedAllocEnv = "SUB2API_TOOL_SCHEMA_ALLOC_ISOLATED"
 	if os.Getenv(isolatedAllocEnv) != "1" {
 		executable, err := os.Executable()
 		require.NoError(t, err)
-		command := exec.Command(executable, "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.timeout=1m")
+		command := exec.Command(executable, "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.timeout=1m", "-test.parallel=1", "-test.v")
 		command.Env = append(os.Environ(), isolatedAllocEnv+"=1")
 		output, err := command.CombinedOutput()
 		require.NoError(t, err, "isolated allocation guard failed:\n%s", output)
+		t.Logf("isolated allocation check:\n%s", output)
 		return
 	}
 
@@ -862,7 +866,9 @@ func TestSanitizeOpenAIResponsesToolParameterTypes_RewriteCountIndependentOfHits
 		_, _, _ = sanitizeOpenAIResponsesToolParameterTypes(large)
 	})
 
+	t.Logf("allocations per run: small=%v large=%v", smallAllocs, largeAllocs)
 	// 命中切片扩容是对数级，留出充裕余量；线性写法在这里会是 2000 量级。
+	// 隔离进程中 large 约 17 allocs；保留 200 的上限以识别逐路径重写。
 	require.Less(t, largeAllocs, 200.0,
 		"分配次数随命中数线性增长，说明退回了逐路径全量重写 (small=%v large=%v)", smallAllocs, largeAllocs)
 
@@ -875,6 +881,37 @@ func TestSanitizeOpenAIResponsesToolParameterTypes_RewriteCountIndependentOfHits
 		require.Equal(t, "object", tool.Get("parameters.type").String())
 		return true
 	})
+}
+
+func TestApplyOpenAIResponsesToolSchemaEdits_BatchesUnsortedSpans(t *testing.T) {
+	body := []byte(`{"a":null,"b":null}`)
+	sanitized, changed, err := applyOpenAIResponsesToolSchemaEdits(body, []openAIResponsesToolSchemaEdit{
+		{start: 14, end: 18, replacement: `"object"`},
+		{start: 5, end: 9, replacement: `"object"`},
+	})
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, `{"a":"object","b":"object"}`, string(sanitized))
+	require.Equal(t, `{"a":null,"b":null}`, string(body), "patching must not mutate the input")
+
+	_, changed, err = applyOpenAIResponsesToolSchemaEdits(body, []openAIResponsesToolSchemaEdit{
+		{start: 5, end: 9, replacement: `"object"`},
+		{start: 7, end: 11, replacement: `"string"`},
+	})
+	require.ErrorContains(t, err, "overlapping patches")
+	require.False(t, changed)
+
+	// Fully covered spans, including duplicate hits, are superseded by the
+	// enclosing constant replacement; they are not partial overlaps.
+	sanitized, changed, err = applyOpenAIResponsesToolSchemaEdits(body, []openAIResponsesToolSchemaEdit{
+		{start: 5, end: 9, replacement: `"object"`},
+		{start: 5, end: 9, replacement: `"object"`},
+		{start: 6, end: 8, replacement: `"string"`},
+	})
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, `{"a":"object","b":null}`, string(sanitized))
+	require.Equal(t, `{"a":null,"b":null}`, string(body), "patching must not mutate the input")
 }
 
 func BenchmarkSanitizeOpenAIResponsesToolSchemaPatterns_ByteSpanPatch(b *testing.B) {
