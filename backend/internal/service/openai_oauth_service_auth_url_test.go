@@ -43,3 +43,75 @@ func TestOpenAIOAuthService_GenerateAuthURL_OpenAIKeepsCodexFlow(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, openai.ClientID, session.ClientID)
 }
+
+func TestOpenAIOAuthService_ExchangeCodeBindsRedirectURI(t *testing.T) {
+	for _, clientID := range []string{openai.ExcelWebOAuthClientID, openai.WebOAuthClientID, openai.ChatGPTWebOAuthClientID, openai.ClientID} {
+		for _, callback := range []string{"", "http://localhost:1456/auth/callback"} {
+			t.Run(clientID+callback, func(t *testing.T) {
+				client := &openaiOAuthClientStateStub{}
+				svc := NewOpenAIOAuthService(nil, client)
+				defer svc.Stop()
+				accountType := AccountTypeWeb
+				if clientID == openai.ClientID {
+					accountType = AccountTypeOAuth
+				}
+				result, err := svc.GenerateAuthURLForContext(context.Background(), OpenAIAuthURLInput{
+					Platform: PlatformOpenAI, AccountType: accountType, Mode: "oauth", ClientID: clientID, RedirectURI: callback,
+				})
+				require.NoError(t, err)
+				session, ok := svc.sessionStore.Get(result.SessionID)
+				require.True(t, ok)
+				input := &OpenAIExchangeCodeInput{SessionID: result.SessionID, Code: "code", State: session.State, RedirectURI: "https://other.example/callback"}
+				_, err = svc.ExchangeCode(context.Background(), input)
+				require.ErrorContains(t, err, "redirect_uri does not match")
+				require.Zero(t, client.exchangeCalled)
+				_, ok = svc.sessionStore.Get(result.SessionID)
+				require.True(t, ok)
+				input.RedirectURI = session.RedirectURI
+				_, err = svc.ExchangeCode(context.Background(), input)
+				require.NoError(t, err)
+				require.Equal(t, session.RedirectURI, client.lastRedirectURI)
+				require.Equal(t, clientID, client.lastClientID)
+			})
+		}
+	}
+}
+
+func TestOpenAIOAuthService_GenerateAuthURL_WebOAuthStoresPlatformOAuthContextAndSkipsCodexFlow(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		accountType string
+	}{
+		{name: "canonical web", accountType: AccountTypeWeb},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := NewOpenAIOAuthService(nil, &openaiOAuthClientAuthURLStub{})
+			defer svc.Stop()
+
+			result, err := svc.GenerateAuthURLForContext(context.Background(), OpenAIAuthURLInput{
+				Platform:    PlatformOpenAI,
+				AccountType: tc.accountType,
+				Mode:        "oauth",
+			})
+			require.NoError(t, err)
+			require.NotEmpty(t, result.AuthURL)
+			require.NotEmpty(t, result.SessionID)
+
+			parsed, err := url.Parse(result.AuthURL)
+			require.NoError(t, err)
+			q := parsed.Query()
+			require.Equal(t, openai.WebOAuthClientID, q.Get("client_id"))
+			require.Equal(t, openai.WebOAuthRedirectURI, q.Get("redirect_uri"))
+			require.Empty(t, q.Get("codex_cli_simplified_flow"))
+			require.Contains(t, q.Get("scope"), "offline_access")
+
+			session, ok := svc.sessionStore.Get(result.SessionID)
+			require.True(t, ok)
+			require.Equal(t, openai.WebOAuthClientID, session.ClientID)
+			require.Equal(t, openai.WebOAuthRedirectURI, session.RedirectURI)
+			require.Equal(t, tc.accountType, session.AccountType)
+			require.Equal(t, "oauth", session.Mode)
+			require.Equal(t, PlatformOpenAI, session.Platform)
+		})
+	}
+}

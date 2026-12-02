@@ -61,7 +61,7 @@
         <input
           v-model="form.name"
           type="text"
-          :required="!isGrokSSOInputMethod"
+          :required="isAccountNameRequiredOnStep1"
           class="input"
           :placeholder="t('admin.accounts.enterAccountName')"
           data-tour="account-form-name"
@@ -89,7 +89,7 @@
             type="button"
             @click="form.platform = 'anthropic'"
             :class="[
-              'flex flex-1 items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all',
+              'flex min-w-[7.5rem] flex-none items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all sm:flex-1',
               form.platform === 'anthropic'
                 ? 'bg-white text-orange-600 shadow-sm dark:bg-dark-600 dark:text-orange-400'
                 : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
@@ -102,9 +102,9 @@
             type="button"
             @click="form.platform = 'openai'"
             :class="[
-              'flex flex-1 items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all',
+              'flex min-w-[7.5rem] flex-none items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all sm:flex-1',
               form.platform === 'openai'
-                ? 'bg-white text-green-600 shadow-sm dark:bg-dark-600 dark:text-green-400'
+                ? 'bg-white text-emerald-600 shadow-sm dark:bg-dark-600 dark:text-emerald-400'
                 : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
             ]"
           >
@@ -127,7 +127,7 @@
             type="button"
             @click="form.platform = 'gemini'"
             :class="[
-              'flex flex-1 items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all',
+              'flex min-w-[7.5rem] flex-none items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all sm:flex-1',
               form.platform === 'gemini'
                 ? 'bg-white text-blue-600 shadow-sm dark:bg-dark-600 dark:text-blue-400'
                 : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
@@ -152,7 +152,7 @@
             type="button"
             @click="form.platform = 'antigravity'"
             :class="[
-              'flex flex-1 items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all',
+              'flex min-w-[7.5rem] flex-none items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all sm:flex-1',
               form.platform === 'antigravity'
                 ? 'bg-white text-purple-600 shadow-sm dark:bg-dark-600 dark:text-purple-400'
                 : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
@@ -283,12 +283,12 @@
       <!-- Account Type Selection (Anthropic) -->
       <div v-if="form.platform === 'anthropic'">
         <label class="input-label">{{ t('admin.accounts.accountType') }}</label>
-        <div class="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-4" data-tour="account-form-type">
+        <div class="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4" data-tour="account-form-type">
           <button
             type="button"
             @click="accountCategory = 'oauth-based'"
             :class="[
-              'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
+              'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
               accountCategory === 'oauth-based'
                 ? 'border-orange-500 bg-orange-50 dark:bg-orange-900/20'
                 : 'border-gray-200 hover:border-orange-300 dark:border-dark-600 dark:hover:border-orange-700'
@@ -304,8 +304,8 @@
             >
               <Icon name="sparkles" size="sm" />
             </div>
-            <div>
-              <span class="block text-sm font-medium text-gray-900 dark:text-white">{{
+            <div class="min-w-0 flex-1">
+              <span class="block break-words text-sm font-medium text-gray-900 dark:text-white">{{
                 t('admin.accounts.claudeCode')
               }}</span>
               <span class="text-xs text-gray-500 dark:text-gray-400">{{
@@ -318,7 +318,7 @@
             type="button"
             @click="accountCategory = 'apikey'"
             :class="[
-              'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
+              'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
               accountCategory === 'apikey'
                 ? 'border-purple-500 bg-purple-50 dark:bg-purple-900/20'
                 : 'border-gray-200 hover:border-purple-300 dark:border-dark-600 dark:hover:border-purple-700'
@@ -334,8 +334,8 @@
             >
               <Icon name="key" size="sm" />
             </div>
-            <div>
-              <span class="block text-sm font-medium text-gray-900 dark:text-white">{{
+            <div class="min-w-0 flex-1">
+              <span class="block break-words text-sm font-medium text-gray-900 dark:text-white">{{
                 t('admin.accounts.claudeConsole')
               }}</span>
               <span class="text-xs text-gray-500 dark:text-gray-400">{{
@@ -348,7 +348,7 @@
             type="button"
             @click="accountCategory = 'bedrock'"
             :class="[
-              'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
+              'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
               accountCategory === 'bedrock'
                 ? 'border-amber-500 bg-amber-50 dark:bg-amber-900/20'
                 : 'border-gray-200 hover:border-amber-300 dark:border-dark-600 dark:hover:border-amber-700'
@@ -364,8 +364,8 @@
             >
               <Icon name="cloud" size="sm" />
             </div>
-            <div>
-              <span class="block text-sm font-medium text-gray-900 dark:text-white">{{
+            <div class="min-w-0 flex-1">
+              <span class="block break-words text-sm font-medium text-gray-900 dark:text-white">{{
                 t('admin.accounts.bedrockLabel')
               }}</span>
               <span class="text-xs text-gray-500 dark:text-gray-400">{{
@@ -378,7 +378,7 @@
             type="button"
             @click="accountCategory = 'service_account'"
             :class="[
-              'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
+              'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
               accountCategory === 'service_account'
                 ? 'border-sky-500 bg-sky-50 dark:bg-sky-900/20'
                 : 'border-gray-200 hover:border-sky-300 dark:border-dark-600 dark:hover:border-sky-700'
@@ -394,8 +394,8 @@
             >
               <Icon name="cloud" size="sm" />
             </div>
-            <div>
-              <span class="block text-sm font-medium text-gray-900 dark:text-white">{{ t('admin.accounts.vertexLabel') }}</span>
+            <div class="min-w-0 flex-1">
+              <span class="block break-words text-sm font-medium text-gray-900 dark:text-white">{{ t('admin.accounts.vertexLabel') }}</span>
               <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.vertexDesc') }}</span>
             </div>
           </button>
@@ -413,12 +413,12 @@
       <!-- Account Type Selection (OpenAI) -->
       <div v-if="form.platform === 'openai'">
         <label class="input-label">{{ t('admin.accounts.accountType') }}</label>
-        <div class="mt-2 grid grid-cols-2 gap-3" data-tour="account-form-type">
+        <div class="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5" data-tour="account-form-type">
           <button
             type="button"
             @click="accountCategory = 'oauth-based'"
             :class="[
-              'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
+              'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
               accountCategory === 'oauth-based'
                 ? 'border-green-500 bg-green-50 dark:bg-green-900/20'
                 : 'border-gray-200 hover:border-green-300 dark:border-dark-600 dark:hover:border-green-700'
@@ -434,8 +434,8 @@
             >
               <Icon name="key" size="sm" />
             </div>
-            <div>
-              <span class="block text-sm font-medium text-gray-900 dark:text-white">OAuth</span>
+            <div class="min-w-0 flex-1">
+              <span class="block break-words text-sm font-medium text-gray-900 dark:text-white">OAuth</span>
               <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.types.chatgptOauth') }}</span>
             </div>
           </button>
@@ -444,7 +444,7 @@
             type="button"
             @click="accountCategory = 'apikey'"
             :class="[
-              'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
+              'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
               accountCategory === 'apikey'
                 ? 'border-purple-500 bg-purple-50 dark:bg-purple-900/20'
                 : 'border-gray-200 hover:border-purple-300 dark:border-dark-600 dark:hover:border-purple-700'
@@ -460,9 +460,36 @@
             >
               <Icon name="key" size="sm" />
             </div>
-            <div>
-              <span class="block text-sm font-medium text-gray-900 dark:text-white">API Key</span>
+            <div class="min-w-0 flex-1">
+              <span class="block break-words text-sm font-medium text-gray-900 dark:text-white">API Key</span>
               <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.types.responsesApi') }}</span>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            @click="accountCategory = 'web'"
+            data-testid="openai-login-type-option"
+            :class="[
+              'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
+              accountCategory === 'web'
+                ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-900/20'
+                : 'border-gray-200 hover:border-emerald-300 dark:border-dark-600 dark:hover:border-emerald-700'
+            ]"
+          >
+            <div
+              :class="[
+                'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg',
+                accountCategory === 'web'
+                  ? 'bg-emerald-500 text-white'
+                  : 'bg-gray-100 text-gray-500 dark:bg-dark-600 dark:text-gray-400'
+              ]"
+            >
+              <Icon name="key" size="sm" />
+            </div>
+            <div class="min-w-0 flex-1">
+              <span class="block break-words text-sm font-medium text-gray-900 dark:text-white">{{ t('admin.accounts.openaiLogin.webTitle') }}</span>
+              <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.openaiLogin.webDesc') }}</span>
             </div>
           </button>
 
@@ -783,12 +810,12 @@
             {{ t('admin.accounts.gemini.helpButton') }}
           </button>
         </div>
-        <div class="mt-2 grid grid-cols-3 gap-3" data-tour="account-form-type">
+        <div class="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-3" data-tour="account-form-type">
           <button
             type="button"
             @click="accountCategory = 'oauth-based'"
             :class="[
-              'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
+              'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
               accountCategory === 'oauth-based'
                 ? 'border-blue-500 bg-blue-50 dark:bg-blue-900/20'
                 : 'border-gray-200 hover:border-blue-300 dark:border-dark-600 dark:hover:border-blue-700'
@@ -804,8 +831,8 @@
             >
               <Icon name="key" size="sm" />
             </div>
-            <div>
-              <span class="block text-sm font-medium text-gray-900 dark:text-white">
+            <div class="min-w-0 flex-1">
+              <span class="block break-words text-sm font-medium text-gray-900 dark:text-white">
                 {{ t('admin.accounts.gemini.accountType.oauthTitle') }}
               </span>
               <span class="text-xs text-gray-500 dark:text-gray-400">
@@ -818,7 +845,7 @@
             type="button"
             @click="accountCategory = 'apikey'"
             :class="[
-              'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
+              'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
               accountCategory === 'apikey'
                 ? 'border-purple-500 bg-purple-50 dark:bg-purple-900/20'
                 : 'border-gray-200 hover:border-purple-300 dark:border-dark-600 dark:hover:border-purple-700'
@@ -846,8 +873,8 @@
                 />
               </svg>
             </div>
-            <div>
-              <span class="block text-sm font-medium text-gray-900 dark:text-white">
+            <div class="min-w-0 flex-1">
+              <span class="block break-words text-sm font-medium text-gray-900 dark:text-white">
                 {{ t('admin.accounts.gemini.accountType.apiKeyTitle') }}
               </span>
               <span class="text-xs text-gray-500 dark:text-gray-400">
@@ -860,7 +887,7 @@
             type="button"
             @click="accountCategory = 'service_account'"
             :class="[
-              'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
+              'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
               accountCategory === 'service_account'
                 ? 'border-sky-500 bg-sky-50 dark:bg-sky-900/20'
                 : 'border-gray-200 hover:border-sky-300 dark:border-dark-600 dark:hover:border-sky-700'
@@ -876,8 +903,8 @@
             >
               <Icon name="cloud" size="sm" />
             </div>
-            <div>
-              <span class="block text-sm font-medium text-gray-900 dark:text-white">
+            <div class="min-w-0 flex-1">
+              <span class="block break-words text-sm font-medium text-gray-900 dark:text-white">
                 {{ t('admin.accounts.vertexLabel') }}
               </span>
               <span class="text-xs text-gray-500 dark:text-gray-400">
@@ -921,7 +948,7 @@
               type="button"
               @click="handleSelectGeminiOAuthType('google_one')"
               :class="[
-                'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
+                'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
                 geminiOAuthType === 'google_one'
                   ? 'border-purple-500 bg-purple-50 dark:bg-purple-900/20'
                   : 'border-gray-200 hover:border-purple-300 dark:border-dark-600 dark:hover:border-purple-700'
@@ -964,7 +991,7 @@
               type="button"
               @click="handleSelectGeminiOAuthType('code_assist')"
               :class="[
-                'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
+                'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
                 geminiOAuthType === 'code_assist'
                   ? 'border-blue-500 bg-blue-50 dark:bg-blue-900/20'
                   : 'border-gray-200 hover:border-blue-300 dark:border-dark-600 dark:hover:border-blue-700'
@@ -1160,7 +1187,7 @@
             type="button"
             @click="antigravityAccountType = 'oauth'"
             :class="[
-              'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
+              'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
               antigravityAccountType === 'oauth'
                 ? 'border-purple-500 bg-purple-50 dark:bg-purple-900/20'
                 : 'border-gray-200 hover:border-purple-300 dark:border-dark-600 dark:hover:border-purple-700'
@@ -1176,8 +1203,8 @@
             >
               <Icon name="key" size="sm" />
             </div>
-            <div>
-              <span class="block text-sm font-medium text-gray-900 dark:text-white">OAuth</span>
+            <div class="min-w-0 flex-1">
+              <span class="block break-words text-sm font-medium text-gray-900 dark:text-white">OAuth</span>
               <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.types.antigravityOauth') }}</span>
             </div>
           </button>
@@ -1186,7 +1213,7 @@
             type="button"
             @click="antigravityAccountType = 'upstream'"
             :class="[
-              'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
+              'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
               antigravityAccountType === 'upstream'
                 ? 'border-purple-500 bg-purple-50 dark:bg-purple-900/20'
                 : 'border-gray-200 hover:border-purple-300 dark:border-dark-600 dark:hover:border-purple-700'
@@ -1202,8 +1229,8 @@
             >
               <Icon name="cloud" size="sm" />
             </div>
-            <div>
-              <span class="block text-sm font-medium text-gray-900 dark:text-white">API Key</span>
+            <div class="min-w-0 flex-1">
+              <span class="block break-words text-sm font-medium text-gray-900 dark:text-white">API Key</span>
               <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.types.antigravityApikey') }}</span>
             </div>
           </button>
@@ -1711,6 +1738,7 @@
                 v-model="allowedModels"
                 :model-mappings="modelMappings"
                 :platform="form.platform"
+                :account-type="form.type"
                 :sync-credentials="syncPreviewCredentials"
                 @upstream-synced="upstreamModelsPreviewed = true"
               />
@@ -2035,7 +2063,7 @@
 
         <!-- Header Override Section (eligible API-key platforms) -->
         <div
-          v-if="isHeaderOverrideCapable(form.platform, 'apikey')"
+          v-if="isHeaderOverrideAvailable"
           class="border-t border-gray-200 pt-4 dark:border-dark-600"
         >
           <div class="mb-3 flex items-center justify-between">
@@ -2535,146 +2563,154 @@
         </div>
       </div>
 
-      <!-- OpenAI OAuth Model Mapping (OAuth 类型没有 apikey 容器，需要独立的模型映射区域) -->
+      <!-- Grok OAuth Model Mapping (独立使用 Grok 模型目录) -->
       <div
-        v-if="(form.platform === 'openai' || form.platform === 'grok') && isOAuthFlow"
+        v-if="form.platform === 'grok' && isOAuthFlow"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <label class="input-label">{{ t('admin.accounts.modelRestriction') }}</label>
-
-        <div
-          v-if="isOpenAIModelRestrictionDisabled"
-          class="mb-3 rounded-lg bg-amber-50 p-3 dark:bg-amber-900/20"
-        >
-          <p class="text-xs text-amber-700 dark:text-amber-400">
-            {{ t('admin.accounts.openai.modelRestrictionDisabledByPassthrough') }}
+        <div class="mb-4 flex gap-2">
+          <button
+            type="button"
+            @click="modelRestrictionMode = 'whitelist'"
+            :class="[
+              'flex-1 rounded-lg px-4 py-2 text-sm font-medium transition-all',
+              modelRestrictionMode === 'whitelist'
+                ? 'bg-primary-100 text-primary-700 dark:bg-primary-900/30 dark:text-primary-400'
+                : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-dark-600 dark:text-gray-400 dark:hover:bg-dark-500'
+            ]"
+          >
+            {{ t('admin.accounts.modelWhitelist') }}
+          </button>
+          <button
+            type="button"
+            @click="modelRestrictionMode = 'mapping'"
+            :class="[
+              'flex-1 rounded-lg px-4 py-2 text-sm font-medium transition-all',
+              modelRestrictionMode === 'mapping'
+                ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400'
+                : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-dark-600 dark:text-gray-400 dark:hover:bg-dark-500'
+            ]"
+          >
+            {{ t('admin.accounts.modelMapping') }}
+          </button>
+        </div>
+        <div v-if="modelRestrictionMode === 'whitelist'">
+          <ModelWhitelistSelector
+            v-model="allowedModels"
+            :model-mappings="modelMappings"
+            platform="grok"
+            :sync-credentials="syncPreviewCredentials"
+            @upstream-synced="upstreamModelsPreviewed = true"
+          />
+          <p class="text-xs text-gray-500 dark:text-gray-400">
+            {{ t('admin.accounts.selectedModels', { count: allowedModels.length }) }}
+            <span v-if="allowedModels.length === 0">{{ t('admin.accounts.supportsAllModels') }}</span>
           </p>
         </div>
-
-        <template v-else>
-          <!-- Mode Toggle -->
-          <div class="mb-4 flex gap-2">
-            <button
-              type="button"
-              @click="modelRestrictionMode = 'whitelist'"
-              :class="[
-                'flex-1 rounded-lg px-4 py-2 text-sm font-medium transition-all',
-                modelRestrictionMode === 'whitelist'
-                  ? 'bg-primary-100 text-primary-700 dark:bg-primary-900/30 dark:text-primary-400'
-                  : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-dark-600 dark:text-gray-400 dark:hover:bg-dark-500'
-              ]"
-            >
-              {{ t('admin.accounts.modelWhitelist') }}
-            </button>
-            <button
-              type="button"
-              @click="modelRestrictionMode = 'mapping'"
-              :class="[
-                'flex-1 rounded-lg px-4 py-2 text-sm font-medium transition-all',
-                modelRestrictionMode === 'mapping'
-                  ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400'
-                  : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-dark-600 dark:text-gray-400 dark:hover:bg-dark-500'
-              ]"
-            >
-              {{ t('admin.accounts.modelMapping') }}
-            </button>
+        <div v-else class="space-y-3">
+          <div class="mb-3 rounded-lg bg-purple-50 p-3 dark:bg-purple-900/20">
+            <p class="text-xs text-purple-700 dark:text-purple-400">{{ t('admin.accounts.mapRequestModels') }}</p>
           </div>
-
-          <!-- Whitelist Mode -->
-          <div v-if="modelRestrictionMode === 'whitelist'">
-            <ModelWhitelistSelector
-              v-model="allowedModels"
-              :model-mappings="modelMappings"
-              :platform="form.platform"
-              :sync-credentials="syncPreviewCredentials"
-              @upstream-synced="upstreamModelsPreviewed = true"
-            />
-            <p class="text-xs text-gray-500 dark:text-gray-400">
-              {{ t('admin.accounts.selectedModels', { count: allowedModels.length }) }}
-              <span v-if="allowedModels.length === 0">{{
-                t('admin.accounts.supportsAllModels')
-              }}</span>
-            </p>
-          </div>
-
-          <!-- Mapping Mode -->
-          <div v-else>
-            <div class="mb-3 rounded-lg bg-purple-50 p-3 dark:bg-purple-900/20">
-              <p class="text-xs text-purple-700 dark:text-purple-400">
-                {{ t('admin.accounts.mapRequestModels') }}
-              </p>
-            </div>
-
-            <div v-if="modelMappings.length > 0" class="mb-3 space-y-2">
-              <div
-                v-for="(mapping, index) in modelMappings"
-                :key="'oauth-' + getModelMappingKey(mapping)"
-                class="flex items-center gap-2"
+          <div v-if="modelMappings.length > 0" class="mb-3 space-y-2">
+            <div
+              v-for="(mapping, index) in modelMappings"
+              :key="'oauth-' + getModelMappingKey(mapping)"
+              class="flex items-center gap-2"
+            >
+              <input
+                v-model="mapping.from"
+                type="text"
+                class="input flex-1"
+                :placeholder="t('admin.accounts.requestModel')"
+              />
+              <svg
+                class="h-4 w-4 flex-shrink-0 text-gray-400"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
               >
-                <input
-                  v-model="mapping.from"
-                  type="text"
-                  class="input flex-1"
-                  :placeholder="t('admin.accounts.requestModel')"
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M14 5l7 7m0 0l-7 7m7-7H3"
                 />
-                <svg
-                  class="h-4 w-4 flex-shrink-0 text-gray-400"
-                  fill="none"
-                  viewBox="0 0 24 24"
-                  stroke="currentColor"
-                >
+              </svg>
+              <input
+                v-model="mapping.to"
+                type="text"
+                class="input flex-1"
+                :placeholder="t('admin.accounts.actualModel')"
+              />
+              <button
+                type="button"
+                @click="removeModelMapping(index)"
+                class="rounded-lg p-2 text-red-500 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20"
+              >
+                <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                   <path
                     stroke-linecap="round"
                     stroke-linejoin="round"
                     stroke-width="2"
-                    d="M14 5l7 7m0 0l-7 7m7-7H3"
+                    d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"
                   />
                 </svg>
-                <input
-                  v-model="mapping.to"
-                  type="text"
-                  class="input flex-1"
-                  :placeholder="t('admin.accounts.actualModel')"
-                />
-                <button
-                  type="button"
-                  @click="removeModelMapping(index)"
-                  class="rounded-lg p-2 text-red-500 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20"
-                >
-                  <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      stroke-width="2"
-                      d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"
-                    />
-                  </svg>
-                </button>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              @click="addModelMapping"
-              class="mb-3 w-full rounded-lg border-2 border-dashed border-gray-300 px-4 py-2 text-gray-600 transition-colors hover:border-gray-400 hover:text-gray-700 dark:border-dark-500 dark:text-gray-400 dark:hover:border-dark-400 dark:hover:text-gray-300"
-            >
-              + {{ t('admin.accounts.addMapping') }}
-            </button>
-
-            <!-- Quick Add Buttons -->
-            <div class="flex flex-wrap gap-2">
-              <button
-                v-for="preset in presetMappings"
-                :key="'oauth-' + preset.label"
-                type="button"
-                @click="addPresetMapping(preset.from, preset.to)"
-                :class="['rounded-lg px-3 py-1 text-xs transition-colors', preset.color]"
-              >
-                + {{ preset.label }}
               </button>
             </div>
           </div>
-        </template>
+
+          <button
+            type="button"
+            @click="addModelMapping"
+            class="mb-3 w-full rounded-lg border-2 border-dashed border-gray-300 px-4 py-2 text-gray-600 transition-colors hover:border-gray-400 hover:text-gray-700 dark:border-dark-500 dark:text-gray-400 dark:hover:border-dark-400 dark:hover:text-gray-300"
+          >
+            + {{ t('admin.accounts.addMapping') }}
+          </button>
+
+          <div class="flex flex-wrap gap-2">
+            <button
+              v-for="preset in getPresetMappingsByPlatform('grok')"
+              :key="'oauth-' + preset.label"
+              type="button"
+              @click="addPresetMapping(preset.from, preset.to)"
+              :class="['rounded-lg px-3 py-1 text-xs transition-colors', preset.color]"
+            >
+              + {{ preset.label }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- OpenAI OAuth Model Mapping (仅 OpenAI OAuth) -->
+      <div
+        v-if="form.platform === 'openai' && isOAuthFlow && !isOpenAISiwcCreateFlow"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <OpenAIOAuthDefaultsFields
+          :account-type="currentOpenAIAccountType"
+          :presets-from-catalog="usesOpenAIWebImageCatalog"
+          :openai-passthrough-enabled="openaiPassthroughEnabled"
+          :openai-responses-web-socket-v2-mode="openaiOAuthResponsesWebSocketV2Mode"
+          :codex-cli-only-enabled="codexCLIOnlyEnabled"
+          :openai-images-backend-enabled="openaiOAuthImagesBackendEnabled"
+          :show-images-backend-toggle="isOpenAIOAuthCreateMode"
+          :show-passthrough="!isOpenAILoginCreateFlow"
+          :show-ws-mode="!isOpenAILoginCreateFlow"
+          :show-codex-only="!isOpenAILoginCreateFlow"
+          :model-restriction-mode="modelRestrictionMode"
+          :allowed-models="allowedModels"
+          :model-mappings="modelMappings"
+          :available-models="openAIOAuthAvailableModels"
+          @update:openai-passthrough-enabled="openaiPassthroughEnabled = $event"
+          @update:openai-responses-web-socket-v2-mode="openaiOAuthResponsesWebSocketV2Mode = $event"
+          @update:codex-cli-only-enabled="codexCLIOnlyEnabled = $event"
+          @update:openai-images-backend-enabled="openaiOAuthImagesBackendEnabled = $event"
+          :sync-credentials="syncPreviewCredentials"
+          @update:model-restriction-mode="modelRestrictionMode = $event"
+          @update:allowed-models="handleOpenAIOAuthAllowedModelsUpdate"
+          @update:model-mappings="modelMappings = $event"
+        />
       </div>
 
       <!-- Temp Unschedulable Rules -->
@@ -3279,70 +3315,53 @@
         </div>
       </div>
 
-      <div>
-        <div class="mb-1 flex items-center gap-2">
-          <label class="input-label mb-0">{{ t('admin.accounts.proxy') }}</label>
-          <ProxyAdBanner />
-        </div>
-        <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
-      </div>
-
-      <UpstreamRequestIdHeaderField
-        v-model="upstreamRequestIdHeader"
-        :platform="form.platform"
-        :type="form.type"
-      />
-
-      <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
-        <div>
-          <label class="input-label">{{ t('admin.accounts.concurrency') }}</label>
-          <input v-model.number="form.concurrency" type="number" min="1" class="input"
-            @input="form.concurrency = Math.max(1, form.concurrency || 1)" />
-        </div>
-        <div>
-          <label class="input-label">{{ t('admin.accounts.loadFactor') }}</label>
-          <input v-model.number="form.load_factor" type="number" min="1"
-            class="input" :placeholder="String(form.concurrency || 1)"
-            @input="form.load_factor = (form.load_factor &amp;&amp; form.load_factor >= 1) ? form.load_factor : null" />
-          <p class="input-hint">{{ t('admin.accounts.loadFactorHint') }}</p>
-        </div>
-        <div>
-          <label class="input-label">{{ t('admin.accounts.priority') }}</label>
-          <input
-            v-model.number="form.priority"
-            type="number"
-            min="1"
-            class="input"
-            data-tour="account-form-priority"
+      <AccountRuntimeSettingsFields
+        separate-expiry
+        :show-auto-pause-on-expired="false"
+        :proxies="proxies"
+        :proxy-id="form.proxy_id"
+        :proxy-pool-config="form.proxy_pool_config"
+        :concurrency="form.concurrency"
+        :load-factor="form.load_factor"
+        :priority="form.priority"
+        :rate-multiplier="form.rate_multiplier"
+        :expires-at="form.expires_at"
+        :auto-pause-on-expired="autoPauseOnExpired"
+        @update:proxy-id="form.proxy_id = $event"
+        @update:proxy-pool-config="form.proxy_pool_config = $event"
+        @update:concurrency="form.concurrency = $event"
+        @update:load-factor="form.load_factor = $event"
+        @update:priority="form.priority = $event"
+        @update:rate-multiplier="form.rate_multiplier = $event"
+        @update:expires-at="form.expires_at = $event"
+        @update:auto-pause-on-expired="autoPauseOnExpired = $event"
+      >
+        <template #after-proxy>
+          <UpstreamRequestIdHeaderField
+            v-model="upstreamRequestIdHeader"
+            :platform="form.platform"
+            :type="form.type"
           />
-          <p class="input-hint">{{ t('admin.accounts.priorityHint') }}</p>
-        </div>
-        <div>
-          <label class="input-label">{{ t('admin.accounts.billingRateMultiplier') }}</label>
-          <input v-model.number="form.rate_multiplier" type="number" min="0" step="0.001" class="input" />
-          <p class="input-hint">{{ t('admin.accounts.billingRateMultiplierHint') }}</p>
-        </div>
-      </div>
-      <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
-        <label class="input-label">{{ t('admin.accounts.expiresAt') }}</label>
-        <input v-model="expiresAtInput" type="datetime-local" class="input" />
-        <div class="mt-2 flex gap-2">
-          <button type="button" class="btn btn-secondary btn-sm" @click="form.expires_at = getAccountExpiryTimestamp(1)">
-            {{ t('payment.oneMonth') }}
-          </button>
-          <button type="button" class="btn btn-secondary btn-sm" @click="form.expires_at = getAccountExpiryTimestamp(12)">
-            {{ t('payment.oneYear') }}
-          </button>
-        </div>
-        <p class="input-hint">
+        </template>
+        <template #expiry-actions>
+          <div class="mt-2 flex gap-2">
+            <button type="button" class="btn btn-secondary btn-sm" @click="form.expires_at = getAccountExpiryTimestamp(1)">
+              {{ t('payment.oneMonth') }}
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" @click="form.expires_at = getAccountExpiryTimestamp(12)">
+              {{ t('payment.oneYear') }}
+            </button>
+          </div>
+        </template>
+        <template #expiry-hint>
           {{ t('admin.accounts.expiresAtHint') }}
           {{ t('admin.accounts.expiresAtTimezoneHint', { timezone: browserTimeZone }) }}
-        </p>
-      </div>
+        </template>
+      </AccountRuntimeSettingsFields>
 
-      <!-- OpenAI 自动透传开关（OAuth/API Key） -->
+      <!-- OpenAI 自动透传开关（API Key） -->
       <div
-        v-if="form.platform === 'openai'"
+        v-if="form.platform === 'openai' && accountCategory === 'apikey'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <div class="flex items-center justify-between">
@@ -3416,7 +3435,7 @@
         </div>
       </div>
 
-      <!-- OpenAI WS Mode 三态（off/ctx_pool/passthrough） -->
+      <!-- OpenAI WS Mode 三态（仅 API Key 仍在此处展示） -->
       <div
         v-if="form.platform === 'openai' && (accountCategory === 'oauth-based' || accountCategory === 'apikey')"
         data-testid="create-openai-ws-mode"
@@ -3614,7 +3633,7 @@
 
       <!-- OpenAI Compact 能力配置 -->
       <div
-        v-if="form.platform === 'openai' && (accountCategory === 'oauth-based' || accountCategory === 'apikey')"
+        v-if="supportsOpenAICompactConfig"
         class="border-t border-gray-200 pt-4 dark:border-dark-600 space-y-4"
       >
         <div class="flex items-center justify-between">
@@ -3650,6 +3669,7 @@
           </button>
         </div>
       </div>
+
 
       <!-- OpenAI APIKey Responses API support mode -->
       <div
@@ -3737,15 +3757,16 @@
         v-if="form.platform === 'openai'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
-        <OpenAIImageSizeTiersField v-model="openAIImageSizeTiers" />
+        <OpenAIImageSizeTiersField
+          v-model="openAIImageSizeTiers"
+          @update:model-value="openAIImageSizeTiersEdited = true"
+        />
       </div>
 
       <div>
         <div class="flex items-center justify-between">
           <div>
-            <label class="input-label mb-0">{{
-              t('admin.accounts.autoPauseOnExpired')
-            }}</label>
+            <label class="input-label mb-0">{{ t('admin.accounts.autoPauseOnExpired') }}</label>
             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
               {{ t('admin.accounts.autoPauseOnExpiredDesc') }}
             </p>
@@ -3855,21 +3876,25 @@
         :show-help="form.platform === 'anthropic'"
         :show-proxy-warning="form.platform !== 'openai' && form.platform !== 'grok' && !!form.proxy_id"
         :allow-multiple="form.platform === 'anthropic'"
+        :show-manual-option="true"
         :show-cookie-option="form.platform === 'anthropic'"
-        :show-refresh-token-option="form.platform === 'openai' || form.platform === 'antigravity' || form.platform === 'grok'"
-        :show-mobile-refresh-token-option="form.platform === 'openai'"
+        :show-refresh-token-option="form.platform === 'antigravity' || form.platform === 'grok' || form.platform === 'openai'"
+        :refresh-token-submit-disabled="isOpenAILoginCreateFlow && !openAIWebRTClientId"
+        :show-mobile-refresh-token-option="form.platform === 'openai' && !isOpenAILoginCreateFlow"
         :show-session-token-option="false"
         :show-access-token-option="false"
         :show-codex-session-import-option="form.platform === 'openai'"
-        :show-agent-identity-option="form.platform === 'openai'"
-        :show-codex-pat-option="form.platform === 'openai'"
+        :show-agent-identity-option="form.platform === 'openai' && !isOpenAILoginCreateFlow"
+        :show-codex-pat-option="form.platform === 'openai' && !isOpenAILoginCreateFlow"
         :show-sso-option="form.platform === 'grok'"
         :show-email-password-option="false"
-        :show-manual-option="true"
-        :initial-input-method="'manual'"
+        :initial-input-method="oauthFlowInitialInputMethod"
+        :show-email-otp-oauth-option="form.platform === 'openai'"
+        :email-otp-oauth-auth-label="openAIEmailOtpAuthLabel"
         :platform="form.platform"
         :show-project-id="geminiOAuthType === 'code_assist'"
         @generate-url="handleGenerateUrl"
+        @exchange-code="handleExchangeCode"
         @cookie-auth="handleCookieAuth"
         @validate-refresh-token="handleValidateRefreshToken"
         @validate-mobile-refresh-token="handleOpenAIValidateMobileRT"
@@ -4136,54 +4161,38 @@
             ></path>
           </svg>
           {{
-            isOAuthFlow
-              ? t('common.next')
-              : submitting
-                ? t('admin.accounts.creating')
-                : t('common.create')
+            form.platform === 'openai' && accountCategory === 'web'
+              ? submitting
+                ? t(oauthInputMethod === 'password_totp' ? 'admin.accounts.openaiLogin.passwordTotp.waitingCreate' : 'admin.accounts.openaiLogin.waitingCreate')
+                : t('common.next')
+              : isOAuthFlow
+                ? t('common.next')
+                : submitting
+                  ? t('admin.accounts.creating')
+                  : isOpenAIFireFlyFlow && fireflyAuthMode === 'adobe'
+                    ? t('admin.accounts.firefly.validateAndCreate')
+                    : t('common.create')
           }}
         </button>
       </div>
       <div v-else class="flex justify-between gap-3">
-        <button type="button" class="btn btn-secondary" @click="goBackToBasicInfo">
+        <button @click="step = 1" type="button" class="btn btn-secondary" data-testid="account-oauth-step-back">
           {{ t('common.back') }}
         </button>
-        <button
-          v-if="isManualInputMethod"
-          type="button"
-          :disabled="!canExchangeCode"
-          class="btn btn-primary"
-          @click="handleExchangeCode"
-        >
-          <svg
-            v-if="currentOAuthLoading"
-            class="-ml-1 mr-2 h-4 w-4 animate-spin"
-            fill="none"
-            viewBox="0 0 24 24"
-          >
-            <circle
-              class="opacity-25"
-              cx="12"
-              cy="12"
-              r="10"
-              stroke="currentColor"
-              stroke-width="4"
-            ></circle>
-            <path
-              class="opacity-75"
-              fill="currentColor"
-              d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-            ></path>
-          </svg>
-          {{
-            currentOAuthLoading
-              ? t('admin.accounts.oauth.verifying')
-              : t('admin.accounts.oauth.completeAuth')
-          }}
+        <button @click="handleClose" type="button" class="btn btn-secondary">
+          {{ t('common.cancel') }}
         </button>
       </div>
     </template>
   </BaseDialog>
+
+  <OpenAILoginFlowLogModal
+    :show="showOpenAILoginFlowLog"
+    :mode="openAILoginFlowMode"
+    :payload="openAILoginFlowPayload"
+    @close="showOpenAILoginFlowLog = false"
+    @completed="handleOpenAILoginFlowCompleted"
+  />
 
   <!-- Gemini Help Dialog -->
   <BaseDialog
@@ -4421,9 +4430,8 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 
 import {
-  claudeModels,
-  getPresetMappingsByPlatform,
   getModelsByPlatform,
+  getPresetMappingsByPlatform,
   commonErrorCodes,
   buildModelMappingObject,
   fetchAntigravityDefaultMappings,
@@ -4437,7 +4445,12 @@ import {
   type AddMethod,
   type AuthInputMethod
 } from '@/composables/useAccountOAuth'
-import { useOpenAIOAuth } from '@/composables/useOpenAIOAuth'
+import {
+  OPENAI_WEB_CHATGPT_CLIENT_ID,
+  OPENAI_WEB_EXCEL_CLIENT_ID,
+  OPENAI_WEB_PLATFORM_CLIENT_ID,
+  useOpenAIOAuth
+} from '@/composables/useOpenAIOAuth'
 import { useGeminiOAuth } from '@/composables/useGeminiOAuth'
 import { useAntigravityOAuth } from '@/composables/useAntigravityOAuth'
 import { useGrokOAuth } from '@/composables/useGrokOAuth'
@@ -4470,13 +4483,15 @@ import UpstreamGroupSyncButton from '@/components/account/UpstreamGroupSyncButto
 import OpenAIImageSizeTiersField from '@/components/account/OpenAIImageSizeTiersField.vue'
 import {
   OPENAI_IMAGE_SIZE_TIERS,
+  OPENAI_IMAGE_SIZE_TIERS_EXTRA_KEY,
+  openAIImageSizeTiersPayload,
   applyOpenAIImageSizeTiersToExtra,
   type OpenAIImageSizeTier
 } from '@/components/account/openaiImageSizeTiers'
 import PlatformIcon from '@/components/common/PlatformIcon.vue'
 import Icon from '@/components/icons/Icon.vue'
-import ProxySelector from '@/components/common/ProxySelector.vue'
-import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
+import FireFlyAuthFields from './FireFlyAuthFields.vue'
+import AdobeExperienceCloudIcon from '@/components/common/AdobeExperienceCloudIcon.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
 import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
@@ -4487,9 +4502,14 @@ import { applyExplicitCacheUpstreamCredentials, isOfficialGeminiBaseUrl } from '
 import OpenCodeGoProtocolRulesEditor from '@/components/account/OpenCodeGoProtocolRulesEditor.vue'
 import HeaderOverrideEditor from '@/components/account/HeaderOverrideEditor.vue'
 import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
+import AccountRuntimeSettingsFields from '@/components/account/AccountRuntimeSettingsFields.vue'
+import OpenAIOAuthDefaultsFields from '@/components/account/OpenAIOAuthDefaultsFields.vue'
 import OpenAILoginEmailCombobox from '@/components/account/OpenAILoginEmailCombobox.vue'
 import OpenAILoginCredentialFields from '@/components/account/OpenAILoginCredentialFields.vue'
+import { buildOpenAILoginCreatePayload, type OpenAILoginCreateMode, type OpenAILoginCreateSettings, type OpenAILoginBatchRow, type OpenAILoginCredentials, type OpenAILoginMethod } from '@/composables/useOpenAILogin'
 import AccountBulkLoginCredentialForm from '@/components/admin/account/AccountBulkLoginCredentialForm.vue'
+import ProxySelector from '@/components/common/ProxySelector.vue'
+import OpenAILoginFlowLogModal from '@/components/admin/account/OpenAILoginFlowLogModal.vue'
 import {
   applyAntigravityProjectID,
   applyHeaderOverride,
@@ -4519,14 +4539,14 @@ import {
   type OpenCodeGoProtocolRule
 } from '@/components/account/credentialsBuilder'
 import { listPlatforms } from '@/constants/platformCatalog'
-import {
-  formatDateTimeLocalInput,
-  getBrowserTimeZone,
-  parseDateTimeLocalInput
-} from '@/utils/format'
 import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
 import { supportsAccountQuota } from '@/utils/accountQuota'
 import { getAccountExpiryTimestamp } from '@/components/account/accountExpiry'
+import { getBrowserTimeZone } from '@/utils/format'
+import {
+  readStoredOpenAIEmailOtpOAuthProxyId,
+  writeStoredOpenAIEmailOtpOAuthProxyId
+} from '@/utils/openAIEmailOtpOAuthProxyStorage'
 import { VERTEX_LOCATION_OPTIONS } from '@/constants/account'
 import {
   OPENAI_WS_MODE_CTX_POOL,
@@ -4660,12 +4680,15 @@ interface Props {
   show: boolean
   proxies: Proxy[]
   groups: AdminGroup[]
+  bulkOperationRunning?: boolean
+  siwcCopyConfig?: CreateAccountRequest | null
 }
 
-const props = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), { bulkOperationRunning: false })
 const emit = defineEmits<{
   close: []
   created: []
+  'batch-login': [settings: OpenAILoginCreateSettings, rows: OpenAILoginBatchRow[], concurrency: number, loginMethod: OpenAILoginMethod]
 }>()
 
 const appStore = useAppStore()
@@ -4735,7 +4758,7 @@ interface TempUnschedRuleForm {
 // State
 const step = ref(1)
 const submitting = ref(false)
-const accountCategory = ref<'oauth-based' | 'apikey' | 'bedrock' | 'service_account'>('oauth-based') // UI selection for account category
+const accountCategory = ref<'oauth-based' | 'siwc' | 'apikey' | 'bedrock' | 'service_account' | 'web' | 'firefly'>('oauth-based') // UI selection for account category
 const addMethod = ref<AddMethod>('oauth') // For oauth-based: 'oauth' or 'setup-token'
 const apiKeyBaseUrl = ref('https://api.anthropic.com')
 const apiKeyValue = ref('')
@@ -5003,7 +5026,53 @@ const syncPreviewCredentials = computed(() => {
     ...(modelMapping ? { model_mapping: modelMapping } : {})
   }
 })
-
+const openAILoginProviders = ref<MailProvider[]>([])
+const openAILoginMailboxes = ref<Mailbox[]>([])
+const openAILoginProviderId = ref<number | null>(null)
+const openAILoginMailboxId = ref<number | null>(null)
+const openAILoginEmailInput = ref('')
+const openAIEmailOtpOAuthProxyId = ref<number | null>(null)
+const openAIWebOAuthClientId = ref(OPENAI_WEB_EXCEL_CLIENT_ID)
+const openAIWebRTClientId = ref('')
+const openAIWebImportClientId = ref('')
+const openAIWebPendingAccountId = ref<number | null>(null)
+const openAILoginLoadingMail = ref(false)
+const openAILoginMailRequestSeq = ref(0)
+const openAILoginAutoFilledAccountName = ref('')
+const openAILoginAutoFilledEmailInput = ref('')
+type OpenAILoginEmailInputSource = 'empty' | 'account' | 'mailbox' | 'manual'
+const openAILoginEmailInputSource = ref<OpenAILoginEmailInputSource>('empty')
+const oauthInputMethod = ref<AuthInputMethod>('manual')
+const openAIPasswordCredentials = ref<OpenAILoginCredentials>({ totp_mode: 'auto' })
+const openAIPasswordLoginMode = ref<'single' | 'batch'>('single')
+const openAIEmailLoginMode = ref<'single' | 'batch'>('single')
+const handleOpenAIEmailLoginModeKeydown = (event: KeyboardEvent) => {
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+  event.preventDefault()
+  const mode = event.key === 'Home' ? 'single' : event.key === 'End' ? 'batch' : openAIEmailLoginMode.value === 'single' ? 'batch' : 'single'
+  openAIEmailLoginMode.value = mode
+  ;(event.currentTarget as HTMLElement).querySelector<HTMLButtonElement>(`#openai-email-mode-${mode}`)?.focus()
+}
+const openAIBatchCredentialText = ref('')
+const openAIBatchEmailText = ref('')
+const openAIBatchConcurrency = ref<number | string>(5)
+const openAIBatchCredentialForm = ref<InstanceType<typeof AccountBulkLoginCredentialForm> | null>(null)
+const isOpenAIEmailBatchLogin = computed(() => isOpenAILoginCreateFlow.value && oauthInputMethod.value === 'email_otp_oauth' && openAIEmailLoginMode.value === 'batch')
+const isOpenAIBatchLogin = computed(() => isOpenAIEmailBatchLogin.value || (oauthInputMethod.value === 'password_totp' && openAIPasswordLoginMode.value === 'batch'))
+const canStartOpenAIBatchLogin = computed(() =>
+  !props.bulkOperationRunning && !!openAIBatchCredentialForm.value?.valid &&
+  (!isOpenAIEmailBatchLogin.value || (!openAILoginLoadingMail.value && (!openAILoginProviderId.value || !!selectedOpenAILoginProvider.value)))
+)
+const resetOpenAIPasswordLoginDrafts = () => {
+  openAIPasswordCredentials.value = { totp_mode: 'auto' }
+  openAIPasswordLoginMode.value = 'single'
+  openAIEmailLoginMode.value = 'single'
+  openAIBatchCredentialText.value = ''
+  openAIBatchEmailText.value = ''
+  openAIBatchConcurrency.value = 5
+}
+const openAIWebOAuthFlowInitialized = ref(false)
+const openAILoginFlowMode = ref<'create-login' | 'create-oauth'>('create-login')
 const editQuotaLimit = ref<number | null>(null)
 const editQuotaDailyLimit = ref<number | null>(null)
 const editQuotaWeeklyLimit = ref<number | null>(null)
@@ -5017,7 +5086,29 @@ const modelMappings = ref<ModelMapping[]>([])
 const openAICompactModelMappings = ref<ModelMapping[]>([])
 const modelRestrictionMode = ref<'whitelist' | 'mapping'>('whitelist')
 const allowedModels = ref<string[]>([])
+let openAIOAuthAllowedModelsEdited = false
 const upstreamModelsPreviewed = ref(false)
+const normalizeConfiguredModelIDs = (ids: unknown): string[] => {
+  if (!Array.isArray(ids)) return []
+
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const id of ids) {
+    const value = typeof id === 'string' ? id.trim() : ''
+    if (!value || seen.has(value)) continue
+    seen.add(value)
+    out.push(value)
+  }
+  return out
+}
+const openAIOAuthPaidModels = ref<string[]>([])
+const openAIWebImageModels = ref<string[]>([])
+const usesOpenAIWebImageCatalog = computed(() =>
+  isOpenAILoginCreateFlow.value && oauthInputMethod.value !== 'agent_identity'
+)
+const openAIOAuthAvailableModels = computed(() =>
+  usesOpenAIWebImageCatalog.value ? openAIWebImageModels.value : openAIOAuthPaidModels.value
+)
 const DEFAULT_POOL_MODE_RETRY_COUNT = 3
 const MAX_POOL_MODE_RETRY_COUNT = 10
 const DEFAULT_POOL_MODE_RETRY_STATUS_CODES = [401, 403, 429]
@@ -5112,6 +5203,8 @@ const codexFingerprintModeOptions = computed(() => [
   { value: 'session' as CodexFingerprintMode, label: t('admin.accounts.openai.codexFingerprintSession') },
   { value: 'full' as CodexFingerprintMode, label: t('admin.accounts.openai.codexFingerprintFull') },
 ])
+const openaiOAuthImagesBackendEnabled = ref(false)
+let openAIOAuthInventoryRequest = 0
 type AnthropicAPIKeyAuthScheme = 'x_api_key' | 'authorization_bearer'
 const anthropicPassthroughEnabled = ref(false)
 const anthropicAPIKeyAuthScheme = ref<AnthropicAPIKeyAuthScheme>('x_api_key')
@@ -5254,6 +5347,20 @@ function buildAntigravityExtra(): Record<string, unknown> | undefined {
 const buildOpenAICompactModelMapping = () =>
   buildModelMappingObject('mapping', [], openAICompactModelMappings.value)
 
+const applyOpenAICompactModelMapping = (credentials: Record<string, unknown>) => {
+  if (!supportsOpenAICompactConfig.value) {
+    delete credentials.compact_model_mapping
+    return
+  }
+
+  const compactModelMapping = buildOpenAICompactModelMapping()
+  if (compactModelMapping) {
+    credentials.compact_model_mapping = compactModelMapping
+  } else {
+    delete credentials.compact_model_mapping
+  }
+}
+
 const showMixedChannelWarning = ref(false)
 const mixedChannelWarningDetails = ref<{ groupName: string; currentPlatform: string; otherPlatform: string } | null>(
   null
@@ -5322,6 +5429,29 @@ const openAIWSModeOptions = computed(() => [
   { value: OPENAI_WS_MODE_PASSTHROUGH, label: t('admin.accounts.openai.wsModePassthrough') },
   { value: OPENAI_WS_MODE_HTTP_BRIDGE, label: t('admin.accounts.openai.wsModeHttpBridge') }
 ])
+const openAIWebOAuthClientOptions = computed(() => [
+  { value: OPENAI_WEB_EXCEL_CLIENT_ID, label: t('admin.accounts.openaiLogin.oauthClient.excel') },
+  { value: OPENAI_WEB_PLATFORM_CLIENT_ID, label: t('admin.accounts.openaiLogin.oauthClient.platform') },
+  { value: OPENAI_WEB_CHATGPT_CLIENT_ID, label: t('admin.accounts.openaiLogin.oauthClient.chatgpt') }
+])
+const openAIWebRTClientOptions = computed(() => [
+  { value: '', label: t('admin.accounts.openaiLogin.oauthClient.selectRequired') },
+  ...openAIWebOAuthClientOptions.value.filter(option => option.value !== OPENAI_WEB_CHATGPT_CLIENT_ID)
+])
+const openAIWebImportClientOptions = computed(() => [
+  { value: '', label: t('admin.accounts.openaiLogin.oauthClient.automatic') },
+  ...openAIWebOAuthClientOptions.value
+])
+const openAIWebOAuthClientHint = computed(() =>
+  openAIWebOAuthClientId.value === OPENAI_WEB_EXCEL_CLIENT_ID
+    ? t('admin.accounts.openaiLogin.oauthClient.excelHint')
+    : openAIWebOAuthClientId.value === OPENAI_WEB_CHATGPT_CLIENT_ID
+      ? t('admin.accounts.openaiLogin.oauthClient.chatgptHint')
+      : t('admin.accounts.openaiLogin.oauthClient.platformHint')
+)
+const selectedOpenAIWebClientAllowsRefresh = computed(() =>
+  openAIWebOAuthClientId.value !== OPENAI_WEB_CHATGPT_CLIENT_ID
+)
 
 const openaiResponsesWebSocketV2Mode = computed({
   get: () => {
@@ -5343,8 +5473,39 @@ const openAIWSModeHintKey = computed(() =>
   resolveOpenAIWSModeHintKey(openaiResponsesWebSocketV2Mode.value)
 )
 
+const isOpenAIAPIKeyCreateMode = computed(
+  () =>
+    form.platform === 'openai' &&
+    accountCategory.value === 'apikey' &&
+    form.type === 'apikey'
+)
+const usesOpenAIChatCompletionsUpstreamProtocol = computed(
+  () => isOpenAIAPIKeyCreateMode.value && openAIResponsesMode.value === 'force_chat_completions'
+)
+const effectiveOpenAIPassthroughEnabled = computed(() =>
+  form.platform === 'openai' &&
+  (accountCategory.value === 'oauth-based' || accountCategory.value === 'apikey') &&
+  openaiPassthroughEnabled.value &&
+  !usesOpenAIChatCompletionsUpstreamProtocol.value
+)
 const isOpenAIModelRestrictionDisabled = computed(() =>
-  form.platform === 'openai' && openaiPassthroughEnabled.value && !openaiPassthroughModelFilterEnabled.value
+  form.platform === 'openai' && effectiveOpenAIPassthroughEnabled.value && !openaiPassthroughModelFilterEnabled.value
+)
+const isOpenAIOAuthCreateMode = computed(
+  () =>
+    form.platform === 'openai' &&
+    accountCategory.value === 'oauth-based' &&
+    addMethod.value === 'oauth' &&
+    form.type === 'oauth'
+)
+const supportsOpenAICompactConfig = computed(
+  () =>
+    form.platform === 'openai' &&
+    (accountCategory.value === 'oauth-based' || isOpenAIAPIKeyCreateMode.value) &&
+    !usesOpenAIChatCompletionsUpstreamProtocol.value
+)
+const currentOpenAIAccountType = computed<AccountType>(() =>
+  accountCategory.value === 'web' ? 'web' : 'oauth'
 )
 
 const mixedChannelWarningMessageText = computed(() => {
@@ -5442,7 +5603,6 @@ const form = reactive({
   expires_at: null as number | null
 })
 
-// Helper to check if current type needs OAuth flow
 const isOAuthFlow = computed(() => {
   // Antigravity upstream 类型不需要 OAuth 流程
   if (form.platform === 'antigravity' && antigravityAccountType.value === 'upstream') {
@@ -5460,13 +5620,16 @@ const isGrokSSOInputMethod = computed(() => form.platform === 'grok' && oauthFlo
 const isManualInputMethod = computed(() => {
   return oauthFlowRef.value?.inputMethod === 'manual'
 })
+const isAccountNameRequiredOnStep1 = computed(
+  () => !(isOpenAIOAuthCreateFlow.value || isOpenAILoginCreateFlow.value || isOpenAISiwcCreateFlow.value || isGrokSSOInputMethod.value)
+)
 
-const expiresAtInput = computed({
-  get: () => formatDateTimeLocal(form.expires_at),
-  set: (value: string) => {
-    form.expires_at = parseDateTimeLocal(value)
+const resolveDefaultAllowedModels = (platform: string) => {
+  if (platform === 'openai' && (isOpenAIOAuthCreateFlow.value || isOpenAILoginCreateFlow.value)) {
+    return [...openAIOAuthAvailableModels.value]
   }
-})
+  return [...getModelsByPlatform(platform, googleSettingsStore.settings?.antigravity_model_ids)]
+}
 
 const canExchangeCode = computed(() => {
   const authCode = oauthFlowRef.value?.authCode || ''
@@ -5491,24 +5654,7 @@ watch(
   () => props.show,
   (newVal) => {
     if (newVal) {
-      // Load TLS fingerprint profiles
-      adminAPI.tlsFingerprintProfiles.list()
-        .then(profiles => { tlsFingerprintProfiles.value = profiles.map(p => ({ id: p.id, name: p.name })) })
-        .catch(() => { tlsFingerprintProfiles.value = [] })
-      // Modal opened - fill related models
-      allowedModels.value = [...getModelsByPlatform(form.platform)]
-      // Antigravity: 默认使用映射模式并填充默认映射
-      if (form.platform === 'antigravity') {
-        antigravityModelRestrictionMode.value = 'mapping'
-        fetchAntigravityDefaultMappings().then(mappings => {
-          antigravityModelMappings.value = [...mappings]
-        })
-        antigravityWhitelistModels.value = []
-      } else {
-        antigravityWhitelistModels.value = []
-        antigravityModelMappings.value = []
-        antigravityModelRestrictionMode.value = 'mapping'
-      }
+      initializeFormOnOpen()
     } else {
       resetForm()
     }
@@ -5626,6 +5772,7 @@ watch(
       openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
       codexCLIOnlyEnabled.value = false
       codexCLIOnlyAppServerEnabled.value = false
+      codexFingerprintMode.value = 'off'
     }
     if (newPlatform !== 'anthropic') {
       anthropicPassthroughEnabled.value = false
@@ -5638,6 +5785,7 @@ watch(
     headerOverrideRows.value = []
     openAIImagesUrlToB64JsonEnabled.value = false
     openAIImageSizeTiers.value = [...OPENAI_IMAGE_SIZE_TIERS]
+    openAIImageSizeTiersEdited.value = false
     grokOAuthCustomBaseUrlEnabled.value = false
     grokOAuthBaseUrl.value = ''
     // Reset OAuth states
@@ -5657,6 +5805,8 @@ watch(
     if (platform === 'openai' && category !== 'oauth-based') {
       codexCLIOnlyEnabled.value = false
       codexCLIOnlyAppServerEnabled.value = false
+
+      openaiOAuthImagesBackendEnabled.value = false
     }
     if (platform !== 'anthropic' || category !== 'apikey') {
       anthropicPassthroughEnabled.value = false
@@ -5665,6 +5815,35 @@ watch(
     }
   }
 )
+
+watch(
+  [() => props.show, () => form.platform, accountCategory, step, oauthInputMethod],
+  async () => {
+    if (isOpenAIEmailOtpCreateContextActive()) {
+      await loadOpenAILoginProviders()
+    }
+  }
+)
+
+watch(openAILoginProviderId, async (providerId, oldProviderId) => {
+  if (oldProviderId !== undefined && providerId !== oldProviderId) {
+    openAILoginMailboxId.value = null
+    restoreOpenAILoginEmailAfterMailboxProviderChange()
+  }
+  openAILoginMailboxes.value = []
+  if (isOpenAIEmailOtpCreateContextActive() && providerId) {
+    await loadOpenAILoginMailboxes(providerId)
+  }
+})
+
+watch(openAILoginMailboxId, (mailboxId) => {
+  const mailbox = openAILoginMailboxes.value.find((item) => item.id === mailboxId)
+  if (mailbox) {
+    openAILoginEmailInput.value = mailbox.email || mailbox.mailbox || ''
+    openAILoginAutoFilledEmailInput.value = ''
+    openAILoginEmailInputSource.value = 'mailbox'
+  }
+})
 
 watch(
   [() => props.show, () => form.platform, accountCategory],
@@ -5690,24 +5869,165 @@ const handleSelectGeminiOAuthType = (oauthType: 'code_assist' | 'google_one' | '
   geminiOAuthType.value = oauthType
 }
 
-// Auto-fill related models when switching to whitelist mode or changing platform
-watch(
-  [modelRestrictionMode, () => form.platform],
-  ([newMode]) => {
-    if (newMode === 'whitelist') {
-      allowedModels.value = [...getModelsByPlatform(form.platform)]
+const isOpenAIEmailOtpCreateContextActive = () =>
+  props.show &&
+  form.platform === 'openai' &&
+  step.value === 2 &&
+  (accountCategory.value === 'web' ||
+    (accountCategory.value === 'oauth-based' && oauthInputMethod.value === 'email_otp_oauth'))
+
+const loadOpenAILoginProviders = async () => {
+  const requestSeq = ++openAILoginMailRequestSeq.value
+  openAILoginLoadingMail.value = true
+  try {
+    const providers = await listMailProviders()
+    if (requestSeq !== openAILoginMailRequestSeq.value || !isOpenAIEmailOtpCreateContextActive()) return
+    openAILoginProviders.value = providers.filter((provider) => provider.enabled !== false)
+    if (!openAILoginProviderId.value && openAILoginProviders.value.length > 0) {
+      openAILoginProviderId.value = openAILoginProviders.value[0].id
+    } else if (openAILoginProviderId.value && openAILoginProviders.value.some(provider => provider.id === openAILoginProviderId.value)) {
+      await loadOpenAILoginMailboxes(openAILoginProviderId.value)
+    }
+  } catch (error: any) {
+    if (requestSeq !== openAILoginMailRequestSeq.value || !isOpenAIEmailOtpCreateContextActive()) return
+    openAILoginProviders.value = []
+    appStore.showError(error.response?.data?.message || error.response?.data?.detail || error.message || t('admin.accounts.openaiLogin.loadProvidersFailed'))
+  } finally {
+    if (requestSeq === openAILoginMailRequestSeq.value) {
+      openAILoginLoadingMail.value = false
     }
   }
+}
+
+const loadOpenAILoginMailboxes = async (providerId: number) => {
+  const requestSeq = ++openAILoginMailRequestSeq.value
+  openAILoginLoadingMail.value = true
+  try {
+    const mailboxes = await listMailProviderMailboxes(providerId)
+    if (requestSeq !== openAILoginMailRequestSeq.value || !isOpenAIEmailOtpCreateContextActive() || openAILoginProviderId.value !== providerId) return
+    const providerType = openAILoginProviders.value.find(provider => provider.id === providerId)?.type
+    openAILoginMailboxes.value = mailboxes.filter(mailbox => isLoginMailboxEligible(mailbox, providerType))
+  } catch (error: any) {
+    if (requestSeq !== openAILoginMailRequestSeq.value || !isOpenAIEmailOtpCreateContextActive() || openAILoginProviderId.value !== providerId) return
+    openAILoginMailboxes.value = []
+    appStore.showError(error.response?.data?.message || error.response?.data?.detail || error.message || t('admin.accounts.openaiLogin.loadMailboxesFailed'))
+  } finally {
+    if (requestSeq === openAILoginMailRequestSeq.value) {
+      openAILoginLoadingMail.value = false
+    }
+  }
+}
+
+const selectedOpenAILoginMailbox = computed(() =>
+  openAILoginMailboxes.value.find((mailbox) => mailbox.id === openAILoginMailboxId.value) || null
 )
 
-watch(
-  [antigravityModelRestrictionMode, () => form.platform],
-  ([, platform]) => {
-    if (platform !== 'antigravity') return
-    // Antigravity 默认不做限制：白名单留空表示允许所有（包含未来新增模型）。
-    // 如果需要快速填充常用模型，可在组件内点“填充相关模型”。
+const extractEmailFromText = (value: string) => {
+  const match = value.trim().match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i)
+  return match?.[0] || ''
+}
+
+const selectedOpenAILoginEmail = computed(() => {
+  if (requiresMailboxCredentials(selectedOpenAILoginProvider.value?.type)) return matchedOpenAILoginMailbox.value?.email || ''
+  const inputEmail = extractEmailFromText(openAILoginEmailInput.value)
+  if (inputEmail) return inputEmail
+  const mailbox = selectedOpenAILoginMailbox.value
+  return extractEmailFromText(mailbox?.email || mailbox?.mailbox || '')
+})
+
+const applyOpenAIEmailAsAccountName = (email: string) => {
+  const normalizedEmail = extractEmailFromText(email)
+  if (!normalizedEmail) return
+  const currentName = form.name.trim()
+  if (currentName && currentName !== openAILoginAutoFilledAccountName.value) return
+  form.name = normalizedEmail
+  openAILoginAutoFilledAccountName.value = normalizedEmail
+}
+
+const markOpenAILoginEmailManual = () => {
+  openAILoginEmailInputSource.value = openAILoginEmailInput.value.trim() ? 'manual' : 'empty'
+}
+
+const restoreOpenAILoginEmailAfterMailboxProviderChange = () => {
+  if (openAILoginEmailInputSource.value !== 'mailbox') return
+  const accountEmail = extractEmailFromText(form.name)
+  if (accountEmail) {
+    openAILoginEmailInput.value = accountEmail
+    openAILoginAutoFilledEmailInput.value = accountEmail
+    openAILoginEmailInputSource.value = 'account'
+    return
   }
-)
+  openAILoginEmailInput.value = ''
+  openAILoginAutoFilledEmailInput.value = ''
+  openAILoginEmailInputSource.value = 'empty'
+}
+
+const applyAccountNameAsOpenAIEmail = () => {
+  if (!isOpenAIEmailOtpCreateContextActive()) return
+  const accountEmail = extractEmailFromText(form.name)
+  if (!accountEmail) return
+  const currentEmail = openAILoginEmailInput.value.trim()
+  if (currentEmail && openAILoginEmailInputSource.value !== 'account') return
+  openAILoginEmailInput.value = accountEmail
+  openAILoginAutoFilledEmailInput.value = accountEmail
+  openAILoginEmailInputSource.value = 'account'
+  openAILoginMailboxId.value = null
+}
+
+watch(selectedOpenAILoginEmail, (email) => {
+  applyOpenAIEmailAsAccountName(email)
+})
+
+watch([() => form.name, () => props.show, () => form.platform, accountCategory, step, oauthInputMethod], () => {
+  applyAccountNameAsOpenAIEmail()
+  if (isOpenAIEmailOtpCreateContextActive() && !isOpenAILoginCreateFlow.value) {
+    restoreOpenAIEmailOtpOAuthProxySelection()
+  }
+})
+
+const restoreOpenAIEmailOtpOAuthProxySelection = () => {
+  if (openAIEmailOtpOAuthProxyId.value !== null) return
+  const storedProxyId = readStoredOpenAIEmailOtpOAuthProxyId()
+  if (!storedProxyId) return
+  if (props.proxies.length > 0 && !props.proxies.some((proxy) => proxy.id === storedProxyId)) {
+    writeStoredOpenAIEmailOtpOAuthProxyId(null)
+    return
+  }
+  openAIEmailOtpOAuthProxyId.value = storedProxyId
+}
+
+const setOpenAIWebOAuthClient = (clientId: string | number | boolean | null) => {
+  if (typeof clientId !== 'string' || clientId === openAIWebOAuthClientId.value) return
+
+  openaiOAuth.resetState()
+  openAIWebOAuthClientId.value = clientId
+}
+
+const handleOAuthInputMethodUpdate = (method: AuthInputMethod) => {
+  oauthInputMethod.value = method
+  if (isOpenAILoginCreateFlow.value) {
+    openAIWebOAuthFlowInitialized.value = true
+  }
+  if (method === 'email_otp_oauth' || method === 'password_totp') {
+    restoreOpenAIEmailOtpOAuthProxySelection()
+    if (method === 'email_otp_oauth') void loadOpenAILoginProviders()
+    return
+  }
+  openAIEmailOtpOAuthProxyId.value = null
+}
+
+// Auto-fill only untouched OpenAI whitelists when their catalog or identity changes.
+const syncAutomaticModelWhitelist = () => {
+  const openAIFlow = isOpenAIOAuthCreateFlow.value || isOpenAILoginCreateFlow.value
+  if (modelRestrictionMode.value === 'whitelist' &&
+    (!openAIFlow || !openAIOAuthAllowedModelsEdited)) {
+    allowedModels.value = resolveDefaultAllowedModels(form.platform)
+  }
+}
+watch([modelRestrictionMode, () => form.platform, accountCategory], syncAutomaticModelWhitelist)
+watch([oauthInputMethod, openAIOAuthAvailableModels], () => {
+  if (isOpenAIOAuthCreateFlow.value || isOpenAILoginCreateFlow.value) syncAutomaticModelWhitelist()
+})
 
 // Model mapping helpers
 const addModelMapping = () => {
@@ -6099,6 +6419,7 @@ const resetForm = () => {
   headerOverrideRows.value = []
   openAIImagesUrlToB64JsonEnabled.value = false
   openAIImageSizeTiers.value = [...OPENAI_IMAGE_SIZE_TIERS]
+  openAIImageSizeTiersEdited.value = false
   grokOAuthCustomBaseUrlEnabled.value = false
   grokOAuthBaseUrl.value = ''
   interceptWarmupRequests.value = false
@@ -6160,10 +6481,15 @@ const resetForm = () => {
   geminiOAuth.resetState()
   antigravityOAuth.resetState()
   grokOAuth.resetState()
+  oauthInputMethod.value = 'manual'
   oauthFlowRef.value?.reset()
   antigravityMixedChannelConfirmed.value = false
   upstreamModelsPreviewed.value = false
   clearMixedChannelDialog()
+}
+
+if (props.show) {
+  initializeFormOnOpen()
 }
 
 const handleClose = () => {
@@ -6182,19 +6508,22 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
     extra.openai_oauth_responses_websockets_v2_mode = openaiOAuthResponsesWebSocketV2Mode.value
     extra.openai_oauth_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiOAuthResponsesWebSocketV2Mode.value)
   } else if (accountCategory.value === 'apikey') {
-    extra.openai_apikey_responses_websockets_v2_mode = openaiAPIKeyResponsesWebSocketV2Mode.value
-    extra.openai_apikey_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiAPIKeyResponsesWebSocketV2Mode.value)
+    const apiKeyWSMode = usesOpenAIChatCompletionsUpstreamProtocol.value || effectiveOpenAIPassthroughEnabled.value
+      ? OPENAI_WS_MODE_OFF
+      : openaiAPIKeyResponsesWebSocketV2Mode.value
+    extra.openai_apikey_responses_websockets_v2_mode = apiKeyWSMode
+    extra.openai_apikey_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(apiKeyWSMode)
   }
   // 清理兼容旧键，统一改用分类型开关。
   delete extra.responses_websockets_v2_enabled
   delete extra.openai_ws_enabled
-  if (openaiPassthroughEnabled.value) {
+  if (effectiveOpenAIPassthroughEnabled.value) {
     extra.openai_passthrough = true
   } else {
     delete extra.openai_passthrough
     delete extra.openai_oauth_passthrough
   }
-  if (openaiPassthroughEnabled.value && openaiPassthroughModelFilterEnabled.value) {
+  if (effectiveOpenAIPassthroughEnabled.value && openaiPassthroughModelFilterEnabled.value) {
     extra.openai_passthrough_model_filter = true
   } else {
     delete extra.openai_passthrough_model_filter
@@ -6224,7 +6553,7 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
   }
   // 收敛是显式 opt-in：off 即默认值，不落键；device/session/full 必须显式写入，
   // 否则管理员的选择会被当成默认而丢失（#5610）。
-  if (codexFingerprintMode.value !== 'off') {
+  if (accountCategory.value === 'oauth-based' && codexFingerprintMode.value !== 'off') {
     extra.codex_fingerprint_mode = codexFingerprintMode.value
   } else {
     delete extra.codex_fingerprint_mode
@@ -6290,8 +6619,26 @@ const buildAnthropicExtra = (base?: Record<string, unknown>): Record<string, unk
   return Object.keys(extra).length > 0 ? extra : undefined
 }
 
+const resolveAccountCreateName = (
+  name: string,
+  credentials?: Record<string, unknown>,
+  extra?: Record<string, unknown>
+) => {
+  if (name.trim()) return name
+  for (const source of [credentials, extra]) {
+    for (const key of ['email', 'client_email']) {
+      const email = source?.[key]
+      if (typeof email === 'string' && email.trim()) return email.trim()
+    }
+  }
+  return name
+}
+
 // Helper function to create account with mixed channel warning handling
-const doCreateAccount = async (payload: CreateAccountRequest) => {
+const doCreateAccount = async (payload: CreateAccountRequest, isCurrentContext?: () => boolean) => {
+  if (payload.platform === 'openai') {
+    payload.name = resolveAccountCreateName(payload.name, payload.credentials, payload.extra)
+  }
   const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {
     await submitCreateAccount(payload)
   })
@@ -6460,7 +6807,7 @@ const handleOpenAILoginFlowCompleted = () => {
 const handleSubmit = async () => {
   // For OAuth-based type, handle OAuth flow (goes to step 2)
   if (isOAuthFlow.value) {
-    if (!isGrokSSOInputMethod.value && !form.name.trim()) {
+    if (isAccountNameRequiredOnStep1.value && !form.name.trim()) {
       appStore.showError(t('admin.accounts.pleaseEnterAccountName'))
       return
     }
@@ -6699,11 +7046,10 @@ const handleSubmit = async () => {
     }
   }
   if (form.platform === 'openai') {
-    applyOpenAIEndpointCapabilities(credentials)
-    const compactModelMapping = buildOpenAICompactModelMapping()
-    if (compactModelMapping) {
-      credentials.compact_model_mapping = compactModelMapping
+    if (accountCategory.value === 'apikey') {
+      applyOpenAIEndpointCapabilities(credentials)
     }
+    applyOpenAICompactModelMapping(credentials)
   }
 
   // Add pool mode if enabled
@@ -6728,8 +7074,8 @@ const handleSubmit = async () => {
     credentials.custom_error_codes = [...selectedErrorCodes.value]
   }
 
-  // Add header override if enabled for this API-key platform
-  if (isHeaderOverrideCapable(form.platform, 'apikey')) {
+  // Add header override if enabled for the selected account type.
+  if (isHeaderOverrideAvailable.value) {
     if (headerOverrideEnabled.value) {
       const headerError = validateHeaderOverrideRows(headerOverrideRows.value)
       if (headerError) {
@@ -6758,19 +7104,17 @@ const handleSubmit = async () => {
   })
 }
 
-const goBackToBasicInfo = () => {
-  step.value = 1
-  oauth.resetState()
-  openaiOAuth.resetState()
-  geminiOAuth.resetState()
-  antigravityOAuth.resetState()
-  grokOAuth.resetState()
-  oauthFlowRef.value?.reset()
-}
 
 const handleGenerateUrl = async () => {
   if (form.platform === 'openai') {
-    await openaiOAuth.generateAuthUrl(form.proxy_id)
+    if (isOpenAILoginCreateFlow.value) {
+      await openaiOAuth.generateOpenAIWebAuthUrl({
+        proxyId: form.proxy_id,
+        clientId: openAIWebOAuthClientId.value
+      })
+    } else {
+      await openaiOAuth.generateAuthUrl(form.proxy_id)
+    }
   } else if (form.platform === 'gemini') {
     await geminiOAuth.generateAuthUrl(
       form.proxy_id,
@@ -6789,6 +7133,7 @@ const handleGenerateUrl = async () => {
 
 const handleValidateRefreshToken = (rt: string) => {
   if (form.platform === 'openai') {
+    if (isOpenAILoginCreateFlow.value && !selectedOpenAIWebClientAllowsRefresh.value) return
     handleOpenAIValidateRT(rt)
   } else if (form.platform === 'antigravity') {
     handleAntigravityValidateRT(rt)
@@ -6798,11 +7143,8 @@ const handleValidateRefreshToken = (rt: string) => {
 }
 
 const handleValidateSessionToken = (_sessionToken: string) => {
-  // Session token validation removed
+  // Session token validation removed; keep handler for hidden legacy UI wiring.
 }
-
-const formatDateTimeLocal = formatDateTimeLocalInput
-const parseDateTimeLocal = parseDateTimeLocalInput
 
 // Create account and handle success/failure
 const createAccountAndFinish = async (
@@ -6850,12 +7192,7 @@ const createAccountAndFinish = async (
     if (type === 'apikey') {
       applyOpenAIEndpointCapabilities(credentials)
     }
-    const compactModelMapping = buildOpenAICompactModelMapping()
-    if (compactModelMapping) {
-      credentials.compact_model_mapping = compactModelMapping
-    } else {
-      delete credentials.compact_model_mapping
-    }
+    applyOpenAICompactModelMapping(credentials)
   }
   if (platform === 'grok') {
     if (!credentials.base_url) {
@@ -7167,8 +7504,86 @@ const handleGrokAuthorizePassword = async (emailPasswordInput: string) => {
   }
 }
 
+const handleOpenAIWebExchange = async (authCode: string) => {
+  const oauthClient = openaiOAuth
+  if (!authCode.trim()) return
+
+  oauthClient.loading.value = true
+  oauthClient.error.value = ''
+
+  try {
+    const stateToUse = (oauthFlowRef.value?.oauthState || oauthClient.oauthState.value || '').trim()
+    if (!stateToUse) {
+      oauthClient.error.value = t('admin.accounts.oauth.authFailed')
+      appStore.showError(oauthClient.error.value)
+      return
+    }
+
+    let accountId = openAIWebPendingAccountId.value
+    if (!accountId) {
+      const placeholderName = form.name.trim() || 'OpenAI Web Account'
+      const createdAccount = await adminAPI.accounts.create({
+        name: placeholderName,
+        notes: form.notes,
+        platform: 'openai',
+        type: 'web',
+        credentials: { client_id: openAIWebOAuthClientId.value },
+        extra: withAccountExtra(buildOpenAIExtra()),
+        proxy_id: form.proxy_id,
+          proxy_pool_config: effectiveProxyPoolConfig.value,
+        concurrency: form.concurrency,
+        load_factor: form.load_factor ?? undefined,
+        priority: form.priority,
+        rate_multiplier: form.rate_multiplier,
+        group_ids: form.group_ids,
+        expires_at: form.expires_at,
+        auto_pause_on_expired: autoPauseOnExpired.value
+      })
+      accountId = createdAccount?.id ?? null
+      if (!accountId) {
+        oauthClient.error.value = t('admin.accounts.oauth.authFailed')
+        appStore.showError(oauthClient.error.value)
+        return
+      }
+      openAIWebPendingAccountId.value = accountId
+    }
+    if (!accountId) return
+
+    const updatedAccount = await oauthClient.exchangeOpenAIWebAuthCode(
+      accountId,
+      authCode.trim(),
+      oauthClient.sessionId.value,
+      stateToUse,
+      form.proxy_id,
+      openAIWebOAuthClientId.value
+    )
+    if (!updatedAccount) return
+    if (!form.name.trim()) {
+      const emailName = resolveAccountCreateName('', updatedAccount.credentials, updatedAccount.extra)
+      if (emailName) {
+        // This ID belongs only to the account created by this modal's pending flow.
+        await adminAPI.accounts.update(accountId, { name: emailName })
+      }
+    }
+    openAIWebPendingAccountId.value = null
+
+    appStore.showSuccess(t('admin.accounts.accountCreated'))
+    emit('created')
+    handleClose()
+  } catch (error: any) {
+    oauthClient.error.value = error.response?.data?.detail || t('admin.accounts.oauth.authFailed')
+    appStore.showError(oauthClient.error.value)
+  } finally {
+    oauthClient.loading.value = false
+  }
+}
+
 // OpenAI OAuth 授权码兑换
 const handleOpenAIExchange = async (authCode: string) => {
+  if (isOpenAILoginCreateFlow.value) {
+    return handleOpenAIWebExchange(authCode)
+  }
+
   const oauthClient = openaiOAuth
   if (!authCode.trim() || !oauthClient.sessionId.value) return
 
@@ -7204,10 +7619,7 @@ const handleOpenAIExchange = async (authCode: string) => {
       }
     }
     if (shouldCreateOpenAI) {
-      const compactModelMapping = buildOpenAICompactModelMapping()
-      if (compactModelMapping) {
-        credentials.compact_model_mapping = compactModelMapping
-      }
+      applyOpenAICompactModelMapping(credentials)
     }
 
     // 应用临时不可调度配置
@@ -7216,8 +7628,10 @@ const handleOpenAIExchange = async (authCode: string) => {
     }
 
     if (shouldCreateOpenAI) {
+      const accountName = form.name.trim() || tokenInfo.email?.trim() || 'OpenAI OAuth Account'
+      if (!applyCreateHeaderOverrides(credentials, 'openai', 'oauth')) return
       await adminAPI.accounts.create({
-        name: form.name,
+        name: accountName,
         notes: form.notes,
         platform: 'openai',
         type: 'oauth',
@@ -7253,7 +7667,11 @@ const OPENAI_MOBILE_RT_CLIENT_ID = 'app_LlGpXReQgckcGGUo2JrYvtJK'
 const buildOpenAICodexImportCredentialExtras = (): Record<string, unknown> | null => {
   const credentials: Record<string, unknown> = {}
   if (!isOpenAIModelRestrictionDisabled.value) {
-    const modelMapping = buildModelMappingObject(modelRestrictionMode.value, allowedModels.value, modelMappings.value)
+    // Shared Web imports may contain backend-only and Agent Identity entries.
+    // Let each entry use its own catalog unless the user explicitly chose restrictions.
+    const importAllowedModels = isOpenAILoginCreateFlow.value && !openAIOAuthAllowedModelsEdited
+      ? [] : allowedModels.value
+    const modelMapping = buildModelMappingObject(modelRestrictionMode.value, importAllowedModels, modelMappings.value)
     if (modelMapping) {
       credentials.model_mapping = modelMapping
     }
@@ -7286,7 +7704,7 @@ const isAgentIdentityImportContent = (content: string) => {
     const record = value as Record<string, unknown>
     const authMode = record.auth_mode ?? record.authMode
     const agentIdentity = record.agent_identity ?? record.agentIdentity
-    return (typeof authMode === 'string' && authMode.toLowerCase() === 'agentidentity')
+    return (typeof authMode === 'string' && authMode.trim().toLowerCase() === 'agentidentity')
       || (!!agentIdentity && typeof agentIdentity === 'object')
   }
 
@@ -7327,6 +7745,8 @@ const handleOpenAIImportCodexSession = async (content: string) => {
     const extra = buildOpenAICodexImportExtra()
     const result = await adminAPI.accounts.importCodexSession({
       content: trimmed,
+      type: accountCategory.value === 'web' ? 'web' : 'oauth',
+      ...(isOpenAILoginCreateFlow.value && openAIWebImportClientId.value ? { client_id: openAIWebImportClientId.value } : {}),
       name: form.name,
       notes: form.notes || null,
       proxy_id: form.proxy_id,
@@ -7475,6 +7895,9 @@ const handleOpenAIBatchRT = async (refreshTokenInput: string, clientId?: string)
         }
 
         const credentials = oauthClient.buildCredentials(tokenInfo)
+        if (!credentials.refresh_token) {
+          credentials.refresh_token = refreshTokens[i]
+        }
         if (clientId) {
           credentials.client_id = clientId
         }
@@ -7489,24 +7912,21 @@ const handleOpenAIBatchRT = async (refreshTokenInput: string, clientId?: string)
           }
         }
         if (shouldCreateOpenAI) {
-          const compactModelMapping = buildOpenAICompactModelMapping()
-          if (compactModelMapping) {
-            credentials.compact_model_mapping = compactModelMapping
-          }
+          applyOpenAICompactModelMapping(credentials)
         }
 
         // Generate account name; fallback to email if name is empty (ent schema requires NotEmpty)
-        const baseName = form.name || tokenInfo.email || 'OpenAI OAuth Account'
-        const accountName = refreshTokens.length > 1 ? `${baseName} #${i + 1}` : baseName
+        const baseName = form.name.trim() || tokenInfo.email?.trim() || 'OpenAI OAuth Account'
+        const accountName = refreshTokens.length > 1 && (form.name.trim() || !tokenInfo.email?.trim()) ? `${baseName} #${i + 1}` : baseName
 
         if (shouldCreateOpenAI) {
           await adminAPI.accounts.create({
             name: accountName,
             notes: form.notes,
             platform: 'openai',
-            type: 'oauth',
+            type: currentOpenAIAccountType.value,
             credentials,
-            extra: withUpstreamRequestIdHeader(extra),
+            extra: withAccountExtra(extra),
             proxy_id: form.proxy_id,
           proxy_pool_config: effectiveProxyPoolConfig.value,
             concurrency: form.concurrency,
@@ -7551,11 +7971,20 @@ const handleOpenAIBatchRT = async (refreshTokenInput: string, clientId?: string)
   }
 }
 
-// 手动输入 RT（Codex CLI client_id，默认）
-const handleOpenAIValidateRT = (rt: string) => handleOpenAIBatchRT(rt)
+// Web RT requires an explicit issuing client; regular OAuth keeps its default.
+const handleOpenAIValidateRT = (rt: string) => {
+  if (isOpenAILoginCreateFlow.value && ![OPENAI_WEB_PLATFORM_CLIENT_ID, OPENAI_WEB_EXCEL_CLIENT_ID].includes(openAIWebRTClientId.value)) return
+  return handleOpenAIBatchRT(
+    rt,
+    isOpenAILoginCreateFlow.value ? openAIWebRTClientId.value : undefined
+  )
+}
 
 // 手动输入 Mobile RT
-const handleOpenAIValidateMobileRT = (rt: string) => handleOpenAIBatchRT(rt, OPENAI_MOBILE_RT_CLIENT_ID)
+const handleOpenAIValidateMobileRT = (rt: string) => {
+  if (isOpenAILoginCreateFlow.value && !selectedOpenAIWebClientAllowsRefresh.value) return
+  return handleOpenAIBatchRT(rt, OPENAI_MOBILE_RT_CLIENT_ID)
+}
 
 // Antigravity 手动 RT 批量验证和创建
 const handleAntigravityValidateRT = async (refreshTokenInput: string) => {

@@ -40,6 +40,7 @@ export interface BulkAccountFilters {
   platform?: string
   type?: string
   status?: string
+  openai_plan_type?: string
   group?: string
   group_exclude?: string
   group_match?: string
@@ -428,7 +429,7 @@ export async function refreshCredentials(id: number, options?: RefreshCredential
 export async function applyOAuthCredentials(
   id: number,
   payload: {
-    type: 'oauth' | 'setup-token'
+    type: 'oauth' | 'web' | 'setup-token'
     credentials: Record<string, unknown>
     extra?: Record<string, unknown>
   }
@@ -557,7 +558,7 @@ export async function resetTempUnschedulable(id: number): Promise<{ message: str
  */
 export async function generateAuthUrl(
   endpoint: string,
-  config: { proxy_id?: number }
+  config: Record<string, unknown> = {}
 ): Promise<{ auth_url: string; session_id: string }> {
   const { data } = await apiClient.post<{ auth_url: string; session_id: string }>(endpoint, config)
   return data
@@ -571,9 +572,28 @@ export async function generateAuthUrl(
  */
 export async function exchangeCode(
   endpoint: string,
-  exchangeData: { session_id: string; code: string; state?: string; proxy_id?: number }
+  exchangeData: { session_id: string; code: string; state?: string; proxy_id?: number; client_id?: string }
 ): Promise<Record<string, unknown>> {
   const { data } = await apiClient.post<Record<string, unknown>>(endpoint, exchangeData)
+  return data
+}
+
+export interface OpenAIWebOAuthExchangeCodePayload {
+  session_id: string
+  code: string
+  state: string
+  proxy_id?: number
+  client_id?: string
+}
+
+export async function exchangeOpenAIWebOAuthCode(
+  accountId: number,
+  payload: OpenAIWebOAuthExchangeCodePayload
+): Promise<Record<string, unknown>> {
+  const { data } = await apiClient.post<Record<string, unknown>>(
+    `/admin/openai/web/accounts/${accountId}/oauth/exchange-code`,
+    payload
+  )
   return data
 }
 
@@ -879,6 +899,7 @@ export async function exportData(options?: {
     if (platform) params.platform = platform
     if (type) params.type = type
     if (status) params.status = status
+    if (openai_plan_type) params.openai_plan_type = openai_plan_type
     if (group) params.group = group
     if (group_exclude) params.group_exclude = group_exclude
     if (group_match) params.group_match = group_match
@@ -1340,6 +1361,7 @@ export const accountsAPI = {
   syncUpstreamModelsPreview,
   generateAuthUrl,
   exchangeCode,
+  exchangeOpenAIWebOAuthCode,
   refreshOpenAIToken,
   batchCreate,
   batchUpdateCredentials,

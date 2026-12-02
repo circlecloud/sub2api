@@ -132,6 +132,59 @@ func TestExportDataIncludesSecrets(t *testing.T) {
 	require.Equal(t, "secret", resp.Data.Accounts[0].Credentials["token"])
 }
 
+func TestExportDataPreservesWebType(t *testing.T) {
+	router, adminSvc := setupAccountDataRouter()
+
+	adminSvc.accounts = []service.Account{
+		{
+			ID:          31,
+			Name:        "web-account",
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeWeb,
+			Credentials: map[string]any{"email": "login@example.com", "session_token": "secret-session"},
+			Concurrency: 2,
+			Priority:    7,
+			Status:      service.StatusActive,
+		},
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/data?type=web", nil)
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp dataResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, 0, resp.Code)
+	require.Len(t, resp.Data.Accounts, 1)
+	require.Equal(t, service.AccountTypeWeb, resp.Data.Accounts[0].Type)
+	require.Equal(t, "login@example.com", resp.Data.Accounts[0].Credentials["email"])
+	require.Equal(t, "secret-session", resp.Data.Accounts[0].Credentials["session_token"])
+	require.Equal(t, "web", adminSvc.lastListAccounts.filters.AccountType)
+}
+
+func TestExportDataNormalizesOpenAIPlanTypeFilter(t *testing.T) {
+	router, adminSvc := setupAccountDataRouter()
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/data?openai_plan_type=CHATGPTPRO", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "pro", adminSvc.lastListAccounts.filters.OpenAIPlanType)
+}
+
+func TestExportDataRejectsInvalidOpenAIPlanTypeFilter(t *testing.T) {
+	router, adminSvc := setupAccountDataRouter()
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/data?openai_plan_type=enterprise", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Equal(t, 0, adminSvc.lastListAccounts.calls)
+}
+
 func TestExportDataWithoutProxies(t *testing.T) {
 	router, adminSvc := setupAccountDataRouter()
 

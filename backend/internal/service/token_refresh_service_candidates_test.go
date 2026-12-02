@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/imroc/req/v3"
 	"github.com/stretchr/testify/require"
 )
@@ -40,10 +41,6 @@ func (r *tokenRefreshCandidateRepo) ListOAuthRefreshCandidatePage(_ context.Cont
 		if account.ID <= options.AfterID {
 			continue
 		}
-		refreshToken, _ := account.Credentials["refresh_token"].(string)
-		inRetryCooldown := account.TempUnschedulableUntil != nil &&
-			account.TempUnschedulableUntil.After(now) &&
-			strings.HasPrefix(account.TempUnschedulableReason, "token refresh retry exhausted:")
 		platformAllowed := false
 		for _, platform := range options.Platforms {
 			if account.Platform == platform {
@@ -52,7 +49,7 @@ func (r *tokenRefreshCandidateRepo) ListOAuthRefreshCandidatePage(_ context.Cont
 			}
 		}
 		if options.ActiveOnly && account.Status != StatusActive ||
-			account.Type != AccountTypeOAuth ||
+			!refreshableType ||
 			!platformAllowed ||
 			options.RequireRefreshToken && strings.TrimSpace(refreshToken) == "" ||
 			options.ExcludeRetryCooldown && inRetryCooldown {
@@ -112,6 +109,10 @@ func (r *tokenRefreshCandidateRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(
 		return true, nil
 	}
 	return false, nil
+}
+
+func (r *tokenRefreshCandidateRepo) UpdateExtra(context.Context, int64, map[string]any) error {
+	return nil
 }
 
 func (r *tokenRefreshCandidateRepo) SetError(context.Context, int64, string) error {

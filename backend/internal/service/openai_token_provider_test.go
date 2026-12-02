@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
@@ -86,6 +87,7 @@ func (s *openAITokenCacheStub) ReleaseRefreshLock(ctx context.Context, cacheKey 
 
 // openAIAccountRepoStub is a minimal stub implementing only the methods used by OpenAITokenProvider
 type openAIAccountRepoStub struct {
+	mockAccountRepoForGemini
 	account      *Account
 	getErr       error
 	updateErr    error
@@ -107,6 +109,18 @@ func (r *openAIAccountRepoStub) Update(ctx context.Context, account *Account) er
 		return r.updateErr
 	}
 	r.account = account
+	return nil
+}
+
+func (r *openAIAccountRepoStub) UpdateCredentials(ctx context.Context, id int64, credentials map[string]any) error {
+	atomic.AddInt32(&r.updateCalled, 1)
+	if r.updateErr != nil {
+		return r.updateErr
+	}
+	if r.account == nil {
+		r.account = &Account{ID: id, Platform: PlatformOpenAI}
+	}
+	r.account.Credentials = shallowCopyMap(credentials)
 	return nil
 }
 

@@ -215,6 +215,10 @@ func (s *TokenRefreshService) SetAccountRuntimeBlocker(blocker AccountRuntimeBlo
 	s.runtimeBlocker = blocker
 }
 
+func (s *TokenRefreshService) SetOpenAIOAuthRecoveryScheduler(recovery OpenAIOAuthRecoveryScheduler) {
+	s.openAIOAuthRecovery = recovery
+}
+
 func (s *TokenRefreshService) notifyAccountSchedulingBlocked(account *Account, until time.Time, reason string) {
 	if s == nil || s.runtimeBlocker == nil || account == nil {
 		return
@@ -1027,6 +1031,29 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 		// 不可重试错误（invalid_grant/invalid_client 等）直接标记 error 状态并返回
 		if isNonRetryableRefreshError(err) {
 			errorMsg := "Token refresh failed (non-retryable): " + logredact.RedactText(err.Error())
+			if account.Platform == PlatformOpenAI &&
+				account.Type == AccountTypeOAuth &&
+				isOpenAIRefreshTokenUnusableForRecovery(err) &&
+				s.openAIOAuthRecovery != nil {
+				enqueueErr := s.openAIOAuthRecovery.TryEnqueueOpenAIOAuthRecovery(account.ID, "token_refresh_non_retryable")
+				if enqueueErr == nil {
+					until := time.Now().Add(tokenRefreshTempUnschedDuration)
+					reason := fmt.Sprintf("openai oauth recovery queued: %v", err)
+					if setErr := s.accountRepo.SetTempUnschedulable(ctx, account.ID, until, reason); setErr != nil {
+						slog.Warn("token_refresh.set_temp_unschedulable_failed",
+							"account_id", account.ID,
+							"error", setErr,
+						)
+					}
+					s.notifyAccountSchedulingBlocked(account, until, "openai_oauth_recovery_queued")
+					return err
+				}
+				slog.Warn("token_refresh.openai_oauth_recovery_enqueue_failed",
+					"account_id", account.ID,
+					"error", enqueueErr,
+				)
+			}
+
 			isGrokOAuth := account.IsGrokOAuth()
 			if !isGrokOAuth {
 				s.notifyAccountSchedulingBlocked(account, time.Time{}, "token_refresh_non_retryable")

@@ -379,6 +379,10 @@
               :platform="account?.platform || 'anthropic'"
               :account-id="account?.id"
               :show-sync-button="account.platform !== 'grok' || !account.id"
+              :show-upstream-models-button="canFetchUpstreamModels"
+              :upstream-models-loading="fetchingUpstreamModels"
+              @upstream-catalog="acceptExcelUpstreamCatalog"
+              @fetch-upstream-models="fetchUpstreamModelsIntoWhitelist"
               @upstream-sync-finished="refreshGrokDiagnostics"
             />
 
@@ -978,6 +982,10 @@
             :platform="account?.platform || 'anthropic'"
             :account-id="account?.id"
             :show-sync-button="account.platform !== 'grok' || !account.id"
+            :show-upstream-models-button="canFetchUpstreamModels"
+            :upstream-models-loading="fetchingUpstreamModels"
+            @upstream-catalog="acceptExcelUpstreamCatalog"
+            @fetch-upstream-models="fetchUpstreamModelsIntoWhitelist"
             @upstream-sync-finished="refreshGrokDiagnostics"
           />
 
@@ -1959,8 +1967,7 @@
       >
         <div>
           <label class="input-label">{{ t('admin.accounts.concurrency') }}</label>
-          <input v-model.number="form.concurrency" type="number" min="1" class="input"
-            @input="form.concurrency = Math.max(1, form.concurrency || 1)" />
+          <input v-model.number="form.concurrency" type="number" min="0" class="input" data-testid="account-concurrency" @blur="normalizeConcurrency" />
         </div>
         <div>
           <label class="input-label">{{ t('admin.accounts.loadFactor') }}</label>
@@ -2681,7 +2688,7 @@
         </div>
       </div>
 
-      <!-- OpenAI 订阅档位手动覆盖（Plus/Pro/Free），仅 OAuth 非影子账号 -->
+      <!-- OpenAI 订阅档位手动覆盖（Free/K12/Team/Plus/ProLite/Pro），仅 OAuth 非影子账号 -->
       <div
         v-if="account?.platform === 'openai' && account?.type === 'oauth' && !isSparkShadow"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
@@ -2700,7 +2707,7 @@
       </div>
 
       <div
-        v-if="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token' || account?.type === 'apikey')"
+        v-if="supportsOpenAICompactConfig"
         class="border-t border-gray-200 pt-4 dark:border-dark-600 space-y-4"
       >
         <div class="flex items-center justify-between">
@@ -2786,7 +2793,7 @@
       </div>
 
       <div
-        v-if="account?.platform === 'openai'"
+        v-if="account?.platform === 'openai' && !isOpenAILoginAccount && !isShadow"
         class="border-t border-gray-200 pt-4 dark:border-dark-600 space-y-4"
       >
         <div class="space-y-2">
@@ -3459,9 +3466,7 @@ import {
 } from '@/components/account/openaiImageSizeTiers'
 import Toggle from '@/components/common/Toggle.vue'
 import Icon from '@/components/icons/Icon.vue'
-import ProxySelector from '@/components/common/ProxySelector.vue'
 import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
-import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
 import GrokModelDiagnosticsPanel from '@/components/account/GrokModelDiagnosticsPanel.vue'
 import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
@@ -3492,6 +3497,7 @@ import {
   providerNativeProtocols,
   providerRoutesByModel,
   resolveProviderAccountMode,
+  clearHeaderOverride,
   readPlanType,
   resolveOpenCodeAccountMode,
   isCustomGrokBaseUrl,
@@ -3521,6 +3527,7 @@ import {
 import { extractApiErrorMessage, extractI18nErrorMessage } from '@/utils/apiError'
 import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
 import { supportsAccountQuota } from '@/utils/accountQuota'
+import { isOpenAIWebAccount } from '@/utils/openaiWebAccount'
 import { getAccountExpiryTimestamp } from '@/components/account/accountExpiry'
 import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
 import {
@@ -3535,8 +3542,8 @@ import {
   OPENAI_WS_MODE_HTTP_BRIDGE,
   isOpenAIWSModeEnabled,
   resolveOpenAIWSModeHintKey,
+  resolveOpenAIWSModeFromExtra,
   type OpenAIWSMode,
-  resolveOpenAIWSModeFromExtra
 } from '@/utils/openaiWsMode'
 import {
   getPresetMappingsByPlatform,
@@ -3677,7 +3684,18 @@ const baseUrlHint = computed(() => {
   return t('admin.accounts.baseUrlHint')
 })
 
-const antigravityPresetMappings = computed(() => getPresetMappingsByPlatform('antigravity'))
+const formatRawAccountPreview = (value: unknown): string => {
+  try {
+    return JSON.stringify(value ?? {}, null, 2) || ''
+  } catch {
+    return String(value ?? '')
+  }
+}
+
+const rawAccountCredentialsPreview = computed(() => formatRawAccountPreview(props.account?.credentials ?? {}))
+const rawAccountExtraPreview = computed(() => formatRawAccountPreview(props.account?.extra ?? {}))
+
+const antigravityPresetMappings = computed(() => getPresetMappingsByPlatform('antigravity', antigravityAvailableModels.value ?? googleSettingsStore.settings?.antigravity_model_ids))
 const bedrockPresets = computed(() => getPresetMappingsByPlatform('bedrock'))
 
 // Model mapping type
@@ -4161,7 +4179,7 @@ const accountSchedulingThresholdOverrideEnabled = ref(false)
 const accountSchedulingThresholdOverrideValue = ref(100)
 const ACCOUNT_SCHEDULING_THRESHOLD_CREDENTIAL_KEY = 'account_scheduling_threshold'
 const supportsAccountSchedulingThresholdOverride = computed(() =>
-  supportsAccountSchedulingThresholdOverridePlatform(props.account?.platform)
+  supportsAccountSchedulingThresholdOverridePlatform(props.account?.platform, props.account?.type)
 )
 const tempUnschedRules = ref<TempUnschedRuleForm[]>([])
 const getModelMappingKey = createStableObjectKeyResolver<ModelMapping>('edit-model-mapping')
@@ -4209,8 +4227,8 @@ const openaiPassthroughModelFilterEnabled = ref(false)
 // OpenAI Codex namespace 工具摊平兼容开关（仅 OAuth），缺省关闭即原样保留
 const openaiFlattenNamespacesEnabled = ref(false)
 const openAILongContextBillingEnabled = ref(false)
-// OpenAI 订阅档位（Plus / Pro 20x / Pro 5x / Business Standard / Business Premium / Free）手动覆盖值,
-// 存于 credentials.plan_type;'' 表示清空/自动识别
+// OpenAI 八档订阅手动覆盖值，展示标签由 buildPlanTypeOptions 统一生成。
+// 存于 credentials.plan_type；'' 表示清空/自动识别
 const editPlanType = ref<string>('')
 const openAICompactMode = ref<OpenAICompactMode>('auto')
 const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
@@ -4351,7 +4369,7 @@ const openAICompactModeOptions = computed(() => [
   { value: 'force_on', label: t('admin.accounts.openai.compactModeForceOn') },
   { value: 'force_off', label: t('admin.accounts.openai.compactModeForceOff') }
 ])
-// OpenAI 订阅档位手动覆盖选项(清空 + Plus/Pro/Free;别名/自定义值友好显示且保留 canonical)
+// OpenAI 订阅档位手动覆盖选项（含 Team ProLite/Team Pro；别名/自定义值友好显示且保留 raw 值）
 const planTypeOptions = computed(() =>
   buildPlanTypeOptions(editPlanType.value, t('admin.accounts.openai.planTypeClear'))
 )
@@ -4446,8 +4464,30 @@ const normalizeOpenAIResponsesMode = (mode: unknown): OpenAIResponsesMode => {
   }
   return 'auto'
 }
+const isOpenAILoginAccount = computed(() => isOpenAIWebAccount(props.account))
+const usesOpenAIChatCompletionsUpstreamProtocol = computed(() => {
+  if (props.account?.platform !== 'openai' || props.account?.type !== 'apikey') {
+    return false
+  }
+  const extra = props.account?.extra as Record<string, unknown> | undefined
+  return normalizeOpenAIResponsesMode(extra?.openai_responses_mode) === 'force_chat_completions' ||
+    extra?.openai_responses_supported === false
+})
+const showOpenAICompatibilityControls = computed(
+  () => props.account?.platform === 'openai' &&
+    (props.account.type === 'oauth' || props.account.type === 'setup-token' || props.account.type === 'apikey') &&
+    !isOpenAILoginAccount.value &&
+    !usesOpenAIChatCompletionsUpstreamProtocol.value
+)
+const supportsOpenAICompactConfig = computed(() => showOpenAICompatibilityControls.value)
+const effectiveOpenAIPassthroughEnabled = computed(
+  () => props.account?.platform === 'openai' &&
+    !isExcelShadow.value &&
+    openaiPassthroughEnabled.value &&
+    !usesOpenAIChatCompletionsUpstreamProtocol.value
+)
 const isOpenAIModelRestrictionDisabled = computed(() =>
-  props.account?.platform === 'openai' && openaiPassthroughEnabled.value && !openaiPassthroughModelFilterEnabled.value
+  props.account?.platform === 'openai' && effectiveOpenAIPassthroughEnabled.value && !openaiPassthroughModelFilterEnabled.value
 )
 const openAIResponsesStatusKey = computed(() => {
   if (openAIResponsesMode.value === 'force_responses') {
@@ -4607,6 +4647,10 @@ const effectiveProxyPoolConcurrency = computed(() => {
   })
 })
 
+const normalizeNonNegativeFinite = (value: number): number => {
+  const normalized = Number(value)
+  return Number.isFinite(normalized) ? Math.max(0, normalized) : 0
+}
 
 
 const handleUpstreamBillingRateSyncChange = (enabled: boolean) => {
@@ -4703,12 +4747,7 @@ const applyOpenAIModelMappingCredentials = (credentials: Record<string, unknown>
     delete credentials.model_mapping
   }
 
-  const compactModelMapping = buildModelMappingObject('mapping', [], openAICompactModelMappings.value)
-  if (compactModelMapping) {
-    credentials.compact_model_mapping = compactModelMapping
-  } else {
-    delete credentials.compact_model_mapping
-  }
+  applyOpenAICompactModelMapping(credentials)
 }
 
 const syncFormFromAccount = (newAccount: Account | null) => {
@@ -4800,13 +4839,15 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   anthropicPassthroughEnabled.value = false
   anthropicAPIKeyAuthScheme.value = 'x_api_key'
   webSearchEmulationMode.value = 'default'
-  if (newAccount.platform === 'openai' && (newAccount.type === 'oauth' || newAccount.type === 'setup-token' || newAccount.type === 'apikey')) {
-    openaiPassthroughEnabled.value = extra?.openai_passthrough === true || extra?.openai_oauth_passthrough === true
+  if (newAccount.platform === 'openai' && (newAccount.type === 'oauth' || newAccount.type === 'setup-token' || newAccount.type === 'apikey' || isOpenAIWebAccount(newAccount))) {
+    openaiPassthroughEnabled.value =
+      showOpenAICompatibilityControls.value &&
+      (extra?.openai_passthrough === true || extra?.openai_oauth_passthrough === true)
     openaiPassthroughModelFilterEnabled.value = extra?.openai_passthrough_model_filter === true
     openaiFlattenNamespacesEnabled.value =
       newAccount.type === 'oauth' && extra?.openai_responses_flatten_namespaces === true
     const longContextBillingValue = extra?.openai_long_context_billing_enabled
-    openAILongContextBillingEnabled.value = longContextBillingValue === true
+    openAILongContextBillingEnabled.value = !isOpenAIWebAccount(newAccount) && longContextBillingValue === true
     // plan_type 手动覆盖仅 OAuth 有实际调度语义(IsOpenAIChatGPTSubscription 要求 oauth),故只对 oauth 回填
     editPlanType.value = newAccount.type === 'oauth'
       ? readPlanType(newAccount.credentials as Record<string, unknown> | undefined)
@@ -4945,7 +4986,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   loadQuotaControlSettings(newAccount)
 
   loadTempUnschedRules(credentials)
-  loadAccountSchedulingThresholdOverride(newAccount.platform, credentials)
+  loadAccountSchedulingThresholdOverride(newAccount.platform, newAccount.type, credentials)
 
   // Load header override state for eligible account platforms/types
   headerOverrideEnabled.value = false
@@ -5091,6 +5132,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
       selectedErrorCodes.value = []
     }
 
+
   } else if (newAccount.type === 'bedrock' && newAccount.credentials) {
     const bedrockCreds = newAccount.credentials as Record<string, unknown>
     const authMode = (bedrockCreds.auth_mode as string) || 'sigv4'
@@ -5147,6 +5189,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     // Load model mappings for OpenAI/Grok OAuth accounts
     if ((newAccount.platform === 'openai' || newAccount.platform === 'grok') && newAccount.credentials) {
       const oauthCredentials = newAccount.credentials as Record<string, unknown>
+
       loadModelRestrictionFromMapping(oauthCredentials.model_mapping as Record<string, unknown> | undefined)
     } else {
       modelRestrictionMode.value = 'whitelist'
@@ -5412,11 +5455,13 @@ const applyTempUnschedConfig = (credentials: Record<string, unknown>) => {
 }
 
 
-function supportsAccountSchedulingThresholdOverridePlatform(platform: Account['platform'] | undefined) {
-  // 与后端 AllowedSchedulingThresholdPlatforms 共用同一清单（系统设置页也用这份），
-  // 避免前端入口与后端白名单再次漂移。
-  if (!platform) return false
-  return (SCHEDULING_THRESHOLD_PLATFORMS as readonly string[]).includes(platform)
+function supportsAccountSchedulingThresholdOverridePlatform(
+  platform: Account['platform'] | undefined,
+  type: Account['type'] | undefined
+) {
+  if (!platform || !type) return false
+  return !isOpenAIWebAccount({ platform, type }) &&
+    (SCHEDULING_THRESHOLD_PLATFORMS as readonly string[]).includes(platform)
 }
 
 function normalizeAccountSchedulingThresholdOverride(value: unknown): number | null {
@@ -5440,9 +5485,10 @@ function clampAccountSchedulingThresholdOverride(value: unknown): number {
 
 function loadAccountSchedulingThresholdOverride(
   platform: Account['platform'] | undefined,
+  type: Account['type'] | undefined,
   credentials: Record<string, unknown> | undefined
 ) {
-  if (!supportsAccountSchedulingThresholdOverridePlatform(platform)) {
+  if (!supportsAccountSchedulingThresholdOverridePlatform(platform, type)) {
     accountSchedulingThresholdOverrideEnabled.value = false
     accountSchedulingThresholdOverrideValue.value = 100
     return
@@ -5457,9 +5503,10 @@ function loadAccountSchedulingThresholdOverride(
 const applyAccountSchedulingThresholdOverridePatch = (
   credentials: Record<string, unknown>,
   currentCredentials: Record<string, unknown>,
-  platform: Account['platform'] | undefined = props.account?.platform
+  platform: Account['platform'] | undefined = props.account?.platform,
+  type: Account['type'] | undefined = props.account?.type
 ) => {
-  if (!supportsAccountSchedulingThresholdOverridePlatform(platform)) {
+  if (!supportsAccountSchedulingThresholdOverridePlatform(platform, type)) {
     return
   }
   const current = normalizeAccountSchedulingThresholdOverride(
@@ -5776,9 +5823,15 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
   }
 }
 
+const normalizeConcurrency = () => {
+  form.concurrency = normalizeNonNegativeFinite(form.concurrency)
+}
+
 const handleSubmit = async () => {
   if (!props.account) return
   const accountID = props.account.id
+
+  normalizeConcurrency()
 
   if (form.status !== 'active' && form.status !== 'inactive' && form.status !== 'error') {
     appStore.showError(t('admin.accounts.pleaseSelectStatus'))
@@ -5806,7 +5859,11 @@ const handleSubmit = async () => {
     if (lf == null || Number.isNaN(lf) || lf <= 0) {
       updatePayload.load_factor = 0
     }
-    updatePayload.auto_pause_on_expired = autoPauseOnExpired.value
+    if (isOpenAILoginAccount.value) {
+      delete updatePayload.auto_pause_on_expired
+    } else {
+      updatePayload.auto_pause_on_expired = autoPauseOnExpired.value
+    }
     if (props.account.type === 'apikey') {
       if (form.name === props.account.name) delete updatePayload.name
       if (form.notes === (props.account.notes || '')) delete updatePayload.notes
@@ -5889,13 +5946,10 @@ const handleSubmit = async () => {
         newCredentials.model_mapping = currentCredentials.model_mapping
       }
       if (props.account.platform === 'openai') {
-        applyOpenAIEndpointCapabilities(newCredentials)
-        const compactModelMapping = buildModelMappingObject('mapping', [], openAICompactModelMappings.value)
-        if (compactModelMapping) {
-          newCredentials.compact_model_mapping = compactModelMapping
-        } else {
-          delete newCredentials.compact_model_mapping
+        if (props.account.type === 'apikey') {
+          applyOpenAIEndpointCapabilities(newCredentials)
         }
+        applyOpenAICompactModelMapping(newCredentials)
       }
 
       // Add pool mode if enabled
@@ -5929,8 +5983,8 @@ const handleSubmit = async () => {
         delete newCredentials.custom_error_codes
       }
 
-      // Add header override if enabled for this API-key platform
-      if (isHeaderOverrideCapable(props.account.platform, 'apikey')) {
+      // Add header override if enabled for this account type.
+      if (isHeaderOverrideCapable(props.account.platform, props.account.type)) {
         if (headerOverrideEnabled.value) {
           const headerError = validateHeaderOverrideRows(headerOverrideRows.value, {
             allowVariables: headerOverrideAllowVariables.value
@@ -5941,6 +5995,8 @@ const handleSubmit = async () => {
           }
         }
         applyHeaderOverride(newCredentials, headerOverrideEnabled.value, headerOverrideRows.value, 'edit')
+      } else {
+        clearHeaderOverride(newCredentials)
       }
 
       // Add intercept warmup requests setting
@@ -6103,6 +6159,19 @@ const handleSubmit = async () => {
       }
 
       updatePayload.credentials = newCredentials
+    } else if (isOpenAILoginAccount.value) {
+      // OpenAI Web credentials contain backend-only session/cookie secrets. Send only the
+      // editable model mapping delta; the backend preserves omitted sensitive fields.
+      const modelMapping = buildModelRestrictionMapping()
+      const existingCredentials = (props.account.credentials || {}) as Record<string, unknown>
+      updatePayload.type = 'web'
+      if (modelMapping) {
+        updatePayload.credentials = { model_mapping: modelMapping }
+      } else if (existingCredentials.model_mapping) {
+        updatePayload.credentials = { model_mapping: {} }
+      } else {
+        delete updatePayload.credentials
+      }
     } else {
       // For oauth/setup-token types, only update intercept_warmup_requests if changed
       const currentCredentials = (props.account.credentials as Record<string, unknown>) || {}
@@ -6183,8 +6252,7 @@ const handleSubmit = async () => {
       updatePayload.extra = newExtra
     }
 
-    // OpenAI: 手动覆盖订阅档位 plan_type（Plus / Pro 20x / Pro 5x / Business Standard / Business Premium / Free）。
-    // 仅 OAuth 非影子账号：
+    // OpenAI: 手动覆盖八档订阅 plan_type，保留凭据原始值。仅 OAuth 非影子账号：
     // 影子账号凭据由母账号管理(且后端会 sanitize),setup-token 无订阅调度语义。
     if (props.account.platform === 'openai' && props.account.type === 'oauth' && !isSparkShadow.value) {
       const currentCredentials = (updatePayload.credentials as Record<string, unknown>) ||
@@ -6357,18 +6425,21 @@ const handleSubmit = async () => {
         newExtra.openai_oauth_responses_websockets_v2_mode = openaiOAuthResponsesWebSocketV2Mode.value
         newExtra.openai_oauth_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiOAuthResponsesWebSocketV2Mode.value)
       } else if (props.account.type === 'apikey') {
-        newExtra.openai_apikey_responses_websockets_v2_mode = openaiAPIKeyResponsesWebSocketV2Mode.value
-        newExtra.openai_apikey_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiAPIKeyResponsesWebSocketV2Mode.value)
+        const apiKeyWSMode = usesOpenAIChatCompletionsUpstreamProtocol.value
+          ? OPENAI_WS_MODE_OFF
+          : openaiAPIKeyResponsesWebSocketV2Mode.value
+        newExtra.openai_apikey_responses_websockets_v2_mode = apiKeyWSMode
+        newExtra.openai_apikey_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(apiKeyWSMode)
       }
       delete newExtra.responses_websockets_v2_enabled
       delete newExtra.openai_ws_enabled
-      if (openaiPassthroughEnabled.value) {
+      if (effectiveOpenAIPassthroughEnabled.value) {
         newExtra.openai_passthrough = true
       } else {
         delete newExtra.openai_passthrough
         delete newExtra.openai_oauth_passthrough
       }
-      if (openaiPassthroughEnabled.value && openaiPassthroughModelFilterEnabled.value) {
+      if (effectiveOpenAIPassthroughEnabled.value && openaiPassthroughModelFilterEnabled.value) {
         newExtra.openai_passthrough_model_filter = true
       } else {
         delete newExtra.openai_passthrough_model_filter
@@ -6384,10 +6455,10 @@ const handleSubmit = async () => {
       } else {
         newExtra.openai_long_context_billing_enabled = openAILongContextBillingEnabled.value
       }
-      if (openAICompactMode.value === 'auto') {
-        delete newExtra.openai_compact_mode
-      } else {
+      if (supportsOpenAICompactConfig.value && openAICompactMode.value !== 'auto') {
         newExtra.openai_compact_mode = openAICompactMode.value
+      } else {
+        delete newExtra.openai_compact_mode
       }
 		if (props.account.type === 'apikey') {
         if (!openAITextGenerationCapabilityEnabled.value || openAIResponsesMode.value === 'auto') {
@@ -6467,6 +6538,7 @@ const handleSubmit = async () => {
         } else {
           delete newExtra.codex_cli_only_allow_app_server
         }
+        delete newExtra.openai_oauth_images_backend_enabled
       }
 
       // 指纹收敛模式：默认 off（不写入）；device/session/full 是显式 opt-in，

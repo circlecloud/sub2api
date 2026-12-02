@@ -47,3 +47,19 @@ func TestAccountHandlerBulkTargetsOpenAIPlanTypeCompatibility(t *testing.T) {
 		}
 	}
 }
+
+func TestAccountHandlerBulkTargetsRejectInvalidOpenAIPlanType(t *testing.T) {
+	adminSvc := newStubAdminService()
+	router := setupAccountBulkTargetsRouter(adminSvc)
+
+	body, _ := json.Marshal(map[string]any{
+		"openai_plan_type": "enterprise",
+	})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/bulk-update/preview", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Nil(t, adminSvc.lastBulkPreview)
+}

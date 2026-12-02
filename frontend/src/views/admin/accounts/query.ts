@@ -6,6 +6,7 @@ export interface AccountTableParams {
   platform?: string
   type?: string
   status?: string
+  openai_plan_type?: string
   privacy_mode?: string
   has_refresh_token?: string
   group?: string
@@ -32,6 +33,7 @@ const ACTIVE_ACCOUNT_FILTER_KEYS = [
   'type',
   'status',
   'search',
+  'openai_plan_type',
   'privacy_mode',
   'has_refresh_token',
   'last_used_filter',

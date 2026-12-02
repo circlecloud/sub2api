@@ -63,6 +63,68 @@ const mountModal = (state = makeState()) => mount(AccountBulkReauthAuthorization
 })
 
 describe('AccountBulkReauthAuthorizationModal', () => {
+  it('offers an unchecked batch choice beside confirmation only for classified create workspaces', async () => {
+    const state = makeState({
+      mode: 'create', taskKey: 'create:batch:1',
+      workspaceChallenge: { session_id: 'sess-workspace', challenge_id: 'first' },
+      workspaces: [{ id: 'ws-personal', kind: 'personal' }, { id: 'ws-team', kind: 'organization' }]
+    })
+    const wrapper = mountModal(state)
+    const checkbox = () => wrapper.get('[data-testid="openai-login-workspace-reuse"]')
+    expect((checkbox().element as HTMLInputElement).checked).toBe(false)
+    expect(checkbox().element.closest('label')?.textContent).toContain('admin.accounts.openaiLogin.workspace.reuseForBatch')
+    expect(checkbox().element.closest('label')?.parentElement).toBe(wrapper.get('[data-testid="openai-login-workspace-submit"]').element.parentElement)
+    await wrapper.get('[data-testid="openai-login-workspace-submit"]').trigger('click')
+    expect(wrapper.emitted('submit-workspace')).toEqual([['create:batch:1', 'ws-team']])
+    await checkbox().setValue(true)
+    await wrapper.get('[data-testid="openai-login-workspace-submit"]').trigger('click')
+    expect(wrapper.emitted('submit-workspace')?.[1]).toEqual(['create:batch:1', 'ws-team', true])
+    await wrapper.setProps({ state: { ...state, workspaceSubmitting: true } })
+    expect(checkbox().attributes('disabled')).toBeDefined()
+    await wrapper.setProps({ state: { ...state, workspaceChallenge: { session_id: 'sess-workspace', challenge_id: 'next' } } })
+    expect((checkbox().element as HTMLInputElement).checked).toBe(false)
+    await checkbox().setValue(true)
+    await wrapper.setProps({ state: { ...state, taskKey: 'create:batch:2' } })
+    expect((checkbox().element as HTMLInputElement).checked).toBe(false)
+    await checkbox().setValue(true)
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true })
+    expect((checkbox().element as HTMLInputElement).checked).toBe(false)
+    await wrapper.setProps({ state: { ...state, mode: 'reauth' } })
+    expect(wrapper.find('[data-testid="openai-login-workspace-reuse"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="openai-login-workspace-submit"]').trigger('click')
+    expect(wrapper.emitted('submit-workspace')?.at(-1)).toEqual(['create:batch:1', 'ws-team'])
+  })
+
+  it.each([
+    [{ id: 'ws-team' }],
+    [{ id: 'ws-team', kind: null }],
+    [{ id: 'ws-team', kind: 'team' }],
+    [{ id: 'ws-team', kind: 'unknown' }],
+    [{ id: 'ws-team', kind: 'organization' }, { id: 'ws-team', kind: 'organization' }],
+    [{ id: 'ws-team', kind: 'organization' }, { id: 'personal-a', kind: 'personal' }, { id: 'personal-b', kind: 'personal' }],
+    [{ id: 'ws-team', kind: 'organization' }, { id: '', kind: 'organization' }],
+    [{ id: 'ws-team', kind: 'organization' }, { id: 'unclassified' }]
+  ].map((workspaces) => [workspaces]))('keeps ambiguous create candidates on manual selection: %j', (workspaces) => {
+    const wrapper = mountModal(makeState({ mode: 'create', taskKey: 'create:1', workspaces }))
+    expect(wrapper.find('[data-testid="openai-login-workspace-reuse"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="openai-login-workspace-submit"]').exists()).toBe(true)
+  })
+
+  it('keeps close separate from explicit task cancellation and hides cancellation for finished tasks', async () => {
+    const state = makeState({ mode: 'create', taskKey: 'create:cancel:1' })
+    const wrapper = mountModal(state)
+    await wrapper.get('[data-test="base-dialog-close"]').trigger('click')
+    expect(wrapper.emitted('close')).toEqual([[]])
+    expect(wrapper.emitted('cancel')).toBeUndefined()
+    await wrapper.get('[data-testid="openai-login-cancel-task"]').trigger('click')
+    expect(wrapper.emitted('cancel')).toEqual([['create:cancel:1']])
+    for (const status of ['success', 'error', 'unknown', 'skipped'] as const) {
+      await wrapper.setProps({ state: { ...state, status } })
+      expect(wrapper.find('[data-testid="openai-login-cancel-task"]').exists()).toBe(false)
+    }
+  })
+
   it('shows logs and defaults workspace selection to the provided workspace id', async () => {
     const wrapper = mountModal()
 

@@ -230,6 +230,114 @@ func TestAccountRepository_ListAndBulkTargetsFilterByRefreshToken(t *testing.T) 
 	require.Equal(t, []service.BulkAccountTargetRef{{ID: withRefresh.ID, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, QuotaDimension: service.QuotaDimensionGlobal, UpstreamProtocol: service.UpstreamProtocolDefault}}, resolved)
 }
 
+func TestAccountRepository_OpenAIPlanTypeFilterUnifiedSemantics(t *testing.T) {
+	ctx := context.Background()
+	client := newSecuritySecretTestClient(t)
+	repo := newAccountRepositoryWithSQL(client, nil, nil)
+
+	createAccount := func(name, platform, accountType string, credentials map[string]any, parentID *int64) int64 {
+		builder := client.Account.Create().
+			SetName(name).
+			SetPlatform(platform).
+			SetType(accountType).
+			SetStatus(service.StatusActive).
+			SetSchedulable(false).
+			SetCredentials(credentials).
+			SetExtra(map[string]any{})
+		if parentID != nil {
+			builder.SetParentAccountID(*parentID)
+		}
+		account, err := builder.Save(ctx)
+		require.NoError(t, err)
+		return account.ID
+	}
+
+	freeID := createAccount("plan-free", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"plan_type": "free"}, nil)
+	k12ID := createAccount("plan-k12", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"plan_type": " K12 "}, nil)
+	teamID := createAccount("plan-team", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"chatgpt_plan_type": "TEAM"}, nil)
+	plusParentID := createAccount("plan-plus-parent", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"plan_type": " plus "}, nil)
+	plusShadowID := createAccount("plan-plus-shadow", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{}, &plusParentID)
+	proLiteID := createAccount("plan-prolite", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"plan_type": "chatgptprolite"}, nil)
+	businessProLiteID := createAccount("plan-business-prolite", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"plan_type": " SELF_SERVE_BUSINESS_PROLITE "}, nil)
+	businessProLiteParentID := createAccount("plan-business-prolite-parent", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"plan_type": "self_serve_business_prolite"}, nil)
+	businessProLiteShadowID := createAccount("plan-business-prolite-shadow", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{}, &businessProLiteParentID)
+	proID := createAccount("plan-pro", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"chatgpt_plan_type": "chatgptpro"}, nil)
+	businessProID := createAccount("plan-business-pro", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"chatgpt_plan_type": " SELF_SERVE_BUSINESS_PRO "}, nil)
+	businessProParentID := createAccount("plan-business-pro-parent", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"plan_type": "self_serve_business_pro"}, nil)
+	businessProShadowID := createAccount("plan-business-pro-shadow", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{}, &businessProParentID)
+	manualOverrideID := createAccount("plan-manual-override", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"plan_type": "free", "chatgpt_plan_type": "pro"}, nil)
+	abnormalID := createAccount("plan-abnormal", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"plan_type": "abnormal"}, nil)
+	boolPlanFallbackID := createAccount("plan-bool-fallback", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"plan_type": true, "chatgpt_plan_type": " pro "}, nil)
+	numberPlanFallbackID := createAccount("plan-number-fallback", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"plan_type": 42, "chatgpt_plan_type": "chatgptpro"}, nil)
+	objectPlanFallbackID := createAccount("plan-object-fallback", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"plan_type": map[string]any{"name": "free"}, "chatgpt_plan_type": "PRO"}, nil)
+	arrayPlanFallbackID := createAccount("plan-array-fallback", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"plan_type": []any{"free"}, "chatgpt_plan_type": " pro "}, nil)
+	dirtyChildParentID := createAccount("plan-dirty-child-parent", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"plan_type": " TEAM "}, nil)
+	dirtyTypeChildID := createAccount("plan-dirty-type-child", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"plan_type": map[string]any{"name": "free"}, "chatgpt_plan_type": []any{"pro"}}, &dirtyChildParentID)
+	blankChildID := createAccount("plan-blank-child", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"plan_type": "   ", "chatgpt_plan_type": "  "}, &dirtyChildParentID)
+	invalidParentID := createAccount("plan-invalid-parent", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"plan_type": true}, nil)
+	createAccount("plan-invalid-parent-child", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{}, &invalidParentID)
+	k12DetectedParentID := createAccount("plan-k12-detected-parent", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"chatgpt_plan_type": " K12 "}, nil)
+	k12DetectedShadowID := createAccount("plan-k12-detected-shadow", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{}, &k12DetectedParentID)
+	parentOverrideID := createAccount("plan-parent-override", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"plan_type": "free", "chatgpt_plan_type": "team"}, nil)
+	parentOverrideShadowID := createAccount("plan-parent-override-shadow", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{}, &parentOverrideID)
+	dirtyPlanParentID := createAccount("plan-dirty-parent-fallback", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{"plan_type": map[string]any{"name": "free"}, "chatgpt_plan_type": "ChatGPTPro"}, nil)
+	dirtyPlanParentShadowID := createAccount("plan-dirty-parent-fallback-shadow", service.PlatformOpenAI, service.AccountTypeOAuth, map[string]any{}, &dirtyPlanParentID)
+	createAccount("plan-non-openai", service.PlatformAnthropic, service.AccountTypeOAuth, map[string]any{"plan_type": "pro"}, nil)
+	createAccount("plan-non-oauth", service.PlatformOpenAI, service.AccountTypeAPIKey, map[string]any{"plan_type": "pro"}, nil)
+
+	tests := []struct {
+		planType string
+		wantIDs  []int64
+	}{
+		{planType: "free", wantIDs: []int64{freeID, manualOverrideID, parentOverrideID, parentOverrideShadowID}},
+		{planType: "k12", wantIDs: []int64{k12ID, k12DetectedParentID, k12DetectedShadowID}},
+		{planType: "team", wantIDs: []int64{teamID, dirtyChildParentID, dirtyTypeChildID, blankChildID}},
+		{planType: "plus", wantIDs: []int64{plusParentID, plusShadowID}},
+		{planType: "prolite", wantIDs: []int64{proLiteID}},
+		{planType: "self_serve_business_prolite", wantIDs: []int64{businessProLiteID, businessProLiteParentID, businessProLiteShadowID}},
+		{planType: "pro", wantIDs: []int64{proID, boolPlanFallbackID, numberPlanFallbackID, objectPlanFallbackID, arrayPlanFallbackID, dirtyPlanParentID, dirtyPlanParentShadowID}},
+		{planType: "self_serve_business_pro", wantIDs: []int64{businessProID, businessProParentID, businessProShadowID}},
+		{planType: "abnormal", wantIDs: []int64{abnormalID}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.planType, func(t *testing.T) {
+			filter := service.AccountListFilters{OpenAIPlanType: tt.planType}
+			accounts, page, err := repo.ListWithFilters(ctx, pagination.PaginationParams{Page: 1, PageSize: 20, SortBy: "id", SortOrder: "asc"}, filter)
+			require.NoError(t, err)
+			require.Equal(t, int64(len(tt.wantIDs)), page.Total)
+			require.Equal(t, tt.wantIDs, accountIDsFromList(accounts))
+
+			allAccounts, err := repo.ListAllWithFilters(ctx, filter)
+			require.NoError(t, err)
+			allIDs := accountIDsFromList(allAccounts)
+			sort.Slice(allIDs, func(i, j int) bool { return allIDs[i] < allIDs[j] })
+			require.Equal(t, tt.wantIDs, allIDs)
+
+			preview, err := repo.PreviewBulkUpdateTargets(ctx, filter)
+			require.NoError(t, err)
+			require.Equal(t, int64(len(tt.wantIDs)), preview.Count)
+
+			resolved, err := repo.ResolveBulkUpdateTargets(ctx, filter)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantIDs, accountIDsFromTargets(resolved))
+		})
+	}
+
+	schedulable := true
+	rows, err := repo.BulkUpdateByFilter(ctx, service.AccountBulkFilter{OpenAIPlanType: "pro"}, service.AccountBulkUpdate{Schedulable: &schedulable})
+	require.NoError(t, err)
+	require.Equal(t, int64(7), rows)
+	for _, accountID := range []int64{proID, boolPlanFallbackID, numberPlanFallbackID, objectPlanFallbackID, arrayPlanFallbackID, dirtyPlanParentID, dirtyPlanParentShadowID} {
+		updated, err := client.Account.Get(ctx, accountID)
+		require.NoError(t, err)
+		require.True(t, updated.Schedulable)
+	}
+	manualOverride, err := client.Account.Get(ctx, manualOverrideID)
+	require.NoError(t, err)
+	require.False(t, manualOverride.Schedulable, "manual plan_type must prevent chatgpt_plan_type from matching")
+}
+
 func TestAccountRepository_BindGroupsBatch(t *testing.T) {
 	ctx := context.Background()
 	client := newSecuritySecretTestClient(t)

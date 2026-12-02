@@ -48,6 +48,35 @@ type OAuthRefreshCandidatePage struct {
 	HasMore     bool
 }
 
+// AccountLoginCredentialsRepository persists login inputs independently of token
+// snapshots. Omitted fields preserve existing values unless email changes.
+// Callers validate and normalize inputs; one-time codes are never accepted here.
+// This optional capability keeps token-only repository implementations compatible.
+type AccountLoginCredentialsRepository interface {
+	UpdateLoginCredentials(ctx context.Context, id int64, patch map[string]any) error
+	UpdateAccountPreservingLogin(ctx context.Context, account *Account) error
+}
+
+// AccountLoginFinalizationRepository guards upstream results and compensation
+// against concurrent identity or token changes. Finalize updates account with the
+// persisted credentials snapshot, which Restore uses as its compare-and-set input.
+type AccountLoginFinalizationRepository interface {
+	FinalizeAccountPreservingLogin(ctx context.Context, account *Account, expectedEmail string) error
+	RestoreAccountPreservingLogin(ctx context.Context, account *Account, expectedCredentials map[string]any) error
+}
+
+// AccountLoginAuthorizedIdentityRepository records a legacy JWT-derived token identity
+// only while its original credential snapshot is unchanged and no marker exists.
+type AccountLoginAuthorizedIdentityRepository interface {
+	InitializeAccountAuthorizedEmail(ctx context.Context, id int64, authorizedEmail string, expectedCredentials map[string]any) error
+}
+
+// AccountLoginTokenSnapshotRepository commits refresh results only while their
+// input token snapshot is still current, preserving independently saved inputs.
+type AccountLoginTokenSnapshotRepository interface {
+	CompareAndSwapAccountPreservingLogin(ctx context.Context, account *Account, expectedCredentials map[string]any) error
+}
+
 // OAuthRefreshCandidatePager is intentionally narrower than AccountRepository.
 // Production refresh cycles fail closed when the repository does not implement
 // this bounded contract instead of silently falling back to an unpaged scan.
@@ -379,7 +408,7 @@ func (s *AccountService) Create(ctx context.Context, req CreateAccountRequest) (
 
 	// 创建账号
 	account := &Account{
-		Name:        req.Name,
+		Name:        ResolveOpenAIAccountCreateName(req.Platform, req.Name, req.Credentials, req.Extra),
 		Notes:       normalizeAccountNotes(req.Notes),
 		Platform:    req.Platform,
 		Type:        req.Type,

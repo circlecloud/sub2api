@@ -39,3 +39,22 @@ func TestAdminRoutesDoNotRegisterOpenAIPublicLinks(t *testing.T) {
 	require.Contains(t, registeredPaths, "/api/v1/admin/openai/generate-auth-url")
 	require.Contains(t, registeredPaths, "/api/v1/admin/openai/create-from-oauth")
 }
+
+func TestRegisterSettingsRoutesIncludesOpenAIModelListEndpoints(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	adminGroup := router.Group("/api/v1/admin")
+
+	registerSettingsRoutes(adminGroup, &handler.Handlers{
+		Admin: &handler.AdminHandlers{
+			Setting: &handleradmin.SettingHandler{},
+		},
+	}, servermiddleware.StepUpAuthMiddleware(func(c *gin.Context) { c.Next() }))
+
+	routesByMethodPath := make(map[string]struct{}, len(router.Routes()))
+	for _, route := range router.Routes() {
+		routesByMethodPath[route.Method+" "+route.Path] = struct{}{}
+	}
+	require.Contains(t, routesByMethodPath, "GET /api/v1/admin/settings/openai/model-lists/accounts")
+	require.Contains(t, routesByMethodPath, "POST /api/v1/admin/settings/openai/model-lists/sync")
+}

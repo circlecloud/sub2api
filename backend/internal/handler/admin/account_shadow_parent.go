@@ -1,7 +1,7 @@
 package admin
 
 import (
-	"context"
+	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
@@ -19,7 +19,7 @@ func enrichShadowParentInfo(items []AccountWithConcurrency, parents map[int64]*s
 			continue
 		}
 		a.ParentEmail = p.GetCredential("email")
-		a.ParentPlanType = p.GetCredential("plan_type")
+		a.ParentPlanType = p.GetOpenAIPlanType()
 		a.ParentSubscriptionExpiresAt = p.GetCredential("subscription_expires_at")
 		a.ParentChatGPTAccountID = p.GetCredential("chatgpt_account_id")
 		a.ParentPrivacyMode = p.GetExtraString("privacy_mode")

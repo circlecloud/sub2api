@@ -11,6 +11,7 @@
 package repository
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -26,7 +27,9 @@ import (
 	dbpredicate "github.com/Wei-Shaw/sub2api/ent/predicate"
 	dbproxy "github.com/Wei-Shaw/sub2api/ent/proxy"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
@@ -272,7 +275,8 @@ func (r *accountRepository) GetByID(ctx context.Context, id int64) (*service.Acc
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.GetByID(ctx, id)
 	}
-	m, err := r.client.Account.Query().Where(dbaccount.IDEQ(id)).Only(ctx)
+	client := clientFromContext(ctx, r.client)
+	m, err := client.Account.Query().Where(dbaccount.IDEQ(id)).Only(ctx)
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrAccountNotFound, nil)
 	}
@@ -316,6 +320,38 @@ func (r *accountRepository) GetWaitPlanAccount(ctx context.Context, id int64) (*
 		return nil, translatePersistenceError(err, service.ErrAccountNotFound, nil)
 	}
 	return accountEntityToService(m), nil
+}
+
+// WithLockedAccount runs fn in a transaction after reading and locking the
+// latest account row. The lock remains held until fn completes and the
+// transaction commits, so validation and incremental credential updates cannot
+// race with another account edit.
+func (r *accountRepository) WithLockedAccount(ctx context.Context, id int64, fn func(context.Context, *service.Account) error) error {
+	if fn == nil {
+		return errors.New("locked account callback is required")
+	}
+	tx, err := r.client.Tx(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	txCtx := dbent.NewTxContext(ctx, tx)
+	m, err := tx.Client().Account.Query().Where(dbaccount.IDEQ(id)).ForUpdate().Only(txCtx)
+	if err != nil {
+		return translatePersistenceError(err, service.ErrAccountNotFound, nil)
+	}
+	accounts, err := r.accountsToService(txCtx, []*dbent.Account{m})
+	if err != nil {
+		return err
+	}
+	if len(accounts) == 0 {
+		return service.ErrAccountNotFound
+	}
+	if err := fn(txCtx, &accounts[0]); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (r *accountRepository) GetByIDs(ctx context.Context, ids []int64) ([]*service.Account, error) {
@@ -513,6 +549,7 @@ func (r *accountRepository) updateAccount(
 	ctx context.Context,
 	account *service.Account,
 	settings service.AccountBillingSettingsUpdate,
+	loginGuard ...accountLoginUpdateGuard,
 ) error {
 	if account == nil {
 		return nil
@@ -535,6 +572,43 @@ func (r *accountRepository) updateAccount(
 			ctx = dbent.NewTxContext(ctx, tx)
 			client = tx.Client()
 		}
+	}
+
+	if len(loginGuard) > 0 {
+		current, err := client.Account.Query().Where(dbaccount.IDEQ(account.ID)).ForUpdate().Only(ctx)
+		if err != nil {
+			return translatePersistenceError(err, service.ErrAccountNotFound, nil)
+		}
+		guard := loginGuard[0]
+		if guard.email != nil && loginCredentialEmail(current.Credentials) != strings.ToLower(strings.TrimSpace(*guard.email)) {
+			return infraerrors.Conflict("OPENAI_LOGIN_IDENTITY_CHANGED", "account login identity changed during authorization")
+		}
+		if guard.credentials != nil {
+			matches, err := loginTokenSnapshotEqual(current.Credentials, guard.credentials)
+			if err != nil {
+				return err
+			}
+			if !matches {
+				return infraerrors.Conflict("OPENAI_LOGIN_CREDENTIALS_CHANGED", "account credentials changed after authorization")
+			}
+		}
+		merged := mergeCurrentOpenAILoginFields(current.Credentials, account.Credentials)
+		if guard.email != nil && strings.TrimSpace(*guard.email) == "" && loginCredentialEmail(current.Credentials) == "" {
+			if email := loginCredentialEmail(account.Credentials); email != "" {
+				merged["email"] = email
+			}
+		}
+		if guard.preserveAuthorizedIdentity {
+			currentIdentity, _ := current.Credentials["authorized_email"].(string)
+			nextIdentity, _ := merged["authorized_email"].(string)
+			if strings.TrimSpace(currentIdentity) != "" {
+				if strings.TrimSpace(nextIdentity) != "" && !strings.EqualFold(strings.TrimSpace(currentIdentity), strings.TrimSpace(nextIdentity)) {
+					return infraerrors.Conflict("OPENAI_LOGIN_IDENTITY_CHANGED", "authorized token identity changed during refresh")
+				}
+				merged["authorized_email"] = currentIdentity
+			}
+		}
+		account.Credentials = merged
 	}
 
 	updated, err := r.updateLockedAccount(
@@ -908,6 +982,214 @@ func decodeAccountExtraJSON(raw []byte) (any, bool, error) {
 	return value, true, nil
 }
 
+// openAILoginFieldsSQL reads legacy nested fields only when their canonical
+// top-level counterparts are absent. UpdateLoginCredentials migrates them out of
+// session so an identity change cannot revive credentials from the old session.
+const openAILoginFieldsSQL = `jsonb_strip_nulls(jsonb_build_object(
+	'email', COALESCE(credentials -> 'email', credentials #> '{session,email}'),
+	'password', COALESCE(credentials -> 'password', credentials #> '{session,password}'),
+	'totp_secret', COALESCE(credentials -> 'totp_secret', credentials #> '{session,totp_secret}')
+))`
+
+func stripOpenAILoginFieldsSQL(expression string) string {
+	return `((` + expression + `) - 'email' - 'password' - 'totp_secret'
+		#- '{session,email}' #- '{session,password}' #- '{session,totp_secret}')`
+}
+
+// UpdateLoginCredentials accepts only persisted login fields. Omitted fields,
+// including email, are resolved against the current database row.
+func (r *accountRepository) UpdateLoginCredentials(ctx context.Context, id int64, patch map[string]any) error {
+	for key, value := range patch {
+		if key != "email" && key != "password" && key != "totp_secret" {
+			return errors.New("unsupported login credential field")
+		}
+		if _, ok := value.(string); !ok {
+			return errors.New("login credential values must be strings")
+		}
+	}
+	if len(patch) == 0 {
+		return nil
+	}
+	payload, err := json.Marshal(patch)
+	if err != nil {
+		return err
+	}
+	return r.executeLoginCredentialMutation(ctx, id, `
+		UPDATE accounts SET credentials = `+stripOpenAILoginFieldsSQL("COALESCE(credentials, '{}'::jsonb)")+`
+			|| CASE WHEN NOT ($1::jsonb ? 'email') OR lower(btrim(COALESCE(credentials ->> 'email', credentials #>> '{session,email}', '')))
+				= lower(btrim($1::jsonb ->> 'email'))
+				THEN `+openAILoginFieldsSQL+` ELSE '{}'::jsonb END
+			|| $1::jsonb,
+			updated_at = NOW()
+		WHERE id = $2 AND deleted_at IS NULL
+	`, []any{string(payload), id}, service.ErrAccountNotFound)
+}
+
+// InitializeAccountAuthorizedEmail updates only the identity marker; concurrent
+// metadata edits and separately submitted login inputs are never written back.
+func (r *accountRepository) InitializeAccountAuthorizedEmail(ctx context.Context, id int64, authorizedEmail string, expectedCredentials map[string]any) error {
+	authorizedEmail = strings.ToLower(strings.TrimSpace(authorizedEmail))
+	if authorizedEmail == "" || expectedCredentials == nil {
+		return infraerrors.Conflict("OPENAI_LOGIN_CREDENTIALS_CHANGED", "legacy token identity snapshot is required")
+	}
+	payload, err := json.Marshal(expectedCredentials)
+	if err != nil {
+		return err
+	}
+	return r.executeLoginCredentialMutation(ctx, id, `
+		UPDATE accounts SET credentials = COALESCE(credentials, '{}'::jsonb)
+			|| jsonb_build_object('authorized_email', $2::text), updated_at = NOW()
+		WHERE id = $3 AND deleted_at IS NULL
+			AND NULLIF(btrim(credentials ->> 'authorized_email'), '') IS NULL
+			AND `+stripOpenAILoginFieldsSQL("COALESCE(credentials, '{}'::jsonb)")+` = `+stripOpenAILoginFieldsSQL("$1::jsonb")+`
+	`, []any{string(payload), authorizedEmail, id}, infraerrors.Conflict("OPENAI_LOGIN_CREDENTIALS_CHANGED", "legacy token snapshot changed before identity initialization"))
+}
+
+func (r *accountRepository) executeLoginCredentialMutation(ctx context.Context, id int64, query string, args []any, noMatch error) error {
+	var err error
+	baseCtx := ctx
+	contextTx := dbent.TxFromContext(ctx)
+	client := r.client
+	var tx *dbent.Tx
+	if contextTx != nil {
+		client = contextTx.Client()
+	} else if r.client != nil {
+		tx, err = r.client.Tx(ctx)
+		if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+			return err
+		}
+		if tx != nil {
+			defer func() { _ = tx.Rollback() }()
+			ctx = dbent.NewTxContext(ctx, tx)
+			client = tx.Client()
+		}
+	}
+	result, err := client.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return noMatch
+	}
+	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+		return err
+	}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	if contextTx == nil {
+		r.syncSchedulerAccountSnapshot(baseCtx, id)
+	}
+	return nil
+}
+
+// UpdateAccountPreservingLogin preserves the latest login inputs under the same
+// row lock and transaction as account metadata, tokens, and scheduler outbox.
+func (r *accountRepository) UpdateAccountPreservingLogin(ctx context.Context, account *service.Account) error {
+	if account == nil {
+		return nil
+	}
+	email := loginCredentialEmail(account.Credentials)
+	return r.updateAccount(ctx, account, service.AccountBillingSettingsUpdate{RateMultiplier: account.RateMultiplier, SetName: true, SetNotes: true}, accountLoginUpdateGuard{email: &email})
+}
+
+type accountLoginUpdateGuard struct {
+	email                      *string
+	credentials                map[string]any
+	preserveAuthorizedIdentity bool
+}
+
+// FinalizeAccountPreservingLogin binds upstream tokens to the identity that
+// started authorization, while keeping newer secrets for that same identity.
+func (r *accountRepository) FinalizeAccountPreservingLogin(ctx context.Context, account *service.Account, expectedEmail string) error {
+	if account == nil {
+		return service.ErrAccountNilInput
+	}
+	// Empty is a real observed identity for imported token-only Web accounts.
+	// It matches only another empty identity, never a concurrently saved email.
+	return r.updateAccount(ctx, account, service.AccountBillingSettingsUpdate{RateMultiplier: account.RateMultiplier, SetName: true, SetNotes: true}, accountLoginUpdateGuard{email: &expectedEmail})
+}
+
+// RestoreAccountPreservingLogin compensates only while the token snapshot still
+// belongs to this request. Login inputs saved independently are always retained.
+func (r *accountRepository) RestoreAccountPreservingLogin(ctx context.Context, account *service.Account, expectedCredentials map[string]any) error {
+	if account == nil {
+		return service.ErrAccountNilInput
+	}
+	if expectedCredentials == nil {
+		return infraerrors.Conflict("OPENAI_LOGIN_CREDENTIALS_CHANGED", "authorization credential snapshot is required")
+	}
+	return r.updateAccount(ctx, account, service.AccountBillingSettingsUpdate{RateMultiplier: account.RateMultiplier, SetName: true, SetNotes: true}, accountLoginUpdateGuard{credentials: expectedCredentials})
+}
+
+// CompareAndSwapAccountPreservingLogin applies the same token-snapshot guard to
+// refresh results as compensation, without interpreting saved login inputs as
+// the identity of tokens that may have been authorized before those inputs changed.
+func (r *accountRepository) CompareAndSwapAccountPreservingLogin(ctx context.Context, account *service.Account, expectedCredentials map[string]any) error {
+	if account == nil {
+		return service.ErrAccountNilInput
+	}
+	if expectedCredentials == nil {
+		return infraerrors.Conflict("OPENAI_LOGIN_CREDENTIALS_CHANGED", "refresh credential snapshot is required")
+	}
+	return r.updateAccount(ctx, account, service.AccountBillingSettingsUpdate{RateMultiplier: account.RateMultiplier, SetName: true, SetNotes: true}, accountLoginUpdateGuard{
+		credentials: expectedCredentials, preserveAuthorizedIdentity: true,
+	})
+}
+
+func loginCredentialEmail(credentials map[string]any) string {
+	if email, ok := credentials["email"].(string); ok {
+		return strings.ToLower(strings.TrimSpace(email))
+	}
+	session, _ := credentials["session"].(map[string]any)
+	email, _ := session["email"].(string)
+	return strings.ToLower(strings.TrimSpace(email))
+}
+
+func loginTokenSnapshotEqual(current, expected map[string]any) (bool, error) {
+	left, err := json.Marshal(mergeCurrentOpenAILoginFields(nil, current))
+	if err != nil {
+		return false, err
+	}
+	right, err := json.Marshal(mergeCurrentOpenAILoginFields(nil, expected))
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(left, right), nil
+}
+
+func mergeCurrentOpenAILoginFields(current, next map[string]any) map[string]any {
+	merged := copyJSONMap(next)
+	if merged == nil {
+		merged = make(map[string]any)
+	}
+	currentSession, _ := current["session"].(map[string]any)
+	if session, ok := merged["session"].(map[string]any); ok {
+		session = copyJSONMap(session)
+		for _, key := range []string{"email", "password", "totp_secret"} {
+			delete(session, key)
+		}
+		merged["session"] = session
+	}
+	for _, key := range []string{"email", "password", "totp_secret"} {
+		delete(merged, key)
+		if value, ok := current[key]; ok {
+			merged[key] = value
+		} else if value, ok := currentSession[key]; ok {
+			merged[key] = value
+		}
+	}
+	return merged
+}
+
+// UpdateCredentials checks the authorized token identity independently of saved
+// login inputs. Legacy rows without a token identity use their observed email.
 func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, credentials map[string]any) error {
 	payload, err := json.Marshal(normalizeJSONMap(credentials))
 	if err != nil {
@@ -934,7 +1216,18 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 	result, err := client.ExecContext(ctx, `
 		UPDATE accounts
 		SET
-			credentials = $1::jsonb,
+			credentials = CASE
+				WHEN platform = 'openai' AND `+openAISiwcFlowSQL+`
+				THEN COALESCE(credentials, '{}'::jsonb) || `+openAISiwcConfigurationSQL("$1::jsonb")+`
+				ELSE CASE WHEN platform = 'openai'
+					AND NULLIF(btrim(COALESCE(credentials ->> 'email', credentials #>> '{session,email}', '')), '') IS NOT NULL
+				THEN `+stripOpenAILoginFieldsSQL("$1::jsonb")+` || `+openAILoginFieldsSQL+`
+				ELSE $1::jsonb
+			END || CASE
+				WHEN platform = 'openai' AND NULLIF(btrim(credentials ->> 'authorized_email'), '') IS NOT NULL
+				THEN jsonb_build_object('authorized_email', credentials -> 'authorized_email')
+				ELSE '{}'::jsonb
+			END END,
 			extra = CASE
 				-- 正确性依赖（非防御）：OpenCode 分支必须先于 Ollama 分支求值。两分支
 				-- 的 WHEN 并不互斥：Ollama 分支的守卫是宽谓词——NOT(ollamaMatch(old)
@@ -1000,6 +1293,15 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 			END,
 			updated_at = NOW()
 		WHERE id = $2 AND deleted_at IS NULL
+				WHEN NULLIF(btrim(credentials ->> 'authorized_email'), '') IS NOT NULL
+				THEN lower(btrim(credentials ->> 'authorized_email')) = lower(btrim(COALESCE(
+					NULLIF(btrim($1::jsonb ->> 'authorized_email'), ''),
+					$1::jsonb ->> 'email', $1::jsonb #>> '{session,email}', '')))
+				ELSE NULLIF(btrim(COALESCE(credentials ->> 'email', credentials #>> '{session,email}', '')), '') IS NULL
+					OR lower(btrim(COALESCE(credentials ->> 'email', credentials #>> '{session,email}', '')))
+						= lower(btrim(COALESCE(NULLIF(btrim($1::jsonb ->> 'authorized_email'), ''),
+							$1::jsonb ->> 'email', $1::jsonb #>> '{session,email}', '')))
+				END)
 	`, string(payload), id)
 	if err != nil {
 		return err
@@ -1009,6 +1311,13 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 		return err
 	}
 	if affected == 0 {
+		exists, err := client.Account.Query().Where(dbaccount.IDEQ(id)).Exist(ctx)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return infraerrors.Conflict("OPENAI_LOGIN_IDENTITY_CHANGED", "account login identity changed during token update")
+		}
 		return service.ErrAccountNotFound
 	}
 	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
@@ -1375,14 +1684,15 @@ func (r *accountRepository) ListActive(ctx context.Context) ([]service.Account, 
 }
 
 func (r *accountRepository) ListOAuthRefreshCandidatePage(ctx context.Context, options service.OAuthRefreshPageOptions) (*service.OAuthRefreshCandidatePage, error) {
-	if r.sql == nil {
-		return nil, errors.New("account repository SQL executor not configured")
+	limit := options.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 1000 {
+		limit = 1000
 	}
 	if len(options.Platforms) == 0 {
-		return nil, errors.New("oauth refresh candidate platforms cannot be empty")
-	}
-	if options.Limit <= 0 || options.Limit > 1000 {
-		return nil, errors.New("oauth refresh candidate page limit must be between 1 and 1000")
+		return &service.OAuthRefreshCandidatePage{}, nil
 	}
 
 	// (cond) IS NOT TRUE 把 NULL 和 FALSE 都视为"可被刷新"。直接写
@@ -1399,40 +1709,69 @@ func (r *accountRepository) ListOAuthRefreshCandidatePage(ctx context.Context, o
 	// covered by the status = 'active' filter (error accounts drop out), and
 	// accounts whose refresh actually fails are rate-limited by the
 	// ExcludeRetryCooldown clause below.
-	query := `
+	var query strings.Builder
+	query.WriteString(`
 		SELECT id
 		FROM accounts
 		WHERE deleted_at IS NULL
 			AND platform = ANY($1)
-			AND id > $2`
+			AND id > $2
+	`)
 	if options.ActiveOnly {
-		query += `
-			AND status = 'active'`
+		query.WriteString(" AND status = 'active'\n")
 	}
 	if options.IncludeSetupToken {
-		query += `
-			AND type IN ('oauth', 'setup-token')`
+		query.WriteString(`
+			AND (
+				type IN ('oauth', 'setup-token')
+				OR (
+					platform = 'openai'
+					AND type = 'web'
+				)
+			)
+		`)
 	} else {
-		query += `
-			AND type = 'oauth'`
+		query.WriteString(" AND type = 'oauth'\n")
 	}
+	args := []any{pq.Array(options.Platforms), options.AfterID, limit}
 	if options.RequireRefreshToken {
-		query += `
-			AND credentials ? 'refresh_token'
-			AND btrim(credentials->>'refresh_token') <> ''`
+		query.WriteString(`
+			AND (
+				(
+					type IN ('oauth', 'setup-token')
+					AND credentials ? 'refresh_token'
+					AND btrim(credentials->>'refresh_token') <> ''
+				)
+				OR (
+					platform = 'openai'
+					AND type = 'web'
+					AND btrim(COALESCE(
+						NULLIF(credentials->>'refresh_token', ''),
+						NULLIF(credentials->'session'->>'refresh_token', ''),
+						''
+					)) <> ''
+					AND btrim(COALESCE(
+						NULLIF(credentials->>'client_id', ''),
+						NULLIF(credentials->'session'->>'client_id', ''),
+						''
+					)) <> $4
+				)
+			)
+		`)
+		args = append(args, openaipkg.ChatGPTWebOAuthClientID)
 	}
 	if options.ExcludeRetryCooldown {
-		query += `
+		query.WriteString(`
 			AND (
 				temp_unschedulable_until > NOW()
 				AND temp_unschedulable_reason LIKE 'token refresh retry exhausted:%'
-			) IS NOT TRUE`
+			) IS NOT TRUE
+		`)
 	}
-	query += `
-		ORDER BY id ASC
-		LIMIT $3`
+	query.WriteString(" ORDER BY id ASC LIMIT $3")
 
-	rows, err := r.sql.QueryContext(ctx, query, pq.Array(options.Platforms), options.AfterID, options.Limit)
+	rows, err := r.sql.QueryContext(ctx, query.String(), args...)
+
 	if err != nil {
 		return nil, err
 	}
@@ -1471,7 +1810,7 @@ func (r *accountRepository) ListOAuthRefreshCandidatePage(ctx context.Context, o
 	}
 	page := &service.OAuthRefreshCandidatePage{
 		Accounts: out,
-		HasMore:  len(ids) == options.Limit,
+		HasMore:  len(ids) == limit,
 	}
 	if len(ids) > 0 {
 		page.NextAfterID = ids[len(ids)-1]
@@ -2011,10 +2350,12 @@ func (r *accountRepository) ClearError(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
-	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue clear error failed: account=%d err=%v", id, err)
 	}
-	r.syncSchedulerAccountSnapshot(ctx, id)
+	if dbent.TxFromContext(ctx) == nil {
+		r.syncSchedulerAccountSnapshot(ctx, id)
+	}
 	return nil
 }
 
@@ -2098,56 +2439,55 @@ func (r *accountRepository) BindGroups(ctx context.Context, accountID int64, gro
 	if err != nil {
 		return err
 	}
-	// 使用事务保证删除旧绑定与创建新绑定的原子性
-	tx, err := r.client.Tx(ctx)
-	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
-		return err
-	}
 
-	var txClient *dbent.Client
-	if err == nil {
-		defer func() { _ = tx.Rollback() }()
-		txClient = tx.Client()
+	contextTx := dbent.TxFromContext(ctx)
+	client := r.client
+	var tx *dbent.Tx
+	if contextTx != nil {
+		client = contextTx.Client()
 	} else {
-		// 已处于外部事务中（ErrTxStarted），复用当前 client
-		txClient = r.client
-	}
-	if err := lockLiveGroups(ctx, txClient, groupIDs); err != nil {
-		return err
-	}
-
-	if _, err := txClient.AccountGroup.Delete().Where(dbaccountgroup.AccountIDEQ(accountID)).Exec(ctx); err != nil {
-		return err
-	}
-
-	if len(groupIDs) == 0 {
-		if tx != nil {
-			return tx.Commit()
+		tx, err = r.client.Tx(ctx)
+		if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+			return err
 		}
-		return nil
+		if tx != nil {
+			defer func() { _ = tx.Rollback() }()
+			ctx = dbent.NewTxContext(ctx, tx)
+			client = tx.Client()
+		}
 	}
-
-	builders := make([]*dbent.AccountGroupCreate, 0, len(groupIDs))
-	for i, groupID := range groupIDs {
-		builders = append(builders, txClient.AccountGroup.Create().
-			SetAccountID(accountID).
-			SetGroupID(groupID).
-			SetPriority(i+1),
-		)
-	}
-
-	if _, err := txClient.AccountGroup.CreateBulk(builders...).Save(ctx); err != nil {
+	if err := lockLiveGroups(ctx, client, groupIDs); err != nil {
 		return err
 	}
 
+	if _, err := client.AccountGroup.Delete().Where(dbaccountgroup.AccountIDEQ(accountID)).Exec(ctx); err != nil {
+		return err
+	}
+	if len(groupIDs) > 0 {
+		builders := make([]*dbent.AccountGroupCreate, 0, len(groupIDs))
+		for i, groupID := range groupIDs {
+			builders = append(builders, client.AccountGroup.Create().
+				SetAccountID(accountID).
+				SetGroupID(groupID).
+				SetPriority(i+1),
+			)
+		}
+		if _, err := client.AccountGroup.CreateBulk(builders...).Save(ctx); err != nil {
+			return err
+		}
+	}
+
+	payload := buildSchedulerGroupPayload(mergeGroupIDs(existingGroupIDs, groupIDs))
+	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountGroupsChanged, &accountID, nil, payload); err != nil {
+		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue bind groups failed: account=%d err=%v", accountID, err)
+	}
 	if tx != nil {
 		if err := tx.Commit(); err != nil {
 			return err
 		}
 	}
-	payload := buildSchedulerGroupPayload(mergeGroupIDs(existingGroupIDs, groupIDs))
-	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountGroupsChanged, &accountID, nil, payload); err != nil {
-		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue bind groups failed: account=%d err=%v", accountID, err)
+	if contextTx == nil {
+		r.deleteSchedulerAccountSnapshot(ctx, accountID)
 	}
 	return nil
 }
@@ -2719,7 +3059,8 @@ func (r *accountRepository) ClearTempUnschedulable(ctx context.Context, id int64
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.ClearTempUnschedulable(ctx, id)
 	}
-	_, err := r.sql.ExecContext(ctx, `
+	client := clientFromContext(ctx, r.client)
+	_, err := client.ExecContext(ctx, `
 		UPDATE accounts
 		SET temp_unschedulable_until = NULL,
 			temp_unschedulable_reason = NULL,
@@ -2730,10 +3071,12 @@ func (r *accountRepository) ClearTempUnschedulable(ctx context.Context, id int64
 	if err != nil {
 		return err
 	}
-	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue clear temp unschedulable failed: account=%d err=%v", id, err)
 	}
-	r.syncSchedulerAccountSnapshot(ctx, id)
+	if dbent.TxFromContext(ctx) == nil {
+		r.syncSchedulerAccountSnapshot(ctx, id)
+	}
 	return nil
 }
 
@@ -2741,7 +3084,8 @@ func (r *accountRepository) ClearRateLimit(ctx context.Context, id int64) error 
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.ClearRateLimit(ctx, id)
 	}
-	_, err := r.client.Account.Update().
+	client := clientFromContext(ctx, r.client)
+	_, err := client.Account.Update().
 		Where(dbaccount.IDEQ(id)).
 		ClearRateLimitedAt().
 		ClearRateLimitResetAt().
@@ -2750,10 +3094,12 @@ func (r *accountRepository) ClearRateLimit(ctx context.Context, id int64) error 
 	if err != nil {
 		return err
 	}
-	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue clear rate limit failed: account=%d err=%v", id, err)
 	}
-	r.syncSchedulerAccountSnapshot(ctx, id)
+	if dbent.TxFromContext(ctx) == nil {
+		r.syncSchedulerAccountSnapshot(ctx, id)
+	}
 	return nil
 }
 
@@ -2778,8 +3124,11 @@ func (r *accountRepository) ClearAntigravityQuotaScopes(ctx context.Context, id 
 	if affected == 0 {
 		return service.ErrAccountNotFound
 	}
-	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue clear quota scopes failed: account=%d err=%v", id, err)
+	}
+	if dbent.TxFromContext(ctx) == nil {
+		r.syncSchedulerAccountSnapshot(ctx, id)
 	}
 	return nil
 }
@@ -2805,10 +3154,12 @@ func (r *accountRepository) ClearModelRateLimits(ctx context.Context, id int64) 
 	if affected == 0 {
 		return service.ErrAccountNotFound
 	}
-	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue clear model rate limit failed: account=%d err=%v", id, err)
 	}
-	r.syncSchedulerAccountSnapshot(ctx, id)
+	if dbent.TxFromContext(ctx) == nil {
+		r.syncSchedulerAccountSnapshot(ctx, id)
+	}
 	return nil
 }
 
@@ -3752,6 +4103,7 @@ func (r *accountRepository) loadProxies(ctx context.Context, proxyIDs []int64) (
 }
 
 func (r *accountRepository) loadAccountGroups(ctx context.Context, accountIDs []int64) (map[int64][]*service.Group, map[int64][]int64, map[int64][]service.AccountGroup, error) {
+	client := clientFromContext(ctx, r.client)
 	groupsByAccount := make(map[int64][]*service.Group)
 	groupIDsByAccount := make(map[int64][]int64)
 	accountGroupsByAccount := make(map[int64][]service.AccountGroup)

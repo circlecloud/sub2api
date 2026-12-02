@@ -17,6 +17,7 @@ type bulkUpdateTargetRequest struct {
 	Platform          string `json:"platform"`
 	Type              string `json:"type"`
 	Status            string `json:"status"`
+	OpenAIPlanType    string `json:"openai_plan_type"`
 	Group             string `json:"group"`
 	GroupExclude      string `json:"group_exclude"`
 	GroupMatch        string `json:"group_match"`
@@ -39,6 +40,7 @@ func (r bulkUpdateTargetRequest) filter() *BulkUpdateAccountFilters {
 		Platform:          r.Platform,
 		Type:              r.Type,
 		Status:            r.Status,
+		OpenAIPlanType:    r.OpenAIPlanType,
 		Group:             r.Group,
 		GroupExclude:      r.GroupExclude,
 		GroupMatch:        r.GroupMatch,

@@ -18,6 +18,7 @@ import {
 } from '@/composables/useOpenAILoginFlowStream'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import { isOpenAIWebAccount } from '@/utils/openaiWebAccount'
+import { matchOpenAIWorkspaceSelection, resolveOpenAIWorkspaceSelection, type OpenAIWorkspaceSelection } from '@/utils/openaiWorkspace'
 import { useAppStore } from '@/stores/app'
 import type { Account, AccountPlatform, AccountType } from '@/types'
 
@@ -179,6 +180,12 @@ interface BulkLoginTask {
   payload?: Record<string, unknown>
   cancelled?: boolean
   secrets: Set<string>
+}
+
+interface BulkWorkspaceInteraction {
+  waiting: Promise<void>
+  valid: boolean
+  succeeded: boolean
 }
 
 interface BatchTestSummary {

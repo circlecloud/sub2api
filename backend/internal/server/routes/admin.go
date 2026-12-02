@@ -482,6 +482,65 @@ func registerOpenAIOAuthRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		openai.POST("/accounts/:id/reset-quota", h.Admin.OpenAIOAuth.ResetQuota)
 		openai.POST("/accounts/:id/referrals/refresh", h.Admin.OpenAIOAuth.RefreshReferrals)
 		openai.POST("/accounts/:id/referrals/invite", h.Admin.OpenAIOAuth.SendReferralInvite)
+
+		registerOpenAIWebLoginRoutes(openai.Group("/web"), h)
+		registerOpenAIWebLoginRoutes(openai.Group("/login"), h)
+	}
+}
+
+func registerOpenAIWebLoginRoutes(group *gin.RouterGroup, h *handler.Handlers) {
+	group.POST("/start", h.Admin.OpenAILogin.Start)
+	group.POST("/create", h.Admin.OpenAILogin.Create)
+	group.POST("/create/stream", h.Admin.OpenAILogin.CreateStream)
+	group.POST("/create-oauth", h.Admin.OpenAILogin.CreateOAuth)
+	group.POST("/create-oauth/stream", h.Admin.OpenAILogin.CreateOAuthStream)
+	group.POST("/complete", h.Admin.OpenAILogin.Complete)
+	group.POST("/sessions/:id/submit-otp", h.Admin.OpenAILogin.SubmitOTP)
+	group.POST("/sessions/:id/select-workspace", h.Admin.OpenAILogin.SelectWorkspace)
+	group.POST("/sessions/:id/submit-credentials", h.Admin.OpenAILogin.SubmitCredentials)
+	group.POST("/sessions/:id/cancel", h.Admin.OpenAILogin.Cancel)
+	group.POST("/submit-otp", h.Admin.OpenAILogin.SubmitOTP)
+	group.POST("/select-workspace", h.Admin.OpenAILogin.SelectWorkspace)
+	group.POST("/submit-credentials", h.Admin.OpenAILogin.SubmitCredentials)
+	group.POST("/cancel", h.Admin.OpenAILogin.Cancel)
+	group.POST("/accounts/:id/refresh", h.Admin.OpenAILogin.RefreshAccount)
+	group.POST("/accounts/:id/oauth/exchange-code", h.Admin.OpenAILogin.ExchangeWebOAuthCode)
+	group.POST("/accounts/:id/reauthorize", h.Admin.OpenAILogin.ReauthorizeAccount)
+	group.POST("/accounts/:id/reauthorize/stream", h.Admin.OpenAILogin.ReauthorizeAccountStream)
+	group.POST("/accounts/:id/reauthorize-oauth", h.Admin.OpenAILogin.ReauthorizeOAuth)
+	group.POST("/accounts/:id/reauthorize-oauth/stream", h.Admin.OpenAILogin.ReauthorizeOAuthStream)
+	group.POST("/accounts/:id/convert-to-oauth", h.Admin.OpenAILogin.ConvertToOAuth)
+	group.POST("/accounts/:id/convert-to-oauth/stream", h.Admin.OpenAILogin.ConvertToOAuthStream)
+}
+
+func registerMailCodeRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	mailServices := admin.Group("/mail-services")
+	{
+		providers := mailServices.Group("/providers")
+		{
+			providers.GET("", h.Admin.MailCode.ListProviders)
+			providers.GET("/default", h.Admin.MailCode.GetDefaultProvider)
+			providers.POST("", h.Admin.MailCode.CreateProvider)
+			providers.GET("/:provider_id", h.Admin.MailCode.GetProvider)
+			providers.PUT("/:provider_id", h.Admin.MailCode.UpdateProvider)
+			providers.DELETE("/:provider_id", h.Admin.MailCode.DeleteProvider)
+			providers.POST("/:provider_id/test", h.Admin.MailCode.TestProvider)
+			providers.POST("/:provider_id/set-default", h.Admin.MailCode.SetDefaultProvider)
+
+			mailboxes := providers.Group("/:provider_id/mailboxes")
+			{
+				mailboxes.GET("", h.Admin.MailCode.ListMailboxes)
+				mailboxes.POST("", h.Admin.MailCode.CreateMailbox)
+				mailboxes.POST("/import", h.Admin.MailCode.ImportMailboxes)
+				mailboxes.GET("/:mailbox_id", h.Admin.MailCode.GetMailbox)
+				mailboxes.PUT("/:mailbox_id", h.Admin.MailCode.UpdateMailbox)
+				mailboxes.DELETE("/:mailbox_id", h.Admin.MailCode.DeleteMailbox)
+				mailboxes.POST("/:mailbox_id/bind-account", h.Admin.MailCode.BindMailboxAccount)
+				mailboxes.POST("/:mailbox_id/unbind-account", h.Admin.MailCode.UnbindMailboxAccount)
+				mailboxes.GET("/:mailbox_id/messages", h.Admin.MailCode.ListMessages)
+				mailboxes.GET("/:mailbox_id/messages/:message_id", h.Admin.MailCode.GetMessage)
+			}
+		}
 	}
 }
 

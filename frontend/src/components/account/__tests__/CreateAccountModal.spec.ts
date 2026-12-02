@@ -636,6 +636,23 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     ])
   })
 
+  it('explains future Excel shadow inheritance only in the OpenAI login creation flow', async () => {
+    const wrapper = mountModal()
+    expect(wrapper.find('[data-testid="excel-temp-unsched-create-hint"]').exists()).toBe(false)
+    await selectButtonByText(wrapper, 'OpenAI')
+    await wrapper.get('[data-testid="openai-login-type-option"]').trigger('click')
+    expect(wrapper.get('[data-testid="excel-temp-unsched-create-hint"]').text()).toBe('admin.accounts.tempUnschedulable.excelCreateHint')
+    const setup = (wrapper.vm as any).$.setupState
+    setup.tempUnschedEnabled = false
+    const credentials = { access_token: 'test', temp_unschedulable_enabled: true, temp_unschedulable_rules: [{ error_code: 429 }] }
+    expect(setup.applyTempUnschedConfig(credentials)).toBe(true)
+    expect(credentials).toEqual({ access_token: 'test' })
+    await selectButtonByText(wrapper, 'API Key')
+    expect(wrapper.find('[data-testid="excel-temp-unsched-create-hint"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('admin.accounts.tempUnschedulable.hint')
+    wrapper.unmount()
+  })
+
   it('creates an explicit transport status 0 temporary-unschedulable rule', async () => {
     const wrapper = mountModal()
     await selectButtonByText(wrapper, 'OpenAI')

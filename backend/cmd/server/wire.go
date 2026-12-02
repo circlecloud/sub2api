@@ -95,6 +95,7 @@ func provideCleanup(
 	apiKeyService *service.APIKeyService,
 	authCacheInvalidationWorker *service.AuthCacheInvalidationWorker,
 	schedulerSnapshot *service.SchedulerSnapshotService,
+	openAIOAuthRecoveryQueue *service.OpenAIOAuthRecoveryQueue,
 	tokenRefresh *service.TokenRefreshService,
 	accountExpiry *service.AccountExpiryService,
 	cnProviderBalanceCheck *service.CNProviderBalanceCheckService,
@@ -264,6 +265,12 @@ func provideCleanup(
 			{"GeminiCachedContentService", func() error {
 				if geminiCachedContent != nil {
 					geminiCachedContent.Stop()
+				}
+				return nil
+			}},
+			{"OpenAIOAuthRecoveryQueue", func() error {
+				if openAIOAuthRecoveryQueue != nil {
+					openAIOAuthRecoveryQueue.Stop()
 				}
 				return nil
 			}},

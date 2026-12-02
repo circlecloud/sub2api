@@ -4,6 +4,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { useAccountBulkOperations } from '../useAccountBulkOperations'
 import type { Account } from '@/types'
+import type { OpenAIWorkspaceOption, RunOpenAILoginFlowStreamOptions } from '@/composables/useOpenAILoginFlowStream'
+import type { OpenAILoginCreateSettings, OpenAILoginCredentialRow, OpenAILoginEmailRow } from '@/composables/useOpenAILogin'
 import { adminAPI } from '@/api/admin'
 
 const {
@@ -232,6 +234,12 @@ const makeCredentialRow = (line = 1): OpenAILoginCredentialRow => ({
   totp_mode: 'auto'
 })
 
+const makeEmailRow = (line = 1, mailboxId?: number): OpenAILoginEmailRow => ({
+  line,
+  email: `new-${line}@example.com`,
+  ...(mailboxId === undefined ? {} : { mailbox_id: mailboxId })
+})
+
 const createOptions = (rows = [makeCredentialRow()]) => ({
   mode: 'create' as const,
   rows,
@@ -260,6 +268,7 @@ describe('useAccountBulkOperations bulk create', () => {
     const rows = [makeCredentialRow()]
     const visibility: boolean[] = []
     const stop = watch(harness.bulk.showBulkReauthOptions, value => visibility.push(value), { flush: 'sync' })
+    runOpenAILoginFlowStreamMock.mockResolvedValue({ account: existingAccount })
 
     expect(harness.bulk.startBulkCreate(settings, rows, 1)).toBe(true)
     expect(harness.bulk.startBulkCreate(settings, rows, 1)).toBe(false)
@@ -270,9 +279,123 @@ describe('useAccountBulkOperations bulk create', () => {
       payload: { concurrency: 8, priority: 3, group_ids: [4, 5], oauth_proxy_id: 12, mail_provider_id: 7, login_method: 'password_totp' }
     })
     await flushPromises()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ id: 'bulk-create', success: 1, failed: 0, unknown: 0, processed: 1 })
+    expect(harness.bulk.bulkReauthFlowStates.value[0]).toMatchObject({ status: 'success', accountId: existingAccount.id })
+    expect(harness.bulk.progressItems.value[0].logs).toEqual([expect.objectContaining({
+      status: 'success', accountId: existingAccount.id, message: 'admin.accounts.openaiLogin.batchCreate.logSuccess'
+    })])
+    expect(harness.updated).toEqual([existingAccount])
+    expect(harness.reload).toHaveBeenCalledTimes(1)
     expect(rows[0].password).toBe(' private-1 + / ')
     expect(visibility).not.toContain(true)
     stop()
+    harness.wrapper.unmount()
+  })
+
+  it.each([undefined, ' Shared email account '])('creates Web email rows with isolated mailbox and configuration snapshots: %j', async (name) => {
+    const harness = mountHarness([])
+    const extra = { openai_image_size_tiers: ['1K', '2K'] }
+    const settings = makeCreateSettings({ name, mail_provider_id: 7, extra })
+    const rows: OpenAILoginEmailRow[] = [
+      { ...makeCredentialRow(2), mailbox_id: 102 },
+      makeEmailRow(4, 104),
+      makeEmailRow(6)
+    ]
+    const finish: Array<() => void> = []
+    runOpenAILoginFlowStreamMock.mockImplementation((options: RunOpenAILoginFlowStreamOptions) => new Promise((resolve) => {
+      const id = 500 + finish.length
+      finish.push(() => resolve({ account: makeAccount({ id, name: String(options.payload?.email) }) }))
+    }))
+
+    expect(harness.bulk.startBulkCreate(settings, rows, 1, 'email_otp')).toBe(true)
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(1)
+    extra.openai_image_size_tiers.push('4K')
+    settings.group_ids.push(99)
+    settings.client_id = 'changed-client'
+    settings.mail_provider_id = 99
+    settings.proxy_id = 99
+    settings.oauth_proxy_id = 99
+    settings.name = 'Changed account name'
+    rows[1].email = 'changed@example.com'
+    rows[1].mailbox_id = 999
+    for (let index = 0; index < rows.length; index++) {
+      const options = runOpenAILoginFlowStreamMock.mock.calls[index][0] as RunOpenAILoginFlowStreamOptions
+      const email = `new-${[2, 4, 6][index]}@example.com`
+      expect(options.path).toBe('/admin/openai/login/create/stream')
+      expect(options.payload).toEqual({
+        email,
+        name: name?.trim() || email,
+        ...(index < 2 ? { mailbox_id: [102, 104][index] } : {}),
+        extra: { openai_image_size_tiers: ['1K', '2K'] },
+        mail_provider_id: 7,
+        client_id: 'web-client',
+        proxy_id: 11,
+        oauth_proxy_id: 12,
+        concurrency: 8,
+        priority: 3,
+        group_ids: [4, 5]
+      })
+      expect(harness.bulk.bulkReauthFlowStates.value[index].accountName).toBe(name?.trim() || email)
+      finish[index]()
+      await flushPromises()
+    }
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(3)
+    expect(apiPostMock).not.toHaveBeenCalled()
+    expect(getByIdMock).not.toHaveBeenCalled()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ total: 3, success: 3, failed: 0, unknown: 0 })
+    expect(harness.updated.map(account => account.id)).toEqual([500, 501, 502])
+    harness.wrapper.unmount()
+  })
+
+  it('validates email rows and optional mailbox IDs while keeping password creation credential-bound', () => {
+    const harness = mountHarness([])
+    const settings = makeCreateSettings()
+    const invalidRows: OpenAILoginEmailRow[][] = [
+      [],
+      [{ ...makeEmailRow(), line: 0 }],
+      [{ ...makeEmailRow(), line: 1.5 }],
+      [{ ...makeEmailRow(), email: 'invalid' }],
+      [{ ...makeEmailRow(), email: 'invalid,@example.com' }],
+      [makeEmailRow(), { ...makeEmailRow(2), email: 'NEW-1@EXAMPLE.COM' }],
+      ...[0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1].map(mailboxId => [makeEmailRow(1, mailboxId)])
+    ]
+    for (const rows of invalidRows) expect(harness.bulk.startBulkCreate(settings, rows, 1, 'email_otp')).toBe(false)
+    expect(harness.bulk.startBulkCreate(settings, [makeEmailRow()], 1)).toBe(false)
+    expect(harness.bulk.startBulkCreate(makeCreateSettings({ mode: 'create-oauth' }), [makeEmailRow()], 1, 'email_otp')).toBe(false)
+    expect(harness.bulk.bulkReauthTarget.value).toBeNull()
+    expect(harness.bulk.showBulkReauthOptions.value).toBe(false)
+    expect(runOpenAILoginFlowStreamMock).not.toHaveBeenCalled()
+    harness.wrapper.unmount()
+  })
+
+  it('binds manual email OTP and workspace challenges to their tasks while releasing waiting slots', async () => {
+    const harness = mountHarness([])
+    runOpenAILoginFlowStreamMock.mockImplementation(async (options: RunOpenAILoginFlowStreamOptions) => {
+      const email = options.payload?.email
+      if (email === 'new-1@example.com') {
+        await options.onOTPRequired?.('email-session', { session_id: 'email-session', challenge_id: 'email-challenge', verification_type: 'email_otp' })
+      } else if (email === 'new-2@example.com') {
+        await options.onWorkspaceRequired?.('workspace-session', [{ id: 'personal' }, { id: 'team' }], { session_id: 'workspace-session', challenge_id: 'workspace-challenge' })
+      }
+      return { account: makeAccount({ id: email === 'new-1@example.com' ? 601 : email === 'new-2@example.com' ? 602 : 603 }) }
+    })
+    expect(harness.bulk.startBulkCreate(makeCreateSettings(), [makeEmailRow(1), makeEmailRow(2), makeEmailRow(3)], 1, 'email_otp')).toBe(true)
+    await flushPromises()
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(3)
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 1, needsAction: 2, processed: 1 })
+    const [otpTask, workspaceTask] = harness.bulk.bulkReauthFlowStates.value
+    expect(otpTask).toMatchObject({ status: 'needs_action', otpSessionId: 'email-session', otpChallenge: { challenge_id: 'email-challenge', verification_type: 'email_otp' } })
+    expect(workspaceTask).toMatchObject({ status: 'needs_action', workspaceSessionId: 'workspace-session', workspaceChallenge: { challenge_id: 'workspace-challenge' } })
+    await harness.bulk.submitBulkReauthOTP(workspaceTask.taskKey!, '123456')
+    expect(apiPostMock).not.toHaveBeenCalled()
+    await harness.bulk.submitBulkReauthOTP(otpTask.taskKey!, '123456')
+    expect(apiPostMock).toHaveBeenCalledWith('/admin/openai/login/sessions/email-session/submit-otp', { code: '123456', challenge_id: 'email-challenge', verification_type: 'email_otp' }, { signal: expect.any(AbortSignal) })
+    await harness.bulk.submitBulkReauthWorkspace(workspaceTask.taskKey!, 'team')
+    expect(apiPostMock).toHaveBeenCalledWith('/admin/openai/login/sessions/workspace-session/select-workspace', { workspace_id: 'team', challenge_id: 'workspace-challenge' }, { signal: expect.any(AbortSignal) })
+    await flushPromises()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 3, needsAction: 0, failed: 0, unknown: 0 })
+    expect(harness.bulk.bulkReauthorizing.value).toBe(false)
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(3)
     harness.wrapper.unmount()
   })
 
@@ -402,9 +525,50 @@ describe('useAccountBulkOperations bulk create', () => {
   })
 
   it.each([
+    'INVALID_REQUEST',
+    'OPENAI_LOGIN_INVALID_TOTP_SECRET',
+    'OPENAI_LOGIN_IDENTITY_CONFLICT',
+    'OPENAI_LOGIN_PROXY_NOT_FOUND',
+    'OPENAI_LOGIN_MAILBOX_EMAIL_MISMATCH',
+    'OPENAI_LOGIN_INTERACTION_EXPIRED',
+    'OPENAI_LOGIN_PASSWORD_REJECTED',
+    'OPENAI_LOGIN_TOTP_REJECTED',
+    'OPENAI_LOGIN_TO_OAUTH_AUTHORIZATION_FAILED',
+    'OPENAI_LOGIN_TO_OAUTH_TOKEN_EXCHANGE_FAILED'
+  ])('keeps pre-persistence %s failures visible and retryable for both create paths', async (reason) => {
+    for (const mode of ['create-login', 'create-oauth'] as const) {
+      const harness = mountHarness([])
+      const row = makeCredentialRow()
+      const message = `${reason}: login rejected ${encodeURIComponent(row.password)} ${row.totp_secret} JBSWY3DPEHPK3PXP`
+      runOpenAILoginFlowStreamMock.mockReset().mockRejectedValue(streamFailure(reason, message))
+      harness.bulk.openBulkCreateOptions(makeCreateSettings({ mode }))
+      expect(harness.bulk.confirmBulkReauthOptions(createOptions([row]))).toBe(true)
+      await flushPromises()
+      expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledWith(expect.objectContaining({
+        path: mode === 'create-oauth' ? '/admin/openai/login/create-oauth/stream' : '/admin/openai/login/create/stream'
+      }))
+      expect(harness.bulk.progressItems.value[0]).toMatchObject({ status: 'error', failed: 1, unknown: 0, processed: 1 })
+      expect(harness.bulk.progressItems.value[0].logs).toEqual([expect.objectContaining({
+        status: 'error', message: `${reason}: login rejected [REDACTED] [REDACTED] [REDACTED]`
+      })])
+      expect(harness.bulk.bulkReauthFlowStates.value[0].status).toBe('error')
+      expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ operationId: 'bulk-create', count: 1, canRetry: true, needsCredentials: true })
+      const visible = JSON.stringify([harness.bulk.progressItems.value, harness.bulk.bulkReauthFlowStates.value])
+      for (const secret of [row.password, encodeURIComponent(row.password), row.totp_secret, 'JBSWY3DPEHPK3PXP']) expect(visible).not.toContain(secret)
+      expect(harness.reload).not.toHaveBeenCalled()
+      harness.wrapper.unmount()
+    }
+  })
+
+  it.each([
     ['pre-persistence validation', streamFailure('OPENAI_LOGIN_INVALID_EMAIL'), 'error', 1, 0],
     ['generic server failure', streamFailure('INTERNAL_SERVER_ERROR'), 'unknown', 0, 1],
+    ['post-create group configuration failure', streamFailure('OPENAI_LOGIN_GROUP_REPO_NOT_CONFIGURED'), 'unknown', 0, 1],
+    ['post-create group validation failure', streamFailure('GROUP_NOT_FOUND'), 'unknown', 0, 1],
+    ['generic OAuth update failure', streamFailure('OPENAI_LOGIN_TO_OAUTH_UPDATE_FAILED'), 'unknown', 0, 1],
+    ['credential persistence failure', streamFailure('OPENAI_LOGIN_CREDENTIAL_SAVE_FAILED'), 'unknown', 0, 1],
     ['connection interruption after result', streamFailure('OPENAI_LOGIN_CONNECTION_INTERRUPTED'), 'unknown', 0, 1],
+    ['server cancellation', streamFailure('OPENAI_LOGIN_CANCELLED'), 'unknown', 0, 1],
     ['unstructured failure', new Error('Request failed'), 'unknown', 0, 1],
     ['untrusted reason', Object.assign(new Error('invalid'), { reason: 'OPENAI_LOGIN_INVALID_EMAIL' }), 'unknown', 0, 1],
     ['mismatched terminal reason', Object.assign(streamFailure('OPENAI_LOGIN_PASSWORD_REJECTED'), { reason: 'OPENAI_LOGIN_TOTP_REJECTED' }), 'unknown', 0, 1],
@@ -418,8 +582,211 @@ describe('useAccountBulkOperations bulk create', () => {
     await flushPromises()
     expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 0, failed, unknown, processed: 1 })
     expect(harness.bulk.bulkReauthFlowStates.value[0].status).toBe(status)
+    if (['unstructured failure', 'untrusted reason', 'mismatched terminal reason', 'nonterminal event'].includes(label)) {
+      expect(harness.bulk.progressItems.value[0].logs?.[0].message).toBe('admin.accounts.openaiLogin.batchCreate.streamIncomplete')
+    } else {
+      expect(harness.bulk.progressItems.value[0].logs?.[0].message).toContain(failure.message)
+    }
+    if (unknown) {
+      expect(harness.bulk.progressItems.value[0].logs?.[0].message).toContain('admin.accounts.openaiLogin.batchCreate.streamIncomplete')
+      expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ count: 1, canRetry: true, needsCredentials: true })
+    }
     expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(1)
     expect(harness.reload).toHaveBeenCalledTimes(unknown ? 1 : 0)
+  })
+
+  it.each([
+    ['create-login', 'INTERNAL_SERVER_ERROR'],
+    ['create-oauth', 'INTERNAL_SERVER_ERROR'],
+    ['create-login', 'OPENAI_LOGIN_GROUP_REPO_NOT_CONFIGURED'],
+    ['create-oauth', 'OPENAI_LOGIN_GROUP_REPO_NOT_CONFIGURED'],
+    ['create-login', 'OPENAI_LOGIN_TO_OAUTH_UPDATE_FAILED'],
+    ['create-oauth', 'OPENAI_LOGIN_TO_OAUTH_UPDATE_FAILED']
+  ] as const)('retains redacted %s server errors for user-initiated retry: %s', async (mode, reason) => {
+    const harness = mountHarness([])
+    const row = makeCredentialRow()
+    runOpenAILoginFlowStreamMock.mockRejectedValue(streamFailure(reason, `Server result uncertain: ${reason}; ${encodeURIComponent(row.password)} ${row.totp_secret} JBSWY3DPEHPK3PXP`))
+    harness.bulk.openBulkCreateOptions(makeCreateSettings({ mode }))
+    expect(harness.bulk.confirmBulkReauthOptions(createOptions([row]))).toBe(true)
+    await flushPromises()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ status: 'unknown', unknown: 1, failed: 0, processed: 1 })
+    expect(harness.bulk.progressItems.value[0].logs).toEqual([expect.objectContaining({
+      status: 'unknown', message: `Server result uncertain: ${reason}; [REDACTED] [REDACTED] [REDACTED]\nadmin.accounts.openaiLogin.batchCreate.streamIncomplete`
+    })])
+    expect(harness.bulk.bulkReauthFlowStates.value[0].status).toBe('unknown')
+    const visible = JSON.stringify([harness.bulk.progressItems.value, harness.bulk.bulkReauthFlowStates.value, harness.bulk.bulkOperationRetryState.value])
+    for (const secret of [row.password, encodeURIComponent(row.password), row.totp_secret, 'JBSWY3DPEHPK3PXP']) expect(visible).not.toContain(secret)
+    expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ count: 1, canRetry: true, needsCredentials: true })
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(1)
+    harness.wrapper.unmount()
+  })
+
+  it('uses a safe unknown fallback for untrusted credential-bearing response text', async () => {
+    const response = [
+      JSON.stringify({ access_token: 'unsubmitted-access-token', refresh_token: 'unsubmitted-refresh-token' }),
+      'Upstream response Authorization: Bearer unsubmitted-bearer',
+      'Upstream response Set-Cookie: session=unsubmitted-cookie',
+      'Upstream response access_token=unsubmitted-text-token'
+    ].join('\n')
+    for (const mode of ['create-login', 'create-oauth'] as const) {
+      const harness = mountHarness([])
+      runOpenAILoginFlowStreamMock.mockReset().mockRejectedValue(new Error(response))
+      harness.bulk.openBulkCreateOptions(makeCreateSettings({ mode }))
+      expect(harness.bulk.confirmBulkReauthOptions(createOptions())).toBe(true)
+      await flushPromises()
+      expect(harness.bulk.progressItems.value[0]).toMatchObject({ status: 'unknown', unknown: 1, failed: 0 })
+      expect(harness.bulk.progressItems.value[0].logs?.[0].message).toBe('admin.accounts.openaiLogin.batchCreate.streamIncomplete')
+      expect(harness.bulk.bulkReauthFlowStates.value[0].status).toBe('unknown')
+      expect(JSON.stringify([harness.bulk.progressItems.value, harness.bulk.bulkReauthFlowStates.value])).not.toContain('unsubmitted-')
+      expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ count: 1, canRetry: true, needsCredentials: true })
+      expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(1)
+      harness.wrapper.unmount()
+    }
+  })
+
+  it.each(['create-login', 'create-oauth'] as const)('redacts trusted %s terminal JSON before adding the unknown hint', async (mode) => {
+    const harness = mountHarness([])
+    const response = { message: 'Upstream login refused', access_token: 'unsubmitted-access-token', refresh_token: 'unsubmitted-refresh-token', nested: { cookie: 'unsubmitted-cookie', password: 'unsubmitted-password', client_secret: 'unsubmitted-client-secret', api_key: 'unsubmitted-api-key' } }
+    const failure = streamFailure('INTERNAL_SERVER_ERROR', JSON.stringify(response))
+    failure.message = 'Authorization: Bearer unsubmitted-error-token'
+    runOpenAILoginFlowStreamMock.mockRejectedValue(failure)
+    harness.bulk.openBulkCreateOptions(makeCreateSettings({ mode }))
+    expect(harness.bulk.confirmBulkReauthOptions(createOptions())).toBe(true)
+    await flushPromises()
+    const [message, hint] = harness.bulk.progressItems.value[0].logs![0].message.split('\n')
+    expect(JSON.parse(message)).toEqual({ message: 'Upstream login refused', access_token: '[REDACTED]', refresh_token: '[REDACTED]', nested: { cookie: '[REDACTED]', password: '[REDACTED]', client_secret: '[REDACTED]', api_key: '[REDACTED]' } })
+    expect(hint).toBe('admin.accounts.openaiLogin.batchCreate.streamIncomplete')
+    const task = harness.bulk.bulkReauthFlowStates.value[0]
+    for (const secret of [response.access_token, response.refresh_token, ...Object.values(response.nested), 'unsubmitted-error-token']) {
+      expect(JSON.stringify(task)).not.toContain(secret)
+      expect(JSON.stringify(harness.bulk.progressItems.value[0].logs)).not.toContain(secret)
+    }
+    expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ count: 1, canRetry: true, needsCredentials: true })
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(1)
+    harness.wrapper.unmount()
+  })
+
+  it.each([
+    'Authorization: Bearer unsubmitted-bearer',
+    'Set-Cookie: session=unsubmitted-cookie',
+    'access_token=unsubmitted-token',
+    'Upstream response: {"access_token":"unsubmitted-token","refresh_token":"unsubmitted-refresh"}'
+  ])('uses a safe fallback for credential-bearing terminal text: %s', async (message) => {
+    const harness = mountHarness([])
+    runOpenAILoginFlowStreamMock.mockRejectedValue(streamFailure('INTERNAL_SERVER_ERROR', message))
+    harness.bulk.openBulkCreateOptions(makeCreateSettings())
+    expect(harness.bulk.confirmBulkReauthOptions(createOptions())).toBe(true)
+    await flushPromises()
+    expect(harness.bulk.progressItems.value[0].logs?.[0].message).toBe('admin.accounts.openaiLogin.batchCreate.streamIncomplete')
+    expect(JSON.stringify(harness.bulk.bulkReauthFlowStates.value)).not.toContain('unsubmitted-')
+    expect(JSON.stringify(harness.bulk.progressItems.value[0].logs)).not.toContain('unsubmitted-')
+    expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ count: 1, canRetry: true, needsCredentials: true })
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(1)
+    harness.wrapper.unmount()
+  })
+
+  it.each([
+    'resolve proxy: password=unsubmitted-password',
+    'resolve proxy: passwd="unsubmitted-password"',
+    'resolve proxy: client_secret=unsubmitted-client-secret',
+    'resolve proxy: api_key=unsubmitted-api-key',
+    'resolve proxy: API key: unsubmitted-api-key',
+    'resolve proxy: security_summary=unsubmitted-security-summary',
+    'resolve proxy: totp=unsubmitted-totp',
+    'resolve proxy: https://unsubmitted-user:unsubmitted-password@proxy.example:8080',
+    'resolve proxy: socks5://unsubmitted-user:unsubmitted-password@proxy.example:1080',
+    'resolve proxy: https://unsubmitted-user:unsubmitted-password%2Fwith%20space@proxy.example:8080'
+  ])('keeps proxy error logs safe before the terminal failure: %s', async (message) => {
+    for (const mode of ['create-login', 'create-oauth'] as const) {
+      const harness = mountHarness([])
+      const reason = mode === 'create-oauth' ? 'OPENAI_LOGIN_TO_OAUTH_PROXY_NOT_FOUND' : 'OPENAI_LOGIN_PROXY_NOT_FOUND'
+      const phase = mode === 'create-oauth' ? 'error' : 'start_login'
+      const metadata = { flow: mode === 'create-oauth' ? 'oauth_create' : 'create' }
+      runOpenAILoginFlowStreamMock.mockReset().mockImplementation(async (options: RunOpenAILoginFlowStreamOptions) => {
+        options.onEvent?.({ type: 'error', level: 'error', phase, metadata, message: `error: code=400 reason="${reason}" message="${message}" metadata=map[]` })
+        throw streamFailure(reason, message)
+      })
+      harness.bulk.openBulkCreateOptions(makeCreateSettings({ mode }))
+      expect(harness.bulk.confirmBulkReauthOptions(createOptions())).toBe(true)
+      expect(harness.bulk.progressItems.value[0]).toMatchObject({ status: 'running', failed: 0, unknown: 0 })
+      expect(harness.bulk.bulkReauthFlowStates.value[0]).toMatchObject({
+        status: 'running', logs: [{ type: 'error', level: 'error', phase, metadata, message: 'admin.accounts.openaiLogin.flowLog.error' }]
+      })
+      expect(JSON.stringify([harness.bulk.progressItems.value, harness.bulk.bulkReauthFlowStates.value])).not.toContain('unsubmitted-')
+      await flushPromises()
+      expect(harness.bulk.progressItems.value[0]).toMatchObject({ status: 'error', failed: 1, unknown: 0 })
+      expect(harness.bulk.progressItems.value[0].logs?.[0].message).toBe('admin.accounts.openaiLogin.batchCreate.failed')
+      expect(JSON.stringify([harness.bulk.progressItems.value, harness.bulk.bulkReauthFlowStates.value])).not.toContain('unsubmitted-')
+      expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ count: 1, canRetry: true })
+      harness.wrapper.unmount()
+    }
+  })
+
+  it.each(['proxy not found', 'resolve proxy: connection refused'])('retains an ordinary proxy failure reason: %s', async (message) => {
+    for (const mode of ['create-login', 'create-oauth'] as const) {
+      const harness = mountHarness([])
+      const reason = mode === 'create-oauth' ? 'OPENAI_LOGIN_TO_OAUTH_PROXY_NOT_FOUND' : 'OPENAI_LOGIN_PROXY_NOT_FOUND'
+      const event = {
+        type: 'error' as const, level: 'error', phase: 'start_login', reason, message,
+        metadata: { flow: mode === 'create-oauth' ? 'oauth_create' : 'create' },
+        session_id: 'logged-session', challenge_id: 'logged-challenge', verification_type: 'totp' as const,
+        required_fields: ['password', 'totp_secret'] as Array<'password' | 'totp_secret'>,
+        credentials_status: { password: true, totp_secret: false }
+      }
+      runOpenAILoginFlowStreamMock.mockReset().mockImplementation(async (options: RunOpenAILoginFlowStreamOptions) => {
+        options.onEvent?.(event)
+        throw streamFailure(reason, message)
+      })
+      harness.bulk.openBulkCreateOptions(makeCreateSettings({ mode }))
+      expect(harness.bulk.confirmBulkReauthOptions(createOptions())).toBe(true)
+      expect(harness.bulk.bulkReauthFlowStates.value[0]).toMatchObject({ status: 'running', logs: [event] })
+      expect(harness.bulk.progressItems.value[0]).toMatchObject({ status: 'running', failed: 0 })
+      await flushPromises()
+      expect(harness.bulk.progressItems.value[0].logs?.[0]).toMatchObject({ status: 'error', message })
+      expect(harness.bulk.bulkReauthFlowStates.value[0].logs).toEqual([event])
+      expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ count: 1, canRetry: true })
+      harness.wrapper.unmount()
+    }
+  })
+
+  it.each(['credentials', 'otp', 'workspace'] as const)('settles an expired %s interaction as a retryable create failure', async (kind) => {
+    for (const mode of ['create-login', 'create-oauth'] as const) {
+      const harness = mountHarness([])
+      const challenge = { session_id: 'expired-create-input', challenge_id: 'expired-challenge' }
+      runOpenAILoginFlowStreamMock.mockReset().mockImplementation(async (options: RunOpenAILoginFlowStreamOptions) => {
+        if (kind === 'credentials') void options.onCredentialsRequired?.(challenge)
+        else if (kind === 'otp') void options.onOTPRequired?.(challenge.session_id, challenge)
+        else void options.onWorkspaceRequired?.(challenge.session_id, [{ id: 'personal' }], challenge)
+        throw streamFailure('OPENAI_LOGIN_INTERACTION_EXPIRED', 'login input expired; restart authorization')
+      })
+      harness.bulk.openBulkCreateOptions(makeCreateSettings({ mode }))
+      expect(harness.bulk.confirmBulkReauthOptions(createOptions())).toBe(true)
+      await flushPromises()
+      expect(harness.bulk.progressItems.value[0]).toMatchObject({ status: 'error', failed: 1, unknown: 0, needsAction: 0, processed: 1 })
+      expect(harness.bulk.progressItems.value[0].logs?.[0]).toMatchObject({ status: 'error', message: 'login input expired; restart authorization' })
+      expect(harness.bulk.bulkReauthFlowStates.value[0]).toMatchObject({ status: 'error', credentialsResolver: undefined, otpResolver: undefined, workspaceResolver: undefined })
+      expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ count: 1, canRetry: true, needsCredentials: true })
+      harness.wrapper.unmount()
+    }
+  })
+
+  it.each([
+    ['create-login', 'OPENAI_LOGIN_PASSWORD_REJECTED'],
+    ['create-oauth', 'OPENAI_LOGIN_PASSWORD_REJECTED'],
+    ['create-login', 'OPENAI_LOGIN_INTERACTION_EXPIRED'],
+    ['create-oauth', 'OPENAI_LOGIN_INTERACTION_EXPIRED']
+  ] as const)('keeps a canceled %s request unknown when %s races with cancellation', async (mode, reason) => {
+    const harness = mountHarness([])
+    runOpenAILoginFlowStreamMock.mockRejectedValue(streamFailure(reason, 'Login failed'))
+    harness.bulk.openBulkCreateOptions(makeCreateSettings({ mode }))
+    expect(harness.bulk.confirmBulkReauthOptions(createOptions())).toBe(true)
+    harness.bulk.cancelBulkReauthAccount(harness.bulk.bulkReauthFlowStates.value[0].taskKey!)
+    await flushPromises()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ status: 'unknown', unknown: 1, failed: 0 })
+    expect(harness.bulk.progressItems.value[0].logs?.[0].message).toBe('admin.accounts.openaiLogin.batchCreate.cancelledUnknown')
+    expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ count: 1, canRetry: true, needsCredentials: true })
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(1)
+    harness.wrapper.unmount()
   })
 
   it.each([undefined, {}, { account: { id: 0 } }, { account: { id: -1 } }, { account: { id: '5' } }])('requires a real account ID in a completed create result: %j', async (result) => {
@@ -446,6 +813,10 @@ describe('useAccountBulkOperations bulk create', () => {
     const firstKey = harness.bulk.bulkReauthFlowStates.value[0].taskKey!
     harness.bulk.openBulkReauthAuthorization(firstKey)
     harness.bulk.closeBulkReauthAuthorization()
+    expect(harness.bulk.bulkReauthAuthorizationState.value).toBeNull()
+    expect(harness.bulk.bulkReauthFlowStates.value[0].status).toBe('needs_action')
+    expect(apiPostMock).not.toHaveBeenCalled()
+    harness.bulk.cancelBulkReauthAccount(firstKey)
     await flushPromises()
     expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 1, unknown: 1, failed: 0, needsAction: 0 })
     expect(apiPostMock).toHaveBeenCalledWith('/admin/openai/login/sessions/cancel-first/cancel', {})
@@ -468,6 +839,9 @@ describe('useAccountBulkOperations bulk create', () => {
     await flushPromises()
     expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(1)
     expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 1, skipped: 1, unknown: 0, failed: 0 })
+    expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ count: 0, canRetry: false })
+    expect(harness.bulk.retryBulkOperation('bulk-create')).toBe(false)
+    harness.wrapper.unmount()
   })
 
   it.each(['create-login', 'create-oauth'] as const)('retries only submitted unknown %s rows after batch cancellation and isolates late callbacks', async (mode) => {
@@ -479,13 +853,23 @@ describe('useAccountBulkOperations bulk create', () => {
       options.onEvent?.({ type: 'phase', session_id: 'cancel-batch' })
       return new Promise((resolve) => { completeOld = () => resolve({ account: makeAccount({ id: 601 }) }) })
     }).mockResolvedValue({ account: makeAccount({ id: 602 }) })
+    harness.bulk.openBulkCreateOptions(makeCreateSettings({ mode }))
     harness.bulk.confirmBulkReauthOptions(createOptions([makeCredentialRow(1), makeCredentialRow(2)]))
     const oldKey = harness.bulk.bulkReauthFlowStates.value[0].taskKey
     harness.bulk.cancelBulkReauth()
     await flushPromises()
     expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 0, unknown: 1, skipped: 1, failed: 0, processed: 2 })
+    expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ count: 1, canRetry: true, needsCredentials: true })
     expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(1)
+    expect(harness.bulk.retryBulkOperation('bulk-create')).toBe(true)
+    expect(harness.bulk.retryBulkOperation('bulk-create')).toBe(false)
     expect(harness.bulk.bulkReauthFlowStates.value[0].taskKey).not.toBe(oldKey)
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(2)
+    const retryStream = runOpenAILoginFlowStreamMock.mock.calls[1][0] as RunOpenAILoginFlowStreamOptions
+    expect(retryStream.path).toBe(mode === 'create-oauth' ? '/admin/openai/login/create-oauth/stream' : '/admin/openai/login/create/stream')
+    expect(retryStream.payload).toMatchObject({ email: 'new-1@example.com' })
+    expect(retryStream.payload).not.toHaveProperty('password')
+    expect(retryStream.payload).not.toHaveProperty('totp_secret')
     oldStream.onEvent?.({ type: 'phase', phase: 'late-event', message: 'late-event' })
     await oldStream.onOTPRequired?.('late-session')
     completeOld()
@@ -551,6 +935,505 @@ describe('useAccountBulkOperations bulk create', () => {
     await flushPromises()
     expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(1)
     expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 1, failed: 0, unknown: 0 })
+  })
+})
+
+describe('useAccountBulkOperations create workspace reuse', () => {
+  const organization = (id = 'org-a'): OpenAIWorkspaceOption => ({ id, kind: 'organization', name: 'Same team name' })
+  const personal = (id: string): OpenAIWorkspaceOption => ({ id, kind: 'personal' })
+  const selectedCalls = () => apiPostMock.mock.calls.filter(([path]) => path.endsWith('/select-workspace'))
+
+  const startWorkspaceBatch = (candidates: OpenAIWorkspaceOption[][], delayed: number[] = [], mode: OpenAILoginCreateSettings['mode'] = 'create-login') => {
+    const streams = new Map<number, RunOpenAILoginFlowStreamOptions>()
+    const arrivals = new Map<number, () => void>()
+    const gates = new Map(delayed.map((index) => [index, new Promise<void>((resolve) => { arrivals.set(index, resolve) })]))
+    runOpenAILoginFlowStreamMock.mockImplementation(async (options: RunOpenAILoginFlowStreamOptions) => {
+      const index = Number(String(options.payload?.email).match(/new-(\d+)/)?.[1]) - 1
+      streams.set(index, options)
+      await gates.get(index)
+      await options.onWorkspaceRequired?.(`session-${index}`, candidates[index]!, { session_id: `session-${index}`, challenge_id: `challenge-${index}` })
+      return { account: makeAccount({ id: 1000 + index }) }
+    })
+    const harness = mountHarness([])
+    const rows = candidates.map((_, index) => ({ ...makeCredentialRow(index + 1), totp_secret: index % 2 ? 'GEZD GNBV GY3T QOJQ' : 'jbsw y3dp ehpk 3pxp' }))
+    harness.bulk.openBulkCreateOptions(makeCreateSettings({ mode }))
+    expect(harness.bulk.confirmBulkReauthOptions({ ...createOptions(rows), concurrency: 5 })).toBe(true)
+    const key = (index: number) => harness.bulk.bulkReauthFlowStates.value[index]!.taskKey!
+    return { ...harness, streams, arrivals, rows, key }
+  }
+
+  beforeEach(() => {
+    runOpenAILoginFlowStreamMock.mockReset()
+    apiPostMock.mockReset().mockResolvedValue({})
+    showErrorMock.mockReset()
+  })
+
+  it('keeps each workspace manual until reuse is explicitly checked', async () => {
+    const batch = startWorkspaceBatch([[organization()], [organization()], [organization()]])
+    await flushPromises()
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(0), 'org-a')
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(1)
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ processed: 1, success: 1, needsAction: 2 })
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(1), 'org-a')
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(2), 'org-a')
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(3)
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ total: 3, processed: 3, success: 3, failed: 0, needsAction: 0 })
+    batch.wrapper.unmount()
+  })
+
+  it.each(['create-login', 'create-oauth'] as const)('reuses an accepted organization choice for waiting and later %s rows while keeping authentication per account', async (mode) => {
+    const batch = startWorkspaceBatch([[organization()], [personal('person-2'), organization()], [organization(), personal('person-3')]], [2], mode)
+    await flushPromises()
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ success: 0, needsAction: 2 })
+    for (const [index, stream] of batch.streams) {
+      expect(stream.path).toBe(mode === 'create-login' ? '/admin/openai/login/create/stream' : '/admin/openai/login/create-oauth/stream')
+      expect(stream.payload).toMatchObject({ email: batch.rows[index]!.email, password: { password: batch.rows[index]!.password }, totp_secret: index % 2 ? 'GEZDGNBVGY3TQOJQ' : 'JBSWY3DPEHPK3PXP' })
+      stream.onEvent?.({ type: 'log', message: `password=${batch.rows[index]!.password} totp_secret=${stream.payload!.totp_secret}` })
+    }
+    const visible = JSON.stringify([batch.bulk.bulkReauthFlowStates.value, batch.bulk.progressItems.value])
+    for (const row of batch.rows) expect(visible).not.toContain(row.password)
+    expect(visible).not.toContain('JBSWY3DPEHPK3PXP')
+    expect(visible).not.toContain('GEZDGNBVGY3TQOJQ')
+    batch.bulk.openBulkReauthAuthorization(batch.key(0))
+    batch.bulk.closeBulkReauthAuthorization()
+    expect(batch.streams.get(0)!.signal?.aborted).toBe(false)
+    expect(batch.bulk.bulkReauthorizing.value).toBe(true)
+    batch.bulk.openBulkReauthAuthorization(batch.key(0))
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(0), 'org-a', true)
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(2)
+    batch.arrivals.get(2)!()
+    await flushPromises()
+    expect(selectedCalls().map(([path, body]) => [path, body])).toEqual([0, 1, 2].map((index) => [`/admin/openai/login/sessions/session-${index}/select-workspace`, { workspace_id: 'org-a', challenge_id: `challenge-${index}` }]))
+    for (const [index, stream] of batch.streams) expect(stream.payload).toMatchObject({ password: { password: batch.rows[index]!.password }, totp_secret: index % 2 ? 'GEZDGNBVGY3TQOJQ' : 'JBSWY3DPEHPK3PXP' })
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ total: 3, processed: 3, success: 3, failed: 0, unknown: 0, needsAction: 0 })
+    expect(batch.updated.map((account) => account.id)).toEqual([1000, 1001, 1002])
+    batch.wrapper.unmount()
+  })
+
+  it('uses each account own unique personal ID instead of copying the first ID', async () => {
+    const batch = startWorkspaceBatch([[personal('personal-1'), organization()], [organization(), personal('personal-2')], [personal('personal-3')]], [2])
+    await flushPromises()
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(0), 'personal-1', true)
+    await flushPromises()
+    batch.arrivals.get(2)!()
+    await flushPromises()
+    expect(selectedCalls().map(([, body]) => body.workspace_id)).toEqual(['personal-1', 'personal-2', 'personal-3'])
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ success: 3, needsAction: 0 })
+    batch.wrapper.unmount()
+  })
+
+  it.each([
+    ['same name with a different ID', [organization('org-b')]],
+    ['missing target', [personal('personal-2')]],
+    ['missing kind', [{ id: 'org-a', name: 'Same team name' }]],
+    ['null kind', [{ id: 'org-a', kind: null }]],
+    ['unknown team kind', [{ id: 'org-a', kind: 'team' }]],
+    ['unknown kind', [{ id: 'org-a', kind: 'future-kind' }]],
+    ['duplicate target', [organization(), organization()]],
+    ['duplicate unrelated candidate', [organization(), organization('org-b'), organization('org-b')]],
+    ['multiple personal candidates', [organization(), personal('personal-1'), personal('personal-2')]],
+    ['unclassified unrelated candidate', [organization(), { id: 'legacy' }]],
+    ['blank candidate ID', [organization(), { id: ' ', kind: 'organization' }]],
+    ['different ID case', [organization('ORG-A')]],
+    ['different ID whitespace', [organization(' org-a ')]]
+  ] as Array<[string, OpenAIWorkspaceOption[]]>)('keeps %s for manual handling and continues other matching accounts', async (_, candidates) => {
+    const batch = startWorkspaceBatch([[organization()], candidates, [organization()]])
+    await flushPromises()
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(0), 'org-a', true)
+    await flushPromises()
+    expect(selectedCalls().map(([path]) => path)).toEqual(['/admin/openai/login/sessions/session-0/select-workspace', '/admin/openai/login/sessions/session-2/select-workspace'])
+    expect(batch.bulk.bulkReauthFlowStates.value[1]).toMatchObject({ status: 'needs_action', workspaceSubmitting: false })
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ processed: 2, success: 2, needsAction: 1 })
+    batch.bulk.cancelBulkReauth()
+    await flushPromises()
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ success: 2, unknown: 1, needsAction: 0 })
+    batch.wrapper.unmount()
+  })
+
+  it.each([
+    [organization('org-a')],
+    [{ id: 'personal-2' }],
+    [{ id: 'personal-2', kind: 'unknown' }],
+    [personal('personal-2'), personal('personal-3')],
+    [personal('personal-2'), personal('personal-2')]
+  ].map((candidates) => [candidates]))('keeps absent or ambiguous personal choices manual: %j', async (candidates) => {
+    const batch = startWorkspaceBatch([[personal('personal-1')], candidates])
+    await flushPromises()
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(0), 'personal-1', true)
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(1)
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ processed: 1, needsAction: 1 })
+    batch.wrapper.unmount()
+    await flushPromises()
+  })
+
+  it('does not create a preference after the first submission fails or an ordinary retry succeeds', async () => {
+    const batch = startWorkspaceBatch([[organization()], [organization()]])
+    await flushPromises()
+    apiPostMock.mockRejectedValueOnce(new Error('Selection rejected'))
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(0), 'org-a', true)
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(1)
+    expect(batch.bulk.bulkReauthFlowStates.value[0]).toMatchObject({ status: 'needs_action', workspaceError: 'Selection rejected', workspaceSubmitting: false })
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(0), 'org-a')
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(2)
+    expect(batch.bulk.bulkReauthFlowStates.value[1].status).toBe('needs_action')
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(1), 'org-a')
+    await flushPromises()
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ success: 2, needsAction: 0 })
+    batch.wrapper.unmount()
+  })
+
+  it('tries failed automatic selections once, deduplicates events and allows manual retry', async () => {
+    const batch = startWorkspaceBatch([[organization()], [organization()], [organization()]])
+    await flushPromises()
+    apiPostMock.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('Temporary selection error'))
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(0), 'org-a', true)
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(3)
+    const state = batch.bulk.bulkReauthFlowStates.value[1]
+    expect(state).toMatchObject({ status: 'needs_action', workspaceError: 'Temporary selection error', workspaceSubmitting: false })
+    const stream = batch.streams.get(1)!
+    stream.onWorkspaceRequired?.('session-1', [organization()], { session_id: 'session-1', challenge_id: 'challenge-1' })
+    stream.onWorkspaceRequired?.('session-1', [organization()], { session_id: 'session-1', challenge_id: 'challenge-1' })
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(3)
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ processed: 2, success: 2, needsAction: 1 })
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(1), 'org-a')
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(4)
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ processed: 3, success: 3, needsAction: 0 })
+    batch.wrapper.unmount()
+  })
+
+  it('changes preference only after another explicit reuse confirmation and only for unsubmitted rows', async () => {
+    const batch = startWorkspaceBatch([[organization()], [organization('org-b')], [organization(), organization('org-b')], [organization('org-b')], [organization(), organization('org-b')]], [2, 3, 4])
+    await flushPromises()
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(0), 'org-a', true)
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(1), 'org-b')
+    batch.arrivals.get(2)!()
+    await flushPromises()
+    expect(selectedCalls().map(([, body]) => body.workspace_id)).toEqual(['org-a', 'org-b', 'org-a'])
+    batch.arrivals.get(3)!()
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(3)
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(3), 'org-b', true)
+    batch.arrivals.get(4)!()
+    await flushPromises()
+    expect(selectedCalls().map(([, body]) => body.workspace_id)).toEqual(['org-a', 'org-b', 'org-a', 'org-b', 'org-b'])
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ processed: 5, success: 5, needsAction: 0 })
+    batch.wrapper.unmount()
+  })
+
+  it.each([
+    [{ id: 'org-a' }],
+    [{ id: 'org-a', kind: 'team' }],
+    [organization(), organization()],
+    [personal('personal-a'), personal('personal-b')]
+  ].map((candidates) => [candidates]))('does not establish reuse from an ambiguous manual source: %j', async (candidates) => {
+    const selectedId = candidates[0]!.id
+    const batch = startWorkspaceBatch([candidates, [organization(selectedId)]])
+    await flushPromises()
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(0), selectedId, true)
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(1)
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ success: 1, needsAction: 1 })
+    batch.wrapper.unmount()
+    await flushPromises()
+  })
+
+  it('leaves expired automatic candidates for manual handling while continuing valid challenges', async () => {
+    const batch = startWorkspaceBatch([[organization()], [organization()], [organization()]])
+    await flushPromises()
+    batch.bulk.bulkReauthFlowStates.value[1]!.workspaceChallenge!.expires_at = new Date(Date.now() - 1000).toISOString()
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(0), 'org-a', true)
+    await flushPromises()
+    expect(selectedCalls().map(([path]) => path)).toEqual(['/admin/openai/login/sessions/session-0/select-workspace', '/admin/openai/login/sessions/session-2/select-workspace'])
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ success: 2, needsAction: 1 })
+    batch.wrapper.unmount()
+    await flushPromises()
+  })
+
+  it('selects 100 accounts with one explicit confirmation and serial automatic requests', async () => {
+    let active = 0
+    let maximum = 0
+    apiPostMock.mockImplementation(async () => {
+      active++
+      maximum = Math.max(maximum, active)
+      await new Promise<void>((resolve) => queueMicrotask(resolve))
+      active--
+      return {}
+    })
+    const batch = startWorkspaceBatch(Array.from({ length: 100 }, () => [organization(), personal('personal-local')]))
+    await flushPromises()
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ total: 100, processed: 0, needsAction: 100 })
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(0), 'org-a', true)
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(100)
+    expect(new Set(selectedCalls().map(([path]) => path)).size).toBe(100)
+    expect(new Set(selectedCalls().map(([, body]) => body.challenge_id)).size).toBe(100)
+    expect(selectedCalls().every(([, body]) => body.workspace_id === 'org-a')).toBe(true)
+    expect(maximum).toBe(1)
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ total: 100, processed: 100, success: 100, failed: 0, unknown: 0, skipped: 0, needsAction: 0, status: 'success' })
+    expect(batch.updated).toHaveLength(100)
+    expect(batch.reload).toHaveBeenCalledTimes(1)
+    batch.wrapper.unmount()
+  })
+
+  it('isolates late submission responses from a replacement challenge and never establishes their preference', async () => {
+    const streams: RunOpenAILoginFlowStreamOptions[] = []
+    runOpenAILoginFlowStreamMock.mockImplementation((options: RunOpenAILoginFlowStreamOptions) => {
+      streams.push(options)
+      options.onWorkspaceRequired?.(`session-${streams.length}`, [organization()], { session_id: `session-${streams.length}`, challenge_id: 'original' })
+      return new Promise(() => {})
+    })
+    const harness = mountHarness([])
+    harness.bulk.openBulkCreateOptions(makeCreateSettings())
+    harness.bulk.confirmBulkReauthOptions(createOptions([makeCredentialRow(1), makeCredentialRow(2)]))
+    await flushPromises()
+    const firstKey = harness.bulk.bulkReauthFlowStates.value[0].taskKey!
+    let finish!: () => void
+    apiPostMock.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({}) }))
+    const submitting = harness.bulk.submitBulkReauthWorkspace(firstKey, 'org-a', true)
+    streams[0]!.onWorkspaceRequired?.('session-1', [organization('org-b')], { session_id: 'session-1', challenge_id: 'replacement' })
+    await flushPromises()
+    finish()
+    await submitting
+    await flushPromises()
+    expect(harness.bulk.bulkReauthFlowStates.value[0]).toMatchObject({ status: 'needs_action', workspaceChallenge: { challenge_id: 'replacement' }, workspaceSubmitting: false })
+    expect(harness.bulk.bulkReauthFlowStates.value[1].status).toBe('needs_action')
+    expect(selectedCalls()).toHaveLength(1)
+    harness.wrapper.unmount()
+    await flushPromises()
+  })
+
+  it('keeps a replacement challenge intact when an old automatic response arrives', async () => {
+    const streams: RunOpenAILoginFlowStreamOptions[] = []
+    runOpenAILoginFlowStreamMock.mockImplementation((options: RunOpenAILoginFlowStreamOptions) => {
+      streams.push(options)
+      options.onWorkspaceRequired?.(`session-${streams.length}`, [organization()], { session_id: `session-${streams.length}`, challenge_id: 'original' })
+      return new Promise(() => {})
+    })
+    const harness = mountHarness([])
+    harness.bulk.openBulkCreateOptions(makeCreateSettings())
+    harness.bulk.confirmBulkReauthOptions(createOptions([makeCredentialRow(1), makeCredentialRow(2), makeCredentialRow(3)]))
+    await flushPromises()
+    let finish!: () => void
+    apiPostMock.mockResolvedValueOnce({}).mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({}) }))
+    await harness.bulk.submitBulkReauthWorkspace(harness.bulk.bulkReauthFlowStates.value[0].taskKey!, 'org-a', true)
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(2)
+    streams[1]!.onWorkspaceRequired?.('session-2', [organization('org-b')], { session_id: 'session-2', challenge_id: 'replacement' })
+    const resolver = harness.bulk.bulkReauthFlowStates.value[1]!.workspaceResolver
+    finish()
+    await flushPromises()
+    expect(harness.bulk.bulkReauthFlowStates.value[1]).toMatchObject({ status: 'needs_action', workspaceResolver: resolver, workspaceChallenge: { challenge_id: 'replacement' }, workspaceSubmitting: false })
+    expect(selectedCalls()).toHaveLength(3)
+    expect(selectedCalls().at(-1)?.[0]).toBe('/admin/openai/login/sessions/session-3/select-workspace')
+    expect(harness.bulk.progressItems.value[0].needsAction).toBe(1)
+    harness.wrapper.unmount()
+    await flushPromises()
+  })
+
+  it('deduplicates an in-flight challenge without releasing its wait or sending another selection', async () => {
+    let finish!: () => void
+    const batch = startWorkspaceBatch([[organization()], [organization()]])
+    await flushPromises()
+    apiPostMock.mockResolvedValueOnce({}).mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({}) }))
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(0), 'org-a', true)
+    const pending = batch.bulk.bulkReauthFlowStates.value[1].workspaceResolver
+    batch.streams.get(1)!.onWorkspaceRequired?.('session-1', [organization()], { session_id: 'session-1', challenge_id: 'challenge-1' })
+    await flushPromises()
+    expect(batch.bulk.bulkReauthFlowStates.value[1]).toMatchObject({ status: 'needs_action', workspaceSubmitting: true, workspaceResolver: pending })
+    expect(selectedCalls()).toHaveLength(2)
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ success: 1, needsAction: 1 })
+    finish()
+    await flushPromises()
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ success: 2, needsAction: 0 })
+    batch.wrapper.unmount()
+  })
+
+  it.each([true, false])('handles SSE completion before the HTTP selection response without losing or inventing an accepted choice: %s', async (accepted) => {
+    const finishes: Array<() => void> = []
+    runOpenAILoginFlowStreamMock.mockImplementation((options: RunOpenAILoginFlowStreamOptions) => {
+      const index = finishes.length
+      options.onWorkspaceRequired?.(`independent-${index}`, [organization()], { session_id: `independent-${index}`, challenge_id: `challenge-${index}` })
+      return new Promise((resolve) => { finishes.push(() => resolve({ account: makeAccount({ id: 600 + index }) })) })
+    })
+    const harness = mountHarness([])
+    harness.bulk.openBulkCreateOptions(makeCreateSettings())
+    harness.bulk.confirmBulkReauthOptions(createOptions([makeCredentialRow(1), makeCredentialRow(2)]))
+    await flushPromises()
+    const firstKey = harness.bulk.bulkReauthFlowStates.value[0].taskKey!
+    let finishSelection!: () => void
+    apiPostMock.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finishSelection = () => accepted ? resolve({}) : reject(new Error('Late selection failure'))
+    }))
+    const selecting = harness.bulk.submitBulkReauthWorkspace(firstKey, 'org-a', true)
+    finishes[0]!()
+    await flushPromises()
+    expect(harness.bulk.bulkReauthFlowStates.value[0]).toMatchObject({ status: 'success', workspaceSessionId: undefined, workspaceResolver: undefined })
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 1, processed: 1, needsAction: 1 })
+    expect(selectedCalls()).toHaveLength(1)
+    finishSelection()
+    await selecting
+    await flushPromises()
+    if (!accepted) {
+      expect(selectedCalls()).toHaveLength(1)
+      expect(harness.bulk.bulkReauthFlowStates.value[0]).toMatchObject({ status: 'success', workspaceError: undefined })
+      expect(harness.bulk.bulkReauthFlowStates.value[1].status).toBe('needs_action')
+      await harness.bulk.submitBulkReauthWorkspace(harness.bulk.bulkReauthFlowStates.value[1].taskKey!, 'org-a')
+    }
+    expect(selectedCalls().map(([path]) => path)).toEqual(['/admin/openai/login/sessions/independent-0/select-workspace', '/admin/openai/login/sessions/independent-1/select-workspace'])
+    expect(harness.bulk.bulkReauthFlowStates.value[1].status).toBe('running')
+    finishes[1]!()
+    await flushPromises()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ processed: 2, success: 2, needsAction: 0 })
+    harness.wrapper.unmount()
+  })
+
+  it('starts a new batch queue immediately while an old automatic HTTP response is pending', async () => {
+    const finishes: Array<() => void> = []
+    runOpenAILoginFlowStreamMock.mockImplementation((options: RunOpenAILoginFlowStreamOptions) => {
+      const index = finishes.length
+      options.onWorkspaceRequired?.(`queue-${index}`, [organization()], { session_id: `queue-${index}`, challenge_id: `challenge-${index}` })
+      return new Promise((resolve) => { finishes.push(() => resolve({ account: makeAccount({ id: 700 + index }) })) })
+    })
+    let finishOldAutomatic!: () => void
+    let finishNewAutomatic!: () => void
+    apiPostMock.mockResolvedValueOnce({})
+      .mockImplementationOnce(() => new Promise((resolve) => { finishOldAutomatic = () => resolve({}) }))
+      .mockResolvedValueOnce({})
+      .mockImplementationOnce(() => new Promise((resolve) => { finishNewAutomatic = () => resolve({}) }))
+    const harness = mountHarness([])
+    harness.bulk.openBulkCreateOptions(makeCreateSettings())
+    harness.bulk.confirmBulkReauthOptions(createOptions([makeCredentialRow(1), makeCredentialRow(2)]))
+    await flushPromises()
+    await harness.bulk.submitBulkReauthWorkspace(harness.bulk.bulkReauthFlowStates.value[0].taskKey!, 'org-a', true)
+    expect(selectedCalls()).toHaveLength(2)
+    finishes[0]!()
+    finishes[1]!()
+    await flushPromises()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ total: 2, success: 2, needsAction: 0 })
+    expect(harness.bulk.startBulkCreate(makeCreateSettings(), [makeCredentialRow(1), makeCredentialRow(2), makeCredentialRow(3)], 3)).toBe(true)
+    await flushPromises()
+    await harness.bulk.submitBulkReauthWorkspace(harness.bulk.bulkReauthFlowStates.value[0].taskKey!, 'org-a', true)
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(4)
+    expect(selectedCalls()[3]?.[0]).toBe('/admin/openai/login/sessions/queue-3/select-workspace')
+    expect(harness.bulk.bulkReauthFlowStates.value[1]).toMatchObject({ workspaceSubmitting: true, status: 'needs_action' })
+    finishOldAutomatic()
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(4)
+    expect(harness.bulk.bulkReauthFlowStates.value[1]).toMatchObject({ workspaceSubmitting: true, status: 'needs_action' })
+    finishNewAutomatic()
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(5)
+    expect(selectedCalls()[4]?.[0]).toBe('/admin/openai/login/sessions/queue-4/select-workspace')
+    finishes[2]!()
+    finishes[3]!()
+    finishes[4]!()
+    await flushPromises()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ total: 3, processed: 3, success: 3, failed: 0, unknown: 0, needsAction: 0 })
+    harness.wrapper.unmount()
+  })
+
+  it('clears preferences on completion and starts a fresh batch with manual selection', async () => {
+    const batch = startWorkspaceBatch([[organization()], [organization()]])
+    await flushPromises()
+    await batch.bulk.submitBulkReauthWorkspace(batch.key(0), 'org-a', true)
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(2)
+    expect(batch.bulk.startBulkCreate(makeCreateSettings(), [makeCredentialRow(1), makeCredentialRow(2)], 2)).toBe(true)
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(2)
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ processed: 0, needsAction: 2 })
+    batch.wrapper.unmount()
+    await flushPromises()
+  })
+
+  it.each(['cancel', 'dispose'] as const)('rejects late preference responses after %s and keeps a new batch isolated', async (cleanup) => {
+    const batch = startWorkspaceBatch([[organization()], [organization()]])
+    await flushPromises()
+    const oldStreams = [...batch.streams.values()]
+    let finish!: () => void
+    apiPostMock.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({}) }))
+    const pending = batch.bulk.submitBulkReauthWorkspace(batch.key(0), 'org-a', true)
+    if (cleanup === 'cancel') batch.bulk.cancelBulkReauth()
+    else batch.wrapper.unmount()
+    await flushPromises()
+    expect(batch.bulk.progressItems.value[0]).toMatchObject({ success: 0, unknown: 2, needsAction: 0 })
+    if (cleanup === 'cancel') {
+      expect(batch.bulk.startBulkCreate(makeCreateSettings(), [makeCredentialRow(1), makeCredentialRow(2)], 2)).toBe(true)
+      await flushPromises()
+    }
+    finish()
+    await pending
+    for (const stream of oldStreams) stream.onWorkspaceRequired?.('late-session', [organization()], { session_id: 'late-session', challenge_id: 'late' })
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(1)
+    if (cleanup === 'cancel') {
+      expect(batch.bulk.progressItems.value[0]).toMatchObject({ processed: 0, needsAction: 2 })
+      expect(batch.bulk.bulkReauthFlowStates.value.every((state) => state.status === 'needs_action' && state.workspaceChallenge?.challenge_id.startsWith('challenge-'))).toBe(true)
+      batch.wrapper.unmount()
+      await flushPromises()
+    }
+  })
+
+  it('starts a failed retry without inheriting the completed batch preference', async () => {
+    let retry = false
+    runOpenAILoginFlowStreamMock.mockImplementation(async (options: RunOpenAILoginFlowStreamOptions) => {
+      const second = options.payload?.email === 'new-2@example.com'
+      await options.onWorkspaceRequired?.(second ? 'second' : 'first', [organization()], { session_id: second ? 'second' : 'first', challenge_id: retry ? 'retry' : 'original' })
+      if (second && !retry) throw streamFailure('OPENAI_LOGIN_PASSWORD_REJECTED')
+      return { account: makeAccount({ id: second ? 402 : 401 }) }
+    })
+    const harness = mountHarness([])
+    harness.bulk.openBulkCreateOptions(makeCreateSettings())
+    harness.bulk.confirmBulkReauthOptions(createOptions([makeCredentialRow(1), makeCredentialRow(2)]))
+    await flushPromises()
+    await harness.bulk.submitBulkReauthWorkspace(harness.bulk.bulkReauthFlowStates.value[0].taskKey!, 'org-a', true)
+    await flushPromises()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 1, failed: 1, needsAction: 0 })
+    retry = true
+    expect(harness.bulk.retryBulkOperation('bulk-create')).toBe(true)
+    await flushPromises()
+    expect(selectedCalls()).toHaveLength(2)
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ total: 1, processed: 0, needsAction: 1 })
+    await harness.bulk.submitBulkReauthWorkspace(harness.bulk.bulkReauthFlowStates.value[0].taskKey!, 'org-a')
+    await flushPromises()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ total: 1, processed: 1, success: 1, needsAction: 0 })
+    harness.wrapper.unmount()
+  })
+
+  it('keeps existing accounts on their own saved workspace IDs after a create batch', async () => {
+    const accounts = [
+      makeAccount({ id: 71, credentials: { email: 'one@example.com', chatgpt_account_id: 'saved-one' } }),
+      makeAccount({ id: 72, credentials: { email: 'two@example.com', chatgpt_account_id: 'saved-two' } })
+    ]
+    let creating = true
+    runOpenAILoginFlowStreamMock.mockImplementation(async (options: RunOpenAILoginFlowStreamOptions) => {
+      const id = creating ? 0 : options.path.includes('/71/') ? 71 : 72
+      await options.onWorkspaceRequired?.(`session-${id}`, [organization(), organization(`saved-${id === 71 ? 'one' : 'two'}`)], { session_id: `session-${id}`, challenge_id: 'workspace' })
+      return { account: makeAccount({ id: id || 100 }) }
+    })
+    const harness = mountHarness(accounts)
+    harness.bulk.openBulkCreateOptions(makeCreateSettings())
+    harness.bulk.confirmBulkReauthOptions(createOptions())
+    await flushPromises()
+    await harness.bulk.submitBulkReauthWorkspace(harness.bulk.bulkReauthFlowStates.value[0].taskKey!, 'org-a', true)
+    await flushPromises()
+    creating = false
+    harness.bulk.openBulkReauthSelected()
+    harness.bulk.confirmBulkReauthOptions({ mailProviderId: 7, oauthProxyId: null, concurrency: 2 })
+    await flushPromises()
+    expect(selectedCalls().map(([, body]) => body.workspace_id)).toEqual(['org-a', 'saved-one', 'saved-two'])
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ total: 2, processed: 2, success: 2, needsAction: 0 })
+    harness.wrapper.unmount()
   })
 })
 
@@ -672,6 +1555,29 @@ describe('useAccountBulkOperations failed subset retry', () => {
     expect(adminAPI.accounts.setPrivacy).toHaveBeenCalledTimes(2)
   })
 
+  it.each(['refresh-token', 'refresh-usage-window', 'set-privacy', 'bulk-reauth'] as const)('keeps unknown %s rows out of retry', async (operationId) => {
+    const harness = mountHarness([makeAccount()])
+    const failure = new Error('Temporary operation failure')
+    vi.mocked(adminAPI.accounts.refreshCredentials).mockRejectedValue(failure)
+    vi.mocked(adminAPI.accounts.getUsage).mockRejectedValue(failure)
+    vi.mocked(adminAPI.accounts.setPrivacy).mockRejectedValue(failure)
+    runOpenAILoginFlowStreamMock.mockRejectedValue(failure)
+    if (operationId === 'bulk-reauth') {
+      expect(harness.bulk.confirmBulkReauthOptions({ loginMethod: 'password_totp', concurrency: 1 })).toBe(true)
+    } else {
+      if (operationId === 'refresh-token') await harness.bulk.refreshTokensSelected()
+      else if (operationId === 'refresh-usage-window') harness.bulk.refreshUsageSelected()
+      else harness.bulk.setPrivacySelected()
+      await harness.bulk.confirmOperationOptions(1)
+    }
+    await flushPromises()
+    expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ count: 1, canRetry: true })
+    harness.bulk.progressItems.value[0].logs![0].status = 'unknown'
+    expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ count: 0, canRetry: false })
+    expect(harness.bulk.retryBulkOperation(operationId)).toBe(false)
+    harness.wrapper.unmount()
+  })
+
   it.each(['dismiss', 'dismiss-all', 'scope', 'foreign-progress'] as const)('invalidates the retry context on %s', async (cleanup) => {
     const harness = mountHarness([makeAccount()])
     vi.mocked(adminAPI.accounts.setPrivacy).mockRejectedValue(new Error('Temporary failure'))
@@ -751,24 +1657,180 @@ describe('useAccountBulkOperations failed subset retry', () => {
 
   it('retries only failed and unknown email rows with the frozen method, mailbox and account settings', async () => {
     const harness = mountHarness([])
-    const oldPassword = rows[0].password
-    const oldTotp = rows[0].totp_secret
+    const extra = { openai_image_size_tiers: [] as string[] }
+    const settings = makeCreateSettings({ name: ' Email retry account ', mail_provider_id: 7, extra })
+    const rows = [makeEmailRow(1, 101), makeEmailRow(2, 102), makeEmailRow(3, 103)]
     runOpenAILoginFlowStreamMock.mockImplementation(async (options: RunOpenAILoginFlowStreamOptions) => {
-      if (options.payload?.email === rows[2].email) throw streamFailure('OPENAI_LOGIN_CONNECTION_INTERRUPTED')
-      return { account: makeAccount({ id: 802 }) }
+      if (options.payload?.email === 'new-2@example.com') throw streamFailure('OPENAI_LOGIN_MAILBOX_EMAIL_MISMATCH')
+      if (options.payload?.email === 'new-3@example.com') throw streamFailure('OPENAI_LOGIN_CONNECTION_INTERRUPTED')
+      return { account: makeAccount({ id: 801 }) }
     })
-    expect(harness.bulk.confirmBulkReauthOptions(createOptions(rows))).toBe(true)
+    expect(harness.bulk.startBulkCreate(settings, rows, 1, 'email_otp')).toBe(true)
+    await flushPromises()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ total: 3, success: 1, failed: 1, unknown: 1 })
+    expect(harness.bulk.progressItems.value[0].logs?.map(log => log.status)).toEqual(['success', 'error', 'unknown'])
+    expect(harness.bulk.progressItems.value[0].logs?.[2].message).toContain('admin.accounts.openaiLogin.batchCreate.streamIncomplete')
+    expect(harness.bulk.bulkOperationRetryState.value).toEqual({ operationId: 'bulk-create', count: 2, canRetry: true, needsCredentials: false, retrying: false })
     await flushPromises()
     expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(3)
-    expect(JSON.stringify(harness.bulk.progressItems.value)).not.toContain(oldPassword)
-    rows[0].password = 'changed source password'
-    rows[0].totp_secret = 'changed source TOTP'
+    expect(harness.reload).toHaveBeenCalledTimes(1)
+
+    extra.openai_image_size_tiers.push('4K')
+    settings.name = 'Changed name'
+    settings.mail_provider_id = 99
+    settings.client_id = 'changed-client'
+    settings.proxy_id = 99
+    settings.oauth_proxy_id = 99
+    settings.group_ids.push(99)
+    rows[1].email = 'changed@example.com'
+    rows[1].mailbox_id = 999
+    const oldKeys = harness.bulk.bulkReauthFlowStates.value.map(state => state.taskKey)
     runOpenAILoginFlowStreamMock.mockClear().mockImplementation(async (options: RunOpenAILoginFlowStreamOptions) => {
+      if (options.payload?.email === 'new-2@example.com') {
+        await options.onOTPRequired?.('email-retry-session', { session_id: 'email-retry-session', challenge_id: 'email-retry-challenge', verification_type: 'email_otp' })
+      }
+      return { account: makeAccount({ id: options.payload?.email === 'new-2@example.com' ? 802 : 803 }) }
     })
     expect(harness.bulk.retryBulkOperation('bulk-create')).toBe(true)
     expect(harness.bulk.retryBulkOperation('bulk-create')).toBe(false)
     await flushPromises()
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(2)
+    expect(runOpenAILoginFlowStreamMock.mock.calls.map(([options]) => options.payload.email)).toEqual(['new-2@example.com', 'new-3@example.com'])
+    for (const [index, [options]] of runOpenAILoginFlowStreamMock.mock.calls.entries()) {
+      expect(options.path).toBe('/admin/openai/login/create/stream')
+      expect(options.payload).toEqual({
+        email: `new-${index + 2}@example.com`,
+        mailbox_id: index + 102,
+        name: 'Email retry account',
+        extra: { openai_image_size_tiers: [] },
+        mail_provider_id: 7,
+        client_id: 'web-client',
+        proxy_id: 11,
+        oauth_proxy_id: 12,
+        concurrency: 8,
+        priority: 3,
+        group_ids: [4, 5]
+      })
+    }
+    const states = harness.bulk.bulkReauthFlowStates.value
+    expect(states.every(state => !oldKeys.includes(state.taskKey))).toBe(true)
+    expect(states.map(state => state.needsActionReason)).not.toContain('credentials_required')
+    expect(states[0]).toMatchObject({ status: 'needs_action', needsActionReason: 'otp_required' })
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ total: 2, success: 1, needsAction: 1 })
+    await harness.bulk.submitBulkReauthOTP(states[0].taskKey!, '123456')
+    await flushPromises()
+    expect(apiPostMock).toHaveBeenCalledWith('/admin/openai/login/sessions/email-retry-session/submit-otp', { code: '123456', challenge_id: 'email-retry-challenge', verification_type: 'email_otp' }, { signal: expect.any(AbortSignal) })
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ total: 2, success: 2, failed: 0, unknown: 0, needsAction: 0 })
+    expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ count: 0, canRetry: false, needsCredentials: false, retrying: false })
+    harness.wrapper.unmount()
+  })
+
+  it('keeps an interrupted email stream unknown until an explicit retry', async () => {
+    const harness = mountHarness([])
+    runOpenAILoginFlowStreamMock.mockRejectedValueOnce(new Error('Network disconnected'))
+    expect(harness.bulk.startBulkCreate(makeCreateSettings(), [makeEmailRow()], 1, 'email_otp')).toBe(true)
+    await flushPromises()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ status: 'unknown', failed: 0, unknown: 1 })
+    expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ count: 1, canRetry: true, needsCredentials: false })
+    await flushPromises()
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(1)
+    runOpenAILoginFlowStreamMock.mockResolvedValueOnce({ account: makeAccount({ id: 804 }) })
+    expect(harness.bulk.retryBulkOperation('bulk-create')).toBe(true)
+    await flushPromises()
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(2)
+    expect(runOpenAILoginFlowStreamMock.mock.calls[1][0].payload).not.toHaveProperty('mailbox_id')
+    expect(runOpenAILoginFlowStreamMock.mock.calls[1][0].payload).not.toHaveProperty('login_method')
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ status: 'success', success: 1, failed: 0, unknown: 0 })
+    harness.wrapper.unmount()
+  })
+
+  it.each(['create-login', 'create-oauth'] as const)('requires explicit retry for an unknown-only %s batch and requests fresh credentials', async (mode) => {
+    const external = ref(false)
+    const harness = mountHarness([], [], external)
+    runOpenAILoginFlowStreamMock.mockRejectedValueOnce(streamFailure('OPENAI_LOGIN_CONNECTION_INTERRUPTED'))
+    harness.bulk.openBulkCreateOptions(makeCreateSettings({ mode }))
+    expect(harness.bulk.confirmBulkReauthOptions(createOptions())).toBe(true)
+    await flushPromises()
+    const oldKey = harness.bulk.bulkReauthFlowStates.value[0].taskKey
+    expect(harness.bulk.bulkOperationRetryState.value).toEqual({ operationId: 'bulk-create', count: 1, canRetry: true, needsCredentials: true, retrying: false })
+    await flushPromises()
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(1)
+    external.value = true
+    expect(harness.bulk.retryBulkOperation('bulk-create')).toBe(false)
+    external.value = false
+    harness.bulk.batchTestingAccounts.value = true
+    expect(harness.bulk.retryBulkOperation('bulk-create')).toBe(false)
+    harness.bulk.batchTestingAccounts.value = false
+    runOpenAILoginFlowStreamMock.mockImplementation(async (options: RunOpenAILoginFlowStreamOptions) => {
+      await options.onCredentialsRequired?.({ session_id: 'retry-unknown-only', challenge_id: 'retry-unknown-input', required_fields: ['password', 'totp_secret'] })
+      return { account: makeAccount({ id: 900 }) }
+    })
+    expect(harness.bulk.retryBulkOperation('bulk-create')).toBe(true)
+    expect(harness.bulk.retryBulkOperation('bulk-create')).toBe(false)
+    await flushPromises()
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(2)
+    const retryStream = runOpenAILoginFlowStreamMock.mock.calls[1][0] as RunOpenAILoginFlowStreamOptions
+    expect(retryStream.path).toBe(mode === 'create-oauth' ? '/admin/openai/login/create-oauth/stream' : '/admin/openai/login/create/stream')
+    expect(retryStream.payload).toMatchObject({ email: 'new-1@example.com', login_method: 'password_totp' })
+    expect(retryStream.payload).not.toHaveProperty('password')
+    expect(retryStream.payload).not.toHaveProperty('totp_secret')
+    const taskKey = harness.bulk.bulkReauthFlowStates.value[0].taskKey!
+    expect(taskKey).not.toBe(oldKey)
+    expect(harness.bulk.bulkReauthFlowStates.value[0].status).toBe('needs_action')
+    expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ canRetry: false, retrying: true })
+    expect(harness.bulk.retryBulkOperation('bulk-create')).toBe(false)
+    harness.wrapper.unmount()
+    await flushPromises()
+    expect(retryStream.signal?.aborted).toBe(true)
+    expect(apiPostMock).toHaveBeenCalledWith('/admin/openai/login/sessions/retry-unknown-only/cancel', {})
+    expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ count: 0, canRetry: false })
+    expect(harness.bulk.retryBulkOperation('bulk-create')).toBe(false)
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    ['create-login', ''],
+    ['create-oauth', ' NEW-1@EXAMPLE.COM ']
+  ] as const)('retries %s failed and unknown rows with fresh credentials and locked email: %j', async (mode, submittedEmail) => {
+    const harness = mountHarness([])
+    const reason = 'OPENAI_LOGIN_INVALID_TOTP_SECRET'
+    const rows = [makeCredentialRow(1), makeCredentialRow(2), makeCredentialRow(3), makeCredentialRow(4)]
+    const oldPassword = rows[0].password
+    const oldTotp = rows[0].totp_secret
+    runOpenAILoginFlowStreamMock.mockImplementation(async (options: RunOpenAILoginFlowStreamOptions) => {
+      if (options.payload?.email === rows[0].email) throw streamFailure(reason, `Login failed: ${reason}; ${oldPassword} ${oldTotp}`)
+      if (options.payload?.email === rows[2].email) throw streamFailure('OPENAI_LOGIN_CONNECTION_INTERRUPTED')
+      return { account: makeAccount({ id: 802 }) }
+    })
+    harness.bulk.openBulkCreateOptions(makeCreateSettings({ mode, name: 'Retry Account' }))
+    expect(harness.bulk.confirmBulkReauthOptions(createOptions(rows))).toBe(true)
+    harness.bulk.cancelBulkReauthAccount(harness.bulk.bulkReauthFlowStates.value[3].taskKey!)
+    await flushPromises()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ failed: 1, success: 1, unknown: 1, skipped: 1 })
+    expect(harness.bulk.progressItems.value[0].logs?.[0]).toMatchObject({ status: 'error', message: `Login failed: ${reason}; [REDACTED] [REDACTED]` })
+    expect(harness.bulk.bulkOperationRetryState.value).toEqual({ operationId: 'bulk-create', count: 2, canRetry: true, needsCredentials: true, retrying: false })
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(3)
+    const oldTaskKeys = harness.bulk.bulkReauthFlowStates.value.map((state) => state.taskKey)
+    expect(JSON.stringify(harness.bulk.progressItems.value)).not.toContain(oldPassword)
+    rows[0].password = 'changed source password'
+    rows[0].totp_secret = 'changed source TOTP'
+    runOpenAILoginFlowStreamMock.mockClear().mockImplementation(async (options: RunOpenAILoginFlowStreamOptions) => {
+      const failed = options.payload?.email === 'new-1@example.com'
+      await options.onCredentialsRequired?.({ session_id: failed ? 'retry-create' : 'retry-unknown-create', challenge_id: 'retry-credentials', required_fields: ['password', 'totp_secret'] })
+      return { account: makeAccount({ id: failed ? 803 : 804 }) }
+    })
+    expect(harness.bulk.retryBulkOperation('bulk-create')).toBe(true)
+    expect(harness.bulk.retryBulkOperation('bulk-create')).toBe(false)
+    await flushPromises()
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(2)
+    expect(runOpenAILoginFlowStreamMock.mock.calls.map(([options]) => options.payload.email)).toEqual(['new-1@example.com', 'new-3@example.com'])
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ total: 2, needsAction: 2 })
+    for (const [options] of runOpenAILoginFlowStreamMock.mock.calls) {
+      expect(options.payload).not.toHaveProperty('password')
+      expect(options.payload).not.toHaveProperty('totp_secret')
+    }
     const stream = runOpenAILoginFlowStreamMock.mock.calls[0][0] as RunOpenAILoginFlowStreamOptions
+    expect(stream.path).toBe(mode === 'create-oauth' ? '/admin/openai/login/create-oauth/stream' : '/admin/openai/login/create/stream')
     expect(stream.payload).toMatchObject({ email: 'new-1@example.com', name: 'Retry Account', login_method: 'password_totp', totp_mode: 'auto', mail_provider_id: 7, oauth_proxy_id: 9, proxy_id: 11, concurrency: 8, priority: 3, group_ids: [4, 5] })
     expect(stream.payload).not.toHaveProperty('password')
     expect(stream.payload).not.toHaveProperty('totp_secret')
@@ -776,6 +1838,7 @@ describe('useAccountBulkOperations failed subset retry', () => {
     const serialized = JSON.stringify([stream.payload, harness.bulk.progressItems.value, harness.bulk.bulkReauthFlowStates.value])
     for (const secret of [oldPassword, oldTotp, rows[0].password, rows[0].totp_secret]) expect(serialized).not.toContain(secret)
     const taskKey = harness.bulk.bulkReauthFlowStates.value[0].taskKey!
+    expect(harness.bulk.bulkReauthFlowStates.value.every((state) => !oldTaskKeys.includes(state.taskKey))).toBe(true)
     expect(harness.bulk.bulkReauthFlowStates.value[0].status).toBe('needs_action')
     expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ operationId: 'bulk-create', canRetry: false, needsCredentials: false, retrying: true })
     await harness.bulk.submitBulkReauthCredentials(taskKey, { email: 'new-2@example.com', password: 'should not submit' })
@@ -791,7 +1854,18 @@ describe('useAccountBulkOperations failed subset retry', () => {
     expect(apiPostMock).toHaveBeenLastCalledWith('/admin/openai/login/sessions/retry-create/submit-credentials', expect.objectContaining({
       email: 'new-1@example.com', password: { password: correction.password }, totp_secret: correction.totp_secret, challenge_id: 'retry-credentials'
     }), { signal: expect.any(AbortSignal) })
+    expect(harness.bulk.bulkReauthorizing.value).toBe(true)
+    expect(harness.bulk.retryBulkOperation('bulk-create')).toBe(false)
+    const unknownTaskKey = harness.bulk.bulkReauthFlowStates.value[1].taskKey!
+    await harness.bulk.submitBulkReauthCredentials(unknownTaskKey, { email: '', password: 'new unknown retry password', totp_secret: 'KRUGS4ZANFZSAYJA' })
+    await flushPromises()
+    expect(apiPostMock).toHaveBeenLastCalledWith('/admin/openai/login/sessions/retry-unknown-create/submit-credentials', expect.objectContaining({
+      email: 'new-3@example.com', password: { password: 'new unknown retry password' }, challenge_id: 'retry-credentials'
+    }), { signal: expect.any(AbortSignal) })
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(2)
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ total: 2, success: 2, failed: 0, unknown: 0 })
     expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ count: 0, canRetry: false, retrying: false })
+    harness.wrapper.unmount()
   })
 })
 
@@ -1001,6 +2075,9 @@ describe('useAccountBulkOperations bulk reauth', () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
     harness.bulk.openBulkReauthAuthorization(33)
     harness.bulk.closeBulkReauthAuthorization()
+    expect(signal?.aborted).toBe(false)
+    expect(harness.bulk.bulkReauthFlowStates.value[0].credentialsChallenge?.challenge_id).toBe('challenge-33')
+    harness.bulk.cancelBulkReauthAccount(33)
     await run
     await flushPromises()
     expect(signal?.aborted).toBe(true)

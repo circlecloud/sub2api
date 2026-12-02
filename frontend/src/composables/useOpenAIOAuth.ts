@@ -3,6 +3,7 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
 import { extractApiErrorMessage, extractI18nErrorMessage } from '@/utils/apiError'
+import type { Account } from '@/types'
 
 export interface OpenAITokenInfo {
   access_token?: string
@@ -27,6 +28,15 @@ export interface OpenAITokenInfo {
 
 export type OpenAIOAuthPlatform = 'openai'
 
+export const OPENAI_WEB_PLATFORM_CLIENT_ID = 'app_2SKx67EdpoN0G6j64rFvigXD'
+export const OPENAI_WEB_CHATGPT_CLIENT_ID = 'app_X8zY6vW2pQ9tR3dE7nK1jL5gH'
+
+export interface OpenAIWebAuthUrlOptions {
+  proxyId?: number | null
+  redirectUri?: string
+  clientId?: string
+}
+
 export function useOpenAIOAuth() {
   const appStore = useAppStore()
   const { t } = useI18n()
@@ -39,8 +49,11 @@ export function useOpenAIOAuth() {
   const loading = ref(false)
   const error = ref('')
 
-  // Reset state
+  let generation = 0
+
+  // Invalidate pending URL requests when the account/client changes or the modal closes.
   const resetState = () => {
+    generation++
     authUrl.value = ''
     sessionId.value = ''
     oauthState.value = ''
@@ -53,6 +66,7 @@ export function useOpenAIOAuth() {
     proxyId?: number | null,
     redirectUri?: string
   ): Promise<boolean> => {
+    const requestGeneration = ++generation
     loading.value = true
     authUrl.value = ''
     sessionId.value = ''
@@ -72,6 +86,7 @@ export function useOpenAIOAuth() {
         `${endpointPrefix}/generate-auth-url`,
         payload
       )
+      if (requestGeneration !== generation) return false
       authUrl.value = response.auth_url
       sessionId.value = response.session_id
       try {
@@ -82,11 +97,60 @@ export function useOpenAIOAuth() {
       }
       return true
     } catch (err: any) {
+      if (requestGeneration !== generation) return false
       error.value = extractApiErrorMessage(err, t('admin.accounts.oauth.openai.failedToGenerateUrl'))
       appStore.showError(error.value)
       return false
     } finally {
-      loading.value = false
+      if (requestGeneration === generation) loading.value = false
+    }
+  }
+
+  const generateOpenAIWebAuthUrl = async (options: OpenAIWebAuthUrlOptions = {}): Promise<boolean> => {
+    const requestGeneration = ++generation
+    loading.value = true
+    authUrl.value = ''
+    sessionId.value = ''
+    oauthState.value = ''
+    error.value = ''
+
+    try {
+      const payload: Record<string, unknown> = {
+        account_type: 'web',
+        mode: 'oauth',
+        platform: 'openai'
+      }
+      if (options.proxyId) {
+        payload.proxy_id = options.proxyId
+      }
+      if (options.redirectUri) {
+        payload.redirect_uri = options.redirectUri
+      }
+      if (options.clientId) {
+        payload.client_id = options.clientId
+      }
+
+      const response = await adminAPI.accounts.generateAuthUrl(
+        `${endpointPrefix}/generate-auth-url`,
+        payload
+      )
+      if (requestGeneration !== generation) return false
+      authUrl.value = response.auth_url
+      sessionId.value = response.session_id
+      try {
+        const parsed = new URL(response.auth_url)
+        oauthState.value = parsed.searchParams.get('state') || ''
+      } catch {
+        oauthState.value = ''
+      }
+      return true
+    } catch (err: any) {
+      if (requestGeneration !== generation) return false
+      error.value = extractApiErrorMessage(err, t('admin.accounts.oauth.openai.failedToGenerateUrl'))
+      appStore.showError(error.value)
+      return false
+    } finally {
+      if (requestGeneration === generation) loading.value = false
     }
   }
 
@@ -117,6 +181,51 @@ export function useOpenAIOAuth() {
 
       const tokenInfo = await adminAPI.accounts.exchangeCode(`${endpointPrefix}/exchange-code`, payload)
       return tokenInfo as OpenAITokenInfo
+    } catch (err: any) {
+      error.value = extractI18nErrorMessage(
+        err,
+        t,
+        'admin.accounts.oauth.openai.errors',
+        t('admin.accounts.oauth.openai.failedToExchangeCode')
+      )
+      appStore.showError(error.value)
+      return null
+    } finally {
+      loading.value = false
+    }
+  }
+
+  const exchangeOpenAIWebAuthCode = async (
+    accountId: number,
+    code: string,
+    currentSessionId: string,
+    state: string,
+    proxyId?: number | null,
+    clientId?: string
+  ): Promise<Account | null> => {
+    if (!accountId || !code.trim() || !currentSessionId || !state.trim()) {
+      error.value = 'Missing auth code, session ID, or state'
+      return null
+    }
+
+    loading.value = true
+    error.value = ''
+
+    try {
+      const payload: { session_id: string; code: string; state: string; proxy_id?: number; client_id?: string } = {
+        session_id: currentSessionId,
+        code: code.trim(),
+        state: state.trim()
+      }
+      if (proxyId) {
+        payload.proxy_id = proxyId
+      }
+      if (clientId) {
+        payload.client_id = clientId
+      }
+
+      const account = await adminAPI.accounts.exchangeOpenAIWebOAuthCode(accountId, payload)
+      return account as unknown as Account
     } catch (err: any) {
       error.value = extractI18nErrorMessage(
         err,
@@ -211,9 +320,6 @@ export function useOpenAIOAuth() {
   // Build extra info from token response
   const buildExtraInfo = (tokenInfo: OpenAITokenInfo): Record<string, string> | undefined => {
     const extra: Record<string, string> = {}
-    if (tokenInfo.email) {
-      extra.email = tokenInfo.email
-    }
     if (tokenInfo.name) {
       extra.name = tokenInfo.name
     }
@@ -233,7 +339,9 @@ export function useOpenAIOAuth() {
     // Methods
     resetState,
     generateAuthUrl,
+    generateOpenAIWebAuthUrl,
     exchangeAuthCode,
+    exchangeOpenAIWebAuthCode,
     validateRefreshToken,
     buildCredentials,
     buildExtraInfo

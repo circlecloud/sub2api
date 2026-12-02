@@ -9,13 +9,42 @@
       </div>
 
       <!-- Settings Form -->
-      <form v-else @submit.prevent="saveSettings" class="space-y-6" novalidate>
+      <form
+        v-else
+        ref="settingsFormRef"
+        @submit.prevent="saveSettings"
+        class="space-y-6"
+        novalidate
+        autocomplete="off"
+        data-lpignore="true"
+        data-1p-ignore="true"
+        data-form-type="other"
+      >
+        <input
+          name="settings-autofill-username"
+          type="text"
+          autocomplete="username"
+          tabindex="-1"
+          aria-hidden="true"
+          data-autofill-decoy="true"
+          class="sr-only"
+        />
+        <input
+          name="settings-autofill-password"
+          type="password"
+          autocomplete="current-password"
+          tabindex="-1"
+          aria-hidden="true"
+          data-autofill-decoy="true"
+          class="sr-only"
+        />
         <!-- Tab Navigation -->
         <div class="settings-tabs-shell">
           <nav
             class="settings-tabs-scroll"
             role="tablist"
             :aria-label="t('admin.settings.title')"
+            @wheel="handleSettingsTabsWheel"
           >
             <div class="settings-tabs">
               <button
@@ -34,7 +63,12 @@
                 @keydown="handleSettingsTabKeydown($event, tab.key)"
               >
                 <span class="settings-tab-icon">
-                  <Icon :name="tab.icon" size="sm" />
+                  <PlatformIcon
+                    v-if="tab.platform"
+                    :platform="tab.platform"
+                    size="sm"
+                  />
+                  <Icon v-else :name="tab.icon" size="sm" />
                 </span>
                 <span class="settings-tab-label">{{
                   t(`admin.settings.tabs.${tab.key}`)
@@ -6292,7 +6326,7 @@
                         }}</label>
                         <ProxySelector
                           v-model="provider.proxy_id"
-                          :proxies="webSearchProxies"
+                          :proxies="settingsProxies"
                         />
                       </div>
                       <button
@@ -6423,6 +6457,18 @@
         </div>
         <!-- /Tab: Gateway — Claude Code, Scheduling -->
 
+        <!-- Tab: OpenAI -->
+        <div v-show="activeTab === 'openai'" class="space-y-6">
+          <SettingsOpenAIExtension
+            ref="settingsOpenAIExtensionRef"
+            :form="form"
+            :active-groups="activeGroups"
+          />
+        </div>
+        <!-- /Tab: OpenAI -->
+
+        <!-- Tab: Kiro -->
+        <!-- /Tab: Kiro -->
         <!-- Tab: General -->
         <div v-show="activeTab === 'general'" class="space-y-6">
           <!-- Site Settings -->
@@ -9038,7 +9084,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, watch } from "vue";
+import { defaultIntelligenceDetection, intelligenceDetectionPayload, normalizeIntelligenceDetection } from '@/utils/openaiIntelligenceDetection';
+import { ref, reactive, computed, onMounted, watch, onUpdated, nextTick } from "vue";
 import { listPlatformIds } from "@/constants/platformCatalog";
 import { useI18n } from "vue-i18n";
 import { adminAPI } from "@/api";
@@ -9058,7 +9105,9 @@ import {
 import type {
   AuthSourceDefaultsState,
   AuthSourceType,
+  OpenAISettings,
   SystemSettings,
+  UpdateOpenAISettingsRequest,
   UpdateSettingsRequest,
   DefaultSubscriptionSetting,
   DefaultPlatformQuotasMap,
@@ -9077,6 +9126,7 @@ import type {
 import type { ProviderInstance } from "@/types/payment";
 import AppLayout from "@/components/layout/AppLayout.vue";
 import Icon from "@/components/icons/Icon.vue";
+import PlatformIcon from "@/components/common/PlatformIcon.vue";
 import Select, { type SelectOption } from "@/components/common/Select.vue";
 import {
   SITE_BILLING_MODES,
@@ -9093,6 +9143,7 @@ import GroupOptionItem from "@/components/common/GroupOptionItem.vue";
 import Toggle from "@/components/common/Toggle.vue";
 import ProxySelector from "@/components/common/ProxySelector.vue";
 import ImageUpload from "@/components/common/ImageUpload.vue";
+import SettingsOpenAIExtension from "@/views/admin/SettingsOpenAIExtension.vue";
 import BackupSettings from "@/views/admin/BackupView.vue";
 import EmailTemplateEditor from "@/views/admin/settings/EmailTemplateEditor.vue";
 import RechargeBonusTierEditor from "@/components/admin/settings/RechargeBonusTierEditor.vue";
@@ -9163,6 +9214,12 @@ type SettingsTab =
   | "security"
   | "users"
   | "gateway"
+  | "openai"
+  | "google"
+  | "firefly"
+  | "kiro"
+  | "intelligence"
+  | "ideExtension"
   | "payment"
   | "email"
   | "backup";
@@ -9174,6 +9231,11 @@ const settingsTabs = [
   { key: "security" as SettingsTab, icon: "shield" as const },
   { key: "users" as SettingsTab, icon: "user" as const },
   { key: "gateway" as SettingsTab, icon: "server" as const },
+  {
+    key: "openai" as SettingsTab,
+    icon: "sparkles" as const,
+    platform: "openai" as const,
+  },
   { key: "payment" as SettingsTab, icon: "creditCard" as const },
   { key: "email" as SettingsTab, icon: "mail" as const },
   { key: "backup" as SettingsTab, icon: "database" as const },
@@ -9196,6 +9258,34 @@ function focusSettingsTab(tab: SettingsTab): void {
   window.requestAnimationFrame(() => {
     document.getElementById(`settings-tab-${tab}`)?.focus();
   });
+}
+
+function handleSettingsTabsWheel(event: WheelEvent): void {
+  const scroller = event.currentTarget as HTMLElement | null;
+  if (!scroller) {
+    return;
+  }
+
+  const maxScrollLeft = scroller.scrollWidth - scroller.clientWidth;
+  if (maxScrollLeft <= 0) {
+    return;
+  }
+
+  const delta = event.deltaX !== 0 ? event.deltaX : event.deltaY;
+  if (delta === 0) {
+    return;
+  }
+
+  const nextScrollLeft = Math.min(
+    maxScrollLeft,
+    Math.max(0, scroller.scrollLeft + delta),
+  );
+  if (nextScrollLeft === scroller.scrollLeft) {
+    return;
+  }
+
+  event.preventDefault();
+  scroller.scrollLeft = nextScrollLeft;
 }
 
 function handleSettingsTabKeydown(event: KeyboardEvent, tab: SettingsTab): void {
@@ -9234,6 +9324,10 @@ const { copyToClipboard } = useClipboard();
 const loading = ref(true);
 const loadFailed = ref(false);
 const saving = ref(false);
+const settingsFormRef = ref<HTMLFormElement | null>(null);
+const settingsOpenAIExtensionRef = ref<InstanceType<
+  typeof SettingsOpenAIExtension
+> | null>(null);
 const testingSmtp = ref(false);
 const sendingTestEmail = ref(false);
 const smtpPasswordManuallyEdited = ref(false);
@@ -9249,6 +9343,7 @@ const adminApiKeyExists = ref(false);
 const adminApiKeyMasked = ref("");
 const adminApiKeyOperating = ref(false);
 const newAdminApiKey = ref("");
+const activeGroups = ref<AdminGroup[]>([]);
 const subscriptionGroups = ref<AdminGroup[]>([]);
 
 // Upstream billing probe state
@@ -9884,6 +9979,8 @@ const form = reactive<SettingsForm>({
   compact_home_enabled: false,
   backend_mode_enabled: false,
   hide_ccs_import_button: false,
+  purchase_subscription_enabled: false,
+  purchase_subscription_url: "",
   payment_enabled: false,
   risk_control_enabled: false,
   cyber_policy_user_allowlist: "",
@@ -10073,6 +10170,8 @@ const form = reactive<SettingsForm>({
   allow_ungrouped_key_scheduling: false,
   openai_low_upstream_rate_priority_enabled: false,
   openai_oauth_scheduling_rate_multiplier: 1,
+  // OpenAI settings
+  ...createDefaultOpenAISettings(),
   openai_advanced_scheduler_enabled: false,
   openai_advanced_scheduler_sticky_weighted_enabled: false,
   openai_advanced_scheduler_subscription_priority_enabled: false,
@@ -10369,8 +10468,8 @@ const authSourceDefaultsMeta = computed(() => [
   },
 ]);
 
-// Proxies for web search emulation ProxySelector
-const webSearchProxies = ref<Proxy[]>([]);
+// Shared proxy list for settings ProxySelector controls
+const settingsProxies = ref<Proxy[]>([]);
 
 // Web Search Emulation config (loaded/saved separately)
 const DEFAULT_WEB_SEARCH_QUOTA_LIMIT = 1000;
@@ -10498,17 +10597,26 @@ async function testWebSearchProvider() {
   }
 }
 
+async function loadSettingsProxies() {
+  try {
+    settingsProxies.value = await adminAPI.proxies.getAllWithCount();
+  } catch {
+    try {
+      const resp = await adminAPI.proxies.list();
+      settingsProxies.value = resp.items || [];
+    } catch {
+      settingsProxies.value = [];
+    }
+  }
+}
+
 async function loadWebSearchConfig() {
   try {
-    const [resp, proxiesResp] = await Promise.all([
-      adminAPI.settings.getWebSearchEmulationConfig(),
-      adminAPI.proxies.list().catch(() => ({ items: [] as Proxy[] })),
-    ]);
+    const resp = await adminAPI.settings.getWebSearchEmulationConfig();
     if (resp) {
       webSearchConfig.enabled = resp.enabled || false;
       webSearchConfig.providers = resp.providers || [];
     }
-    webSearchProxies.value = proxiesResp.items || [];
   } catch (err: unknown) {
     // 404 is expected when config hasn't been created yet; show error for other failures
     const status = (err as { status?: number })?.status;
@@ -11124,11 +11232,23 @@ async function loadSettings() {
   loading.value = true;
   loadFailed.value = false;
   try {
-    const settings = await adminAPI.settings.getSettings();
+    const [settingsResult, openAISettingsResult] = await Promise.allSettled([
+      adminAPI.settings.getSettings(),
+      adminAPI.settings.getOpenAISettings(),
+    ]);
+
+    if (settingsResult.status !== "fulfilled") {
+      throw settingsResult.reason;
+    }
+
+    const settings = settingsResult.value;
     settings.payment_load_balance_strategy =
       settings.payment_load_balance_strategy || "round-robin";
     // Only assign non-null values from backend (null means unconfigured, keep defaults)
     for (const [key, value] of Object.entries(settings)) {
+      if (isOpenAISettingsKey(key) || key.startsWith("openai_excel_")) {
+        continue;
+      }
       if (value !== null && value !== undefined) {
         (form as Record<string, unknown>)[key] = value;
       }
@@ -11193,6 +11313,15 @@ async function loadSettings() {
       settings.account_scheduling_thresholds,
     );
     form.backend_mode_enabled = settings.backend_mode_enabled;
+
+    if (openAISettingsResult.status === "fulfilled") {
+      applyReturnedSettings(openAISettingsResult.value);
+    } else {
+      appStore.showError(
+        extractApiErrorMessage(openAISettingsResult.reason, t("common.error")),
+      );
+    }
+
     form.default_subscriptions = normalizeDefaultSubscriptionSettings(
       settings.default_subscriptions,
     );
@@ -11297,8 +11426,8 @@ async function loadSettings() {
       openaiFastPolicyLoaded.value = true;
     }
 
-    // Load web search emulation config separately
-    await loadWebSearchConfig();
+    // Load shared settings proxy list and web search emulation config separately
+    await Promise.all([loadSettingsProxies(), loadWebSearchConfig()]);
   } catch (error: unknown) {
     loadFailed.value = true;
     appStore.showError(
@@ -11306,17 +11435,20 @@ async function loadSettings() {
     );
   } finally {
     loading.value = false;
+    await nextTick();
+    applySettingsAutofillSuppression();
   }
 }
 
 async function loadSubscriptionGroups() {
   try {
     const groups = await adminAPI.groups.getAll();
-    subscriptionGroups.value = groups.filter(
-      (group) =>
-        group.subscription_type === "subscription" && group.status === "active",
+    activeGroups.value = groups.filter((group) => group.status === "active");
+    subscriptionGroups.value = activeGroups.value.filter(
+      (group) => group.subscription_type === "subscription",
     );
   } catch (_error: unknown) {
+    activeGroups.value = [];
     subscriptionGroups.value = [];
   }
 }
@@ -11398,6 +11530,10 @@ const siteBillingModeHint = computed(() =>
 async function saveSettings() {
   saving.value = true;
   try {
+    if (activeTab.value === "openai") {
+      await saveOpenAISettings();
+      return;
+    }
     const normalizedTableDefaultPageSize = Math.floor(
       Number(form.table_default_page_size),
     );
@@ -11604,7 +11740,10 @@ async function saveSettings() {
       compact_home_enabled: form.compact_home_enabled,
       backend_mode_enabled: form.backend_mode_enabled,
       hide_ccs_import_button: form.hide_ccs_import_button,
+      purchase_subscription_enabled: form.purchase_subscription_enabled,
+      purchase_subscription_url: form.purchase_subscription_url,
       table_default_page_size: form.table_default_page_size,
+
       table_page_size_options: form.table_page_size_options,
       custom_menu_items: form.custom_menu_items,
       custom_endpoints: form.custom_endpoints,
@@ -11930,15 +12069,17 @@ async function saveSettings() {
     const updated = await settingsStepUp.run(() =>
       adminAPI.settings.updateSettings(payload),
     );
-    for (const [key, value] of Object.entries(updated)) {
-      if (key === "openai_fast_policy_settings") continue;
-      if (value !== null && value !== undefined) {
-        (form as Record<string, unknown>)[key] = value;
-      }
-    }
-    if (updated.openai_oauth_scheduling_rate_multiplier === null) {
-      form.openai_oauth_scheduling_rate_multiplier = null;
-    }
+    // Excel policies have their own save scope; keep unsaved OpenAI drafts intact.
+    applyReturnedSettings({
+      ...updated,
+      openai_excel_temp_unschedulable_rules: undefined,
+      openai_excel_tool_transport: undefined,
+      openai_excel_json_raw_fields: undefined,
+      openai_excel_tool_filter: undefined,
+      openai_excel_protocol_repair_enabled: undefined,
+    });
+    form.connection_pool_group_sharing_enabled =
+      updated.connection_pool_group_sharing_enabled === true;
     Object.assign(authSourceDefaults, buildAuthSourceDefaultsState(updated));
     form.default_platform_quotas = normalizePlatformQuotasMap(updated.default_platform_quotas);
     form.account_scheduling_thresholds = normalizeAccountSchedulingThresholdsMap(
@@ -12651,6 +12792,7 @@ const allPaymentTypes = computed(() => [
   { value: "easypay", label: t("payment.methods.easypay") },
   { value: "alipay", label: t("payment.methods.alipay") },
   { value: "wxpay", label: t("payment.methods.wxpay") },
+  { value: "miaopay", label: t("payment.methods.miaopay") },
   { value: "stripe", label: t("payment.methods.stripe") },
   { value: "airwallex", label: t("payment.methods.airwallex") },
 ]);
@@ -12708,6 +12850,7 @@ const providerKeyOptions = computed(() => [
   { value: "easypay", label: t("admin.settings.payment.providerEasypay") },
   { value: "alipay", label: t("admin.settings.payment.providerAlipay") },
   { value: "wxpay", label: t("admin.settings.payment.providerWxpay") },
+  { value: "miaopay", label: t("admin.settings.payment.providerMiaopay") },
   { value: "stripe", label: t("admin.settings.payment.providerStripe") },
   { value: "airwallex", label: t("admin.settings.payment.providerAirwallex") },
 ]);
@@ -13006,6 +13149,7 @@ async function handleDeleteProvider() {
 }
 
 onMounted(() => {
+  applySettingsAutofillSuppression();
   loadSettings();
   loadSubscriptionGroups();
   loadAdminApiKey();
@@ -13388,6 +13532,10 @@ watch(
     }
   },
 );
+onUpdated(() => {
+  applySettingsAutofillSuppression();
+});
+
 </script>
 
 <style scoped>
@@ -13401,15 +13549,15 @@ watch(
 
 /* ============ 系统设置 Tab 导航 ============ */
 .settings-tabs-shell {
-  @apply sticky z-20 -mx-1 rounded-2xl border border-white/80 bg-white/90 p-1.5 backdrop-blur-xl;
+  @apply sticky z-20 -mx-1 overflow-hidden rounded-2xl border border-white/80 bg-white/90 p-1.5 backdrop-blur-xl dark:border-dark-700 dark:bg-dark-900/90;
   top: 4.75rem;
   box-shadow:
-    0 12px 28px rgb(15 23 42 / 0.07),
-    0 1px 0 rgb(255 255 255 / 0.9) inset;
+    0 12px 28px rgb(15 23 42 / 0.12),
+    0 1px 0 rgb(255 255 255 / 0.08) inset;
 }
 
 .settings-tabs-scroll {
-  @apply overflow-x-auto;
+  @apply max-w-full overflow-x-auto;
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
@@ -13419,36 +13567,22 @@ watch(
 }
 
 .settings-tabs {
-  @apply flex min-w-max items-center gap-1;
+  @apply flex w-max min-w-full items-center gap-1;
 }
 
 .settings-tab {
-  @apply relative isolate flex h-10 min-w-[6.75rem] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-transparent px-3 text-sm font-medium text-gray-600 outline-none transition-colors duration-200 ease-out dark:text-gray-300;
+  @apply relative isolate flex h-10 min-w-max shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-transparent px-3 text-sm font-medium text-gray-600 outline-none transition-colors duration-200 ease-out dark:text-gray-300;
 }
 
 @media (min-width: 768px) {
-  .settings-tabs {
-    @apply min-w-full;
-  }
-
-  .settings-tab {
-    @apply min-w-0 flex-1 basis-0 overflow-hidden px-2 text-[13px];
-  }
-
   .settings-tab-icon {
     @apply h-6 w-6;
   }
 }
 
-.settings-tab::before {
-  @apply absolute inset-0 -z-10 rounded-xl opacity-0 transition-opacity duration-200;
-  content: "";
-  background: linear-gradient(135deg, rgb(248 250 252 / 0.95), rgb(241 245 249 / 0.8));
-}
-
-.settings-tab:hover::before,
-.settings-tab:focus-visible::before {
-  opacity: 1;
+.settings-tab:not(.settings-tab-active):hover,
+.settings-tab:not(.settings-tab-active):focus-visible {
+  @apply bg-gray-100/80 text-gray-800 dark:bg-dark-800/80 dark:text-gray-100;
 }
 
 .settings-tab:focus-visible {
@@ -13456,14 +13590,10 @@ watch(
 }
 
 .settings-tab-active {
-  @apply border-primary-200/80 bg-white text-primary-700 shadow-sm dark:border-primary-400/30 dark:bg-dark-700/95 dark:text-primary-200;
+  @apply border-primary-200/80 bg-primary-50/80 text-primary-700 shadow-sm dark:border-primary-500/40 dark:bg-dark-800 dark:text-primary-300;
   box-shadow:
-    0 8px 18px rgb(15 23 42 / 0.08),
-    0 1px 0 rgb(255 255 255 / 0.92) inset;
-}
-
-.settings-tab-active::before {
-  opacity: 0;
+    0 8px 18px rgb(15 23 42 / 0.10),
+    0 1px 0 rgb(255 255 255 / 0.08) inset;
 }
 
 .settings-tab-active::after {
@@ -13491,7 +13621,7 @@ watch(
 }
 
 .settings-tab-label {
-  @apply min-w-0 overflow-hidden text-ellipsis whitespace-nowrap leading-none;
+  @apply whitespace-nowrap leading-none;
 }
 
 /* ============ 系统设置 保存浮标 ============ */

@@ -370,7 +370,7 @@ func (a *Account) IsGeminiThirdPartyAPIKey() bool {
 }
 
 func (a *Account) CanGetUsage() bool {
-	return a.Type == AccountTypeOAuth
+	return a != nil && !a.IsOpenAISiwc() && a.Type == AccountTypeOAuth
 }
 
 func (a *Account) GetCredential(key string) string {
@@ -1495,6 +1495,9 @@ func (a *Account) IsOpenAILongContextBillingEnabled() bool {
 	return ok && enabled
 }
 
+const OpenAIHasRefreshTokenCredentialKey = "has_refresh_token"
+
+
 func (a *Account) IsAnthropic() bool {
 	return a.Platform == PlatformAnthropic
 }
@@ -1520,7 +1523,7 @@ func (a *Account) IsOpenAIChatGPTSubscription() bool {
 	if !a.IsOpenAIOAuth() {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(a.GetCredential("plan_type"))) {
+	switch a.GetOpenAIPlanType() {
 	case "", "free", "abnormal":
 		return false
 	default:
@@ -1862,6 +1865,19 @@ func (a *Account) GetGrokRefreshToken() string {
 	return a.GetCredential("refresh_token")
 }
 
+func (a *Account) HasOpenAIRefreshToken() bool {
+	if a == nil || !a.IsOpenAIOAuth() {
+		return false
+	}
+	if strings.TrimSpace(a.GetOpenAIRefreshToken()) != "" {
+		return true
+	}
+	if accountRefreshTokenMarkerEnabled(a.Credentials[OpenAIHasRefreshTokenCredentialKey]) {
+		return true
+	}
+	return accountRefreshTokenMarkerEnabled(a.Extra[OpenAIHasRefreshTokenCredentialKey])
+}
+
 func accountRefreshTokenMarkerEnabled(value any) bool {
 	switch v := value.(type) {
 	case bool:
@@ -1923,14 +1939,14 @@ func (a *Account) GetOpenAIUserAgent() string {
 }
 
 func (a *Account) GetChatGPTAccountID() string {
-	if !a.IsOpenAIOAuthLike() {
+	if a == nil || (!a.IsOpenAIOAuthLike() && !IsOpenAIChatGPTCodexAccount(a)) {
 		return ""
 	}
 	return a.GetCredential("chatgpt_account_id")
 }
 
 func (a *Account) IsChatGPTAccountFedRAMP() bool {
-	if !a.IsOpenAIOAuthLike() || a.Credentials == nil {
+	if a == nil || (!a.IsOpenAIOAuthLike() && !IsOpenAIChatGPTCodexAccount(a)) || a.Credentials == nil {
 		return false
 	}
 	v, ok := a.Credentials["chatgpt_account_is_fedramp"]
@@ -2157,6 +2173,14 @@ func (a *Account) openAIEndpointCapabilitySet() (map[string]bool, bool) {
 	}
 
 	return result, true
+}
+
+func normalizedOpenAIPlanTypeCredential(credentials map[string]any, key string) string {
+	raw, ok := credentials[key].(string)
+	if !ok {
+		return ""
+	}
+	return normalizeOpenAIPlanType(raw)
 }
 
 func (a *Account) SupportsOpenAIImageCapability(capability OpenAIImagesCapability) bool {
@@ -2515,7 +2539,7 @@ func webSearchEmulationPlatformEnabled(platform string) bool {
 // 字段：accounts.extra.codex_cli_only。
 // 字段缺失或类型不正确时，按 false（关闭）处理。
 func (a *Account) IsCodexCLIOnlyEnabled() bool {
-	if a == nil || !a.IsOpenAIOAuth() || a.Extra == nil {
+	if a == nil || a.Platform != PlatformOpenAI || a.Type != AccountTypeOAuth || a.Extra == nil {
 		return false
 	}
 	enabled, ok := a.Extra["codex_cli_only"].(bool)

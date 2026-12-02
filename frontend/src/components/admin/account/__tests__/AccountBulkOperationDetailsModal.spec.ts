@@ -2,6 +2,8 @@ import { mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 
 import AccountBulkOperationDetailsModal from '../AccountBulkOperationDetailsModal.vue'
+import enAccounts from '@/i18n/locales/en/admin/accounts'
+import zhAccounts from '@/i18n/locales/zh/admin/accounts'
 
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')

@@ -1,7 +1,5 @@
 <template>
-  <div
-    class="rounded-lg border border-blue-200 bg-blue-50 p-4 dark:border-blue-700 dark:bg-blue-900/30"
-  >
+  <div class="rounded-lg border border-blue-200 bg-blue-50 p-4 dark:border-blue-700 dark:bg-blue-900/30">
       <div class="flex items-start gap-4">
       <div class="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-lg bg-blue-500">
         <Icon name="link" size="md" class="text-white" />
@@ -14,7 +12,22 @@
           <label class="mb-2 block text-sm font-medium text-blue-800 dark:text-blue-300">
             {{ methodLabel }}
           </label>
-          <div class="flex flex-wrap gap-4">
+          <fieldset class="flex flex-wrap gap-4" :disabled="methodSelectionDisabled">
+            <label v-if="canShowEmailOtpOauthOption" class="flex cursor-pointer items-center gap-2">
+              <input
+                v-model="inputMethod"
+                type="radio"
+                value="email_otp_oauth"
+                class="text-blue-600 focus:ring-blue-500"
+              />
+              <span class="text-sm text-blue-900 dark:text-blue-200">{{
+                emailOtpOauthAuthLabel || t('admin.accounts.oauth.openai.emailOtpOAuthAuth')
+              }}</span>
+            </label>
+            <label v-if="canShowEmailOtpOauthOption" class="flex cursor-pointer items-center gap-2">
+              <input v-model="inputMethod" type="radio" value="password_totp" class="text-blue-600 focus:ring-blue-500" />
+              <span class="text-sm text-blue-900 dark:text-blue-200">{{ t('admin.accounts.openaiLogin.passwordTotp.method') }}</span>
+            </label>
             <label v-if="showManualOption" class="flex cursor-pointer items-center gap-2">
               <input
                 v-model="inputMethod"
@@ -26,7 +39,7 @@
                 t('admin.accounts.oauth.manualAuth')
               }}</span>
             </label>
-            <label v-if="showCookieOption" class="flex cursor-pointer items-center gap-2">
+            <label v-if="canShowCookieOption" class="flex cursor-pointer items-center gap-2">
               <input
                 v-model="inputMethod"
                 type="radio"
@@ -37,7 +50,7 @@
                 t('admin.accounts.oauth.cookieAutoAuth')
               }}</span>
             </label>
-            <label v-if="showRefreshTokenOption" class="flex cursor-pointer items-center gap-2">
+            <label v-if="canShowRefreshTokenOption" class="flex cursor-pointer items-center gap-2">
               <input
                 v-model="inputMethod"
                 type="radio"
@@ -70,7 +83,7 @@
                 t(getOAuthKey('emailPasswordAuth'))
               }}</span>
             </label>
-            <label v-if="showMobileRefreshTokenOption" class="flex cursor-pointer items-center gap-2">
+            <label v-if="canShowMobileRefreshTokenOption" class="flex cursor-pointer items-center gap-2">
               <input
                 v-model="inputMethod"
                 type="radio"
@@ -81,7 +94,7 @@
                 t('admin.accounts.oauth.openai.mobileRefreshTokenAuth')
               }}</span>
             </label>
-            <label v-if="showSessionTokenOption" class="flex cursor-pointer items-center gap-2">
+            <label v-if="canShowSessionTokenOption" class="flex cursor-pointer items-center gap-2">
               <input
                 v-model="inputMethod"
                 type="radio"
@@ -92,7 +105,7 @@
                 t(getOAuthKey('sessionTokenAuth'))
               }}</span>
             </label>
-            <label v-if="showAccessTokenOption" class="flex cursor-pointer items-center gap-2">
+            <label v-if="canShowAccessTokenOption" class="flex cursor-pointer items-center gap-2">
               <input
                 v-model="inputMethod"
                 type="radio"
@@ -103,7 +116,7 @@
                 t('admin.accounts.oauth.openai.accessTokenAuth')
               }}</span>
             </label>
-            <label v-if="showCodexSessionImportOption" class="flex cursor-pointer items-center gap-2">
+            <label v-if="canShowCodexSessionImportOption" class="flex cursor-pointer items-center gap-2">
               <input
                 v-model="inputMethod"
                 type="radio"
@@ -125,7 +138,7 @@
                 t('admin.accounts.oauth.openai.agentIdentityAuth')
               }}</span>
             </label>
-            <label v-if="showCodexPatOption" class="flex cursor-pointer items-center gap-2">
+            <label v-if="canShowCodexPatOption" class="flex cursor-pointer items-center gap-2">
               <input
                 v-model="inputMethod"
                 type="radio"
@@ -136,7 +149,12 @@
                 t('admin.accounts.oauth.openai.codexPatAuth')
               }}</span>
             </label>
-          </div>
+          </fieldset>
+        </div>
+
+        <!-- OpenAI Email OTP OAuth -->
+        <div v-if="inputMethod === 'email_otp_oauth' || inputMethod === 'password_totp'" class="space-y-4">
+          <slot name="email-otp-oauth" />
         </div>
 
         <!-- Refresh Token Input (OpenAI / Antigravity / Mobile RT) -->
@@ -147,6 +165,8 @@
             <p class="mb-3 text-sm text-blue-700 dark:text-blue-300">
               {{ t(getOAuthKey('refreshTokenDesc')) }}
             </p>
+
+            <slot v-if="inputMethod === 'refresh_token'" name="refresh-token-config" />
 
             <!-- Refresh Token Input -->
             <div class="mb-4">
@@ -190,7 +210,7 @@
             <button
               type="button"
               class="btn btn-primary w-full"
-              :disabled="loading || !refreshTokenInput.trim()"
+              :disabled="loading || !refreshTokenInput.trim() || (inputMethod === 'refresh_token' && refreshTokenSubmitDisabled)"
               @click="handleValidateRefreshToken"
             >
               <svg
@@ -379,6 +399,7 @@
             <p class="mb-3 text-sm text-blue-700 dark:text-blue-300">
               {{ t(isAgentIdentityInput ? 'admin.accounts.oauth.openai.agentIdentityDesc' : 'admin.accounts.oauth.openai.codexSessionDesc') }}
             </p>
+            <slot v-if="!isAgentIdentityInput" name="codex-session-config" />
 
             <div class="mb-4">
               <label
@@ -660,6 +681,7 @@
           <p class="mb-4 text-sm text-blue-800 dark:text-blue-300">
             {{ oauthFollowSteps }}
           </p>
+          <slot name="manual-oauth" />
 
           <!-- Step 1: Generate Auth URL -->
           <div
@@ -884,6 +906,41 @@
                     {{ error }}
                   </p>
                 </div>
+
+                <div class="mt-4">
+                  <button
+                    type="button"
+                    class="btn btn-primary w-full"
+                    @click="emit('exchange-code', authCodeInput)"
+                  >
+                    <svg
+                      v-if="loading"
+                      class="-ml-1 mr-2 h-4 w-4 animate-spin"
+                      fill="none"
+                      viewBox="0 0 24 24"
+                    >
+                      <circle
+                        class="opacity-25"
+                        cx="12"
+                        cy="12"
+                        r="10"
+                        stroke="currentColor"
+                        stroke-width="4"
+                      ></circle>
+                      <path
+                        class="opacity-75"
+                        fill="currentColor"
+                        d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+                      ></path>
+                    </svg>
+                    <Icon v-else name="sparkles" size="sm" class="mr-2" />
+                    {{
+                      loading
+                        ? t(getOAuthKey('validating'))
+                        : t(getOAuthKey('validateAndCreate'))
+                    }}
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -912,7 +969,10 @@ interface Props {
   showProxyWarning?: boolean
   allowMultiple?: boolean
   methodLabel?: string
+  methodSelectionDisabled?: boolean
+  showManualOption?: boolean
   showCookieOption?: boolean // Whether to show cookie auto-auth option
+  refreshTokenSubmitDisabled?: boolean
   showRefreshTokenOption?: boolean // Whether to show refresh token input option (OpenAI only)
   showMobileRefreshTokenOption?: boolean // Whether to show mobile refresh token option (OpenAI only)
   showSessionTokenOption?: boolean
@@ -923,13 +983,15 @@ interface Props {
   showSsoOption?: boolean
   /** Grok email----password login (admin; password never persisted). */
   showEmailPasswordOption?: boolean
-  showManualOption?: boolean
   initialInputMethod?: AuthInputMethod
   /**
    * Prefill for Grok email----password reauth. Password is never stored;
    * pass only the email (or "email----") so the operator types the password.
    */
   initialEmailPassword?: string
+  showEmailOtpOauthOption?: boolean
+  emailOtpOauthAuthLabel?: string
+  mode?: 'default'
   platform?: AccountPlatform // Platform type for different UI/text
   showProjectId?: boolean // New prop to control project ID visibility
 }
@@ -943,6 +1005,7 @@ const props = withDefaults(defineProps<Props>(), {
   showProxyWarning: true,
   allowMultiple: false,
   methodLabel: 'Authorization Method',
+  showManualOption: true,
   showCookieOption: true,
   showRefreshTokenOption: false,
   showMobileRefreshTokenOption: false,
@@ -953,9 +1016,11 @@ const props = withDefaults(defineProps<Props>(), {
   showCodexPatOption: false,
   showSsoOption: false,
   showEmailPasswordOption: false,
-  showManualOption: true,
-  initialInputMethod: 'manual',
+  initialInputMethod: undefined,
   initialEmailPassword: '',
+  showEmailOtpOauthOption: false,
+  emailOtpOauthAuthLabel: '',
+  mode: 'default',
   platform: 'anthropic',
   showProjectId: true
 })
@@ -982,6 +1047,14 @@ const emailPasswordOptionEnabled = computed(
 )
 
 const showLocalCallbackNotice = computed(() => props.platform === 'openai' || props.platform === 'grok')
+const canShowEmailOtpOauthOption = computed(() => props.showEmailOtpOauthOption)
+const canShowCookieOption = computed(() => props.showCookieOption)
+const canShowRefreshTokenOption = computed(() => props.showRefreshTokenOption)
+const canShowMobileRefreshTokenOption = computed(() => props.showMobileRefreshTokenOption)
+const canShowSessionTokenOption = computed(() => props.showSessionTokenOption)
+const canShowAccessTokenOption = computed(() => props.showAccessTokenOption)
+const canShowCodexSessionImportOption = computed(() => props.showCodexSessionImportOption)
+const canShowCodexPatOption = computed(() => props.showCodexPatOption)
 
 // Get translation key based on platform
 const getOAuthKey = (key: string) => {
@@ -1011,8 +1084,32 @@ const oauthImportantNotice = computed(() => {
   return ''
 })
 
+const enabledInputMethods = computed<AuthInputMethod[]>(() => {
+  const methods: AuthInputMethod[] = []
+  if (canShowEmailOtpOauthOption.value) methods.push('email_otp_oauth', 'password_totp')
+  if (props.showManualOption) methods.push('manual')
+  if (canShowCookieOption.value) methods.push('cookie')
+  if (canShowRefreshTokenOption.value) methods.push('refresh_token')
+  if (canShowMobileRefreshTokenOption.value) methods.push('mobile_refresh_token')
+  if (canShowSessionTokenOption.value) methods.push('session_token')
+  if (canShowAccessTokenOption.value) methods.push('access_token')
+  if (canShowCodexSessionImportOption.value) methods.push('codex_session')
+  if (props.showAgentIdentityOption) methods.push('agent_identity')
+  if (canShowCodexPatOption.value) methods.push('codex_pat')
+  if (props.showSsoOption) methods.push('sso_cookie')
+  if (emailPasswordOptionEnabled.value) methods.push('email_password')
+  return methods
+})
+
+const defaultInputMethod = (): AuthInputMethod => enabledInputMethods.value[0] || 'manual'
+
+const normalizeInputMethod = (method: AuthInputMethod): AuthInputMethod =>
+  enabledInputMethods.value.includes(method) ? method : defaultInputMethod()
+
 // Local state
-const inputMethod = ref<AuthInputMethod>(props.initialInputMethod)
+const inputMethod = ref<AuthInputMethod>(
+  normalizeInputMethod(props.initialInputMethod || defaultInputMethod())
+)
 const isAgentIdentityInput = computed(() => inputMethod.value === 'agent_identity')
 const authCodeInput = ref('')
 const sessionKeyInput = ref('')
@@ -1041,24 +1138,8 @@ watch(
   { immediate: true }
 )
 
-watch(emailPasswordOptionEnabled, (enabled) => {
-  if (!enabled && inputMethod.value === 'email_password') inputMethod.value = 'manual'
-})
-
 // Computed: show method selection only when there is something to choose.
-const methodOptionCount = computed(() => [
-  props.showManualOption,
-  props.showCookieOption,
-  props.showRefreshTokenOption,
-  props.showMobileRefreshTokenOption,
-  props.showSessionTokenOption,
-  props.showAccessTokenOption,
-  props.showCodexSessionImportOption,
-  props.showAgentIdentityOption,
-  props.showCodexPatOption,
-  props.showSsoOption,
-  emailPasswordOptionEnabled.value
-].filter(Boolean).length)
+const methodOptionCount = computed(() => enabledInputMethods.value.length)
 const showMethodSelection = computed(() => methodOptionCount.value > 1)
 
 // Clipboard
@@ -1112,7 +1193,11 @@ const handleAuthorizePassword = () => {
 
 // Watchers
 watch(() => props.initialInputMethod, (newVal) => {
-  inputMethod.value = newVal
+  inputMethod.value = normalizeInputMethod(newVal || defaultInputMethod())
+})
+
+watch(enabledInputMethods, () => {
+  inputMethod.value = normalizeInputMethod(inputMethod.value)
 })
 
 watch(
@@ -1127,7 +1212,7 @@ watch(
 
 watch(inputMethod, (newVal) => {
   emit('update:inputMethod', newVal)
-})
+}, { immediate: true })
 
 // Auto-extract code from callback URL (OpenAI/Gemini/Antigravity/Grok)
 // e.g., http://localhost:8085/callback?code=xxx...&state=...
@@ -1186,6 +1271,7 @@ const handleCookieAuth = () => {
 }
 
 const handleValidateRefreshToken = () => {
+  if (inputMethod.value === 'refresh_token' && props.refreshTokenSubmitDisabled) return
   if (refreshTokenInput.value.trim()) {
     if (inputMethod.value === 'mobile_refresh_token') {
       emit('validate-mobile-refresh-token', refreshTokenInput.value.trim())
@@ -1236,8 +1322,8 @@ defineExpose({
     codexSessionInput.value = ''
     codexPATInput.value = ''
     ssoCookieInput.value = ''
-    emailPasswordInput.value = ''
-    inputMethod.value = props.initialInputMethod
+    emailPasswordInput.value = props.initialEmailPassword || ''
+    if (!options?.preserveInputMethod) inputMethod.value = normalizeInputMethod(props.initialInputMethod || defaultInputMethod())
     showHelpDialog.value = false
   }
 })

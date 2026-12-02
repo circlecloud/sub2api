@@ -10,6 +10,28 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 )
 
+
+func TestAccountUsageBatchExcelParentPreservesQuerySemantics(t *testing.T) {
+	for _, ids := range [][]int64{{100, 200}, {200, 100}} {
+		for iteration := 0; iteration < 20; iteration++ {
+			now := time.Now().UTC()
+			parentID := int64(100)
+			parent := &Account{ID: parentID, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: map[string]any{"codex_5h_used_percent": 37.0, "codex_7d_used_percent": 19.0, "codex_5h_reset_at": now.Add(time.Hour).Format(time.RFC3339), "codex_7d_reset_at": now.Add(24 * time.Hour).Format(time.RFC3339), "codex_usage_updated_at": now.Format(time.RFC3339)}}
+			shadow := &Account{ID: 200, Platform: PlatformOpenAI, Type: AccountTypeOAuth, ParentAccountID: &parentID, UpstreamProtocol: UpstreamProtocolExcel}
+			repo := &excelTodayAccountRepo{accounts: map[int64]*Account{100: parent, 200: shadow}}
+			svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache(), openAIProbeMethodReader: openAIUsageProbeMethodReaderStub{method: "wham"}}
+			result, failures, err := svc.GetUsageBatch(context.Background(), ids, false)
+			require.NoError(t, err)
+			require.Empty(t, failures)
+			require.NotSame(t, result[100], result[200], "parent and cached-only shadow have different query semantics")
+			require.NotEmpty(t, result[100].UpdateMethod)
+			require.Equal(t, "usage", result[200].UpdateMethod)
+			require.Equal(t, 37.0, result[100].FiveHour.Utilization)
+			require.Equal(t, 37.0, result[200].FiveHour.Utilization)
+		}
+	}
+}
+
 // Minimal UsageLogRepository stub for batch usage tests (HEAD lacks geminiUsageLogRepoStub).
 type usageBatchLogRepoStub struct{}
 

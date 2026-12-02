@@ -26,6 +26,7 @@ describe('admin accounts api', () => {
     const result = await exportData({
       filters: {
         platform: 'openai',
+        openai_plan_type: 'prolite',
         has_refresh_token: 'yes',
       },
       includeProxies: false,
@@ -34,6 +35,7 @@ describe('admin accounts api', () => {
     expect(get).toHaveBeenCalledWith('/admin/accounts/data', {
       params: {
         platform: 'openai',
+        openai_plan_type: 'prolite',
         has_refresh_token: 'yes',
         include_proxies: 'false',
       },

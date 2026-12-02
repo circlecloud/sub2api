@@ -49,6 +49,7 @@ const account = {
   status: 'active', schedulable: true, concurrency: 2, priority: 1,
   credentials: {}, extra: {}, group_ids: [], groups: []
 }
+let listedAccount = account
 const createSettings: OpenAILoginCreateSettings = {
   mode: 'create-login', name: 'Preserved form name', proxy_id: null, oauth_proxy_id: null,
   concurrency: 7, priority: 2, group_ids: []

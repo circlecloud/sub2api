@@ -398,6 +398,28 @@ describe('BulkEditAccountModal', () => {
     expect(wrapper.find('#bulk-edit-openai-flatten-namespaces-enabled').exists()).toBe(false)
   })
 
+  it('OpenAI OAuth 批量编辑应显示 ctx_pool 选项并提交 OAuth 专属 WS mode 字段', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['oauth']
+    })
+
+    await wrapper.get('#bulk-edit-openai-ws-mode-enabled').setValue(true)
+    const wsModeSelect = wrapper.get('[data-testid="bulk-edit-openai-ws-mode-select"]')
+    expect(wsModeSelect.html()).toContain('value="ctx_pool"')
+    await wsModeSelect.setValue('ctx_pool')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      extra: {
+        openai_oauth_responses_websockets_v2_mode: 'ctx_pool',
+        openai_oauth_responses_websockets_v2_enabled: true
+      }
+    })
+  })
+
   it('OpenAI OAuth 批量编辑应提交 OAuth 专属 WS mode 字段（含 http_bridge）', async () => {
     const wrapper = mountModal({
       selectedPlatforms: ['openai'],
@@ -420,7 +442,51 @@ describe('BulkEditAccountModal', () => {
     })
   })
 
-  it('OpenAI API Key 批量编辑不显示 WS mode 入口', () => {
+  it('OpenAI OAuth 批量编辑可开启 Web Backend 调度', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['oauth']
+    })
+
+    expect(wrapper.find('#bulk-edit-openai-images-backend-enabled').exists()).toBe(true)
+    await wrapper.get('#bulk-edit-openai-images-backend-enabled').setValue(true)
+    await wrapper.get('[aria-label="admin.accounts.openai.imagesBackend"]').trigger('click')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      extra: {
+        openai_oauth_web_backend_enabled: true
+      }
+    })
+    expect(adminAPI.accounts.bulkUpdate.mock.calls[0]?.[1]?.extra).not.toHaveProperty(
+      'openai_oauth_images_backend_enabled'
+    )
+  })
+
+  it('OpenAI OAuth 批量编辑可显式关闭 Web Backend 调度', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['oauth']
+    })
+
+    await wrapper.get('#bulk-edit-openai-images-backend-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      extra: {
+        openai_oauth_web_backend_enabled: false
+      }
+    })
+    expect(adminAPI.accounts.bulkUpdate.mock.calls[0]?.[1]?.extra).not.toHaveProperty(
+      'openai_oauth_images_backend_enabled'
+    )
+  })
+
+  it('OpenAI API Key 批量编辑仅显示 API Key WS 与上游探测，不显示 OAuth Web/Codex 字段', () => {
     const wrapper = mountModal({
       selectedPlatforms: ['openai'],
       selectedTypes: ['apikey']

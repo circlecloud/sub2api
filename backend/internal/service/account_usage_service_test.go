@@ -758,6 +758,265 @@ func TestAccountUsageService_GetUsage_OpenAIPaymentRequiredStatusReturnsSnapshot
 	require.Equal(t, "Workspace deactivated (402): workspace has been deactivated", repo.accounts[0].ErrorMessage)
 }
 
+func TestAccountUsageService_GetUsage_OpenAILoginWithoutInitQueriesAndPersistsUsage(t *testing.T) {
+	requestCount := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCount++
+		require.Equal(t, http.MethodPost, r.Method)
+		require.Equal(t, "/backend-api/conversation/init", r.Header.Get("X-Openai-Target-Path"))
+		require.Contains(t, r.Header.Get("Authorization"), "Bearer login-access-token")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(chatgptInitSampleBody))
+	}))
+	defer server.Close()
+	restore := openAIChatGPTConversationInitURLForTest(server.URL + "/backend-api/conversation/init")
+	defer restore()
+
+	repo := &accountUsageCodexProbeRepo{
+		// Web refresh persists ChatGPT product limits and the WHAM credit observation.
+		updateExtraCh: make(chan map[string]any, 2),
+		stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+			ID:       906,
+			Platform: PlatformOpenAI,
+			Type:     openAILoginAccountType,
+			Credentials: map[string]any{
+				"access_token": "login-access-token",
+				"session": map[string]any{
+					"cookie_header": "secret=session",
+				},
+			},
+			Extra: map[string]any{
+				"openai_device_id":  "device-1",
+				"openai_session_id": "session-1",
+			},
+		}}},
+	}
+	stubWebCodexProbe(t)
+	svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache()}
+
+	usage, err := svc.GetUsage(context.Background(), 906, false)
+	require.NoError(t, err)
+	require.NotNil(t, usage)
+	require.Equal(t, 1, requestCount)
+	require.Empty(t, usage.ErrorCode)
+	require.Empty(t, usage.Error)
+	require.NotNil(t, usage.OpenAIChatGPTInitUpdatedAt)
+	require.NotNil(t, usage.OpenAICreditsSnapshot)
+	require.Nil(t, usage.OpenAICreditsSnapshot.Credits)
+	require.Positive(t, usage.OpenAICreditsSnapshot.FetchedAt)
+	require.NotNil(t, usage.OpenAIImageGen)
+	require.NotNil(t, usage.OpenAIFileUpload)
+	require.Equal(t, "usage", usage.UpdateMethod)
+	require.Zero(t, repo.errorID, "OpenAI Web usage 不应触发 OpenAI OAuth probe/refresh token 错误写入")
+
+	updates := requireWebUsageSnapshots(t, repo)
+	require.Equal(t, 5.0, updates["chatgpt_limits_image_gen_remaining"])
+	persisted, err := repo.GetByID(context.Background(), 906)
+	require.NoError(t, err)
+	require.NotNil(t, persisted.ChatGPTFreeInitUpdatedAt())
+	require.Equal(t, 5.0, persisted.Extra["chatgpt_limits_image_gen_remaining"])
+}
+
+func TestAccountUsageService_GetUsage_OpenAILoginForceRefreshProbesChatGPTInit(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		require.Equal(t, "/backend-api/conversation/init", r.Header.Get("X-Openai-Target-Path"))
+		require.Contains(t, r.Header.Get("Authorization"), "Bearer login-access-token")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(chatgptInitSampleBody))
+	}))
+	defer server.Close()
+	restore := openAIChatGPTConversationInitURLForTest(server.URL + "/backend-api/conversation/init")
+	defer restore()
+
+	repo := &accountUsageCodexProbeRepo{
+		// Web refresh persists ChatGPT product limits and the WHAM credit observation.
+		updateExtraCh: make(chan map[string]any, 2),
+		stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+			ID:       906,
+			Platform: PlatformOpenAI,
+			Type:     openAILoginAccountType,
+			Credentials: map[string]any{
+				"access_token": "login-access-token",
+				"session": map[string]any{
+					"cookie_header": "secret=session",
+				},
+			},
+			Extra: map[string]any{
+				"openai_device_id":  "device-1",
+				"openai_session_id": "session-1",
+			},
+		}}},
+	}
+	stubWebCodexProbe(t)
+	svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache()}
+
+	usage, err := svc.GetUsage(context.Background(), 906, true)
+	require.NoError(t, err)
+	require.NotNil(t, usage)
+	require.NotNil(t, usage.OpenAIChatGPTInitUpdatedAt)
+	require.NotNil(t, usage.OpenAICreditsSnapshot)
+	require.Nil(t, usage.OpenAICreditsSnapshot.Credits)
+	require.Positive(t, usage.OpenAICreditsSnapshot.FetchedAt)
+	require.NotNil(t, usage.OpenAIImageGen)
+	require.NotNil(t, usage.OpenAIFileUpload)
+	body, err := json.Marshal(usage)
+	require.NoError(t, err)
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(body, &payload))
+	require.Equal(t, float64(5), payload["openai_image_gen"].(map[string]any)["remaining_requests"])
+	require.Equal(t, float64(0), payload["openai_file_upload"].(map[string]any)["remaining_requests"])
+	require.Empty(t, usage.Error)
+
+	updates := requireWebUsageSnapshots(t, repo)
+	require.Equal(t, 5.0, updates["chatgpt_limits_image_gen_remaining"])
+}
+
+func TestAccountUsageService_GetUsage_OpenAILoginWithoutHistoryMissingAccessTokenReturnsUsageError(t *testing.T) {
+	repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+		ID:          910,
+		Platform:    PlatformOpenAI,
+		Type:        openAILoginAccountType,
+		Credentials: map[string]any{},
+		Extra: map[string]any{
+			"openai_device_id":  "device-1",
+			"openai_session_id": "session-1",
+		},
+	}}}}
+	stubWebCodexProbe(t)
+	svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache()}
+
+	usage, err := svc.GetUsage(context.Background(), 910, false)
+	require.NoError(t, err)
+	require.NotNil(t, usage)
+	require.Equal(t, "OPENAI_WEB_USAGE_REFRESH_FAILED", usage.ErrorCode)
+	require.Equal(t, "failed to refresh OpenAI Web usage", usage.Error)
+	require.Nil(t, usage.OpenAIChatGPTInitUpdatedAt)
+	require.Nil(t, usage.OpenAIImageGen)
+	require.Nil(t, usage.OpenAIFileUpload)
+}
+
+func TestOpenAIUsage_LoginRefreshPreserveBlockedLimitWhenOnlyLimitsProgress(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		require.Equal(t, "/backend-api/conversation/init", r.Header.Get("X-Openai-Target-Path"))
+		require.Contains(t, r.Header.Get("Authorization"), "Bearer login-access-token")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"type":"conversation_detail_metadata",
+			"limits_progress":[
+				{"feature_name":"image_gen","remaining":9,"reset_after":"2030-01-01T00:00:00Z"}
+			]
+		}`))
+	}))
+	defer server.Close()
+	restore := openAIChatGPTConversationInitURLForTest(server.URL + "/backend-api/conversation/init")
+	defer restore()
+
+	repo := &accountUsageCodexProbeRepo{
+		// Web refresh persists ChatGPT product limits and the WHAM credit observation.
+		updateExtraCh: make(chan map[string]any, 2),
+		stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+			ID:       909,
+			Platform: PlatformOpenAI,
+			Type:     openAILoginAccountType,
+			Credentials: map[string]any{
+				"access_token": "login-access-token",
+				"session": map[string]any{
+					"cookie_header": "secret=session",
+				},
+			},
+			Extra: map[string]any{
+				"openai_device_id":                    "device-1",
+				"openai_session_id":                   "session-1",
+				"chatgpt_init_updated_at":             time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+				"chatgpt_blocked_image_gen_limit":     10.0,
+				"chatgpt_blocked_image_gen_resets_at": "2030-01-01T00:00:00Z",
+				"chatgpt_limits_image_gen_remaining":  2.0,
+			},
+		}}},
+	}
+	stubWebCodexProbe(t)
+	svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache()}
+
+	usage, err := svc.GetUsage(context.Background(), 909, true)
+	require.NoError(t, err)
+	require.NotNil(t, usage)
+	require.Empty(t, usage.Error)
+	require.Empty(t, usage.ErrorCode)
+	require.NotNil(t, usage.OpenAIImageGen)
+	require.Equal(t, int64(10), usage.OpenAIImageGen.LimitRequests)
+	require.Equal(t, int64(1), usage.OpenAIImageGen.UsedRequests)
+	require.Equal(t, float64(10), usage.OpenAIImageGen.Utilization)
+	refreshedAccount, err := repo.GetByID(context.Background(), 909)
+	require.NoError(t, err)
+	require.False(t, refreshedAccount.IsChatGPTFreeFeatureExhausted("image_gen", time.Date(2029, 12, 31, 0, 0, 0, 0, time.UTC)))
+
+	updates := requireWebUsageSnapshots(t, repo)
+	require.Equal(t, 9.0, updates["chatgpt_limits_image_gen_remaining"])
+	require.Equal(t, "2030-01-01T00:00:00Z", updates["chatgpt_limits_image_gen_reset_at"])
+	require.NotContains(t, updates, "chatgpt_blocked_image_gen_limit")
+	require.NotContains(t, updates, "chatgpt_blocked_image_gen_resets_at")
+	require.Nil(t, updates["chatgpt_blocked_image_gen_title"])
+	require.Nil(t, updates["chatgpt_blocked_image_gen_description"])
+	require.Equal(t, false, updates["chatgpt_blocked_image_gen_active"])
+}
+
+func TestAccountUsageService_OpenAILoginWHAMRequiresTokenAndResponsesIsBlocked(t *testing.T) {
+	t.Parallel()
+
+	svc := &AccountUsageService{}
+	account := &Account{
+		ID:       908,
+		Platform: PlatformOpenAI,
+		Type:     openAILoginAccountType,
+		Credentials: map[string]any{
+			"session": map[string]any{"cookie_header": "secret=session"},
+		},
+	}
+
+	updates, resetAt, err := svc.probeOpenAICodexSnapshotViaWham(context.Background(), account)
+	require.ErrorContains(t, err, "no access token")
+	require.Nil(t, updates)
+	require.Nil(t, resetAt)
+
+	updates, resetAt, err = svc.probeOpenAICodexSnapshotViaResponses(context.Background(), account)
+	require.NoError(t, err)
+	require.Nil(t, updates)
+	require.Nil(t, resetAt)
+}
+
+func TestAccountUsageService_GetPassiveUsage_OpenAILoginWithoutInitShowsPendingUsage(t *testing.T) {
+	t.Parallel()
+
+	repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+		ID:       907,
+		Platform: PlatformOpenAI,
+		Type:     openAILoginAccountType,
+		Credentials: map[string]any{
+			"session": map[string]any{"cookie_header": "secret=session"},
+		},
+	}}}}
+	svc := &AccountUsageService{accountRepo: repo}
+
+	usage, err := svc.GetPassiveUsage(context.Background(), 907)
+	require.NoError(t, err)
+	require.NotNil(t, usage)
+	require.Empty(t, usage.ErrorCode)
+	require.Empty(t, usage.Error)
+	require.Nil(t, usage.FiveHour)
+	require.Nil(t, usage.SevenDay)
+	require.Nil(t, usage.OpenAIImageGen)
+	require.Nil(t, usage.OpenAIFileUpload)
+}
+
+func TestAccountCanGetUsageExcludesOpenAILogin(t *testing.T) {
+	t.Parallel()
+
+	require.True(t, (&Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth}).CanGetUsage())
+	require.False(t, (&Account{Platform: PlatformOpenAI, Type: openAILoginAccountType}).CanGetUsage())
+}
+
 func TestBuildCodexUsageProgressFromExtra_ZerosExpiredWindow(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 3, 16, 12, 0, 0, 0, time.UTC)
@@ -807,4 +1066,48 @@ func TestBuildCodexUsageProgressFromExtra_ZerosExpiredWindow(t *testing.T) {
 			t.Fatalf("expected Utilization=0 for expired 7d window, got %v", progress.Utilization)
 		}
 	})
+}
+
+func TestGetUsage_ChatGPTFreeLogin_BlockedWithoutRemainingShowsExhausted(t *testing.T) {
+	now := time.Now().UTC()
+	resetAt := now.Add(time.Hour)
+	account := &Account{
+		ID:       202,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeWeb,
+		Extra: map[string]any{
+			"chatgpt_init_updated_at":             now.Add(-time.Minute).Format(time.RFC3339),
+			"chatgpt_blocked_image_gen_active":    true,
+			"chatgpt_blocked_image_gen_resets_at": resetAt.Format(time.RFC3339),
+			"chatgpt_blocked_image_gen_title":     "图片额度已用尽",
+		},
+	}
+
+	svc := &AccountUsageService{}
+	info := svc.buildChatGPTFreeLoginUsage(account)
+	require.NotNil(t, info)
+	require.NotNil(t, info.OpenAIImageGen)
+	require.Equal(t, float64(100), info.OpenAIImageGen.Utilization)
+	require.Greater(t, info.OpenAIImageGen.RemainingSeconds, 0)
+	require.True(t, account.IsChatGPTFreeFeatureExhausted(chatgptInitFeatureImageGen, now))
+}
+
+func TestBuildChatGPTFreeLoginUsage_WithoutInitShowsPending(t *testing.T) {
+	t.Parallel()
+
+	account := &Account{
+		ID:       201,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeWeb,
+		Extra:    map[string]any{},
+	}
+	svc := &AccountUsageService{}
+	info := svc.buildChatGPTFreeLoginUsage(account)
+	require.NotNil(t, info)
+	require.Equal(t, "passive", info.Source)
+	require.Empty(t, info.ErrorCode)
+	require.Empty(t, info.Error)
+	require.Nil(t, info.OpenAIChatGPTInitUpdatedAt)
+	require.Nil(t, info.OpenAIImageGen)
+	require.Nil(t, info.OpenAIFileUpload)
 }

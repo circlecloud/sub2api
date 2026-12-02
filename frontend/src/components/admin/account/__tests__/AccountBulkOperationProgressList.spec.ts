@@ -66,6 +66,29 @@ describe('AccountBulkOperationProgressList', () => {
     expect(wrapper.find('[data-test="bulk-operation-progress-unknown"]').exists()).toBe(false)
   })
 
+  it('shows skipped and needs-action counts with yellow styling', () => {
+    const wrapper = mount(AccountBulkOperationProgressList, {
+      props: {
+        items: [{
+          id: 'bulk-reauth',
+          label: '批量重新授权',
+          status: 'needs_action',
+          processed: 2,
+          total: 3,
+          success: 1,
+          failed: 0,
+          skipped: 1,
+          needsAction: 1
+        }]
+      }
+    })
+
+    expect(wrapper.get('[data-test="bulk-operation-progress-item"]').classes()).toEqual(expect.arrayContaining(['border-amber-200']))
+    expect(wrapper.text()).toContain('admin.accounts.bulkActions.progressSuccess:1')
+    expect(wrapper.text()).toContain('admin.accounts.bulkActions.progressSkipped:1')
+    expect(wrapper.text()).toContain('admin.accounts.bulkReauth.progressNeedsAction:1')
+  })
+
   it('shows an independent needs-review count alongside the batch result message', () => {
     const wrapper = mount(AccountBulkOperationProgressList, {
       props: {

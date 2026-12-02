@@ -30,6 +30,7 @@ type RateLimitService struct {
 	openAI403CounterCache OpenAI403CounterCache
 	settingService        *SettingService
 	tokenCacheInvalidator TokenCacheInvalidator
+	openAIOAuthRecovery   OpenAIOAuthRecoveryScheduler
 	runtimeBlocker        AccountRuntimeBlocker
 	// ollamaCloudUsageProbe is the optional Ollama Cloud usage probe scheduler
 	// injected via SetOllamaCloudUsageProbeScheduler. See
@@ -130,6 +131,10 @@ func (s *RateLimitService) SetSettingService(settingService *SettingService) {
 // SetTokenCacheInvalidator 设置 token 缓存清理器（可选依赖）
 func (s *RateLimitService) SetTokenCacheInvalidator(invalidator TokenCacheInvalidator) {
 	s.tokenCacheInvalidator = invalidator
+}
+
+func (s *RateLimitService) SetOpenAIOAuthRecoveryScheduler(recovery OpenAIOAuthRecoveryScheduler) {
+	s.openAIOAuthRecovery = recovery
 }
 
 func (s *RateLimitService) SetAccountRuntimeBlocker(blocker AccountRuntimeBlocker) {
@@ -510,16 +515,35 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 					slog.Warn("oauth_401_invalidate_cache_failed", "account_id", authAccount.ID, "error", err)
 				}
 			}
-			// 缺少 refresh_token 的 OAuth 账号无法在冷却期内自愈（后台刷新服务也会跳过），
-			// 直接走 SetError 永久禁用，避免冷却结束后再被选中产生一发无意义的 502。
-			if strings.TrimSpace(authAccount.GetCredential("refresh_token")) == "" {
-				msg := "Authentication failed (401): refresh_token missing, cannot recover"
-				if upstreamMsg != "" {
-					msg = "OAuth 401 (no refresh_token): " + upstreamMsg
+			recoveryEnqueued := false
+			// 缺少 refresh_token 的 OAuth 账号如果能通过 OpenAI OAuth email/provider 恢复，
+			// 必须先成功投递恢复队列才进入临时不可调度；否则直接走 SetError 永久禁用，
+			// 避免冷却结束后再被选中产生一发无意义的 502。
+			refreshToken := authAccount.GetCredential("refresh_token")
+			if IsOpenAIWebAccount(authAccount) {
+				refreshToken = OpenAIWebRefreshTokenFromAccount(authAccount)
+			}
+			if strings.TrimSpace(refreshToken) == "" {
+				if _, ok := openAIOAuthRecoveryInputFromAccount(authAccount); !ok {
+					msg := "Authentication failed (401): refresh_token missing, cannot recover"
+					if upstreamMsg != "" {
+						msg = "OAuth 401 (no refresh_token): " + upstreamMsg
+					}
+					s.handleAuthError(ctx, authAccount, msg)
+					shouldDisable = true
+					break
 				}
-				s.handleAuthError(ctx, authAccount, msg)
-				shouldDisable = true
-				break
+				if s.openAIOAuthRecovery == nil {
+					s.handleAuthError(ctx, authAccount, "Authentication failed (401): refresh_token missing, recovery scheduler unavailable")
+					shouldDisable = true
+					break
+				}
+				if err := s.openAIOAuthRecovery.TryEnqueueOpenAIOAuthRecovery(authAccount.ID, "oauth_401"); err != nil {
+					s.handleAuthError(ctx, authAccount, "Authentication failed (401): refresh_token missing, recovery enqueue failed: "+err.Error())
+					shouldDisable = true
+					break
+				}
+				recoveryEnqueued = true
 			}
 			// 2. 临时不可调度，替代 SetError（保持 status=active 让刷新服务能拾取）
 			// 注意：此处不再写回 account.Credentials/expires_at。
@@ -556,6 +580,11 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			s.notifyAccountSchedulingBlocked(authAccount, until, "oauth_401")
 			if err := s.accountRepo.SetTempUnschedulable(ctx, authAccount.ID, until, msg); err != nil {
 				slog.Warn("oauth_401_set_temp_unschedulable_failed", "account_id", authAccount.ID, "error", err)
+			}
+			if authAccount.Platform == PlatformOpenAI && authAccount.Type == AccountTypeOAuth && s.openAIOAuthRecovery != nil && !recoveryEnqueued {
+				if err := s.openAIOAuthRecovery.TryEnqueueOpenAIOAuthRecovery(authAccount.ID, "oauth_401"); err != nil {
+					slog.Warn("openai_oauth_401_recovery_enqueue_failed", "account_id", authAccount.ID, "error", err)
+				}
 			}
 			shouldDisable = true
 		} else {

@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -53,14 +55,76 @@ func (s *OpenAIOAuthService) ResolveProxyIDURL(ctx context.Context, proxyID *int
 	return ResolveAccountProxyURL(ctx, s.proxyResolver, &Account{ProxyID: proxyID, Proxy: proxy}, targetURL)
 }
 
+// FetchDefaultChatGPTAccountID performs only the best-effort account identity query.
+func (s *OpenAIOAuthService) FetchDefaultChatGPTAccountID(ctx context.Context, accessToken string, account *Account) string {
+	if info := s.FetchChatGPTAccountInfo(ctx, accessToken, "", account); info != nil {
+		return strings.TrimSpace(info.AccountID)
+	}
+	return ""
+}
+
+// FetchChatGPTAccountInfo queries account metadata without privacy or subscription changes.
+// A known accountID must match; otherwise only the default or unique explicit account is selected.
+// An unresolved selected proxy skips the query rather than falling back to direct access.
+func (s *OpenAIOAuthService) FetchChatGPTAccountInfo(ctx context.Context, accessToken, accountID string, account *Account) *ChatGPTAccountInfo {
+	if account.IsOpenAISiwc() {
+		return nil
+	}
+	if s == nil || s.privacyClientFactory == nil || strings.TrimSpace(accessToken) == "" {
+		return nil
+	}
+	route := Account{}
+	if account != nil {
+		route = *account
+	}
+	if route.ProxyID != nil {
+		if s.proxyRepo == nil {
+			return nil
+		}
+		proxy, err := s.proxyRepo.GetByID(ctx, *route.ProxyID)
+		if err != nil || proxy == nil {
+			return nil
+		}
+		route.Proxy = proxy
+	}
+	proxyURL, err := ResolveAccountProxyURL(ctx, s.proxyResolver, &route, chatGPTAccountsCheckURL)
+	if err != nil {
+		return nil
+	}
+	return fetchChatGPTAccountInfoWithSelection(ctx, s.privacyClientFactory, accessToken, proxyURL, strings.TrimSpace(accountID), true)
+}
+
 // OpenAIAuthURLResult contains the authorization URL and session info
 type OpenAIAuthURLResult struct {
-	AuthURL   string `json:"auth_url"`
-	SessionID string `json:"session_id"`
+	AuthURL     string `json:"auth_url"`
+	SessionID   string `json:"session_id"`
+	ClientID    string `json:"client_id,omitempty"`
+	RedirectURI string `json:"redirect_uri,omitempty"`
+	OAuthFlow   string `json:"oauth_flow,omitempty"`
+	AccountID   int64  `json:"account_id,omitempty"`
+	AgentName   string `json:"agent_name,omitempty"`
+	ProxyURL    string `json:"-"`
+}
+
+type OpenAIAuthURLInput struct {
+	ProxyID     *int64
+	RedirectURI string
+	Platform    string
+	AccountType string
+	Mode        string
+	ClientID    string
+	OAuthFlow   string
+	AccountID   int64
+	AdminID     int64
 }
 
 // GenerateAuthURL generates an OpenAI OAuth authorization URL
 func (s *OpenAIOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64, redirectURI, platform string) (*OpenAIAuthURLResult, error) {
+	return s.GenerateAuthURLForContext(ctx, OpenAIAuthURLInput{ProxyID: proxyID, RedirectURI: redirectURI, Platform: platform})
+}
+
+// GenerateAuthURLForContext generates an OpenAI OAuth authorization URL with account context.
+func (s *OpenAIOAuthService) GenerateAuthURLForContext(ctx context.Context, input OpenAIAuthURLInput) (*OpenAIAuthURLResult, error) {
 	// Generate PKCE values
 	state, err := openai.GenerateState()
 	if err != nil {
@@ -76,28 +140,30 @@ func (s *OpenAIOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64
 
 	// Generate session ID
 	sessionID, err := openai.GenerateSessionID()
+
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_OAUTH_SESSION_FAILED", "failed to generate session ID: %v", err)
 	}
 
-	// Get proxy URL if specified
-	var proxyURL string
-	if proxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *proxyID)
-		if err != nil {
-			return nil, infraerrors.Newf(http.StatusBadRequest, "OPENAI_OAUTH_PROXY_NOT_FOUND", "proxy not found: %v", err)
-		}
-		if proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	// Resolve the proxy member used by the later token exchange.
+	proxyURL, err := s.ResolveProxyIDURL(ctx, input.ProxyID, openAIOAuthTokenEndpoint)
+	if err != nil {
+		return nil, infraerrors.Newf(http.StatusBadRequest, "OPENAI_OAUTH_PROXY_NOT_FOUND", "proxy not found: %v", err)
 	}
 
-	// Use default redirect URI if not specified
-	if redirectURI == "" {
-		redirectURI = openai.DefaultRedirectURI
+	normalizedPlatform := normalizeOpenAIOAuthPlatform(input.Platform)
+	accountType := strings.TrimSpace(input.AccountType)
+	mode := strings.TrimSpace(input.Mode)
+
+	clientID, _ := openai.OAuthClientConfigByContextAndClientID(normalizedPlatform, accountType, mode, input.ClientID)
+	if clientID == openai.ExcelWebOAuthClientID {
+		state = "bps." + state + ".PC"
 	}
-	normalizedPlatform := normalizeOpenAIOAuthPlatform(platform)
-	clientID, _ := openai.OAuthClientConfigByPlatform(normalizedPlatform)
+	// Use default redirect URI for the selected OAuth context if not specified.
+	redirectURI := input.RedirectURI
+	if redirectURI == "" {
+		redirectURI = openai.DefaultRedirectURIByContextAndClientID(normalizedPlatform, accountType, mode, clientID)
+	}
 
 	// Store session
 	session := &openai.OAuthSession{
@@ -106,16 +172,33 @@ func (s *OpenAIOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64
 		ClientID:     clientID,
 		RedirectURI:  redirectURI,
 		ProxyURL:     proxyURL,
+		AccountType:  accountType,
+		Mode:         mode,
+		Platform:     normalizedPlatform,
 		CreatedAt:    time.Now(),
 	}
+
 	s.sessionStore.Set(sessionID, session)
 
 	// Build authorization URL
-	authURL := openai.BuildAuthorizationURLForPlatform(state, codeChallenge, redirectURI, normalizedPlatform)
+	authURL, err := openai.BuildAuthorizationURLForContext(openai.AuthorizationURLContext{
+		Platform:      normalizedPlatform,
+		AccountType:   accountType,
+		Mode:          mode,
+		ClientID:      clientID,
+		State:         state,
+		CodeChallenge: codeChallenge,
+		RedirectURI:   redirectURI,
+	})
+	if err != nil {
+		return nil, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_OAUTH_AUTH_URL_FAILED", "failed to build authorization URL: %v", err)
+	}
 
 	return &OpenAIAuthURLResult{
-		AuthURL:   authURL,
-		SessionID: sessionID,
+		AuthURL:     authURL,
+		SessionID:   sessionID,
+		ClientID:    clientID,
+		RedirectURI: redirectURI,
 	}, nil
 }
 
@@ -147,8 +230,17 @@ type OpenAITokenInfo struct {
 	PrivacyMode           string `json:"privacy_mode,omitempty"`
 }
 
+// ExchangeCodeWithSession exchanges an authorization code using a stored OAuth session.
+func (s *OpenAIOAuthService) ExchangeCodeWithSession(ctx context.Context, sessionID string, code string, state string, proxyURL string) (*OpenAITokenInfo, error) {
+	return s.exchangeCodeWithProxyOverride(ctx, &OpenAIExchangeCodeInput{SessionID: sessionID, Code: code, State: state}, proxyURL, false)
+}
+
 // ExchangeCode exchanges authorization code for tokens
 func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExchangeCodeInput) (*OpenAITokenInfo, error) {
+	return s.exchangeCodeWithProxyOverride(ctx, input, "", true)
+}
+
+func (s *OpenAIOAuthService) exchangeCodeWithProxyOverride(ctx context.Context, input *OpenAIExchangeCodeInput, proxyURLOverride string, allowInputProxyID bool) (*OpenAITokenInfo, error) {
 	// Get session
 	session, ok := s.sessionStore.Get(input.SessionID)
 	if !ok {
@@ -161,26 +253,30 @@ func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExch
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_STATE", "invalid oauth state")
 	}
 
-	// Get proxy URL: prefer input.ProxyID, fallback to session.ProxyURL
+	// Bind the token exchange to the callback used by the authorization request.
+	redirectURI := session.RedirectURI
+	if requested := strings.TrimSpace(input.RedirectURI); requested != "" && requested != redirectURI {
+		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_REDIRECT_URI_MISMATCH", "oauth redirect_uri does not match the authorization session")
+	}
+
+	// Get proxy URL: prefer explicit override/input.ProxyID, fallback to session.ProxyURL.
 	proxyURL := session.ProxyURL
-	if input.ProxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *input.ProxyID)
+	if strings.TrimSpace(proxyURLOverride) != "" {
+		proxyURL = strings.TrimSpace(proxyURLOverride)
+	} else if allowInputProxyID && input.ProxyID != nil {
+		resolvedProxyURL, err := s.ResolveProxyIDURL(ctx, input.ProxyID, openAIOAuthTokenEndpoint)
 		if err != nil {
 			return nil, infraerrors.Newf(http.StatusBadRequest, "OPENAI_OAUTH_PROXY_NOT_FOUND", "proxy not found: %v", err)
 		}
-		if proxy != nil {
-			proxyURL = proxy.URL()
-		}
+		proxyURL = resolvedProxyURL
 	}
 
-	// Use redirect URI from session or input
-	redirectURI := session.RedirectURI
-	if input.RedirectURI != "" {
-		redirectURI = input.RedirectURI
-	}
 	clientID := strings.TrimSpace(session.ClientID)
 	if clientID == "" {
 		clientID = openai.ClientID
+	}
+	if requested := strings.TrimSpace(input.ClientID); requested != "" && requested != clientID {
+		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_CLIENT_MISMATCH", "oauth client_id does not match the authorization session")
 	}
 
 	// Exchange code for token
@@ -218,6 +314,7 @@ func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExch
 		tokenInfo.ChatGPTUserID = userInfo.ChatGPTUserID
 		tokenInfo.OrganizationID = userInfo.OrganizationID
 		tokenInfo.PlanType = userInfo.PlanType
+		tokenInfo.SubscriptionExpiresAt = userInfo.SubscriptionExpiresAt
 	}
 
 	s.enrichTokenInfo(ctx, tokenInfo, proxyURL)
@@ -234,6 +331,9 @@ func (s *OpenAIOAuthService) RefreshToken(ctx context.Context, refreshToken stri
 func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refreshToken string, proxyURL string, clientID string) (*OpenAITokenInfo, error) {
 	tokenResp, err := s.oauthClient.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
 	if err != nil {
+		return nil, normalizeOpenAIRefreshError(err)
+	}
+	if err := validateOpenAIRefreshedAccessTokenClient(tokenResp.AccessToken, clientID); err != nil {
 		return nil, err
 	}
 
@@ -265,6 +365,7 @@ func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refre
 		tokenInfo.ChatGPTUserID = userInfo.ChatGPTUserID
 		tokenInfo.OrganizationID = userInfo.OrganizationID
 		tokenInfo.PlanType = userInfo.PlanType
+		tokenInfo.SubscriptionExpiresAt = userInfo.SubscriptionExpiresAt
 	}
 
 	s.enrichTokenInfo(ctx, tokenInfo, proxyURL)
@@ -272,10 +373,63 @@ func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refre
 	return tokenInfo, nil
 }
 
+// validateOpenAIRefreshedAccessTokenClient checks routing metadata, not JWT authenticity.
+// Opaque tokens and tokens without client metadata retain their existing behavior.
+func validateOpenAIRefreshedAccessTokenClient(token, expectedClient string) error {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) != 3 {
+		return nil
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		return nil
+	}
+	var claims struct {
+		ClientID string `json:"client_id"`
+	}
+	if json.Unmarshal(payload, &claims) != nil || strings.TrimSpace(claims.ClientID) == "" {
+		return nil
+	}
+	expectedClient = strings.TrimSpace(expectedClient)
+	if expectedClient == "" {
+		expectedClient = openai.ClientID
+	}
+	if strings.TrimSpace(claims.ClientID) != expectedClient {
+		return infraerrors.BadRequest("OPENAI_OAUTH_CLIENT_MISMATCH", "返回的 access_token 客户端与所选 OAuth client 不一致，请使用匹配的客户端重新授权")
+	}
+	return nil
+}
+
+// fillOpenAITokenMetadata fills fields only from the same identity and subscription.
+func fillOpenAITokenMetadata(tokenInfo *OpenAITokenInfo, info *openai.UserInfo) {
+	if info == nil ||
+		(tokenInfo.ChatGPTAccountID != "" && info.ChatGPTAccountID != "" && tokenInfo.ChatGPTAccountID != info.ChatGPTAccountID) ||
+		(tokenInfo.ChatGPTUserID != "" && info.ChatGPTUserID != "" && tokenInfo.ChatGPTUserID != info.ChatGPTUserID) ||
+		(tokenInfo.Email != "" && info.Email != "" && !strings.EqualFold(tokenInfo.Email, info.Email)) {
+		return
+	}
+	if tokenInfo.PlanType == "" || info.PlanType == "" || tokenInfo.PlanType == info.PlanType {
+		setStringIfEmpty(&tokenInfo.SubscriptionExpiresAt, info.SubscriptionExpiresAt)
+	}
+	setStringIfEmpty(&tokenInfo.PlanType, info.PlanType)
+	setStringIfEmpty(&tokenInfo.Email, info.Email)
+	setStringIfEmpty(&tokenInfo.ChatGPTAccountID, info.ChatGPTAccountID)
+	setStringIfEmpty(&tokenInfo.ChatGPTUserID, info.ChatGPTUserID)
+	setStringIfEmpty(&tokenInfo.OrganizationID, info.OrganizationID)
+}
+
 // enrichTokenInfo 通过 ChatGPT backend-api 补全 tokenInfo 并设置隐私（best-effort）。
 // 从 accounts/check 获取最新 plan_type、subscription_expires_at、email，
 // 然后尝试关闭训练数据共享。适用于所有获取/刷新 token 的路径。
 func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *OpenAITokenInfo, proxyURL string) {
+	// Existing structured fields, ID-token claims, then access-token claims.
+	// Decoding upstream metadata is not JWT authentication; exp is token validity only.
+	if claims, err := openai.ParseIDToken(tokenInfo.IDToken); err == nil && claims != nil {
+		fillOpenAITokenMetadata(tokenInfo, claims.GetUserInfo())
+	}
+	if claims, err := openai.DecodeIDToken(tokenInfo.AccessToken); err == nil && claims != nil {
+		fillOpenAITokenMetadata(tokenInfo, claims.GetUserInfo())
+	}
 	if tokenInfo.AccessToken == "" || s.privacyClientFactory == nil {
 		return
 	}
@@ -304,8 +458,8 @@ func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *Ope
 		// 只有该记录确实就是个人账号才能用它的 entitlement.expires_at——poid 指向的
 		// 默认 Personal workspace 与 chatgpt_account_id 可以是两个不同的标识，
 		// 混用会显示成「个人 Pro + workspace 到期时间」。
-		if info.SubscriptionExpiresAt != "" {
-			if appliedAccountInfoPlanType || chatGPTAccountInfoBelongsToTokenAccount(tokenInfo, info) {
+		if tokenInfo.SubscriptionExpiresAt == "" && info.SubscriptionExpiresAt != "" {
+			if appliedAccountInfoPlanType || (chatGPTAccountInfoBelongsToTokenAccount(tokenInfo, info) && (info.PlanType == "" || tokenInfo.PlanType == info.PlanType)) {
 				tokenInfo.SubscriptionExpiresAt = info.SubscriptionExpiresAt
 			} else {
 				forcePersonalSubscriptionLookup = true
@@ -354,6 +508,47 @@ func resolveChatGPTSubscriptionAccountID(tokenInfo *OpenAITokenInfo, orgID strin
 }
 
 // RefreshAccountToken refreshes token for an OpenAI OAuth account
+func isOpenAIRefreshTokenReusedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "refresh_token_reused") ||
+		strings.Contains(msg, "already been used to generate a new access token")
+}
+
+func isOpenAIAccountDeactivatedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "account_deactivated") ||
+		strings.Contains(msg, "account disabled by upstream")
+}
+
+func OpenAIChatGPTWebOAuthReauthRequiredError() error {
+	return infraerrors.BadRequest(
+		"OPENAI_OAUTH_REAUTH_REQUIRED",
+		"chatgpt web oauth client does not support refresh-token renewal; please re-authorize this account with email OTP",
+	)
+}
+
+func normalizeOpenAIRefreshError(err error) error {
+	if isOpenAIRefreshTokenReusedError(err) {
+		return infraerrors.BadRequest(
+			"OPENAI_OAUTH_REAUTH_REQUIRED",
+			"openai refresh token is no longer usable; please sign in again to re-authorize this account",
+		).WithCause(err)
+	}
+	if isOpenAIAccountDeactivatedError(err) {
+		return infraerrors.BadRequest(
+			"OPENAI_OAUTH_REAUTH_REQUIRED",
+			"openai account has been deactivated; please sign in again to re-authorize this account",
+		).WithCause(err)
+	}
+	return err
+}
+
 func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *Account) (*OpenAITokenInfo, error) {
 	if account.Platform != PlatformOpenAI {
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_ACCOUNT", "account is not an OpenAI account")
@@ -413,6 +608,12 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 	}
 
 	clientID := account.GetCredential("client_id")
+	if IsOpenAIWebAccount(account) {
+		clientID = OpenAIWebClientIDFromAccount(account)
+	}
+	if strings.TrimSpace(clientID) == openai.ChatGPTWebOAuthClientID {
+		return nil, OpenAIChatGPTWebOAuthReauthRequiredError()
+	}
 	return s.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
 }
 
@@ -445,7 +646,7 @@ func (s *OpenAIOAuthService) BuildAccountCredentials(tokenInfo *OpenAITokenInfo)
 		creds["organization_id"] = tokenInfo.OrganizationID
 	}
 	if tokenInfo.PlanType != "" {
-		creds["plan_type"] = tokenInfo.PlanType
+		creds["chatgpt_plan_type"] = tokenInfo.PlanType
 	}
 	if tokenInfo.SubscriptionExpiresAt != "" {
 		creds["subscription_expires_at"] = tokenInfo.SubscriptionExpiresAt

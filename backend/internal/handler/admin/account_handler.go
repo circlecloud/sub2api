@@ -125,46 +125,49 @@ func NewAccountHandler(
 
 // CreateAccountRequest represents create account request
 type CreateAccountRequest struct {
-	Name                    string         `json:"name" binding:"required"`
-	Notes                   *string        `json:"notes"`
-	Platform                string         `json:"platform" binding:"required"`
-	Type                    string         `json:"type" binding:"required,oneof=oauth setup-token apikey upstream bedrock service_account"`
-	Credentials             map[string]any `json:"credentials" binding:"required"`
-	Extra                   map[string]any `json:"extra"`
-	ProxyID                 *int64         `json:"proxy_id"`
-	Concurrency             int            `json:"concurrency"`
-	Priority                int            `json:"priority"`
-	RateMultiplier          *float64       `json:"rate_multiplier"`
-	LoadFactor              *int           `json:"load_factor"`
-	GroupIDs                []int64        `json:"group_ids"`
-	ExpiresAt               *int64         `json:"expires_at"`
-	AutoPauseOnExpired      *bool          `json:"auto_pause_on_expired"`
-	ProbeEnabled            *bool          `json:"upstream_billing_probe_enabled"`
-	GroupSyncEnabled        *bool          `json:"upstream_billing_group_sync_enabled"`
-	ConfirmMixedChannelRisk *bool          `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
+	SIWCDraftKey            string                          `json:"siwc_draft_token"`
+	Name                    string                          `json:"name" binding:"required_unless=Platform openai"`
+	Notes                   *string                         `json:"notes"`
+	Platform                string                          `json:"platform" binding:"required"`
+	Type                    string                          `json:"type" binding:"required,oneof=oauth web setup-token apikey upstream bedrock service_account firefly"`
+	Credentials             map[string]any                  `json:"credentials" binding:"required"`
+	Extra                   map[string]any                  `json:"extra"`
+	ProxyID                 *int64                          `json:"proxy_id"`
+	ProxyPoolConfig         *service.AccountProxyPoolConfig `json:"proxy_pool_config"`
+	Concurrency             int                             `json:"concurrency"`
+	Priority                int                             `json:"priority"`
+	RateMultiplier          *float64                        `json:"rate_multiplier"`
+	LoadFactor              *int                            `json:"load_factor"`
+	GroupIDs                []int64                         `json:"group_ids"`
+	ExpiresAt               *int64                          `json:"expires_at"`
+	AutoPauseOnExpired      *bool                           `json:"auto_pause_on_expired"`
+	ProbeEnabled            *bool                           `json:"upstream_billing_probe_enabled"`
+	GroupSyncEnabled        *bool                           `json:"upstream_billing_group_sync_enabled"`
+	ConfirmMixedChannelRisk *bool                           `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
 }
 
 // UpdateAccountRequest represents update account request
 // 使用指针类型来区分"未提供"和"设置为0"
 type UpdateAccountRequest struct {
-	Name                    string         `json:"name"`
-	Notes                   *string        `json:"notes"`
-	Type                    string         `json:"type" binding:"omitempty,oneof=oauth setup-token apikey upstream bedrock service_account"`
-	Credentials             map[string]any `json:"credentials"`
-	Extra                   map[string]any `json:"extra"`
-	ProxyID                 *int64         `json:"proxy_id"`
-	Concurrency             *int           `json:"concurrency"`
-	Priority                *int           `json:"priority"`
-	RateMultiplier          *float64       `json:"rate_multiplier"`
-	LoadFactor              *int           `json:"load_factor"`
-	Status                  string         `json:"status" binding:"omitempty,oneof=active inactive error"`
-	GroupIDs                *[]int64       `json:"group_ids"`
-	ExpiresAt               *int64         `json:"expires_at"`
-	AutoPauseOnExpired      *bool          `json:"auto_pause_on_expired"`
-	ProbeEnabled            *bool          `json:"upstream_billing_probe_enabled"`
-	GroupSyncEnabled        *bool          `json:"upstream_billing_group_sync_enabled"`
-	RateSyncEnabled         *bool          `json:"upstream_billing_rate_sync_enabled"`
-	ConfirmMixedChannelRisk *bool          `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
+	Name                    string                          `json:"name"`
+	Notes                   *string                         `json:"notes"`
+	Type                    string                          `json:"type" binding:"omitempty,oneof=oauth web setup-token apikey upstream bedrock service_account firefly"`
+	Credentials             map[string]any                  `json:"credentials"`
+	Extra                   map[string]any                  `json:"extra"`
+	ProxyID                 *int64                          `json:"proxy_id"`
+	ProxyPoolConfig         *service.AccountProxyPoolConfig `json:"proxy_pool_config"`
+	Concurrency             *int                            `json:"concurrency"`
+	Priority                *int                            `json:"priority"`
+	RateMultiplier          *float64                        `json:"rate_multiplier"`
+	LoadFactor              *int                            `json:"load_factor"`
+	Status                  string                          `json:"status" binding:"omitempty,oneof=active inactive error"`
+	GroupIDs                *[]int64                        `json:"group_ids"`
+	ExpiresAt               *int64                          `json:"expires_at"`
+	AutoPauseOnExpired      *bool                           `json:"auto_pause_on_expired"`
+	ProbeEnabled            *bool                           `json:"upstream_billing_probe_enabled"`
+	GroupSyncEnabled        *bool                           `json:"upstream_billing_group_sync_enabled"`
+	RateSyncEnabled         *bool                           `json:"upstream_billing_rate_sync_enabled"`
+	ConfirmMixedChannelRisk *bool                           `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
 }
 
 // BulkUpdateAccountsRequest represents the payload for bulk editing accounts
@@ -752,6 +755,22 @@ func normalizeAccountGroupFilterFields(group, groupExclude, groupMatch string, e
 	return groupFilter, groupExcludeFilter, groupExact, nil
 }
 
+func parseOpenAIPlanTypeFilter(raw string) (string, error) {
+	normalized := strings.ToLower(strings.TrimSpace(raw))
+	switch normalized {
+	case "":
+		return "", nil
+	case "chatgptpro":
+		return "pro", nil
+	case "chatgptprolite":
+		return "prolite", nil
+	case "free", "k12", "team", "self_serve_business_prolite", "self_serve_business_pro", "plus", "prolite", "pro", "abnormal":
+		return normalized, nil
+	default:
+		return "", infraerrors.BadRequest("INVALID_OPENAI_PLAN_TYPE", "invalid OpenAI plan type")
+	}
+}
+
 func parseAccountListFilters(c *gin.Context) (service.AccountListFilters, error) {
 	shadowType, err := service.ParseAccountShadowTypeFilter(c.Query("shadow_type"))
 	if err != nil {
@@ -1022,29 +1041,31 @@ func buildAccountsListETag[T any](
 	items []T,
 	total int64,
 	page, pageSize int,
-	platform, accountType, status, search string,
+	platform, accountType, status, search, openAIPlanType string,
 	lite bool,
 ) string {
 	payload := struct {
-		Total       int64  `json:"total"`
-		Page        int    `json:"page"`
-		PageSize    int    `json:"page_size"`
-		Platform    string `json:"platform"`
-		AccountType string `json:"type"`
-		Status      string `json:"status"`
-		Search      string `json:"search"`
-		Lite        bool   `json:"lite"`
-		Items       []T    `json:"items"`
+		Total          int64  `json:"total"`
+		Page           int    `json:"page"`
+		PageSize       int    `json:"page_size"`
+		Platform       string `json:"platform"`
+		AccountType    string `json:"type"`
+		Status         string `json:"status"`
+		Search         string `json:"search"`
+		OpenAIPlanType string `json:"openai_plan_type"`
+		Lite           bool   `json:"lite"`
+		Items          []T    `json:"items"`
 	}{
-		Total:       total,
-		Page:        page,
-		PageSize:    pageSize,
-		Platform:    platform,
-		AccountType: accountType,
-		Status:      status,
-		Search:      search,
-		Lite:        lite,
-		Items:       items,
+		Total:          total,
+		Page:           page,
+		PageSize:       pageSize,
+		Platform:       platform,
+		AccountType:    accountType,
+		Status:         status,
+		Search:         search,
+		OpenAIPlanType: openAIPlanType,
+		Lite:           lite,
+		Items:          items,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -1205,6 +1226,11 @@ func (h *AccountHandler) Create(c *gin.Context) {
 	var req CreateAccountRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+	req.Name = service.ResolveOpenAIAccountCreateName(req.Platform, req.Name, req.Credentials, req.Extra)
+	if req.Platform == service.PlatformOpenAI && strings.TrimSpace(req.Name) == "" {
+		response.BadRequest(c, "Account name is required when email is unavailable")
 		return
 	}
 	if err := service.ValidateOpenAILongContextBillingExtra(req.Platform, req.Extra); err != nil {
@@ -1780,7 +1806,7 @@ func (h *AccountHandler) Refresh(c *gin.Context) {
 
 // ApplyOAuthCredentialsRequest is the payload for persisting re-authorized OAuth credentials.
 type ApplyOAuthCredentialsRequest struct {
-	Type        string         `json:"type" binding:"required,oneof=oauth setup-token"`
+	Type        string         `json:"type" binding:"required,oneof=oauth web setup-token"`
 	Credentials map[string]any `json:"credentials" binding:"required"`
 	Extra       map[string]any `json:"extra"`
 }
@@ -2620,7 +2646,12 @@ func toServiceBulkUpdateAccountFilters(filters *BulkUpdateAccountFilters) (*serv
 	if err != nil {
 		return nil, err
 	}
+	openAIPlanType, err := parseOpenAIPlanTypeFilter(filters.OpenAIPlanType)
+	if err != nil {
+		return nil, err
+	}
 	return &service.AccountBulkFilter{
+		OpenAIPlanType:  openAIPlanType,
 		Platform:        strings.TrimSpace(filters.Platform),
 		AccountType:     strings.TrimSpace(filters.Type),
 		Status:          strings.TrimSpace(filters.Status),

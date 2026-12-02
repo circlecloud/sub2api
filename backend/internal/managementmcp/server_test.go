@@ -427,6 +427,64 @@ func TestMCPToolResultIsReturnedOnceAndBoundedAfterEncoding(t *testing.T) {
 	require.Less(t, len(encoded), 1<<10)
 }
 
+func TestMCPHTTPErrorBusinessCodeRedactionBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		status       int
+		body         string
+		preserveCode bool
+	}{
+		{"structured compliance error", http.StatusLocked, `{"code":"ADMIN_COMPLIANCE_ACK_REQUIRED","message":"acknowledgement required","otp":"PRIVATE_ROOT_OTP","credentials":{"code":"PRIVATE_CREDENTIAL_CODE","otp":"PRIVATE_CREDENTIAL_OTP"},"metadata":{"code":"PRIVATE_METADATA_CODE","version":"visible"},"data":{"code":"ADMIN_COMPLIANCE_ACK_REQUIRED","items":[{"CoDe":"PRIVATE_ARRAY_CODE","otp":"PRIVATE_ARRAY_OTP"}]}}`, true},
+		{"successful response", http.StatusOK, `{"code":"ADMIN_COMPLIANCE_ACK_REQUIRED","message":"visible"}`, false},
+		{"redirect response", http.StatusFound, `{"code":"ADMIN_COMPLIANCE_ACK_REQUIRED","message":"visible"}`, false},
+		{"opaque credential input", http.StatusBadRequest, `{"code":"PRIVATE_AUTHORIZATION_CODE","message":"visible"}`, false},
+		{"unreviewed business-like input", http.StatusBadRequest, `{"code":"UNREVIEWED_ERROR_CODE","message":"visible"}`, false},
+		{"numeric OTP input", http.StatusBadRequest, `{"code":123456,"message":"visible"}`, false},
+		{"structured code input", http.StatusLocked, `{"code":{"value":"PRIVATE_OBJECT_CODE"},"message":"visible"}`, false},
+		{"missing message", http.StatusLocked, `{"code":"ADMIN_COMPLIANCE_ACK_REQUIRED"}`, false},
+		{"non-string message", http.StatusLocked, `{"code":"ADMIN_COMPLIANCE_ACK_REQUIRED","message":{"otp":"PRIVATE_MESSAGE_OTP"}}`, false},
+		{"uppercase credential key", http.StatusLocked, `{"CODE":"ADMIN_COMPLIANCE_ACK_REQUIRED","message":"visible"}`, false},
+		{"nested code only", http.StatusLocked, `{"message":"visible","data":{"code":"ADMIN_COMPLIANCE_ACK_REQUIRED"}}`, false},
+		{"root array", http.StatusLocked, `[{"code":"ADMIN_COMPLIANCE_ACK_REQUIRED","message":"visible","otp":"PRIVATE_ARRAY_OTP"}]`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _ := newTestEndpoint(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			_, result := rpc(t, r, "reader", "tools/call", map[string]any{"name": "user_get_profile", "arguments": map[string]any{}})
+			toolResult := rpcObject(t, result["result"])
+			require.Equal(t, tc.status < 200 || tc.status >= 300, toolResult["isError"] == true)
+			content, ok := toolResult["content"].([]any)
+			require.True(t, ok)
+			require.Len(t, content, 1)
+			text, ok := rpcObject(t, content[0])["text"].(string)
+			require.True(t, ok)
+			var payload struct {
+				HTTPStatus int `json:"http_status"`
+				Result     any `json:"result"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(text), &payload))
+			require.Equal(t, tc.status, payload.HTTPStatus)
+			require.NotContains(t, text, "PRIVATE_")
+			require.NotContains(t, text, "123456")
+			if tc.preserveCode {
+				body := rpcObject(t, payload.Result)
+				require.Equal(t, "ADMIN_COMPLIANCE_ACK_REQUIRED", body["code"])
+				require.NotContains(t, body, "credentials")
+				require.NotContains(t, rpcObject(t, body["metadata"]), "code")
+				require.NotContains(t, rpcObject(t, body["data"]), "code")
+			} else {
+				require.NotContains(t, text, "ADMIN_COMPLIANCE_ACK_REQUIRED")
+				if body, ok := payload.Result.(map[string]any); ok {
+					require.NotContains(t, body, "code")
+				}
+			}
+		})
+	}
+}
+
 func TestMCPRedactsEveryAuthoritativeCredentialKey(t *testing.T) {
 	data := map[string]any{"name": "visible"}
 	nested := map[string]any{}

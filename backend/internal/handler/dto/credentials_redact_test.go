@@ -1,10 +1,41 @@
 package dto
 
 import (
+	"encoding/json"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRedactCredentials_FirstCreatedOpenAIAccountOnlyExposesSecretStatus(t *testing.T) {
+	for _, accountType := range []string{service.AccountTypeOAuth, service.AccountTypeWeb} {
+		account := &service.Account{Platform: service.PlatformOpenAI, Type: accountType, Credentials: map[string]any{
+			"email": "created@example.com", "login_method": service.OpenAILoginMethodPasswordTOTP,
+			"password": "  Registered!$特殊  ", "totp_secret": "JBSWY3DPEHPK3PXP",
+		}}
+		out := AccountFromServiceShallow(account)
+		require.True(t, out.CredentialsStatus["has_password"])
+		require.True(t, out.CredentialsStatus["has_totp_secret"])
+		encoded, err := json.Marshal(out)
+		require.NoError(t, err)
+		require.NotContains(t, string(encoded), "Registered")
+		require.NotContains(t, string(encoded), "JBSWY3DPEHPK3PXP")
+		require.Equal(t, "  Registered!$特殊  ", account.GetCredential("password"))
+	}
+}
+
+func TestRedactCredentials_OpenAILoginSecrets(t *testing.T) {
+	out, status := RedactCredentials(map[string]any{"email": "person@example.com", "password": " fixture ", "totp_secret": "JBSWY3DPEHPK3PXP", "otp": "123456", "session": map[string]any{"password": "fixture", "totp_secret": "JBSWY3DPEHPK3PXP"}})
+	require.Equal(t, map[string]any{"email": "person@example.com"}, out)
+	require.True(t, status["has_password"])
+	require.True(t, status["has_totp_secret"])
+}
+
+func TestRedactCredentials_NestedOpenAILoginSecrets(t *testing.T) {
+	out, _ := RedactCredentials(map[string]any{"metadata": map[string]any{"password": "fixture-password", "totp_secret": "JBSWY3DPEHPK3PXP", "label": "safe"}})
+	require.Equal(t, map[string]any{"metadata": map[string]any{"label": "safe"}}, out)
+}
 
 func TestRedactCredentials_NilInput(t *testing.T) {
 	out, status := RedactCredentials(nil)

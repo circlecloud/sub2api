@@ -691,6 +691,11 @@ export function cnBalanceCellVisible(account: CNUsageCellAccount): boolean {
  * 将请求头覆写写入 credentials。
  * create 模式：关闭时不写入任何字段；edit 模式：关闭时删除字段（全量替换语义）。
  */
+export function clearHeaderOverride(credentials: Record<string, unknown>): void {
+  delete credentials[HEADER_OVERRIDE_ENABLED_CREDENTIAL_KEY]
+  delete credentials[HEADER_OVERRIDES_CREDENTIAL_KEY]
+}
+
 export function applyHeaderOverride(
   credentials: Record<string, unknown>,
   enabled: boolean,
@@ -716,9 +721,8 @@ export interface PlanTypeOption {
 }
 
 /**
- * plan_type 值的友好显示标签（ChatGPT 档位命名）。
- * 与 PlatformTypeBadge 共用 openAIPlanTypeLabel，避免两处映射漂移；
- * canonical 值 chatgptpro 显示为 Pro 200，team 显示为 Business。未知值原样返回。
+ * plan_type 优先采用共享的 ChatGPT 展示标签，并兼容本地档位和历史别名。
+ * 未知值原样返回，凭据中的 raw 值由选项构建逻辑保留。
  */
 export function planTypeDisplayLabel(value: string): string {
   return openAIPlanTypeLabel(value) || value

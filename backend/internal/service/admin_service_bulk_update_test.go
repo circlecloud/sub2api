@@ -40,6 +40,8 @@ type accountRepoStubForBulkUpdate struct {
 	listResult          *pagination.PaginationResult
 	listErr             error
 	listCalled          bool
+	resolveCalled       bool
+	lastResolveFilters  AccountBulkFilter
 	lastListParams      pagination.PaginationParams
 	lastListFilters     AccountListFilters
 	previewFilter       AccountBulkFilter
@@ -587,4 +589,5 @@ func TestAdminServiceBulkUpdateAccounts_ValidatesFilterResolvedOpenAITargets(t *
 	require.Equal(t, []int64{7}, repo.getByIDsIDs)
 	require.Zero(t, repo.bulkUpdateCalls)
 }
+
 

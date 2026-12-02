@@ -132,8 +132,7 @@ const normalizedPlanType = computed(() => normalizePlanType(props.planType))
 
 const planLabel = computed(() => {
   if (!normalizedPlanType.value) return ''
-  // ChatGPT 档位命名（Pro 100 / Pro 200 / Pro 500、Business / Business Premium）只适用于
-  // OpenAI：Antigravity 与 Grok 各自的 pro/team 沿用下面的通用标签。
+  // OpenAI 使用共享的本地套餐标签；其他平台沿用各自的通用标签。
   if (props.platform === 'openai') {
     const label = openAIPlanTypeLabel(props.planType)
     if (label) return label
@@ -153,6 +152,8 @@ const planLabel = computed(() => {
     case 'chatgptpro':
     case 'pro':
       return 'Pro'
+    case 'k12':
+      return 'K12'
     case 'free':
     case 'basic':
       return props.platform === 'grok' ? 'Grok Free' : 'Free'
@@ -272,7 +273,8 @@ const planBadgeClass = computed(() => {
   if (
     normalizedPlanType.value === 'free' ||
     normalizedPlanType.value === 'basic' ||
-    normalizedPlanType.value === 'xbasic'
+    normalizedPlanType.value === 'xbasic' ||
+    (props.platform === 'openai' && normalizedPlanType.value === 'selfservebusinessusagebased')
   ) {
     return 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300'
   }
@@ -292,8 +294,11 @@ const planBadgeClass = computed(() => {
   if (normalizedPlanType.value === 'plus') {
     return 'bg-sky-100 text-sky-700 dark:bg-sky-900/30 dark:text-sky-300'
   }
-  if (normalizedPlanType.value === 'team' || normalizedPlanType.value === 'selfservebusinessprolite' ||
-    (props.platform === 'openai' && ['selfservebusinessusagebased', 'business', 'enterprise', 'ent26', 'enterprisecbpautomation', 'enterprisecbpusagebased', 'edu', 'eduplus', 'edupro'].includes(normalizedPlanType.value))) {
+  if (
+    normalizedPlanType.value === 'team' ||
+    normalizedPlanType.value === 'selfservebusinessprolite' ||
+    (props.platform === 'openai' && ['business', 'enterprise', 'ent26', 'enterprisecbpautomation', 'enterprisecbpusagebased', 'edu', 'eduplus', 'edupro'].includes(normalizedPlanType.value))
+  ) {
     return 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-300'
   }
   if (

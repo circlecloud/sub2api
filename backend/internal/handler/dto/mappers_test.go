@@ -9,6 +9,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestAccountFromService_WebCredentialRedactionPreservesEditableFields(t *testing.T) {
+	credentials := map[string]any{
+		"access_token": "access-secret", "refresh_token": "refresh-secret", "password": "password-secret",
+		"session":   map[string]any{"cookie_header": "session-secret"},
+		"auth_mode": service.OpenAIAuthModeAgentIdentity, "client_id": "client-web",
+		"email": "web@example.com", "plan_type": "plus", "model_mapping": map[string]any{"portrait": "portrait"},
+	}
+	account := &service.Account{Platform: service.PlatformOpenAI, Type: service.AccountTypeWeb, Credentials: credentials}
+	out := AccountFromService(account)
+	require.Equal(t, service.AccountTypeWeb, out.Type)
+	for _, key := range []string{"access_token", "refresh_token", "password", "session"} {
+		require.NotContains(t, out.Credentials, key)
+		require.True(t, out.CredentialsStatus["has_"+key])
+	}
+	for _, key := range []string{"auth_mode", "client_id", "email", "plan_type", "model_mapping"} {
+		require.Equal(t, credentials[key], out.Credentials[key])
+	}
+	require.Equal(t, "access-secret", credentials["access_token"])
+}
+
 func TestUserSubscriptionFromService_ZeroesUsageForInactiveWindows(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	out := UserSubscriptionFromService(&service.UserSubscription{

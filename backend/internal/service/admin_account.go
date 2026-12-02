@@ -415,6 +415,22 @@ func normalizeOpenAILongContextBillingUpdateExtra(account *Account, input *Updat
 
 // Grok media eligibility helpers live in account_grok_media_eligibility.go.
 
+// ResolveOpenAIAccountCreateName defaults a blank new OpenAI account name to its known email.
+// Existing accounts must not use this helper when refreshing credentials.
+func ResolveOpenAIAccountCreateName(platform, name string, credentials, extra map[string]any) string {
+	if platform != PlatformOpenAI || strings.TrimSpace(name) != "" {
+		return name
+	}
+	for _, source := range []map[string]any{credentials, extra} {
+		for _, key := range []string{"email", "client_email"} {
+			if email, ok := source[key].(string); ok && strings.TrimSpace(email) != "" {
+				return strings.TrimSpace(email)
+			}
+		}
+	}
+	return name
+}
+
 func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]any) (*Account, error) {
 	if input.Platform == PlatformTypeSafe && input.Type != AccountTypeAPIKey {
 		return nil, errors.New("typesafe accounts only support apikey credentials")
@@ -431,7 +447,7 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 	delete(accountExtra, OpenCodeGoUsageSnapshotExtraKey)
 	accountExtra = prepareCodexFingerprintExtraForCreate(input.Platform, input.Type, accountExtra)
 	account := &Account{
-		Name:        input.Name,
+		Name:        ResolveOpenAIAccountCreateName(input.Platform, input.Name, input.Credentials, accountExtra),
 		Notes:       normalizeAccountNotes(input.Notes),
 		Platform:    input.Platform,
 		Type:        input.Type,
@@ -968,9 +984,245 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	return updated, nil
 }
 
+type lockedAccountTransactionRepository interface {
+	WithLockedAccount(context.Context, int64, func(context.Context, *Account) error) error
+}
+
+func nextManualTokenVersion(credentials map[string]any) int64 {
+	current := (&Account{Credentials: credentials}).GetCredentialAsInt64("_token_version")
+	next := time.Now().UnixMilli()
+	if next <= current {
+		return current + 1
+	}
+	return next
+}
+
+func replaceOpenAIAuthenticationCredentials(credentials map[string]any, mode OpenAICredentialMode) map[string]any {
+	if credentials == nil || mode == "" {
+		return credentials
+	}
+
+	deleteKeys := func(keys ...string) {
+		for _, key := range keys {
+			delete(credentials, key)
+		}
+	}
+	deleteAgentIdentity := func() {
+		deleteKeys("agent_runtime_id", "agent_private_key", "task_id")
+	}
+	deleteSession := func() {
+		deleteKeys(
+			"refresh_token", "id_token", "expires_at", "expires_in", "client_id",
+			"session", "cookie_header", "cookies", "password", "login_method",
+			"mail_provider_id", "mailbox_id", "updated_at",
+		)
+	}
+
+	switch mode {
+	case OpenAICredentialModeSession:
+		deleteAgentIdentity()
+		deleteKeys(openAIAuthModeCredentialKey, openAIAuthModeLegacyCredentialKey)
+	case OpenAICredentialModeAgentIdentity:
+		deleteSession()
+		deleteKeys("access_token", openAIAuthModeLegacyCredentialKey, "token_type")
+		credentials[openAIAuthModeCredentialKey] = OpenAIAuthModeAgentIdentity
+	case OpenAICredentialModePAT:
+		deleteSession()
+		deleteAgentIdentity()
+		credentials[openAIAuthModeCredentialKey] = OpenAIAuthModePersonalAccessToken
+		credentials = NormalizeOpenAIPersonalAccessTokenCredentials(nil, nil, credentials)
+	}
+	return credentials
+}
+
+func markAccountErrorStateCleared(account *Account) {
+	if account == nil {
+		return
+	}
+	account.Status = StatusActive
+	account.ErrorMessage = ""
+	if !account.IsOpenAISiwc() {
+		account.Schedulable = true
+	}
+	account.RateLimitedAt = nil
+	account.RateLimitResetAt = nil
+	account.OverloadUntil = nil
+	account.TempUnschedulableUntil = nil
+	account.TempUnschedulableReason = ""
+	if account.Extra != nil {
+		delete(account.Extra, "antigravity_quota_scopes")
+		delete(account.Extra, modelRateLimitsKey)
+	}
+}
+
+// UpdateAccountAndClearError locks the latest account row, revalidates its
+// identity, incrementally merges credentials/extra, and clears all persistent
+// error state in one transaction. Runtime blocker cleanup happens only after
+// commit.
+func (s *adminServiceImpl) UpdateAccountAndClearError(ctx context.Context, id int64, input *UpdateAccountInput) (*Account, error) {
+	if input == nil {
+		return nil, errors.New("input is required")
+	}
+	lockedRepo, ok := s.accountRepo.(lockedAccountTransactionRepository)
+	if !ok {
+		return nil, errors.New("account repository does not support locked updates")
+	}
+
+	if err := NormalizeHeaderOverrideCredentials(input.Credentials); err != nil {
+		return nil, err
+	}
+	var committedSnapshot *Account
+	err := lockedRepo.WithLockedAccount(ctx, id, func(txCtx context.Context, current *Account) error {
+		if err := validateLockedReauthorizationAccount(current, input.RequiredPlatform, input.AllowedCurrentTypes); err != nil {
+			return err
+		}
+
+		updateInput := *input
+		// Imported Web access tokens must never inherit a refresh token issued to
+		// another client. Compare against the locked row, not the handler snapshot.
+		importedClient := stringCredential(input.Credentials, "client_id")
+		importedWebAccessOnly := input.OpenAICredentialMode == OpenAICredentialModeSession &&
+			IsOpenAIWebAccount(current) &&
+			importedClient != "" && stringCredential(input.Credentials, "refresh_token") == ""
+		retainedWebRefresh := ""
+		if importedWebAccessOnly && importedClient == OpenAIWebClientIDFromAccount(current) {
+			retainedWebRefresh = OpenAIWebRefreshTokenFromAccount(current)
+		}
+		updateInput.Credentials = MergeCredentials(FilterLegacyHeaderOverrideCredentials(current.Credentials), input.Credentials)
+		if importedWebAccessOnly {
+			delete(updateInput.Credentials, "refresh_token")
+			if retainedWebRefresh != "" {
+				updateInput.Credentials["refresh_token"] = retainedWebRefresh
+			}
+			if session, ok := updateInput.Credentials["session"].(map[string]any); ok {
+				session = maps.Clone(session)
+				delete(session, "refresh_token")
+				if retainedWebRefresh != "" {
+					session["refresh_token"] = retainedWebRefresh
+				}
+				updateInput.Credentials["session"] = session
+			}
+		}
+		for _, key := range input.CredentialKeysToDelete {
+			delete(updateInput.Credentials, key)
+		}
+		updateInput.Credentials = replaceOpenAIAuthenticationCredentials(updateInput.Credentials, input.OpenAICredentialMode)
+		if input.OpenAICredentialMode == "" {
+			updateInput.Credentials = NormalizeOpenAIPersonalAccessTokenCredentials(current, nil, updateInput.Credentials)
+		}
+		// Manual/directed credential replacement participates in the same version
+		// protocol as OAuth refreshes. The row lock makes this monotonic even when
+		// several administrators reauthorize the same account concurrently.
+		updateInput.Credentials["_token_version"] = nextManualTokenVersion(current.Credentials)
+		updateInput.ReplaceCredentials = true
+
+		cleanedExtra := maps.Clone(current.Extra)
+		if cleanedExtra == nil {
+			cleanedExtra = make(map[string]any)
+		}
+		for key, value := range input.Extra {
+			cleanedExtra[key] = value
+		}
+		delete(cleanedExtra, "antigravity_quota_scopes")
+		delete(cleanedExtra, modelRateLimitsKey)
+		updateInput.Extra = cleanedExtra
+
+		updated, err := s.UpdateAccount(txCtx, id, &updateInput)
+		if err != nil {
+			return err
+		}
+		if err := s.clearAccountErrorState(txCtx, id); err != nil {
+			return err
+		}
+		markAccountErrorStateCleared(updated)
+		committedSnapshot = updated
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if committedSnapshot == nil {
+		return nil, errors.New("account update committed without a snapshot")
+	}
+
+	if s.runtimeBlocker != nil {
+		s.runtimeBlocker.ClearAccountSchedulingBlock(id)
+	}
+	if s.tokenCacheInvalidator != nil && (committedSnapshot.IsOAuth() || IsOpenAIWebAccount(committedSnapshot)) {
+		baseCtx := context.Background()
+		if ctx != nil {
+			baseCtx = context.WithoutCancel(ctx)
+		}
+		invalidateCtx, cancel := context.WithTimeout(baseCtx, adminTokenCacheInvalidateTimeout)
+		defer cancel()
+		if invalidateErr := s.tokenCacheInvalidator.InvalidateToken(invalidateCtx, committedSnapshot); invalidateErr != nil {
+			slog.Warn("admin_account_reauthorization.invalidate_token_failed", "account_id", id, "error", invalidateErr)
+		}
+	}
+	return committedSnapshot, nil
+}
+
+func validateLockedReauthorizationAccount(account *Account, requiredPlatform string, allowedTypes []string) error {
+	if account == nil {
+		return ErrAccountNotFound
+	}
+	if account.IsOpenAISiwc() {
+		return infraerrors.BadRequest("OPENAI_SIWC_CREDENTIALS_MANAGED", "use SIWC authorization to update this account")
+	}
+	if requiredPlatform != "" && account.Platform != requiredPlatform {
+		return infraerrors.BadRequest("ACCOUNT_REAUTH_TARGET_CHANGED", "account platform changed before credentials were updated")
+	}
+	if len(allowedTypes) == 0 {
+		return nil
+	}
+	for _, allowedType := range allowedTypes {
+		if account.Type == allowedType {
+			return nil
+		}
+	}
+	return infraerrors.BadRequest("ACCOUNT_REAUTH_TARGET_CHANGED", "account type changed before credentials were updated")
+}
+
+func (s *adminServiceImpl) clearAccountErrorState(ctx context.Context, id int64) error {
+	if err := s.accountRepo.ClearError(ctx, id); err != nil {
+		return err
+	}
+	if err := s.accountRepo.ClearRateLimit(ctx, id); err != nil {
+		return err
+	}
+	if err := s.accountRepo.ClearAntigravityQuotaScopes(ctx, id); err != nil {
+		return err
+	}
+	if err := s.accountRepo.ClearModelRateLimits(ctx, id); err != nil {
+		return err
+	}
+	return s.accountRepo.ClearTempUnschedulable(ctx, id)
+}
+
 // UpdateAccountExtra 仅对 Extra JSONB 做 key 级合并，避免覆盖其它运行态键
 // （如 model_rate_limits / passive_usage_* 等）。
 func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, updates map[string]any) error {
+	account, err := s.accountRepo.GetByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if err := ValidateAntigravityRequestMode(account.Platform, account.Type, updates); err != nil {
+		return err
+	}
+	if account.IsCredentialShadow() && len(updates) > 0 && !isAllowedExcelShadowExtra(account, updates) {
+		return infraerrors.Newf(http.StatusBadRequest, "SPARK_SHADOW_EXTRA_INHERITED",
+			"spark shadow account %d extra is inherited from its parent", account.ID)
+	}
+	_, lmDetectorSelected := updates[IntelligenceDetectionLMDetectorConfigExtraKey]
+	if lmDetectorSelected {
+		updates, err = normalizeIntelligenceAccountPolicyExtra(account, updates, updates)
+		if err != nil {
+			return err
+		}
+	}
+	if err := ValidateOpenAIImagesEditsTextAsImageExtra(account.Platform, account.Type, updates); err != nil {
+		return err
+	}
 	updates = sanitizedCodexFingerprintExtraUpdates(updates)
 	updates = stripOpenAIAutoResetCreditManagedExtra(updates, true)
 	delete(updates, UpstreamBillingProbeEnabledExtraKey)
@@ -991,10 +1243,63 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 			return err
 		}
 	}
+	proxyPoolConfigChanged := false
+	if raw, exists := updates[AccountProxyPoolConfigExtraKey]; exists {
+		account, err := s.accountRepo.GetByID(ctx, id)
+		if err != nil {
+			return err
+		}
+		var cfg *AccountProxyPoolConfig
+		if raw != nil {
+			tempExtra := maps.Clone(account.Extra)
+			if tempExtra == nil {
+				tempExtra = make(map[string]any)
+			}
+			tempExtra[AccountProxyPoolConfigExtraKey] = raw
+			parsed, ok := AccountProxyPoolConfigFromExtra(tempExtra)
+			if !ok {
+				return infraerrors.BadRequest("PROXY_POOL_BINDING_COUNT_INVALID", "proxy_pool_config is invalid")
+			}
+			cfg = &parsed
+			updates[AccountProxyPoolConfigExtraKey] = map[string]any{"count": parsed.Count, "concurrency": parsed.Concurrency}
+		}
+		if err := ValidateAccountProxyPoolConfig(cfg); err != nil {
+			return err
+		}
+		if err := ValidateAccountProxyPoolCombination(cfg, account.Proxy); err != nil {
+			return err
+		}
+		proxyPoolConfigChanged = true
+	}
+	finalAccount := *account
+	finalAccount.Extra = maps.Clone(account.Extra)
+	if finalAccount.Extra == nil {
+		finalAccount.Extra = make(map[string]any)
+	}
+	maps.Copy(finalAccount.Extra, updates)
+	if err := ValidateOpenAIAllowCreditsExtra(&finalAccount, updates); err != nil {
+		return err
+	}
+	if err := normalizeImagesEditsTextAsImageUpdate(&finalAccount, updates); err != nil {
+		return err
+	}
+	if enabled, _ := account.Extra[openAIImagesEditsTextAsImageKey].(bool); enabled && !finalAccount.SupportsOpenAIImagesEditsTextAsImage() {
+		updates = maps.Clone(updates)
+		if updates == nil {
+			updates = make(map[string]any)
+		}
+		updates[openAIImagesEditsTextAsImageKey] = false
+	}
 	if len(updates) == 0 {
 		return nil
 	}
-	return s.accountRepo.UpdateExtra(ctx, id, updates)
+	if err := s.accountRepo.UpdateExtra(ctx, id, updates); err != nil {
+		return err
+	}
+	if proxyPoolConfigChanged && s.proxyResolver != nil {
+		s.proxyResolver.ClearAccountProxyPoolAssignment(ctx, id)
+	}
+	return nil
 }
 
 // BulkUpdateAccounts updates multiple accounts in one request.

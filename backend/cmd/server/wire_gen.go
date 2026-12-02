@@ -131,7 +131,23 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	httpUpstream := repository.NewHTTPUpstream(configConfig)
 	leaderLockCache := repository.NewLeaderLockCache(redisClient)
 	ollamaCloudUsageService := service.ProvideOllamaCloudUsageService(accountRepository, httpUpstream, settingService, secretEncryptor, configConfig, leaderLockCache, db)
-	rateLimitService := service.ProvideRateLimitService(accountRepository, usageLogRepository, configConfig, geminiQuotaService, tempUnschedCache, timeoutCounterCache, openAI403CounterCache, settingService, compositeTokenCacheInvalidator, ollamaCloudUsageService)
+	oAuthRefreshAPI := service.ProvideOAuthRefreshAPI(accountRepository, geminiTokenCache)
+	openAIOAuthClient := repository.NewOpenAIOAuthClient()
+	privacyClientFactory := providePrivacyClientFactory()
+	proxyPoolMemberRepository := repository.NewProxyPoolMemberRepository(client, db)
+	proxyPoolAssignmentCache := repository.NewProxyPoolAssignmentCache(redisClient)
+	proxyPoolSelectionStore := repository.NewProxyPoolSelectionStore(redisClient)
+	proxyPoolMemberObservabilityCache := repository.NewProxyPoolMemberObservabilityCache(redisClient)
+	proxyResolver := service.ProvideProxyResolver(proxyPoolMemberRepository, proxyRepository, proxyPoolAssignmentCache, proxyPoolSelectionStore, proxyPoolMemberObservabilityCache)
+	openAIOAuthService := service.ProvideOpenAIOAuthService(proxyRepository, openAIOAuthClient, privacyClientFactory, proxyResolver, accountRepository, settingRepository, geminiTokenCache, oAuthRefreshAPI)
+	mailCodeMailboxRepository := repository.NewMailCodeMailboxRepository(client)
+	mailCodeProviderRepository := repository.NewMailCodeProviderRepository(client)
+	mailCodeFetcher := repository.NewMailCodeFetcher(mailCodeMailboxRepository)
+	openAILoginToOAuthClient := repository.NewOpenAILoginToOAuthClient(mailCodeFetcher)
+	openAILoginClient := repository.NewOpenAILoginClient()
+	openAILoginToOAuthService := service.NewOpenAILoginToOAuthService(accountRepository, mailCodeMailboxRepository, mailCodeProviderRepository, proxyRepository, openAIOAuthService, openAILoginToOAuthClient, geminiTokenCache, mailCodeFetcher, openAILoginClient)
+	openAIOAuthRecoveryQueue := service.ProvideOpenAIOAuthRecoveryQueue(accountRepository, oAuthRefreshAPI, openAIOAuthService, openAILoginToOAuthService, compositeTokenCacheInvalidator, schedulerCache, tempUnschedCache, proxyResolver)
+	rateLimitService := service.ProvideRateLimitService(accountRepository, usageLogRepository, configConfig, geminiQuotaService, tempUnschedCache, timeoutCounterCache, openAI403CounterCache, settingService, compositeTokenCacheInvalidator, ollamaCloudUsageService, openAIOAuthRecoveryQueue)
 	identityCache := repository.NewIdentityCache(redisClient)
 	identityService := service.NewIdentityService(identityCache)
 	timingWheelService, err := service.ProvideTimingWheelService()
@@ -240,7 +256,10 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	imageStorageSettingService := service.ProvideImageStorageSettingService(settingRepository, secretEncryptor, backupService, imageStorageFactory, configConfig)
 	backupHandler := admin.NewBackupHandler(backupService, userService, imageStorageSettingService)
 	oAuthHandler := admin.NewOAuthHandler(oAuthService)
-	openAIOAuthHandler := admin.NewOpenAIOAuthHandler(openAIOAuthService, adminService, openAIQuotaService, rateLimitService)
+	openAIOAuthHandler := handler.ProvideAdminOpenAIOAuthHandler(openAIOAuthService, adminService, openAIQuotaService, compositeTokenCacheInvalidator, rateLimitService)
+	openAILoginService := service.ProvideOpenAILoginService(accountRepository, groupRepository, mailCodeProviderRepository, mailCodeMailboxRepository, proxyRepository, mailCodeFetcher, openAILoginClient, privacyClientFactory, proxyResolver, openAILoginToOAuthService)
+	openAIWebOAuthAuthorizationService := service.ProvideOpenAIWebOAuthAuthorizationService(accountRepository, openAIOAuthService, geminiTokenCache)
+	openAILoginHandler := admin.NewOpenAILoginHandler(openAILoginService, openAILoginToOAuthService, openAIWebOAuthAuthorizationService)
 	geminiOAuthHandler := admin.NewGeminiOAuthHandler(geminiOAuthService)
 	antigravityOAuthHandler := admin.NewAntigravityOAuthHandler(antigravityOAuthService)
 	tokenRefreshService := service.ProvideTokenRefreshService(accountRepository, oAuthService, openAIOAuthService, geminiOAuthService, antigravityOAuthService, kiroOAuthService, compositeTokenCacheInvalidator, schedulerCache, configConfig, tempUnschedCache, grokOAuthService, proxyResolver, privacyClientFactory, proxyRepository, oAuthRefreshAPI, openAIGatewayService, openAIOAuthRecoveryQueue, antigravityIDEOAuthService, antigravityIDEManagement)
@@ -313,6 +332,8 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	auditLogRepository := repository.NewAuditLogRepository(db)
 	auditLogService := service.ProvideAuditLogService(auditLogRepository, settingService)
 	auditLogHandler := admin.NewAuditLogHandler(auditLogService, totpService)
+	mailCodeService := service.NewMailCodeService(mailCodeProviderRepository, mailCodeMailboxRepository, mailCodeFetcher)
+	mailCodeHandler := handler.ProvideAdminMailCodeHandler(mailCodeService)
 	upstreamBillingProbeService := service.ProvideUpstreamBillingProbeService(accountRepository, accountTestService, settingService, leaderLockCache, db)
 	openCodeGoUsageService := service.ProvideOpenCodeGoUsageService(accountRepository, httpUpstream, settingService, leaderLockCache, db)
 	idempotencyCoordinator := service.ProvideIdempotencyCoordinator(idempotencyRepository, configConfig)
@@ -433,6 +454,7 @@ func provideCleanup(
 	apiKeyService *service.APIKeyService,
 	authCacheInvalidationWorker *service.AuthCacheInvalidationWorker,
 	schedulerSnapshot *service.SchedulerSnapshotService,
+	openAIOAuthRecoveryQueue *service.OpenAIOAuthRecoveryQueue,
 	tokenRefresh *service.TokenRefreshService,
 	accountExpiry *service.AccountExpiryService,
 	cnProviderBalanceCheck *service.CNProviderBalanceCheckService,
@@ -603,6 +625,12 @@ func provideCleanup(
 			{"GeminiCachedContentService", func() error {
 				if geminiCachedContent != nil {
 					geminiCachedContent.Stop()
+				}
+				return nil
+			}},
+			{"OpenAIOAuthRecoveryQueue", func() error {
+				if openAIOAuthRecoveryQueue != nil {
+					openAIOAuthRecoveryQueue.Stop()
 				}
 				return nil
 			}},

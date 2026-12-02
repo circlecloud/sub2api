@@ -119,6 +119,18 @@ type modelsListAccountRepoStub struct {
 	listAllCalls     atomic.Int64
 }
 
+type modelsListProjectionAccountRepoStub struct {
+	modelsListAccountRepoStub
+
+	projectionByGroup map[int64][]Account
+	projectionAll     []Account
+	projectionErr     error
+
+	lastProjectionPlatforms []string
+	projectionByGroupCalls  atomic.Int64
+	projectionAllCalls      atomic.Int64
+}
+
 type gatewayModelsSettingRepoStub struct {
 	values map[string]string
 	err    error
@@ -268,6 +280,28 @@ func (s *modelsListAccountRepoStub) ListSchedulable(ctx context.Context) ([]Acco
 	out := make([]Account, len(s.all))
 	copy(out, s.all)
 	return out, nil
+}
+
+func (s *modelsListProjectionAccountRepoStub) ListSchedulableModelProjectionByGroupID(ctx context.Context, groupID int64, platforms []string) ([]Account, error) {
+	s.projectionByGroupCalls.Add(1)
+	s.lastProjectionPlatforms = append([]string(nil), platforms...)
+	if s.projectionErr != nil {
+		return nil, s.projectionErr
+	}
+	accounts, ok := s.projectionByGroup[groupID]
+	if !ok {
+		return nil, nil
+	}
+	return filterProjectionAccountsByPlatforms(accounts, platforms), nil
+}
+
+func (s *modelsListProjectionAccountRepoStub) ListSchedulableModelProjection(ctx context.Context, platforms []string) ([]Account, error) {
+	s.projectionAllCalls.Add(1)
+	s.lastProjectionPlatforms = append([]string(nil), platforms...)
+	if s.projectionErr != nil {
+		return nil, s.projectionErr
+	}
+	return filterProjectionAccountsByPlatforms(s.projectionAll, platforms), nil
 }
 
 func filterProjectionAccountsByPlatforms(accounts []Account, platforms []string) []Account {
