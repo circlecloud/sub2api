@@ -284,7 +284,7 @@ func TestAPIKeyAuthSnapshotRecordsResolvedRPMOverrideGroup(t *testing.T) {
 	groupID := int64(10)
 	newKey := func() *APIKey {
 		return &APIKey{ID: 2, UserID: 1, GroupID: &groupID, Status: StatusActive,
-			User: &User{ID: 1, Status: StatusActive}}
+			RequestLimitsLoaded: true, User: &User{ID: 1, Status: StatusActive}}
 	}
 
 	svc := &APIKeyService{userGroupRateRepo: &rpmOverrideRepoStub{}}

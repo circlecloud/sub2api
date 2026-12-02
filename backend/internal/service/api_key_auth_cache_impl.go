@@ -560,6 +560,11 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 		},
 	}
 
+	if apiKey.RequestLimitsLoaded && ValidateAPIKeyRequestLimit(apiKey.ConcurrencyLimit) == nil && ValidateAPIKeyRequestLimit(apiKey.RPMLimit) == nil {
+		concurrencyLimit, rpmLimit := apiKey.ConcurrencyLimit, apiKey.RPMLimit
+		snapshot.ConcurrencyLimit = &concurrencyLimit
+		snapshot.RPMLimit = &rpmLimit
+	}
 	if snapshot.ModelAllowlist == nil {
 		snapshot.ModelAllowlist = &APIKeyModelAllowlist{Models: []string{}}
 	}
@@ -654,6 +659,11 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			UserGroupRPMOverride:        snapshot.User.UserGroupRPMOverride,
 			UserGroupRPMOverrideGroupID: snapshot.User.UserGroupRPMOverrideGroupID,
 		},
+	}
+	if snapshot.ConcurrencyLimit != nil && snapshot.RPMLimit != nil && validateAPIKeyRequestLimits(snapshot.ConcurrencyLimit, snapshot.RPMLimit) == nil {
+		apiKey.ConcurrencyLimit = *snapshot.ConcurrencyLimit
+		apiKey.RPMLimit = *snapshot.RPMLimit
+		apiKey.RequestLimitsLoaded = true
 	}
 	if snapshot.Group != nil {
 		apiKey.Group = groupFromAuthSnapshot(snapshot.Group)

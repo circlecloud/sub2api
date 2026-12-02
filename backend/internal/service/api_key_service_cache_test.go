@@ -47,7 +47,13 @@ func (s *authRepoStub) GetByKeyForAuth(ctx context.Context, key string) (*APIKey
 	if s.getByKeyForAuth == nil {
 		panic("unexpected GetByKeyForAuth call")
 	}
-	return s.getByKeyForAuth(ctx, key)
+	loaded, err := s.getByKeyForAuth(ctx, key)
+	if loaded != nil {
+		copy := *loaded
+		copy.RequestLimitsLoaded = true // Full repository authentication reads load the extra defaults.
+		loaded = &copy
+	}
+	return loaded, err
 }
 
 func (s *authRepoStub) Update(ctx context.Context, key *APIKey, _ APIKeyUpdateFields) error {
@@ -197,11 +203,14 @@ func TestAPIKeyService_GetByKey_UsesL2Cache(t *testing.T) {
 	groupID := int64(9)
 	cacheEntry := &APIKeyAuthCacheEntry{
 		Snapshot: &APIKeyAuthSnapshot{
-			Version:  apiKeyAuthSnapshotVersion,
-			APIKeyID: 1,
-			UserID:   2,
-			GroupID:  &groupID,
-			Status:   StatusActive,
+			Version:          apiKeyAuthSnapshotVersion,
+			ModelAllowlist:   &APIKeyModelAllowlist{Models: []string{}},
+			ConcurrencyLimit: new(int),
+			RPMLimit:         new(int),
+			APIKeyID:         1,
+			UserID:           2,
+			GroupID:          &groupID,
+			Status:           StatusActive,
 			User: APIKeyAuthUserSnapshot{
 				ID:          2,
 				Status:      StatusActive,

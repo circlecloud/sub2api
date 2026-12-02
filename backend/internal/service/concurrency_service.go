@@ -64,6 +64,16 @@ type APIKeyConcurrencyCache interface {
 	GetAPIKeyConcurrencyBatch(ctx context.Context, apiKeyIDs []int64) (map[int64]int, error)
 }
 
+// KeyGenerationAdmissionCache isolates generation admission from API key usage
+// statistics. Each operation touches one Redis key; RPM must not be retried when
+// the command's outcome is unknown.
+type KeyGenerationAdmissionCache interface {
+	AcquireKeyGenerationSlot(ctx context.Context, apiKeyID int64, maxConcurrency int, slotID string) (bool, error)
+	RefreshKeyGenerationSlot(ctx context.Context, apiKeyID int64, slotID string) (bool, error)
+	ReleaseKeyGenerationSlot(ctx context.Context, apiKeyID int64, slotID string) error
+	AdmitKeyGenerationRPM(ctx context.Context, apiKeyID int64, maxRPM int) (KeyRPMResult, error)
+}
+
 // OpenAIWSIngressLeaseCache owns the short-lived distributed lease used to
 // bound live client WebSocket sessions. It is deliberately independent of the
 // request-slot namespace: idle ingress connections do not occupy turn slots.

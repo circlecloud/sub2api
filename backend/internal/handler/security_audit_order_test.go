@@ -39,7 +39,8 @@ func TestPromptAuditGatePrecedesAccountBillingAndUpstreamSideEffects(t *testing.
 	}
 	sideEffectTokens := []string{
 		"CheckBillingEligibility(", "SelectAccount", ".Forward", "acquireResponsesUserSlot(",
-		"AcquireUserSlot", "TryAcquireUserSlot", "acquireImageGenerationSlot(",
+		"AcquireUserSlot", "AcquireGenerationUserSlot", "acquireGenerationUserSlot(", "TryAcquireUserSlot", "acquireImageGenerationSlot(",
+		"SearchOpenAIWebBackend(", "GenerateOpenAIEditableFile(",
 		"h.tasks.Create(", "h.service.Submit(",
 	}
 	for _, tt := range tests {

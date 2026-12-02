@@ -827,6 +827,9 @@ export interface ApiKey {
   created_at: string
   updated_at: string
   current_concurrency: number
+  // Omitted only on shallow projections; management responses include explicit zeroes.
+  concurrency_limit?: number
+  rpm_limit?: number
   group?: Group
   model_allowlist?: ModelAllowlist
   multi_group_routing_enabled?: boolean
@@ -853,6 +856,8 @@ export interface CreateApiKeyRequest {
   ip_blacklist?: string[]
   quota?: number // Quota limit in USD (0 = unlimited)
   expires_in_days?: number // Days until expiry (null = never expires)
+  concurrency_limit?: number // Integer 0..2147483647; 0 = no additional limit
+  rpm_limit?: number // Integer 0..2147483647; 0 = no additional limit
   rate_limit_5h?: number
   rate_limit_1d?: number
   rate_limit_7d?: number
@@ -870,6 +875,8 @@ export interface UpdateApiKeyRequest {
   quota?: number // Quota limit in USD (null = no change, 0 = unlimited)
   expires_at?: string | null // Expiration time (null = no change)
   reset_quota?: boolean // Reset quota_used to 0
+  concurrency_limit?: number // Omit to keep; 0 clears the Key limit
+  rpm_limit?: number // Omit to keep; 0 clears the Key limit
   rate_limit_5h?: number
   rate_limit_1d?: number
   rate_limit_7d?: number

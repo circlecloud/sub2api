@@ -1341,6 +1341,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, err.Error(), err)
 				}
 				turnOutputState.beginTurn()
+				if hooks != nil && hooks.ClientGenerationReceived != nil {
+					if err := hooks.ClientGenerationReceived(); err != nil {
+						turnLifecycle.cancelResponseCreate()
+						return payload, nil, err
+					}
+				}
 				defer func() {
 					if !acceptedTurn {
 						turnLifecycle.cancelResponseCreate()
@@ -1786,6 +1792,33 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				turn.record(c, nil, handshakeHeaders, wrapOpenAIWSIngressTurnError(exit.Stage, exit.Err, exit.WroteDownstream))
 			},
 			BeforeRelayCancel: func(exit openaiwsv2.RelayExit) {
+				admissionErr := exit.Err
+				if cause := context.Cause(ctx); errors.Is(cause, ErrKeyAdmissionUnavailable) {
+					admissionErr = cause
+				}
+				if status, errType, code, message := openAIWSKeyAdmissionErrorDetails(admissionErr); code != "" {
+					// A local Key rejection is not a client disconnect. Write its
+					// terminal event before relay cancellation closes the socket.
+					termination.closing.Store(true)
+					termination.clientWrite.Lock()
+					defer termination.clientWrite.Unlock()
+					requestModel, _ := usageMeta.turnModels("")
+					payload, _ := json.Marshal(map[string]any{"type": "response.completed", "response": map[string]any{
+						"id": "resp_" + generateRequestID(), "object": "response", "model": requestModel, "status": "failed", "output": []any{},
+						"error": map[string]string{"type": errType, "code": code, "message": message},
+					}})
+					writeCtx, cancel := context.WithTimeout(context.Background(), s.openAIWSWriteTimeout())
+					writeErr := clientFrameConn.writeFrame(writeCtx, coderws.MessageText, payload)
+					cancel()
+					if writeErr == nil {
+						SetOpsLocalErrorType(c, errType, code)
+						MarkOpsStreamError(c, errType, message, status)
+						terminationHandled.Store(true)
+					}
+					_ = clientConn.Close(coderws.StatusTryAgainLater, code)
+					_ = clientConn.CloseNow()
+					return
+				}
 				if IsModelRouterBlocked(exit.Err) {
 					RecordOpenAIModelRouterBlocked(c, exit.Err, "websocket_passthrough")
 					termination.closing.Store(true)
@@ -1981,9 +2014,13 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			status = coderws.StatusTryAgainLater
 			reason = "websocket ingress capacity lease lost; please reconnect"
 		}
+		closeErr := NewOpenAIWSClientCloseError(status, reason, cause)
+		if terminationHandled.Load() {
+			return &openAIWSTerminationHandledError{closeErr}
+		}
 		_ = clientConn.Close(status, reason)
 		_ = clientConn.CloseNow()
-		return NewOpenAIWSClientCloseError(status, reason, cause)
+		return closeErr
 	}
 
 	resultRequestModel, resultUpstreamModel := usageMeta.turnModels(relayResult.RequestModel)
@@ -2115,6 +2152,19 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		return &openAIWSTerminationHandledError{turnErr}
 	}
 	return turnErr
+}
+
+func openAIWSKeyAdmissionErrorDetails(err error) (int, string, string, string) {
+	switch {
+	case errors.Is(err, ErrKeyConcurrencyLimit):
+		return http.StatusTooManyRequests, "rate_limit_error", "key_concurrency_limit", "Concurrency limit exceeded for this API key, please retry later"
+	case errors.Is(err, ErrKeyRPMLimit):
+		return http.StatusTooManyRequests, "rate_limit_error", "key_rpm_limit", "Request rate limit exceeded for this API key, please retry next minute"
+	case errors.Is(err, ErrKeyAdmissionUnavailable):
+		return http.StatusServiceUnavailable, "api_error", "key_admission_unavailable", "API key request admission is temporarily unavailable, please retry later"
+	default:
+		return 0, "", "", ""
+	}
 }
 
 func openAIWSPassthroughRelayClientClose(exit openaiwsv2.RelayExit, completedTurns int) (coderws.StatusCode, string, bool) {

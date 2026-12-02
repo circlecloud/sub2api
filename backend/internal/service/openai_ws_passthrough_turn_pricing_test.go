@@ -73,6 +73,12 @@ func TestPassthroughIngressFollowUpCallsBeforeTurnAfterBeforeRequest(t *testing.
 	afterTurnCalls := 0
 	afterTurnDone := make(chan struct{}, 2)
 	hooks := &OpenAIWSIngressHooks{
+		ClientGenerationReceived: func() error {
+			hooksMu.Lock()
+			callbacks = append(callbacks, "client_generation")
+			hooksMu.Unlock()
+			return nil
+		},
 		BeforeRequest: func(int, []byte, string) error {
 			hooksMu.Lock()
 			callbacks = append(callbacks, "before_request")
@@ -112,6 +118,13 @@ func TestPassthroughIngressFollowUpCallsBeforeTurnAfterBeforeRequest(t *testing.
 	require.NoError(t, err)
 	require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String())
 
+	// Control frames are forwarded without creating a generation identity.
+	controlWriteCtx, cancelControlWrite := context.WithTimeout(context.Background(), time.Second)
+	err = clientConn.Write(controlWriteCtx, coderws.MessageText, []byte(`{"type":"session.update","session":{"model":"gpt-5.1"}}`))
+	cancelControlWrite()
+	require.NoError(t, err)
+	require.Equal(t, "session.update", gjson.GetBytes(requirePassthroughUpstreamWrite(t, upstream, time.Second), "type").String())
+
 	writeCtx, cancelWrite := context.WithTimeout(context.Background(), time.Second)
 	err = clientConn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1"}`))
 	cancelWrite()
@@ -138,7 +151,7 @@ func TestPassthroughIngressFollowUpCallsBeforeTurnAfterBeforeRequest(t *testing.
 	gotAfter := afterTurnCalls
 	hooksMu.Unlock()
 
-	require.Equal(t, []string{"before_request", "before_turn"}, gotCallbacks)
+	require.Equal(t, []string{"client_generation", "before_request", "before_turn"}, gotCallbacks)
 	require.Equal(t, 2, gotAfter)
 }
 

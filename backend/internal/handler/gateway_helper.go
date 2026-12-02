@@ -370,6 +370,133 @@ func (h *ConcurrencyHelper) AcquireAccountSelectionPlanWithQueue(c *gin.Context,
 	return releaseFunc, nil
 }
 
+const gatewayGenerationAdmissionKey = "gateway_generation_admission"
+
+// Request identity survives handler and billing-group fallback; lease ownership does not.
+// Keep cancellation rooted in the original request while retaining new routing values.
+type gatewayGenerationAdmission struct {
+	parent    context.Context
+	execution context.Context
+	rpm       *service.KeyGenerationRPMState
+}
+
+type gatewayGenerationParentContext struct {
+	context.Context
+	values context.Context
+}
+
+func (c gatewayGenerationParentContext) Value(key any) any {
+	if value := c.values.Value(key); value != nil {
+		return value
+	}
+	return c.Context.Value(key)
+}
+
+func generationRequestParent(c *gin.Context) context.Context {
+	if value, ok := c.Get(gatewayGenerationAdmissionKey); ok {
+		if state, ok := value.(*gatewayGenerationAdmission); ok {
+			if state.execution != nil && keyAdmissionErrorCode(context.Cause(state.execution)) != "" {
+				return state.execution
+			}
+			return state.parent
+		}
+	}
+	return c.Request.Context()
+}
+
+func prepareGenerationAdmission(c *gin.Context) *gatewayGenerationAdmission {
+	value, _ := c.Get(gatewayGenerationAdmissionKey)
+	state, _ := value.(*gatewayGenerationAdmission)
+	if state == nil {
+		state = &gatewayGenerationAdmission{parent: c.Request.Context(), rpm: service.NewKeyGenerationRPMState()}
+		c.Set(gatewayGenerationAdmissionKey, state)
+	}
+	parent := gatewayGenerationParentContext{Context: generationRequestParent(c), values: context.WithoutCancel(c.Request.Context())}
+	c.Request = c.Request.WithContext(parent)
+	return state
+}
+
+// AcquireGenerationUserSlotWithQueue is deliberately separate from non-generation
+// user/statistics tracking (files, caches and polling must never consume Key RPM).
+func (h *ConcurrencyHelper) AcquireGenerationUserSlotWithQueue(c *gin.Context, userID int64, maxConcurrency int, isStream bool, streamStarted *bool) (func(), error) {
+	key, _ := middleware2.GetAPIKeyFromContext(c)
+	if err := h.generationDependencyError(key); err != nil {
+		return nil, err
+	}
+	state := prepareGenerationAdmission(c)
+	if cause := context.Cause(c.Request.Context()); keyAdmissionErrorCode(cause) != "" {
+		return nil, cause
+	}
+	release, err := h.AcquireUserSlotWithQueue(c, userID, maxConcurrency, isStream, streamStarted)
+	if err != nil {
+		return nil, err
+	}
+	return h.withGenerationAdmission(c, state, release)
+}
+
+func (h *ConcurrencyHelper) AcquireGenerationUserSlotWithWait(c *gin.Context, userID int64, maxConcurrency int, isStream bool, streamStarted *bool) (func(), error) {
+	key, _ := middleware2.GetAPIKeyFromContext(c)
+	if err := h.generationDependencyError(key); err != nil {
+		return nil, err
+	}
+	state := prepareGenerationAdmission(c)
+	if cause := context.Cause(c.Request.Context()); keyAdmissionErrorCode(cause) != "" {
+		return nil, cause
+	}
+	release, err := h.AcquireUserSlotWithWait(c, userID, maxConcurrency, isStream, streamStarted)
+	if err != nil {
+		return nil, err
+	}
+	return h.withGenerationAdmission(c, state, release)
+}
+
+func (h *ConcurrencyHelper) generationDependencyError(key *service.APIKey) error {
+	if h != nil && h.concurrencyService != nil {
+		return nil
+	}
+	cause := fmt.Errorf("concurrency service is unavailable")
+	if key != nil && (key.ConcurrencyLimit > 0 || key.RPMLimit > 0) {
+		return &service.KeyAdmissionError{Err: service.ErrKeyAdmissionUnavailable, Cause: cause}
+	}
+	return cause
+}
+
+func (h *ConcurrencyHelper) acquireKeyGeneration(ctx context.Context, key *service.APIKey, state *service.KeyGenerationRPMState) (*service.KeyGenerationLease, error) {
+	if key == nil {
+		return nil, nil
+	}
+	var concurrency *service.ConcurrencyService
+	if h != nil {
+		concurrency = h.concurrencyService
+	}
+	return concurrency.AcquireKeyGeneration(ctx, key.ID, key.ConcurrencyLimit, key.RPMLimit, state)
+}
+
+func (h *ConcurrencyHelper) withGenerationAdmission(c *gin.Context, state *gatewayGenerationAdmission, releaseUser func()) (func(), error) {
+	key, _ := middleware2.GetAPIKeyFromContext(c)
+	lease, err := h.acquireKeyGeneration(c.Request.Context(), key, state.rpm)
+	if err != nil {
+		if releaseUser != nil {
+			releaseUser()
+		}
+		return nil, err
+	}
+	ctx := c.Request.Context()
+	if lease != nil {
+		ctx = lease.Context()
+		c.Request = c.Request.WithContext(ctx)
+	}
+	state.execution = ctx
+	return wrapReleaseOnDone(ctx, func() {
+		if lease != nil {
+			lease.Release()
+		}
+		if releaseUser != nil {
+			releaseUser()
+		}
+	}), nil
+}
+
 // AcquireUserSlotWithQueue acquires a user concurrency slot using the bounded user wait queue.
 // It tries the user slot first; only requests that cannot immediately run enter the wait counter.
 func (h *ConcurrencyHelper) AcquireUserSlotWithQueue(c *gin.Context, userID int64, maxConcurrency int, isStream bool, streamStarted *bool) (func(), error) {

@@ -1613,6 +1613,8 @@ func googleErrorWithMetadata(c *gin.Context, status int, message, reason string,
 // googleConcurrencyError 以 Google 错误格式回写并发槽获取失败，状态码与文案
 // 沿用 concurrencyErrorResponse 的统一映射（客户端断开为 499）。
 func googleConcurrencyError(c *gin.Context, err error, slotType string) {
+	err = keyAdmissionContextError(c, err)
+	setKeyAdmissionRetryAfter(c, err)
 	status, errType, code, message := concurrencyErrorResponse(err, slotType)
 	service.SetOpsLocalErrorType(c, errType, code)
 	reason := concurrencyFailureReason(err, slotType)

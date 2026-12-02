@@ -12,7 +12,8 @@ func TestAPIKeyAuthSnapshotGroupForceOpenAIFastRoundtrip(t *testing.T) {
 	groupID := int64(50)
 	apiKey := &APIKey{
 		ID: 82, UserID: 40, GroupID: &groupID, Key: "sk-fast-roundtrip", Status: StatusActive,
-		User: &User{ID: 40, Status: StatusActive},
+		User:                &User{ID: 40, Status: StatusActive},
+		RequestLimitsLoaded: true,
 		Group: &Group{
 			ID: groupID, Name: "fast-roundtrip", Platform: PlatformOpenAI, Status: StatusActive,
 			Hydrated: true, ForceOpenAIFast: true, FreeOpenAIFast: true,
@@ -39,7 +40,8 @@ func TestAPIKeyAuthSnapshotGroupForceOpenAIUltrafastRoundtrip(t *testing.T) {
 	groupID := int64(51)
 	apiKey := &APIKey{
 		ID: 83, UserID: 40, GroupID: &groupID, Key: "sk-ultrafast-roundtrip", Status: StatusActive,
-		User: &User{ID: 40, Status: StatusActive},
+		User:                &User{ID: 40, Status: StatusActive},
+		RequestLimitsLoaded: true,
 		Group: &Group{
 			ID: groupID, Name: "ultrafast-roundtrip", Platform: PlatformOpenAI, Status: StatusActive,
 			Hydrated: true, ForceOpenAIUltrafast: true,

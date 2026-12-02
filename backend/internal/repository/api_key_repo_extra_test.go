@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -10,6 +11,131 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDecodeAPIKeyRequestLimits(t *testing.T) {
+	for _, raw := range []string{`{}`, `{"other":1}`, `{"concurrency_limit":0,"rpm_limit":0}`} {
+		concurrency, rpm, err := decodeAPIKeyRequestLimits([]byte(raw))
+		require.NoError(t, err, raw)
+		require.Zero(t, concurrency)
+		require.Zero(t, rpm)
+	}
+	concurrency, rpm, err := decodeAPIKeyRequestLimits([]byte(`{"concurrency_limit":2147483647,"rpm_limit":123}`))
+	require.NoError(t, err)
+	require.Equal(t, service.MaxAPIKeyRequestLimit, concurrency)
+	require.Equal(t, 123, rpm)
+	for _, field := range []string{"concurrency_limit", "rpm_limit"} {
+		for _, value := range []string{`null`, `"1"`, `true`, `[]`, `{}`, `1.5`, `1.0`, `1e0`, `-1`, `2147483648`, `9999999999999999999999999999999999999`} {
+			raw := fmt.Sprintf(`{"%s":%s}`, field, value)
+			_, _, err := decodeAPIKeyRequestLimits([]byte(raw))
+			require.Error(t, err, raw)
+		}
+	}
+	for _, raw := range []string{``, `null`, `[]`, `1`} {
+		_, _, err := decodeAPIKeyRequestLimits([]byte(raw))
+		require.Error(t, err, raw)
+	}
+}
+
+func TestAPIKeyRequestLimitIndependentPatchesPreserveUsage(t *testing.T) {
+	repo, client := newAPIKeyRepoSQLite(t)
+	ctx := context.Background()
+	user := mustCreateAPIKeyRepoUser(t, ctx, client, "request-limits-patch@test.com")
+	key := &service.APIKey{UserID: user.ID, Key: "sk-request-limits-patch", Name: "before", Status: service.StatusActive,
+		ConcurrencyLimit: 3, RPMLimit: 40, QuotaUsed: 12,
+		ModelAllowlist: &service.APIKeyModelAllowlist{Enabled: true, Models: []string{"gpt-x"}},
+	}
+	require.NoError(t, repo.Create(ctx, key))
+	require.True(t, key.RequestLimitsLoaded)
+	require.Equal(t, 3, key.ConcurrencyLimit, "create must persist before hydrating extra defaults")
+	require.Equal(t, 40, key.RPMLimit)
+	first, err := repo.GetByID(ctx, key.ID)
+	require.NoError(t, err)
+	second, err := repo.GetByID(ctx, key.ID)
+	require.NoError(t, err)
+	_, err = repo.sql.ExecContext(ctx, `UPDATE api_keys SET quota_used = 99, usage_5h = 5, usage_1d = 6, usage_7d = 7, extra = json_set(extra, '$.other', 17) WHERE id = $1`, key.ID)
+	require.NoError(t, err)
+	first.ConcurrencyLimit = 8
+	require.NoError(t, repo.Update(ctx, first, service.APIKeyUpdateFields{ConcurrencyLimit: true}))
+	second.RPMLimit = 100
+	require.NoError(t, repo.Update(ctx, second, service.APIKeyUpdateFields{RPMLimit: true}))
+	require.Equal(t, 8, second.ConcurrencyLimit, "RPM patch must not restore another limit's stale snapshot")
+	first.ConcurrencyLimit = 0
+	require.NoError(t, repo.Update(ctx, first, service.APIKeyUpdateFields{ConcurrencyLimit: true}))
+	require.Equal(t, 100, first.RPMLimit)
+	second.ConcurrencyLimit, second.RPMLimit, second.QuotaUsed, second.Usage5h = 1, 1, 0, 0
+	second.ModelAllowlist = nil
+	second.Name = "renamed"
+	require.NoError(t, repo.Update(ctx, second, service.APIKeyUpdateFields{Name: true}))
+	loaded, err := repo.GetByKeyForAuth(ctx, key.Key)
+	require.NoError(t, err)
+	require.Equal(t, 0, loaded.ConcurrencyLimit)
+	require.Equal(t, 100, loaded.RPMLimit)
+	require.Equal(t, float64(99), loaded.QuotaUsed)
+	full, err := repo.GetByID(ctx, key.ID)
+	require.NoError(t, err)
+	require.Equal(t, float64(5), full.Usage5h)
+	require.Equal(t, float64(6), full.Usage1d)
+	require.Equal(t, float64(7), full.Usage7d)
+	rows, err := repo.sql.QueryContext(ctx, `SELECT extra FROM api_keys WHERE id = $1`, key.ID)
+	require.NoError(t, err)
+	require.True(t, rows.Next())
+	var raw string
+	require.NoError(t, rows.Scan(&raw))
+	require.NoError(t, rows.Close())
+	require.JSONEq(t, `{"concurrency_limit":0,"rpm_limit":100,"other":17,"model_allowlist":{"enabled":true,"models":["gpt-x"]}}`, raw)
+
+	// Invalid independent patches roll back ordinary fields and any earlier extra patch.
+	full.Name, full.ConcurrencyLimit, full.RPMLimit = "rollback", 5, -1
+	require.Error(t, repo.Update(ctx, full, service.APIKeyUpdateFields{Name: true, ConcurrencyLimit: true, RPMLimit: true}))
+	full, err = repo.GetByID(ctx, key.ID)
+	require.NoError(t, err)
+	require.Equal(t, "renamed", full.Name)
+	require.Zero(t, full.ConcurrencyLimit)
+	require.Equal(t, 100, full.RPMLimit)
+	full.RPMLimit = 0
+	require.NoError(t, repo.Update(ctx, full, service.APIKeyUpdateFields{RPMLimit: true}))
+	require.Zero(t, full.RPMLimit)
+
+	before, err := repo.CountByUserID(ctx, user.ID)
+	require.NoError(t, err)
+	bad := &service.APIKey{UserID: user.ID, Key: "sk-request-limit-invalid", Name: "invalid", Status: service.StatusActive, RPMLimit: -1}
+	require.Error(t, repo.Create(ctx, bad))
+	after, err := repo.CountByUserID(ctx, user.ID)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+}
+
+func TestAPIKeyRequestLimitCorruptionRejectsManagementAndAuth(t *testing.T) {
+	repo, client := newAPIKeyRepoSQLite(t)
+	ctx := context.Background()
+	user := mustCreateAPIKeyRepoUser(t, ctx, client, "request-limits-corrupt@test.com")
+	key := &service.APIKey{UserID: user.ID, Key: "sk-request-limits-corrupt", Name: "corrupt", Status: service.StatusActive}
+	require.NoError(t, repo.Create(ctx, key))
+	for _, field := range []string{"concurrency_limit", "rpm_limit"} {
+		for _, value := range []string{`null`, `"1"`, `1.5`, `-1`, `2147483648`} {
+			_, err := repo.sql.ExecContext(ctx, `UPDATE api_keys SET extra = $1 WHERE id = $2`, fmt.Sprintf(`{"%s":%s}`, field, value), key.ID)
+			require.NoError(t, err)
+			for _, load := range []func() (*service.APIKey, error){
+				func() (*service.APIKey, error) { return repo.GetByID(ctx, key.ID) },
+				func() (*service.APIKey, error) { return repo.GetByKey(ctx, key.Key) },
+				func() (*service.APIKey, error) { return repo.GetByKeyForAuth(ctx, key.Key) },
+			} {
+				loaded, err := load()
+				require.Error(t, err, "%s=%s", field, value)
+				require.Nil(t, loaded)
+			}
+			_, _, err = repo.ListByUserID(ctx, user.ID, pagination.PaginationParams{Page: 1, PageSize: 10}, service.APIKeyListFilters{})
+			require.Error(t, err)
+		}
+	}
+	_, err := repo.sql.ExecContext(ctx, `UPDATE api_keys SET extra = '{}' WHERE id = $1`, key.ID)
+	require.NoError(t, err)
+	loaded, err := repo.GetByKeyForAuth(ctx, key.Key)
+	require.NoError(t, err)
+	require.True(t, loaded.RequestLimitsLoaded)
+	require.Zero(t, loaded.ConcurrencyLimit)
+	require.Zero(t, loaded.RPMLimit)
+}
 
 func TestDecodeAPIKeyModelAllowlist(t *testing.T) {
 	for _, raw := range []string{`{}`, `{"other":1}`, `{"model_allowlist":{"enabled":false,"models":[]}}`} {

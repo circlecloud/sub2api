@@ -603,6 +603,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketFromClient(
 		if err := validateOpenAIWSClientRequestPayload(ctx, payload); err != nil {
 			return nil, err
 		}
+		eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+		if (eventType == "response.create" || eventType == "") && hooks != nil && hooks.ClientGenerationReceived != nil {
+			if err := hooks.ClientGenerationReceived(); err != nil {
+				return nil, err
+			}
+		}
 		return payload, nil
 	}
 

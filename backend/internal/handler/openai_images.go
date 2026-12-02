@@ -125,6 +125,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	}
 
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
+	userReleaseFunc, acquired := h.acquireGenerationUserSlot(c, subject.UserID, subject.Concurrency, parsed.Stream, &streamStarted, reqLog)
 	if !acquired {
 		return
 	}

@@ -87,6 +87,11 @@ type APIKeyUpdateFields struct {
 	RateLimitUsage bool
 	// IPRules 覆盖 ip_whitelist 与 ip_blacklist。
 	IPRules bool
+	// ModelAllowlist replaces only extra.model_allowlist.
+	ModelAllowlist bool
+	// Each request limit patches only its own scalar extra path.
+	ConcurrencyLimit bool
+	RPMLimit         bool
 }
 
 // IsEmpty 报告该次 Update 是否不写任何列。
@@ -288,6 +293,17 @@ type UpdateAPIKeyRequest struct {
 func validateAPIKeyLimit(v float64) error {
 	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
 		return infraerrors.BadRequest("API_KEY_LIMIT_INVALID", "API key limits must be finite and non-negative")
+	}
+	return nil
+}
+
+func validateAPIKeyRequestLimits(values ...*int) error {
+	for _, value := range values {
+		if value != nil {
+			if err := ValidateAPIKeyRequestLimit(*value); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -1150,6 +1166,14 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 	}
 
 	// 更新字段
+	if req.ConcurrencyLimit != nil {
+		apiKey.ConcurrencyLimit = *req.ConcurrencyLimit
+		fields.ConcurrencyLimit = true
+	}
+	if req.RPMLimit != nil {
+		apiKey.RPMLimit = *req.RPMLimit
+		fields.RPMLimit = true
+	}
 	if req.ModelAllowlist != nil {
 		apiKey.ModelAllowlist = req.ModelAllowlist.Normalize()
 		fields.ModelAllowlist = true
