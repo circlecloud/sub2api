@@ -36,6 +36,7 @@ import affiliatesAPI from './affiliates'
 import riskControlAPI from './riskControl'
 import adminComplianceAPI from './compliance'
 import auditAPI from './audit'
+import mailServicesAPI from './mailServices'
 import pluginsAPI from './plugins'
 
 /**
@@ -75,6 +76,7 @@ export const adminAPI = {
   riskControl: riskControlAPI,
   compliance: adminComplianceAPI,
   audit: auditAPI,
+  mailServices: mailServicesAPI,
   plugins: pluginsAPI
 }
 
@@ -112,6 +114,7 @@ export {
   riskControlAPI,
   adminComplianceAPI,
   auditAPI,
+  mailServicesAPI,
   pluginsAPI
 }
 

@@ -48,6 +48,7 @@ func ProvideAdminHandlers(
 	affiliateHandler *admin.AffiliateHandler,
 	complianceHandler *admin.ComplianceHandler,
 	auditLogHandler *admin.AuditLogHandler,
+	mailCodeHandler *admin.MailCodeHandler,
 	upstreamBillingProbe *service.UpstreamBillingProbeService,
 	ollamaCloudUsage *service.OllamaCloudUsageService,
 	opencodeGoUsage *service.OpenCodeGoUsageService,
@@ -95,6 +96,8 @@ func ProvideAdminHandlers(
 		Affiliate:              affiliateHandler,
 		Compliance:             complianceHandler,
 		AuditLog:               auditLogHandler,
+		MailCode:               mailCodeHandler,
+		LMDetectorBank:         admin.NewLMDetectorBankHandler(settingService),
 	}
 }
 
@@ -130,6 +133,13 @@ func ProvideGatewayHandler(
 func ProvideSystemHandler(updateService *service.UpdateService, lockService *service.SystemOperationLockService) *admin.SystemHandler {
 	return admin.NewSystemHandler(updateService, lockService)
 }
+
+// ProvideAdminMailCodeHandler creates admin.MailCodeHandler with the concrete mail code service.
+func ProvideAdminMailCodeHandler(mailCodeService *service.MailCodeService) *admin.MailCodeHandler {
+	return admin.NewMailCodeHandler(mailCodeService)
+}
+
+// ProvideSettingHandler creates SettingHandler with version from BuildInfo.
 func ProvideSettingHandler(settingService *service.SettingService, buildInfo BuildInfo, notificationEmailService *service.NotificationEmailService) *SettingHandler {
 	h := NewSettingHandler(settingService, buildInfo.Version)
 	h.SetNotificationEmailService(notificationEmailService)
@@ -309,6 +319,7 @@ var ProviderSet = wire.NewSet(
 	admin.NewAffiliateHandler,
 	admin.NewComplianceHandler,
 	admin.NewAuditLogHandler,
+	ProvideAdminMailCodeHandler,
 
 	// AdminHandlers and Handlers constructors
 	ProvideAdminHandlers,

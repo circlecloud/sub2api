@@ -27,6 +27,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/group"
 	"github.com/Wei-Shaw/sub2api/ent/idempotencyrecord"
 	"github.com/Wei-Shaw/sub2api/ent/identityadoptiondecision"
+	"github.com/Wei-Shaw/sub2api/ent/mailcodemailbox"
+	"github.com/Wei-Shaw/sub2api/ent/mailcodeprovider"
 	"github.com/Wei-Shaw/sub2api/ent/paymentauditlog"
 	"github.com/Wei-Shaw/sub2api/ent/paymentorder"
 	"github.com/Wei-Shaw/sub2api/ent/paymentproviderinstance"
@@ -619,6 +621,60 @@ func (f TraverseIdentityAdoptionDecision) Traverse(ctx context.Context, q ent.Qu
 	return fmt.Errorf("unexpected query type %T. expect *ent.IdentityAdoptionDecisionQuery", q)
 }
 
+// The MailCodeMailboxFunc type is an adapter to allow the use of ordinary function as a Querier.
+type MailCodeMailboxFunc func(context.Context, *ent.MailCodeMailboxQuery) (ent.Value, error)
+
+// Query calls f(ctx, q).
+func (f MailCodeMailboxFunc) Query(ctx context.Context, q ent.Query) (ent.Value, error) {
+	if q, ok := q.(*ent.MailCodeMailboxQuery); ok {
+		return f(ctx, q)
+	}
+	return nil, fmt.Errorf("unexpected query type %T. expect *ent.MailCodeMailboxQuery", q)
+}
+
+// The TraverseMailCodeMailbox type is an adapter to allow the use of ordinary function as Traverser.
+type TraverseMailCodeMailbox func(context.Context, *ent.MailCodeMailboxQuery) error
+
+// Intercept is a dummy implementation of Intercept that returns the next Querier in the pipeline.
+func (f TraverseMailCodeMailbox) Intercept(next ent.Querier) ent.Querier {
+	return next
+}
+
+// Traverse calls f(ctx, q).
+func (f TraverseMailCodeMailbox) Traverse(ctx context.Context, q ent.Query) error {
+	if q, ok := q.(*ent.MailCodeMailboxQuery); ok {
+		return f(ctx, q)
+	}
+	return fmt.Errorf("unexpected query type %T. expect *ent.MailCodeMailboxQuery", q)
+}
+
+// The MailCodeProviderFunc type is an adapter to allow the use of ordinary function as a Querier.
+type MailCodeProviderFunc func(context.Context, *ent.MailCodeProviderQuery) (ent.Value, error)
+
+// Query calls f(ctx, q).
+func (f MailCodeProviderFunc) Query(ctx context.Context, q ent.Query) (ent.Value, error) {
+	if q, ok := q.(*ent.MailCodeProviderQuery); ok {
+		return f(ctx, q)
+	}
+	return nil, fmt.Errorf("unexpected query type %T. expect *ent.MailCodeProviderQuery", q)
+}
+
+// The TraverseMailCodeProvider type is an adapter to allow the use of ordinary function as Traverser.
+type TraverseMailCodeProvider func(context.Context, *ent.MailCodeProviderQuery) error
+
+// Intercept is a dummy implementation of Intercept that returns the next Querier in the pipeline.
+func (f TraverseMailCodeProvider) Intercept(next ent.Querier) ent.Querier {
+	return next
+}
+
+// Traverse calls f(ctx, q).
+func (f TraverseMailCodeProvider) Traverse(ctx context.Context, q ent.Query) error {
+	if q, ok := q.(*ent.MailCodeProviderQuery); ok {
+		return f(ctx, q)
+	}
+	return fmt.Errorf("unexpected query type %T. expect *ent.MailCodeProviderQuery", q)
+}
+
 // The PaymentAuditLogFunc type is an adapter to allow the use of ordinary function as a Querier.
 type PaymentAuditLogFunc func(context.Context, *ent.PaymentAuditLogQuery) (ent.Value, error)
 
@@ -1200,6 +1256,10 @@ func NewQuery(q ent.Query) (Query, error) {
 		return &query[*ent.IdempotencyRecordQuery, predicate.IdempotencyRecord, idempotencyrecord.OrderOption]{typ: ent.TypeIdempotencyRecord, tq: q}, nil
 	case *ent.IdentityAdoptionDecisionQuery:
 		return &query[*ent.IdentityAdoptionDecisionQuery, predicate.IdentityAdoptionDecision, identityadoptiondecision.OrderOption]{typ: ent.TypeIdentityAdoptionDecision, tq: q}, nil
+	case *ent.MailCodeMailboxQuery:
+		return &query[*ent.MailCodeMailboxQuery, predicate.MailCodeMailbox, mailcodemailbox.OrderOption]{typ: ent.TypeMailCodeMailbox, tq: q}, nil
+	case *ent.MailCodeProviderQuery:
+		return &query[*ent.MailCodeProviderQuery, predicate.MailCodeProvider, mailcodeprovider.OrderOption]{typ: ent.TypeMailCodeProvider, tq: q}, nil
 	case *ent.PaymentAuditLogQuery:
 		return &query[*ent.PaymentAuditLogQuery, predicate.PaymentAuditLog, paymentauditlog.OrderOption]{typ: ent.TypePaymentAuditLog, tq: q}, nil
 	case *ent.PaymentOrderQuery:

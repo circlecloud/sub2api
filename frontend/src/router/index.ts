@@ -561,6 +561,18 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/mail-services',
+    name: 'AdminMailServices',
+    component: () => import('@/views/admin/MailServicesView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'Mail Services',
+      titleKey: 'admin.mailServices.title',
+      descriptionKey: 'admin.mailServices.description'
+    }
+  },
+  {
     path: '/admin/announcements',
     name: 'AdminAnnouncements',
     component: () => import('@/views/admin/AnnouncementsView.vue'),

@@ -24,6 +24,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/group"
 	"github.com/Wei-Shaw/sub2api/ent/idempotencyrecord"
 	"github.com/Wei-Shaw/sub2api/ent/identityadoptiondecision"
+	"github.com/Wei-Shaw/sub2api/ent/mailcodemailbox"
+	"github.com/Wei-Shaw/sub2api/ent/mailcodeprovider"
 	"github.com/Wei-Shaw/sub2api/ent/paymentauditlog"
 	"github.com/Wei-Shaw/sub2api/ent/paymentorder"
 	"github.com/Wei-Shaw/sub2api/ent/paymentproviderinstance"
@@ -1317,6 +1319,137 @@ func init() {
 	identityadoptiondecisionDescDecidedAt := identityadoptiondecisionFields[4].Descriptor()
 	// identityadoptiondecision.DefaultDecidedAt holds the default value on creation for the decided_at field.
 	identityadoptiondecision.DefaultDecidedAt = identityadoptiondecisionDescDecidedAt.Default.(func() time.Time)
+	mailcodemailboxMixin := schema.MailCodeMailbox{}.Mixin()
+	mailcodemailboxMixinHooks1 := mailcodemailboxMixin[1].Hooks()
+	mailcodemailbox.Hooks[0] = mailcodemailboxMixinHooks1[0]
+	mailcodemailboxMixinInters1 := mailcodemailboxMixin[1].Interceptors()
+	mailcodemailbox.Interceptors[0] = mailcodemailboxMixinInters1[0]
+	mailcodemailboxMixinFields0 := mailcodemailboxMixin[0].Fields()
+	_ = mailcodemailboxMixinFields0
+	mailcodemailboxFields := schema.MailCodeMailbox{}.Fields()
+	_ = mailcodemailboxFields
+	// mailcodemailboxDescCreatedAt is the schema descriptor for created_at field.
+	mailcodemailboxDescCreatedAt := mailcodemailboxMixinFields0[0].Descriptor()
+	// mailcodemailbox.DefaultCreatedAt holds the default value on creation for the created_at field.
+	mailcodemailbox.DefaultCreatedAt = mailcodemailboxDescCreatedAt.Default.(func() time.Time)
+	// mailcodemailboxDescUpdatedAt is the schema descriptor for updated_at field.
+	mailcodemailboxDescUpdatedAt := mailcodemailboxMixinFields0[1].Descriptor()
+	// mailcodemailbox.DefaultUpdatedAt holds the default value on creation for the updated_at field.
+	mailcodemailbox.DefaultUpdatedAt = mailcodemailboxDescUpdatedAt.Default.(func() time.Time)
+	// mailcodemailbox.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
+	mailcodemailbox.UpdateDefaultUpdatedAt = mailcodemailboxDescUpdatedAt.UpdateDefault.(func() time.Time)
+	// mailcodemailboxDescEmail is the schema descriptor for email field.
+	mailcodemailboxDescEmail := mailcodemailboxFields[1].Descriptor()
+	// mailcodemailbox.EmailValidator is a validator for the "email" field. It is called by the builders before save.
+	mailcodemailbox.EmailValidator = func() func(string) error {
+		validators := mailcodemailboxDescEmail.Validators
+		fns := [...]func(string) error{
+			validators[0].(func(string) error),
+			validators[1].(func(string) error),
+		}
+		return func(email string) error {
+			for _, fn := range fns {
+				if err := fn(email); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}()
+	// mailcodemailboxDescMailbox is the schema descriptor for mailbox field.
+	mailcodemailboxDescMailbox := mailcodemailboxFields[2].Descriptor()
+	// mailcodemailbox.MailboxValidator is a validator for the "mailbox" field. It is called by the builders before save.
+	mailcodemailbox.MailboxValidator = func() func(string) error {
+		validators := mailcodemailboxDescMailbox.Validators
+		fns := [...]func(string) error{
+			validators[0].(func(string) error),
+			validators[1].(func(string) error),
+		}
+		return func(mailbox string) error {
+			for _, fn := range fns {
+				if err := fn(mailbox); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}()
+	// mailcodemailboxDescStatus is the schema descriptor for status field.
+	mailcodemailboxDescStatus := mailcodemailboxFields[3].Descriptor()
+	// mailcodemailbox.DefaultStatus holds the default value on creation for the status field.
+	mailcodemailbox.DefaultStatus = mailcodemailboxDescStatus.Default.(string)
+	// mailcodemailbox.StatusValidator is a validator for the "status" field. It is called by the builders before save.
+	mailcodemailbox.StatusValidator = mailcodemailboxDescStatus.Validators[0].(func(string) error)
+	// mailcodemailboxDescMetadata is the schema descriptor for metadata field.
+	// mailcodemailbox.DefaultMetadata holds the default value on creation for the metadata field.
+	mailcodemailbox.DefaultMetadata = mailcodemailboxDescMetadata.Default.(func() map[string]interface{})
+	mailcodeproviderMixin := schema.MailCodeProvider{}.Mixin()
+	mailcodeproviderMixinHooks1 := mailcodeproviderMixin[1].Hooks()
+	mailcodeprovider.Hooks[0] = mailcodeproviderMixinHooks1[0]
+	mailcodeproviderMixinInters1 := mailcodeproviderMixin[1].Interceptors()
+	mailcodeprovider.Interceptors[0] = mailcodeproviderMixinInters1[0]
+	mailcodeproviderMixinFields0 := mailcodeproviderMixin[0].Fields()
+	_ = mailcodeproviderMixinFields0
+	mailcodeproviderFields := schema.MailCodeProvider{}.Fields()
+	_ = mailcodeproviderFields
+	// mailcodeproviderDescCreatedAt is the schema descriptor for created_at field.
+	mailcodeproviderDescCreatedAt := mailcodeproviderMixinFields0[0].Descriptor()
+	// mailcodeprovider.DefaultCreatedAt holds the default value on creation for the created_at field.
+	mailcodeprovider.DefaultCreatedAt = mailcodeproviderDescCreatedAt.Default.(func() time.Time)
+	// mailcodeproviderDescUpdatedAt is the schema descriptor for updated_at field.
+	mailcodeproviderDescUpdatedAt := mailcodeproviderMixinFields0[1].Descriptor()
+	// mailcodeprovider.DefaultUpdatedAt holds the default value on creation for the updated_at field.
+	mailcodeprovider.DefaultUpdatedAt = mailcodeproviderDescUpdatedAt.Default.(func() time.Time)
+	// mailcodeprovider.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
+	mailcodeprovider.UpdateDefaultUpdatedAt = mailcodeproviderDescUpdatedAt.UpdateDefault.(func() time.Time)
+	// mailcodeproviderDescName is the schema descriptor for name field.
+	mailcodeproviderDescName := mailcodeproviderFields[0].Descriptor()
+	// mailcodeprovider.NameValidator is a validator for the "name" field. It is called by the builders before save.
+	mailcodeprovider.NameValidator = func() func(string) error {
+		validators := mailcodeproviderDescName.Validators
+		fns := [...]func(string) error{
+			validators[0].(func(string) error),
+			validators[1].(func(string) error),
+		}
+		return func(name string) error {
+			for _, fn := range fns {
+				if err := fn(name); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}()
+	// mailcodeproviderDescType is the schema descriptor for type field.
+	mailcodeproviderDescType := mailcodeproviderFields[1].Descriptor()
+	// mailcodeprovider.TypeValidator is a validator for the "type" field. It is called by the builders before save.
+	mailcodeprovider.TypeValidator = func() func(string) error {
+		validators := mailcodeproviderDescType.Validators
+		fns := [...]func(string) error{
+			validators[0].(func(string) error),
+			validators[1].(func(string) error),
+		}
+		return func(_type string) error {
+			for _, fn := range fns {
+				if err := fn(_type); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}()
+	// mailcodeproviderDescEnabled is the schema descriptor for enabled field.
+	mailcodeproviderDescEnabled := mailcodeproviderFields[2].Descriptor()
+	// mailcodeprovider.DefaultEnabled holds the default value on creation for the enabled field.
+	mailcodeprovider.DefaultEnabled = mailcodeproviderDescEnabled.Default.(bool)
+	// mailcodeproviderDescIsDefault is the schema descriptor for is_default field.
+	mailcodeproviderDescIsDefault := mailcodeproviderFields[3].Descriptor()
+	// mailcodeprovider.DefaultIsDefault holds the default value on creation for the is_default field.
+	mailcodeprovider.DefaultIsDefault = mailcodeproviderDescIsDefault.Default.(bool)
+	// mailcodeproviderDescConfig is the schema descriptor for config field.
+	mailcodeproviderDescConfig := mailcodeproviderFields[4].Descriptor()
+	// mailcodeprovider.DefaultConfig holds the default value on creation for the config field.
+	mailcodeprovider.DefaultConfig = mailcodeproviderDescConfig.Default.(func() map[string]interface{})
 	paymentauditlogFields := schema.PaymentAuditLog{}.Fields()
 	_ = paymentauditlogFields
 	// paymentauditlogDescOrderID is the schema descriptor for order_id field.
