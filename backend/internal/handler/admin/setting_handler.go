@@ -375,6 +375,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		OpenAIStreamResponseHeaderRectifierTimeouts:            settings.OpenAIStreamResponseHeaderRectifierTimeouts,
 		OpenAIStreamFirstTokenRectifierTimeouts:                settings.OpenAIStreamFirstTokenRectifierTimeouts,
 		OpenAIUsageProbeMethod:                                 settings.OpenAIUsageProbeMethod,
+		OpenAIHideGroupNameInErrors:                            settings.OpenAIHideGroupNameInErrors,
 		OpenAIImageStreamKeepaliveEnabled:                      settings.OpenAIImageStreamKeepaliveEnabled,
 		OpenAIImageStreamKeepaliveIntervalSeconds:              settings.OpenAIImageStreamKeepaliveIntervalSeconds,
 		OpenAILoginImageRequestCooldownSeconds:                 settings.OpenAILoginImageRequestCooldownSeconds,

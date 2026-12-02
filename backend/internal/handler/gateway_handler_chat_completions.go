@@ -537,6 +537,13 @@ func (h *GatewayHandler) chatCompletionsErrorResponseWithMetadata(c *gin.Context
 	})
 }
 
+func (h *GatewayHandler) chatCompletionsNoAvailableAccountsResponse(c *gin.Context, status int, groupID *int64, group *service.Group, requestedModel string, decision service.OpenAIAccountScheduleDecision, err error, excludedAccountCount int) {
+	if h.handleMultiGroupRouteUnavailable(c, false) {
+		return
+	}
+	message, reason, metadata := buildNoAvailableAccountsStructuredError(groupID, group, requestedModel, decision, err, excludedAccountCount, group != nil && group.Platform == service.PlatformOpenAI && h.settingService.OpenAIHideGroupNameInErrors(c.Request.Context()))
+	h.chatCompletionsErrorResponseWithMetadata(c, status, "api_error", message, reason, metadata)
+}
 
 // handleCCFailoverExhausted writes a failover-exhausted error in CC format.
 func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {

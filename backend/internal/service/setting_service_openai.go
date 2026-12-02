@@ -49,6 +49,11 @@ func (s *SettingService) migrateOpenAIResponsesInstructions(ctx context.Context,
 	return migrateOpenAIResponsesInstructions(body, fallbackModel, s.GetOpenAIResponsesDeveloperPrefixModels(ctx))
 }
 
+// HideGroupNameInErrors only controls user-facing OpenAI errors.
+func (s *OpenAIGatewayService) HideGroupNameInErrors(ctx context.Context) bool {
+	return s != nil && s.settingService.OpenAIHideGroupNameInErrors(ctx)
+}
+
 func appendOpenAISettingsUpdates(updates map[string]string, settings *SystemSettings) error {
 	if settings == nil {
 		return nil
@@ -68,6 +73,7 @@ func appendOpenAISettingsUpdates(updates map[string]string, settings *SystemSett
 	updates[SettingKeyEnableOpenAIStreamFirstTokenRectifier] = fmtBool(settings.EnableOpenAIStreamFirstTokenRectifier)
 	updates[SettingKeyEnableOpenAIStreamRectifierAdaptive] = fmtBool(settings.EnableOpenAIStreamRectifierAdaptive)
 	updates[SettingKeyOpenAIUsageProbeMethod] = normalizeOpenAIUsageProbeMethod(settings.OpenAIUsageProbeMethod)
+	updates[SettingKeyOpenAIHideGroupNameInErrors] = fmtBool(settings.OpenAIHideGroupNameInErrors)
 	updates[SettingKeyOpenAIImageStreamKeepaliveEnabled] = fmtBool(settings.OpenAIImageStreamKeepaliveEnabled)
 	updates[SettingKeyOpenAIImageStreamKeepaliveIntervalSeconds] = fmtInt(NormalizeOpenAIImageStreamKeepaliveIntervalSeconds(settings.OpenAIImageStreamKeepaliveIntervalSeconds))
 	updates[SettingKeyOpenAILoginImageRequestCooldownSeconds] = fmtInt(NormalizeOpenAILoginImageRequestCooldownSeconds(settings.OpenAILoginImageRequestCooldownSeconds))
@@ -168,6 +174,7 @@ func applyOpenAISettingsFromMap(result *SystemSettings, settings map[string]stri
 		defaultOpenAIFirstTokenRectifierTimeoutsFromConfig(cfg),
 	)
 	result.OpenAIUsageProbeMethod = normalizeOpenAIUsageProbeMethod(settings[SettingKeyOpenAIUsageProbeMethod])
+	result.OpenAIHideGroupNameInErrors = parseBoolSettingOrDefault(settings, SettingKeyOpenAIHideGroupNameInErrors, false)
 	result.OpenAIImageStreamKeepaliveEnabled = parseBoolSettingOrDefault(settings, SettingKeyOpenAIImageStreamKeepaliveEnabled, defaultOpenAIImageStreamKeepaliveEnabledFromConfig(cfg))
 	result.OpenAIImageStreamKeepaliveIntervalSeconds = NormalizeOpenAIImageStreamKeepaliveIntervalSeconds(parseIntSettingOrDefault(settings, SettingKeyOpenAIImageStreamKeepaliveIntervalSeconds, defaultOpenAIImageStreamKeepaliveIntervalFromConfig(cfg)))
 	result.OpenAILoginImageRequestCooldownSeconds = NormalizeOpenAILoginImageRequestCooldownSeconds(parseIntSettingOrDefault(settings, SettingKeyOpenAILoginImageRequestCooldownSeconds, defaultOpenAILoginImageRequestCooldownSeconds()))
@@ -220,6 +227,7 @@ func copyOpenAISettings(target *SystemSettings, source *SystemSettings) {
 	target.OpenAIStreamResponseHeaderRectifierTimeouts = cloneIntSlice(source.OpenAIStreamResponseHeaderRectifierTimeouts)
 	target.OpenAIStreamFirstTokenRectifierTimeouts = cloneIntSlice(source.OpenAIStreamFirstTokenRectifierTimeouts)
 	target.OpenAIUsageProbeMethod = normalizeOpenAIUsageProbeMethod(source.OpenAIUsageProbeMethod)
+	target.OpenAIHideGroupNameInErrors = source.OpenAIHideGroupNameInErrors
 	target.OpenAIImageStreamKeepaliveEnabled = source.OpenAIImageStreamKeepaliveEnabled
 	target.OpenAIImageStreamKeepaliveIntervalSeconds = NormalizeOpenAIImageStreamKeepaliveIntervalSeconds(source.OpenAIImageStreamKeepaliveIntervalSeconds)
 	target.OpenAILoginImageRequestCooldownSeconds = NormalizeOpenAILoginImageRequestCooldownSeconds(source.OpenAILoginImageRequestCooldownSeconds)

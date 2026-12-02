@@ -286,6 +286,66 @@
         </div>
       </div>
 
+      <div class="card" data-testid="openai-section-model-router-block">
+        <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 class="text-lg font-semibold text-gray-900 dark:text-white">{{ t('admin.settings.openaiModelRouterBlock.title') }}</h2>
+          <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">{{ t('admin.settings.openaiModelRouterBlock.description') }}</p>
+        </div>
+        <div class="space-y-4 p-6">
+          <div class="flex items-center justify-between gap-4">
+            <div>
+              <label class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.settings.openaiModelRouterBlock.enabled') }}</label>
+              <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.settings.openaiModelRouterBlock.enabledHint') }}</p>
+            </div>
+            <Toggle v-model="form.openai_model_router_block.enabled" data-testid="openai-model-router-block-enabled" />
+          </div>
+          <div v-if="form.openai_model_router_block.enabled" class="space-y-4" data-testid="openai-model-router-block-rules">
+            <p class="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-200">{{ t('admin.settings.openaiModelRouterBlock.terminationHint') }}</p>
+            <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.settings.openaiModelRouterBlock.limitsHint') }}</p>
+            <div v-for="(rule, index) in form.openai_model_router_block.rules" :key="index" class="grid grid-cols-1 items-end gap-3 sm:grid-cols-2 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto]">
+              <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                {{ t('admin.settings.openaiModelRouterBlock.requestModel') }}
+                <input v-model="rule.request_model" :data-testid="`openai-model-router-block-request-${index}`" type="text" class="input mt-1" :spellcheck="false" />
+              </label>
+              <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                {{ t('admin.settings.openaiModelRouterBlock.responseModel') }}
+                <input v-model="rule.response_model" :data-testid="`openai-model-router-block-response-${index}`" type="text" class="input mt-1" :spellcheck="false" />
+              </label>
+              <label class="block text-sm font-medium text-gray-700 dark:text-gray-300">
+                {{ t('admin.settings.openaiModelRouterBlock.cooldownMinutes') }}
+                <input v-model.number="rule.cooldown_minutes" type="number" min="0" max="1440" step="1" class="input mt-1" :data-testid="`openai-model-router-block-cooldown-minutes-${index}`" />
+              </label>
+              <div>
+                <span class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.settings.openaiModelRouterBlock.actions') }}</span>
+                <div class="mt-1 flex gap-2">
+                  <button type="button" class="btn btn-secondary" :data-testid="`openai-model-router-block-remove-${index}`" :aria-label="t('admin.settings.openaiModelRouterBlock.removeRule')" :title="t('admin.settings.openaiModelRouterBlock.removeRule')" @click="form.openai_model_router_block.rules.splice(index, 1)">-</button>
+                  <button type="button" class="btn btn-secondary" :data-testid="`openai-model-router-block-add-${index}`" :aria-label="t('admin.settings.openaiModelRouterBlock.addRule')" :title="t('admin.settings.openaiModelRouterBlock.addRule')" :disabled="form.openai_model_router_block.rules.length >= 100" @click="addModelRouterBlockRule">+</button>
+                </div>
+              </div>
+            </div>
+            <p v-if="modelRouterBlockError" role="alert" class="text-sm text-red-600 dark:text-red-400" data-testid="openai-model-router-block-error">{{ modelRouterBlockError }}</p>
+            <button v-if="form.openai_model_router_block.rules.length === 0" type="button" class="btn btn-secondary" data-testid="openai-model-router-block-add" :aria-label="t('admin.settings.openaiModelRouterBlock.addRule')" :title="t('admin.settings.openaiModelRouterBlock.addRule')" :disabled="form.openai_model_router_block.rules.length >= 100" @click="addModelRouterBlockRule">+</button>
+            <p class="text-xs text-gray-500 dark:text-gray-400" data-testid="openai-model-router-block-cooldown-hint">{{ t('admin.settings.openaiModelRouterBlock.cooldownHint') }}</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" data-testid="openai-section-group-redaction">
+        <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+            {{ t('admin.settings.openaiGroupRedaction.title') }}
+          </h2>
+        </div>
+        <div class="space-y-6 p-6">
+          <div class="flex items-center justify-between">
+            <div>
+              <label class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.settings.openaiGroupRedaction.label') }}</label>
+              <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.settings.openaiGroupRedaction.hint') }}</p>
+            </div>
+            <Toggle v-model="form.openai_hide_group_name_in_errors" data-testid="openai-hide-group-name-in-errors" />
+          </div>
+        </div>
+      </div>
     </section>
 
     <section

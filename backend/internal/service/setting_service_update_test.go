@@ -367,6 +367,26 @@ func TestSettingService_UpdateSettings_RegistrationEmailSuffixWhitelist_Invalid(
 	require.Equal(t, "INVALID_REGISTRATION_EMAIL_SUFFIX_WHITELIST", infraerrors.Reason(err))
 }
 
+func TestSettingService_OpenAIHideGroupNameInErrors(t *testing.T) {
+	repo := &settingUpdateRepoStub{values: map[string]string{}, allowGetValue: true}
+	svc := NewSettingService(repo, &config.Config{})
+	ctx := context.Background()
+	require.False(t, svc.OpenAIHideGroupNameInErrors(ctx))
+	for _, enabled := range []bool{true, false} {
+		repo.values[SettingKeyOpenAIHideGroupNameInErrors] = fmtBool(enabled)
+		require.Equal(t, enabled, svc.OpenAIHideGroupNameInErrors(ctx))
+		settings := &SystemSettings{OpenAIHideGroupNameInErrors: enabled}
+		require.NoError(t, svc.UpdateOpenAISettings(ctx, settings))
+		require.Equal(t, fmtBool(enabled), repo.updates[SettingKeyOpenAIHideGroupNameInErrors])
+		var parsed SystemSettings
+		applyOpenAISettingsFromMap(&parsed, repo.updates, nil)
+		require.Equal(t, enabled, parsed.OpenAIHideGroupNameInErrors)
+		var copied SystemSettings
+		copyOpenAISettings(&copied, &parsed)
+		require.Equal(t, enabled, copied.OpenAIHideGroupNameInErrors)
+	}
+}
+
 func TestParseDefaultSubscriptions_NormalizesValues(t *testing.T) {
 	got := parseDefaultSubscriptions(`[{"group_id":11,"validity_days":30},{"group_id":11,"validity_days":60},{"group_id":0,"validity_days":10},{"group_id":12,"validity_days":99999}]`)
 	require.Equal(t, []DefaultSubscriptionSetting{

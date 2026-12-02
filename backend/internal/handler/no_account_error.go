@@ -210,3 +210,45 @@ func openAICompatibleSelectionErrorForLog(err error, platform string) error {
 	}
 	return fmt.Errorf("%s", message)
 }
+
+// openAIForcedImageToolNoAccountMessage reports a request that forces the
+// image_generation tool when every candidate was excluded by image admission.
+// The model itself remains supported, so this is not a model_not_found.
+func (h *OpenAIGatewayHandler) openAIForcedImageToolNoAccountMessage(c *gin.Context, apiKey *service.APIKey, decision service.OpenAIAccountScheduleDecision, err error) string {
+	if c == nil || c.Request == nil || !service.OpenAIImageGenerationToolForcedFromContext(c.Request.Context()) {
+		return ""
+	}
+	if strings.TrimSpace(decision.FailureReason) != service.OpenAISelectionFailureReasonImageCapabilityMismatch &&
+		!service.IsOpenAIAccountSelectionFailureReason(err, service.OpenAISelectionFailureReasonImageCapabilityMismatch) {
+		return ""
+	}
+	hideGroup := h != nil && (h.gatewayService.HideGroupNameInErrors(c.Request.Context()) || h.settingService.OpenAIHideGroupNameInErrors(c.Request.Context()))
+	return forcedImageToolNoAccountMessage(apiKey, hideGroup)
+}
+
+func forcedImageToolNoAccountMessage(apiKey *service.APIKey, hideGroup bool) string {
+	const suffix = "没有可以用的生图账号"
+	if hideGroup || apiKey == nil {
+		return "当前分组" + suffix
+	}
+	var id int64
+	if apiKey.GroupID != nil {
+		id = *apiKey.GroupID
+	} else if apiKey.Group != nil {
+		id = apiKey.Group.ID
+	}
+	name := ""
+	if apiKey.Group != nil {
+		name = strings.TrimSpace(apiKey.Group.Name)
+	}
+	switch {
+	case name != "" && id > 0:
+		return fmt.Sprintf("当前分组 %s(#%d) %s", name, id, suffix)
+	case name != "":
+		return fmt.Sprintf("当前分组 %s %s", name, suffix)
+	case id > 0:
+		return fmt.Sprintf("当前分组 #%d %s", id, suffix)
+	default:
+		return "当前分组" + suffix
+	}
+}
