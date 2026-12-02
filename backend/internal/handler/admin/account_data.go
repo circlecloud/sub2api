@@ -436,6 +436,13 @@ func (h *AccountHandler) importData(ctx context.Context, req DataImportRequest) 
 		}
 
 		enrichCredentialsFromIDToken(&item)
+		if err := service.ValidateOpenAIImagesEditsTextAsImageAccount(&service.Account{
+			Platform: item.Platform, Type: accountType, Credentials: item.Credentials, Extra: item.Extra,
+		}); err != nil {
+			result.AccountFailed++
+			result.Errors = append(result.Errors, DataImportError{Kind: "account", Name: item.Name, Message: err.Error()})
+			continue
+		}
 
 		accountInput := &service.CreateAccountInput{
 			Name:                 item.Name,

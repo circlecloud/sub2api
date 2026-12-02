@@ -3718,6 +3718,14 @@
             </label>
           </div>
           <p class="input-hint">{{ t('admin.accounts.openai.endpointCapabilitiesDesc') }}</p>
+          <div class="mt-3 flex items-center justify-between gap-4 text-sm">
+            <div class="min-w-0 flex-1">
+              <p>{{ t('admin.accounts.openai.imagesEditsTextAsImage') }}</p>
+              <p class="input-hint">{{ t('admin.accounts.openai.imagesEditsTextAsImageDesc') }}</p>
+              <p v-if="!openAITextAsImageEligible" class="input-hint" data-testid="text-as-image-unavailable">{{ t('admin.accounts.openai.textAsImageUnavailable') }}</p>
+            </div>
+            <Toggle v-model="openAIImagesEditsTextAsImage" class="shrink-0" :disabled="!openAITextAsImageEligible" :aria-label="t('admin.accounts.openai.imagesEditsTextAsImage')" data-testid="openai-images-edits-text-as-image" />
+          </div>
         </div>
       </div>
 
@@ -5172,6 +5180,7 @@ const openaiPassthroughEnabled = ref(false)
 const openaiPassthroughModelFilterEnabled = ref(false)
 // OpenAI Codex namespace 工具摊平兼容开关（仅 OAuth），缺省关闭即原样保留
 const openaiFlattenNamespacesEnabled = ref(false)
+const openAIImagesEditsTextAsImage = ref(false)
 const openAILongContextBillingEnabled = ref(false)
 const openAILongContextBillingTouched = ref(false)
 const openAICompactMode = ref<OpenAICompactMode>('auto')
@@ -6529,6 +6538,11 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
     extra.openai_responses_flatten_namespaces = true
   } else {
     delete extra.openai_responses_flatten_namespaces
+  }
+  if (accountCategory.value === 'apikey' && openAITextAsImageEligible.value) {
+    extra.openai_images_edits_text_as_image = openAIImagesEditsTextAsImage.value
+  } else {
+    delete extra.openai_images_edits_text_as_image
   }
   extra.openai_long_context_billing_enabled = openAILongContextBillingEnabled.value
 

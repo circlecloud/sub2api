@@ -1473,6 +1473,25 @@ func (a *Account) IsOpenAI() bool {
 	return a.Platform == PlatformOpenAI
 }
 
+const openAIImagesEditsTextAsImageKey = "openai_images_edits_text_as_image"
+
+// SupportsOpenAIImagesEditsTextAsImage uses the same native Responses rules as routing.
+func (a *Account) SupportsOpenAIImagesEditsTextAsImage() bool {
+	return a != nil && a.Platform == PlatformOpenAI && a.Type == AccountTypeAPIKey &&
+		(a.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityImagesEdits) ||
+			a.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilitySeedream) ||
+			a.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityResponsesNative))
+}
+
+// IsOpenAIImagesEditsTextAsImageEnabled accepts an explicit opt-in on eligible accounts.
+func (a *Account) IsOpenAIImagesEditsTextAsImageEnabled() bool {
+	if !a.SupportsOpenAIImagesEditsTextAsImage() {
+		return false
+	}
+	enabled, _ := a.Extra[openAIImagesEditsTextAsImageKey].(bool)
+	return enabled
+}
+
 func (a *Account) IsOpenAILongContextBillingEnabled() bool {
 	if a == nil || !a.IsOpenAI() || a.Extra == nil {
 		return false

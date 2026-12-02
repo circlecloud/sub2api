@@ -429,6 +429,38 @@ func resolveOpenAIImageAPIUpstreamModel(account *Account, requestModel string) s
 	return requestModel
 }
 
+func (s *OpenAIGatewayService) buildOpenAIImageImagesUpstreamBodyWithReferences(ctx context.Context, task *OpenAIImageTask, parsed *OpenAIImagesRequest, upstreamModel string, textAsImage ...bool) ([]byte, string, error) {
+	if parsed == nil {
+		return nil, "", fmt.Errorf("images request is required")
+	}
+	if task != nil && (task.Downstream == OpenAIImageProtocolResponses || task.Downstream == OpenAIImageProtocolChatCompletions) {
+		return s.buildOpenAIResponsesImagesBridgeBody(ctx, task, parsed, upstreamModel, textAsImage...)
+	}
+	referenceTask := &OpenAIImageTask{
+		Prompt: parsed.Prompt, HasMask: parsed.HasMask,
+		referenceInputs: parsed.referenceInputs, Uploads: parsed.Uploads,
+		InputImageURLs: parsed.InputImageURLs, MaskUpload: parsed.MaskUpload, MaskImageURL: parsed.MaskImageURL,
+	}
+	if openAIImageTaskHasFileReference(referenceTask) {
+		inputs, files, err := classifyOpenAIResponsesImagesReferences(referenceTask)
+		if err != nil {
+			return nil, "", err
+		}
+		if len(textAsImage) > 0 && textAsImage[0] && len(files) > 0 && openAIResponsesImagesReferenceImageCount(inputs) > 0 && parsed.IsEdits() && isOpenAITextMultipart(parsed.ContentType) {
+			return s.buildOpenAINativeTextReferenceBody(ctx, parsed, upstreamModel)
+		}
+		if isOpenAITextMultipart(parsed.ContentType) && openAIResponsesImagesReferenceImageCount(inputs) > 0 {
+			return buildOpenAIImagesBodyWithoutTextFiles(parsed, upstreamModel)
+		}
+		// Structured requests and text-only edits use the same validated bridge.
+		// Its generation path intentionally ignores text instead of rendering it.
+		return s.buildOpenAIResponsesImagesBridgeBody(ctx, referenceTask, parsed, upstreamModel, textAsImage...)
+	}
+	if len(parsed.Body) > 0 {
+		return rewriteOpenAIImagesModel(parsed.Body, parsed.ContentType, upstreamModel)
+	}
+	return buildOpenAIImageImagesMinimalJSONBody(parsed, upstreamModel)
+}
 
 func (s *OpenAIGatewayService) buildOpenAIResponsesImagesBridgeBody(ctx context.Context, task *OpenAIImageTask, parsed *OpenAIImagesRequest, upstreamModel string, textAsImage ...bool) ([]byte, string, error) {
 	capability, err := validateOpenAIResponsesToImagesFallbackTask(task)

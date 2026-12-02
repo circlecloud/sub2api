@@ -1275,6 +1275,20 @@
         </div>
       </div>
 
+      <div v-if="allOpenAIAPIKey" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+        <label class="input-label flex items-center justify-between gap-3">
+          {{ t('admin.accounts.openai.textAsImageApply') }}
+          <Toggle v-model="enableOpenAITextAsImage" :aria-label="t('admin.accounts.openai.textAsImageApply')" data-testid="bulk-edit-text-as-image-apply" />
+        </label>
+        <label class="input-label flex items-center justify-between gap-3">
+          {{ t('admin.accounts.openai.imagesEditsTextAsImage') }}
+          <Toggle v-model="openAITextAsImageValue" :disabled="!enableOpenAITextAsImage || !openAITextAsImageEligible" :aria-label="t('admin.accounts.openai.imagesEditsTextAsImage')" data-testid="bulk-edit-text-as-image" />
+        </label>
+        <p v-if="!openAITextAsImageEligible" class="input-hint" data-testid="text-as-image-unavailable">{{ t('admin.accounts.openai.textAsImageBulkUnavailable') }}</p>
+        <p v-else-if="!allTextAsImageTargetsKnown" class="input-hint">{{ t('admin.accounts.openai.textAsImageServerValidation') }}</p>
+        <p class="input-hint">{{ t('admin.accounts.openai.imagesEditsTextAsImageDesc') }}</p>
+      </div>
+
       <!-- OpenAI API Key Responses route -->
       <div v-if="allOpenAIAPIKey" class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <div class="mb-3 flex items-center justify-between gap-4">
@@ -1771,6 +1785,7 @@ import type {
   OpenAIResponsesMode
 } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import Toggle from '@/components/common/Toggle.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import Select from '@/components/common/Select.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
@@ -1983,6 +1998,15 @@ const enableGroups = ref(false)
 const enableOpenAIPassthrough = ref(false)
 const enableOpenAIPassthroughModelFilter = ref(false)
 const enableOpenAIFlattenNamespaces = ref(false)
+const openAIImagesEditsTextAsImage = ref('keep')
+const enableOpenAITextAsImage = computed({
+  get: () => openAIImagesEditsTextAsImage.value !== 'keep',
+  set: (enabled: boolean) => { openAIImagesEditsTextAsImage.value = enabled ? 'off' : 'keep' }
+})
+const openAITextAsImageValue = computed({
+  get: () => openAIImagesEditsTextAsImage.value === 'on',
+  set: (enabled: boolean) => { openAIImagesEditsTextAsImage.value = enabled ? 'on' : 'off' }
+})
 const enableOpenAILongContextBilling = ref(false)
 const enableOpenAIImageSizeTiers = ref(false)
 const enableOpenAIEndpointCapabilities = ref(false)
@@ -2178,11 +2202,39 @@ const openAIResponsesModeApplicable = computed(
   () => !enableOpenAIEndpointCapabilities.value || openAITextGenerationCapabilityEnabled.value
 )
 
-const normalizeOpenAIEndpointCapabilities = (values: OpenAIEndpointCapability[]) => {
-  const allowed: OpenAIEndpointCapability[] = ['chat_completions', 'embeddings', 'seedance']
-  const selected = allowed.filter((value) => values.includes(value))
-  return selected.length > 0 ? selected : ['chat_completions', 'embeddings'] as OpenAIEndpointCapability[]
+// Use the same replacements as the outgoing bulk patch; keep means existing data.
+const textAsImageKnownTargets = computed(() => targetMode.value === 'selected'
+  ? (props.selectedAccounts ?? []).filter(account => props.accountIds.includes(account.id)) : [])
+const allTextAsImageTargetsKnown = computed(() => targetMode.value === 'selected' &&
+  props.accountIds.length > 0 && props.accountIds.every(id =>
+    textAsImageKnownTargets.value.some(account => account.id === id && account.credentials !== undefined)))
+const finalTextAsImageConfig = (account?: NonNullable<Props['selectedAccounts']>[number]) => {
+  const capabilities = enableOpenAIEndpointCapabilities.value
+    ? serializeOpenAIEndpointCapabilities(openAIEndpointCapabilities.value)
+    : account?.credentials?.openai_capabilities
+  const extra = { ...account?.extra }
+  if (enableOpenAIResponsesMode.value ||
+    (enableOpenAIEndpointCapabilities.value && !openAITextGenerationCapabilityEnabled.value)) {
+    extra.openai_responses_mode = !openAIResponsesModeApplicable.value || openAIResponsesMode.value === 'auto'
+      ? null : openAIResponsesMode.value
+  }
+  return isOpenAITextAsImageEligible(account?.platform ?? 'openai', account?.type ?? 'apikey', capabilities, extra)
 }
+const openAITextAsImageEligible = computed(() => {
+  if (!allOpenAIAPIKey.value) return false
+  if (textAsImageKnownTargets.value.some(account => !finalTextAsImageConfig(account))) return false
+  if (allTextAsImageTargetsKnown.value) return true
+  if (targetMode.value === 'selected') {
+    // With incomplete selected data, only a patch that guarantees eligibility
+    // even when the existing Responses probe is false can enable conversion.
+    return enableOpenAIEndpointCapabilities.value && finalTextAsImageConfig({
+      id: 0, platform: 'openai', type: 'apikey', extra: { openai_responses_supported: false }
+    })
+  }
+  // Unknown filtered targets are validated authoritatively on the server. Reject
+  // changes already known to remove both routes, without treating keep as empty.
+  return !enableOpenAIEndpointCapabilities.value || finalTextAsImageConfig()
+})
 
 const toggleOpenAIEndpointCapability = (
   capability: OpenAIEndpointCapability,
@@ -2392,6 +2444,11 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
   if (enableOpenAIFlattenNamespaces.value && allOpenAIOAuthOnly.value) {
     const extra = ensureExtra()
     extra.openai_responses_flatten_namespaces = openaiFlattenNamespacesEnabled.value
+  }
+
+  if (allOpenAIAPIKey.value && openAIImagesEditsTextAsImage.value !== 'keep' &&
+    (openAITextAsImageEligible.value || openAIImagesEditsTextAsImage.value === 'off')) {
+    ensureExtra().openai_images_edits_text_as_image = openAIImagesEditsTextAsImage.value === 'on'
   }
 
   if (applyOpenAILongContextBilling) {
@@ -2616,8 +2673,10 @@ const handleSubmit = async () => {
     enableOpenAIPassthrough.value ||
     (enableOpenAIPassthroughModelFilter.value && allOpenAIPassthroughCapable.value) ||
     enableOpenAIFlattenNamespaces.value ||
-    (enableOpenAILongContextBilling.value && allOpenAIPassthroughCapable.value) ||
-    (enableOpenAIImageSizeTiers.value && allOpenAIPassthroughCapable.value) ||
+    (allOpenAIAPIKey.value && openAIImagesEditsTextAsImage.value !== 'keep' &&
+      (openAITextAsImageEligible.value || openAIImagesEditsTextAsImage.value === 'off')) ||
+    (enableOpenAILongContextBilling.value && allOpenAIPassthroughCapable.value && capabilities.value.can_edit_long_context) ||
+    (enableOpenAIImageSizeTiers.value && canEditOpenAIImageSizeTiers.value) ||
     (enableOpenAIEndpointCapabilities.value && allOpenAIAPIKey.value) ||
     (enableOpenAIResponsesMode.value && allOpenAIAPIKey.value) ||
     enableOpenAIImagesBackend.value ||
@@ -2787,6 +2846,7 @@ watch(
       enableOpenAIPassthrough.value = false
       enableOpenAIPassthroughModelFilter.value = false
       enableOpenAIFlattenNamespaces.value = false
+      openAIImagesEditsTextAsImage.value = 'keep'
       enableOpenAILongContextBilling.value = false
       enableOpenAIImageSizeTiers.value = false
       enableOpenAIEndpointCapabilities.value = false

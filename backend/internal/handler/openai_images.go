@@ -443,6 +443,10 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 			}
 			return
 		}
+		if h.handleOpenAIImageLocalError(c, err, streamStarted) {
+			pendingImageCooldown.discardAttempt(err)
+			return
+		}
 		var failoverErr *service.UpstreamFailoverError
 		_ = errors.As(err, &failoverErr)
 		irreversibleAttempt := err != nil && (result != nil ||

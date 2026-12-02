@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -14,6 +15,41 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+func TestAccountTestService_OpenAIImageFireFlyReferenceUsesNativeAuthentication(t *testing.T) {
+	withTestFireFlyBFPDeviceMinter(t)
+	for _, downstream := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+		t.Run(string(downstream), func(t *testing.T) {
+			upstream := &httpUpstreamRecorder{responses: []*http.Response{
+				fireFlyImageHTTPResponse(http.StatusOK, `{"access_token":"ims-reference-token","guestId":"ims-guest","expires_in":"3600"}`),
+				fireFlyImageHTTPResponse(http.StatusOK, `{"id":"reference-blob","mediaType":"image/png"}`),
+				fireFlyImageHTTPResponse(http.StatusAccepted, `{"links":{"result":{"href":"https://poll.example.test/result/reference"}}}`),
+				fireFlyImageHTTPResponse(http.StatusOK, `{"status":"succeeded","outputs":[{"presignedUrl":"https://cdn.example.test/generated.jpg"}]}`),
+				fireFlyImageHTTPResponse(http.StatusOK, `generated-image`),
+				fireFlyImageHTTPResponse(http.StatusOK, fireFlyFeatureAuthQuotaResponse(1, 1)),
+			}}
+			settings := newFireFlyTestSettingRepo()
+			settings.setValue(SettingKeyFireFlyBaseURL, "https://firefly-native.test")
+			settings.setValue(SettingKeyFireFlyPollAttempts, "1")
+			account := &Account{ID: 55, Platform: PlatformOpenAI, Type: AccountTypeFireFly, Credentials: map[string]any{fireFlyAnonymousCredentialCountKey: 1}, Concurrency: 1}
+			svc := &AccountTestService{httpUpstream: upstream, settingService: newFireFlyTestSettingService(settings)}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
+			image := testFireFlyPNGBytes(t)
+			require.NoError(t, svc.testOpenAIAccountConnection(c, account, "gpt-image-2", "edit reference", string(downstream), AccountTestOptions{ImageDataURL: "data:image/png;base64," + base64.StdEncoding.EncodeToString(image)}))
+			require.Len(t, upstream.requests, 6)
+			require.Equal(t, defaultFireFlyIMSTokenURL, upstream.requests[0].URL.String())
+			require.Equal(t, "Bearer ims-reference-token", upstream.requests[1].Header.Get("Authorization"))
+			require.Equal(t, "Bearer ims-reference-token", upstream.requests[2].Header.Get("Authorization"))
+			require.Equal(t, "/v2/3p-images/generate-async", upstream.requests[2].URL.Path)
+			require.Contains(t, string(upstream.bodies[1]), string(image))
+			require.Equal(t, "reference-blob", gjson.GetBytes(upstream.bodies[2], "referenceBlobs.0.id").String())
+			require.Equal(t, "edit reference", gjson.GetBytes(upstream.bodies[2], "prompt").String())
+			require.Contains(t, rec.Body.String(), `"success":true`)
+		})
+	}
+}
 
 func TestAccountTestService_OpenAIImageOAuthHandlesOutputItemDoneFallback(t *testing.T) {
 	gin.SetMode(gin.TestMode)

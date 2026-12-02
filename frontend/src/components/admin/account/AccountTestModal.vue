@@ -98,6 +98,7 @@
       <div v-if="supportsPromptInput" class="space-y-1.5">
         <TextArea
           v-model="testPrompt"
+          @update:model-value="promptEdited = true"
           :label="promptInputLabel"
           :placeholder="promptInputPlaceholder"
           :hint="promptInputHint"
@@ -106,13 +107,20 @@
         />
       </div>
       <p
+        v-else-if="isCompactTest"
+        class="text-xs text-gray-500 dark:text-gray-400"
+        data-testid="compact-test-hint"
+      >
+        {{ t('admin.accounts.openai.compactTestHint') }}
+      </p>
+      <p
         v-else-if="isGrokAccount && promptInputHint"
         class="text-xs text-gray-500 dark:text-gray-400"
       >
         {{ promptInputHint }}
       </p>
 
-      <!-- Optional media uploads for real generation / transcription -->
+      <!-- Shared image and text attachments for text and media tests -->
       <div v-if="supportsImageUpload" class="space-y-1.5">
         <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
           {{ imageUploadLabel }}
@@ -121,10 +129,10 @@
           <button
             type="button"
             class="btn btn-secondary btn-sm shrink-0"
-            :disabled="status === 'connecting'"
+            :disabled="status === 'connecting' || isReadingImage || isNativeSVGOutput"
             @click="imageFileInput?.click()"
           >
-            {{ t('admin.accounts.grok.chooseImageFile') }}
+            {{ t(isOAuthNativeImageFormat ? 'admin.accounts.grok.chooseImageFile' : 'admin.accounts.attachments.choose') }}
           </button>
           <span class="min-w-0 truncate text-xs text-gray-500 dark:text-gray-400">
             {{
@@ -133,10 +141,20 @@
                 : t('common.noFileSelected')
             }}
           </span>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm shrink-0"
+            :disabled="status === 'connecting'"
+            data-testid="clear-image-upload"
+            @click="clearImageUpload"
+          >
+            {{ t('common.clear') }}
+          </button>
           <input
             ref="imageFileInput"
             type="file"
-            accept="image/png,image/jpeg,image/webp,image/gif"
+            :accept="imageUploadAccept"
+            multiple
             class="hidden"
             :disabled="status === 'connecting'"
             @change="onImageFileChange"
@@ -385,7 +403,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch, nextTick } from 'vue'
+import { computed, ref, watch, nextTick, onBeforeUnmount } from 'vue'
+import { VueDraggable } from 'vue-draggable-plus'
+import { accountTestAttachmentAccept, useAccountTestAttachments, type TestAttachment } from '@/composables/useAccountTestAttachments'
+import { isLikelyModelVariant, type ModelAudit } from '@/utils/modelAudit'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Select from '@/components/common/Select.vue'
@@ -432,8 +453,14 @@ const errorMessage = ref('')
 const availableModels = ref<ClaudeModel[]>([])
 const selectedModelId = ref('')
 const testPrompt = ref('')
+const promptEdited = ref(false)
 const loadingModels = ref(false)
 let abortController: AbortController | null = null
+let testGeneration = 0
+let modelsGeneration = 0
+let modelsRefreshPending = false
+const modelAudit = ref<ModelAudit>({})
+const modelVariant = computed(() => isLikelyModelVariant(modelAudit.value.upstream_model, modelAudit.value.upstream_response_model))
 const generatedImages = ref<PreviewMedia[]>([])
 const generatedAudios = ref<PreviewMedia[]>([])
 const generatedVideos = ref<PreviewMedia[]>([])
@@ -444,12 +471,45 @@ const imageSize = ref('auto')
 const imageQuality = ref('auto')
 const imageOutputFormat = ref('png')
 const grokTestMode = ref<'text' | 'image' | 'video' | 'search' | 'tts' | 'stt' | 'realtime'>('text')
-const uploadImageDataURL = ref('')
-const uploadImagePreview = ref('')
-const uploadImageName = ref('')
+const { attachments, isReadingImage, imageFileInput, clearImageUpload, removeAttachment, onImageFileChange, attachmentRequest } = useAccountTestAttachments({
+  enabled: () => supportsImageUpload.value && !isNativeSVGOutput.value && status.value !== 'connecting',
+  singleImage: () => isGrokAccount.value,
+  preserveBlankText: () => supportsTextTestInput.value || supportsGeminiImageTest.value,
+  onError: (key) => { errorMessage.value = t(key); status.value = 'error' }
+})
+const attachmentsLocked = computed(() => status.value === 'connecting' || isReadingImage.value)
+// Keep UI identity stable even when duplicate files are added or moved.
+const attachmentKeys = new WeakMap<TestAttachment, number>()
+let nextAttachmentKey = 0
+const attachmentKey = (attachment: TestAttachment) => {
+  if (!attachmentKeys.has(attachment)) attachmentKeys.set(attachment, nextAttachmentKey++)
+  return attachmentKeys.get(attachment)!
+}
+// The draggable list and request payload share the same ordered source.
+const sortableAttachments = computed({
+  get: () => attachments.value,
+  set: (items: TestAttachment[]) => {
+    if (!attachmentsLocked.value) attachments.value = items
+  }
+})
+const removeTestAttachment = (index: number) => {
+  if (!attachmentsLocked.value) removeAttachment(index)
+}
+const moveAttachment = async (index: number, direction: number, event: KeyboardEvent) => {
+  if (attachmentsLocked.value || event.target !== event.currentTarget) return
+  const destination = index + direction
+  if (destination < 0 || destination >= attachments.value.length) return
+  const target = event.currentTarget as HTMLElement
+  const items = [...attachments.value]
+  const [item] = items.splice(index, 1)
+  if (!item) return
+  items.splice(destination, 0, item)
+  sortableAttachments.value = items
+  await nextTick()
+  target.focus()
+}
 const uploadAudioDataURL = ref('')
 const uploadAudioName = ref('')
-const imageFileInput = ref<HTMLInputElement | null>(null)
 const audioFileInput = ref<HTMLInputElement | null>(null)
 const isOpenAIAccount = computed(() => props.account?.platform === 'openai')
 const isGrokAccount = computed(() => props.account?.platform === 'grok')
@@ -528,7 +588,15 @@ const modelOptionsForMode = computed(() => {
   return []
 })
 
+const isCompactTest = computed(() => canUseOpenAICompactTest.value && testMode.value === 'compact')
+const supportsTextTestInput = computed(() => !!props.account &&
+  props.account.platform !== 'typesafe' &&
+  !isCompactTest.value &&
+  !supportsImageTest.value &&
+  (!isGrokAccount.value || grokTestMode.value === 'text'))
+
 const supportsPromptInput = computed(() => {
+  if (supportsTextTestInput.value) return true
   if (!isGrokAccount.value) {
     return supportsImageTest.value
   }
@@ -541,20 +609,32 @@ const supportsPromptInput = computed(() => {
 })
 
 const supportsImageUpload = computed(
-  () => isGrokAccount.value && (grokTestMode.value === 'image' || grokTestMode.value === 'video')
+  () => supportsTextTestInput.value || supportsOpenAIImageTest.value || supportsGeminiImageTest.value ||
+    (isGrokAccount.value && (grokTestMode.value === 'image' || grokTestMode.value === 'video'))
 )
 const supportsAudioUpload = computed(() => isGrokAccount.value && grokTestMode.value === 'stt')
 const imageUploadLabel = computed(() =>
-  grokTestMode.value === 'video'
-    ? t('admin.accounts.grok.videoFirstFrameLabel')
-    : t('admin.accounts.grok.imageUploadLabel')
+  supportsTextTestInput.value || supportsGeminiImageTest.value
+    ? t('admin.accounts.attachments.label')
+    : grokTestMode.value === 'video'
+      ? t('admin.accounts.grok.videoFirstFrameLabel')
+      : t('admin.accounts.grok.imageUploadLabel')
 )
 
-const imageUploadHint = computed(() =>
-  grokTestMode.value === 'video'
-    ? t('admin.accounts.grok.videoFirstFrameHint')
-    : t('admin.accounts.grok.imageUploadHint')
-)
+const imageUploadHint = computed(() => {
+  if (supportsTextTestInput.value) {
+    return [
+      t('admin.accounts.imageUploadHint'),
+      ...(isGrokAccount.value ? [t('admin.accounts.attachments.singleImage')] : []),
+      t('admin.accounts.attachments.visionHint')
+    ].join(' ')
+  }
+  return !isGrokAccount.value
+    ? t('admin.accounts.imageUploadHint')
+    : grokTestMode.value === 'video'
+      ? t('admin.accounts.grok.videoFirstFrameHint')
+      : t('admin.accounts.grok.imageUploadHint')
+})
 
 const readFileAsDataURL = (file: File): Promise<string> =>
   new Promise((resolve, reject) => {
@@ -564,13 +644,14 @@ const readFileAsDataURL = (file: File): Promise<string> =>
     reader.readAsDataURL(file)
   })
 
-const onImageFileChange = async (event: Event) => {
+let audioUploadVersion = 0
+const onAudioFileChange = async (event: Event) => {
+  const version = ++audioUploadVersion
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   if (!file) {
-    uploadImageDataURL.value = ''
-    uploadImagePreview.value = ''
-    uploadImageName.value = ''
+    uploadAudioDataURL.value = ''
+    uploadAudioName.value = ''
     return
   }
   if (file.size > 6 * 1024 * 1024) {
@@ -581,36 +662,11 @@ const onImageFileChange = async (event: Event) => {
   }
   try {
     const dataURL = await readFileAsDataURL(file)
-    uploadImageDataURL.value = dataURL
-    uploadImagePreview.value = dataURL
-    uploadImageName.value = file.name
-  } catch {
-    uploadImageDataURL.value = ''
-    uploadImagePreview.value = ''
-    uploadImageName.value = ''
-    errorMessage.value = t('admin.accounts.grok.fileReadFailed')
-    status.value = 'error'
-  }
-}
-
-const onAudioFileChange = async (event: Event) => {
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-  if (!file) {
-    uploadAudioDataURL.value = ''
-    uploadAudioName.value = ''
-    return
-  }
-  if (file.size > 6 * 1024 * 1024) {
-    errorMessage.value = t('admin.accounts.grok.mediaTooLarge')
-    status.value = 'error'
-    input.value = ''
-    return
-  }
-  try {
-    uploadAudioDataURL.value = await readFileAsDataURL(file)
+    if (version !== audioUploadVersion) return
+    uploadAudioDataURL.value = dataURL
     uploadAudioName.value = file.name
   } catch {
+    if (version !== audioUploadVersion) return
     uploadAudioDataURL.value = ''
     uploadAudioName.value = ''
     errorMessage.value = t('admin.accounts.grok.fileReadFailed')
@@ -619,9 +675,8 @@ const onAudioFileChange = async (event: Event) => {
 }
 
 const clearMediaUploads = () => {
-  uploadImageDataURL.value = ''
-  uploadImagePreview.value = ''
-  uploadImageName.value = ''
+  audioUploadVersion++
+  clearImageUpload()
   uploadAudioDataURL.value = ''
   uploadAudioName.value = ''
   if (imageFileInput.value) imageFileInput.value.value = ''
@@ -629,6 +684,7 @@ const clearMediaUploads = () => {
 }
 
 const promptInputLabel = computed(() => {
+  if (supportsTextTestInput.value) return t('admin.accounts.testMessageLabel')
   if (supportsGrokVideoTest.value || grokTestMode.value === 'video') {
     return t('admin.accounts.videoPromptLabel')
   }
@@ -645,6 +701,7 @@ const promptInputLabel = computed(() => {
 })
 
 const promptInputPlaceholder = computed(() => {
+  if (supportsTextTestInput.value) return t('admin.accounts.testMessagePlaceholder')
   if (grokTestMode.value === 'video') {
     return t('admin.accounts.videoPromptPlaceholder')
   }
@@ -661,6 +718,7 @@ const promptInputPlaceholder = computed(() => {
 })
 
 const promptInputHint = computed(() => {
+  if (supportsTextTestInput.value) return t('admin.accounts.testMessageHint')
   if (grokTestMode.value === 'video') {
     return t('admin.accounts.videoTestHint')
   }
@@ -713,6 +771,7 @@ const testModeSummary = computed(() => {
     }
   }
   if (supportsImageTest.value) return t('admin.accounts.imageTestMode')
+  if (supportsTextTestInput.value) return t('admin.accounts.textTestMode')
   return t('admin.accounts.testPrompt')
 })
 
@@ -745,7 +804,7 @@ const sortTestModels = (models: ClaudeModel[]) => {
 
 // Load available models when modal opens
 const applyDefaultPromptForMode = () => {
-  if (!supportsPromptInput.value) return
+  if (!supportsPromptInput.value || promptEdited.value) return
   if (testPrompt.value.trim()) return
   if (grokTestMode.value === 'video') {
     testPrompt.value = t('admin.accounts.videoPromptDefault')
@@ -780,7 +839,6 @@ watch(
   () => props.show,
   async (newVal) => {
     if (newVal && props.account) {
-      testPrompt.value = ''
       testMode.value = 'default'
       openAIImageTestMode.value = 'image'
       imageSize.value = 'auto'
@@ -789,20 +847,24 @@ watch(
       grokTestMode.value = 'text'
       resetState()
       await loadAvailableModels()
-      if (isGrokAccount.value) {
-        pickDefaultModelForMode()
-        applyDefaultPromptForMode()
-      }
+      if (isGrokAccount.value) pickDefaultModelForMode()
+      if (isGrokAccount.value || supportsOpenAIImageTest.value) applyDefaultPromptForMode()
     } else {
       abortStream()
     }
   }
 )
 
+const resetDraft = () => {
+  testPrompt.value = ''
+  promptEdited.value = false
+  clearMediaUploads()
+}
+
+
 watch(grokTestMode, () => {
   if (!isGrokAccount.value) return
-  testPrompt.value = ''
-  clearMediaUploads()
+  if (!promptEdited.value) testPrompt.value = ''
   pickDefaultModelForMode()
   applyDefaultPromptForMode()
 })
@@ -829,6 +891,8 @@ const loadAvailableModels = async (options: LoadAvailableModelsOptions = {}) => 
   const account = props.account
   if (!account || !props.show || !canUseAccountInference(account)) { loadingModels.value = false; return }
 
+  const generation = ++modelsGeneration
+  modelsRefreshPending = false
   loadingModels.value = true
   selectedModelId.value = '' // Reset selection before loading
   try {
@@ -852,11 +916,13 @@ const loadAvailableModels = async (options: LoadAvailableModelsOptions = {}) => 
     availableModels.value = []
     selectedModelId.value = ''
   } finally {
-    loadingModels.value = false
+    if (generation === modelsGeneration) loadingModels.value = false
   }
 }
 
 const resetState = () => {
+  abortStream()
+  modelAudit.value = {}
   status.value = 'idle'
   outputLines.value = []
   imageRequestProtocol.value = ''
@@ -871,11 +937,13 @@ const resetState = () => {
 }
 
 const handleClose = () => {
-  abortStream()
+  updateDraftForSession()
+  resetState()
   emit('close')
 }
 
 const abortStream = () => {
+  testGeneration++
   if (abortController) {
     abortController.abort()
     abortController = null
@@ -937,6 +1005,7 @@ const startTest = async () => {
   abortStream()
 
   abortController = new AbortController()
+  const generation = testGeneration
 
   try {
     // Use the configured API base; EventSource does not support POST.
@@ -949,10 +1018,14 @@ const startTest = async () => {
       quality?: string
       output_format?: string
       image_data_url?: string
+      image_data_urls?: string[]
+      text_files?: { filename: string; file_data: string }[]
       audio_data_url?: string
     } = {
       model_id: showModelSelect.value ? selectedModelId.value : '',
-      prompt: supportsPromptInput.value ? testPrompt.value.trim() : ''
+      prompt: supportsTextTestInput.value
+        ? (testPrompt.value.trim() ? testPrompt.value : '')
+        : supportsPromptInput.value ? testPrompt.value.trim() : ''
     }
     if (isOpenAIAccount.value) {
       requestBody.mode = testMode.value
@@ -968,9 +1041,6 @@ const startTest = async () => {
         grokTestMode.value === 'realtime'
       ) {
         requestBody.model_id = ''
-      }
-      if (uploadImageDataURL.value && (grokTestMode.value === 'image' || grokTestMode.value === 'video')) {
-        requestBody.image_data_url = uploadImageDataURL.value
       }
       if (uploadAudioDataURL.value && grokTestMode.value === 'stt') {
         requestBody.audio_data_url = uploadAudioDataURL.value
@@ -1027,6 +1097,7 @@ const startTest = async () => {
       }
     }
   } catch (error: unknown) {
+    if (generation !== testGeneration) return
     if (error instanceof DOMException && error.name === 'AbortError') {
       status.value = 'idle'
       return
@@ -1038,7 +1109,23 @@ const startTest = async () => {
   }
 }
 
-const handleEvent = (event: {
+watch(isWebSVGOutput, (enabled, previouslyEnabled) => {
+  if (!enabled && previouslyEnabled && selectedModelId.value === 'auto' &&
+    !availableModels.value.some(model => model.id === 'auto')) {
+    selectedModelId.value = availableModels.value.find(model => isWebSVGTextModel(model.id))?.id || availableModels.value[0]?.id || ''
+  }
+}, { flush: 'sync' })
+watch(selectedModelId, resetState, { flush: 'sync' })
+watch([testMode, openAIImageTestMode, grokTestMode], () => {
+  resetState()
+}, { flush: 'sync' })
+onBeforeUnmount(() => {
+  resetDraft()
+  modelsGeneration++
+  abortStream()
+})
+
+const handleEvent = (event: ModelAudit & UpstreamErrorDetails & {
   type: string
   text?: string
   model?: string

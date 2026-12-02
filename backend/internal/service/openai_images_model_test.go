@@ -45,13 +45,13 @@ func TestOpenAIImagesResponsesDriverAndImageModels(t *testing.T) {
 					}
 				}
 				req := map[string]any{"model": model, "input": "draw a red cup"}
-				require.True(t, normalizeOpenAIResponsesImageOnlyModel(req))
+				require.True(t, normalizeOpenAIResponsesImageOnlyModel(req, openAIImagesResponsesMainModelValue()))
 				require.Equal(t, driver, req["model"])
 				require.Equal(t, model, req["tools"].([]any)[0].(map[string]any)["model"])
-				require.False(t, normalizeOpenAIResponsesImageOnlyModel(req), "a valid driver must not be overwritten")
+				require.False(t, normalizeOpenAIResponsesImageOnlyModel(req, openAIImagesResponsesMainModelValue()), "a valid driver must not be overwritten")
 			}
 			req := map[string]any{"model": "gpt-6-astra", "tools": []any{map[string]any{"type": "image_generation", "model": "gpt-image-2.5-sunburst"}}}
-			require.False(t, normalizeOpenAIResponsesImageOnlyModel(req))
+			require.False(t, normalizeOpenAIResponsesImageOnlyModel(req, openAIImagesResponsesMainModelValue()))
 			require.Equal(t, "gpt-6-astra", req["model"])
 		})
 	}

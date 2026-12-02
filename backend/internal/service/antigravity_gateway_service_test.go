@@ -3,12 +3,18 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/jpeg"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -129,6 +135,380 @@ func TestIsPromptTooLongError(t *testing.T) {
 	require.True(t, isPromptTooLongError([]byte(`{"error":{"message":"Prompt is too long"}}`)))
 	require.True(t, isPromptTooLongError([]byte(`{"message":"Prompt is too long"}`)))
 	require.False(t, isPromptTooLongError([]byte(`{"error":{"message":"other"}}`)))
+}
+
+func TestAntigravityTestConnectionWithPrompt_ForwardsTextAndAttachments(t *testing.T) {
+	const pngData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+	var jpegImage bytes.Buffer
+	require.NoError(t, jpeg.Encode(&jpegImage, image.NewRGBA(image.Rect(0, 0, 1, 1)), nil))
+	jpegData := base64.StdEncoding.EncodeToString(jpegImage.Bytes())
+	prompt := " \n请比较图片 café\n第二行\r\n "
+	fileText := "第一行 café\r\n第二行\n"
+	opts := AccountTestOptions{
+		ImageDataURLs: []string{"data:image/png;base64," + pngData, "data:image/jpeg;base64," + jpegData},
+		TextFiles: []AccountTestTextFile{{
+			Filename: "需求说明.md",
+			FileData: "data:text/plain;charset=utf-8;base64," + base64.StdEncoding.EncodeToString([]byte(fileText)),
+		}},
+	}
+
+	wantText := prompt + "\n\n--- 需求说明.md ---\n" + fileText
+	images := []antigravity.GeminiInlineData{{MimeType: "image/png", Data: pngData}, {MimeType: "image/jpeg", Data: jpegData}}
+	for _, tc := range []struct {
+		name           string
+		requestedModel string
+		mappedModel    string
+		accountType    string
+		prompt         string
+		opts           AccountTestOptions
+		wantText       string
+		wantImages     []antigravity.GeminiInlineData
+	}{
+		{
+			name: "GeminiOAuth", requestedModel: "text-alias", mappedModel: "gemini-2.5-flash", accountType: AccountTypeOAuth,
+			prompt: prompt, opts: opts, wantText: wantText, wantImages: images,
+		},
+		{
+			name: "ClaudeUpstream", requestedModel: "gemini-alias", mappedModel: "claude-sonnet-4-6", accountType: AccountTypeUpstream,
+			prompt: prompt, opts: opts, wantText: wantText, wantImages: images,
+		},
+		{
+			name: "ClaudeLiteralMessage", requestedModel: "claude-sonnet-4-6", mappedModel: "claude-sonnet-4-6", accountType: AccountTypeOAuth,
+			prompt: "(no content)", wantText: "(no content)",
+		},
+		{
+			name: "ClaudeLiteralMessageWithImage", requestedModel: "claude-sonnet-4-6", mappedModel: "claude-sonnet-4-6", accountType: AccountTypeOAuth,
+			prompt: "(no content)", opts: AccountTestOptions{ImageDataURL: "data:image/png;base64," + pngData},
+			wantText: "(no content)", wantImages: images[:1],
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &queuedHTTPUpstreamStub{
+				responses: []*http.Response{{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader("data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}}\n\n")),
+				}},
+				onCall: func(req *http.Request, _ *queuedHTTPUpstreamStub) {
+					require.Equal(t, "Bearer test-token", req.Header.Get("Authorization"))
+					require.Equal(t, "application/json", req.Header.Get("Content-Type"))
+					require.Contains(t, req.URL.String(), "/v1internal:streamGenerateContent?alt=sse")
+				},
+			}
+			svc := &AntigravityGatewayService{
+				settingService: NewSettingService(&antigravitySettingRepoStub{}, &config.Config{}),
+				tokenProvider:  &AntigravityTokenProvider{},
+				httpUpstream:   upstream,
+			}
+			account := &Account{
+				ID: 101, Name: "text-attachments", Platform: PlatformAntigravity,
+				Type: tc.accountType, Status: StatusActive, Concurrency: 1,
+				Credentials: map[string]any{
+					"access_token": "test-token", "api_key": "test-token", "project_id": "test-project",
+					"model_mapping": map[string]any{tc.requestedModel: tc.mappedModel},
+				},
+			}
+
+			result, err := svc.TestConnectionWithPrompt(context.Background(), account, tc.requestedModel, tc.prompt, tc.opts)
+			require.NoError(t, err)
+			require.Equal(t, "ok", result.Text)
+			require.Equal(t, tc.mappedModel, result.MappedModel)
+			require.Equal(t, 1, upstream.callCount)
+			require.Len(t, upstream.requestBodies, 1)
+			var wrapped antigravity.V1InternalRequest
+			require.NoError(t, json.Unmarshal(upstream.requestBodies[0], &wrapped))
+			require.Equal(t, "test-project", wrapped.Project)
+			require.Equal(t, tc.mappedModel, wrapped.Model)
+			require.Len(t, wrapped.Request.Contents, 1)
+			content := wrapped.Request.Contents[0]
+			require.Equal(t, "user", content.Role)
+			require.Len(t, content.Parts, 1+len(tc.wantImages))
+			require.Equal(t, tc.wantText, content.Parts[0].Text)
+			for i := range tc.wantImages {
+				require.Equal(t, &tc.wantImages[i], content.Parts[i+1].InlineData)
+			}
+			require.NotNil(t, wrapped.Request.GenerationConfig)
+			require.Equal(t, 256, wrapped.Request.GenerationConfig.MaxOutputTokens)
+			require.NotNil(t, wrapped.Request.ToolConfig)
+			require.Equal(t, "VALIDATED", wrapped.Request.ToolConfig.FunctionCallingConfig.Mode)
+			require.NotNil(t, wrapped.Request.SystemInstruction)
+		})
+	}
+}
+
+func TestAntigravityTestConnectionWithPrompt_AttachmentErrorsUseSafeSummaries(t *testing.T) {
+	// Isolate the process-wide LegacyPrintf/stdlog sink from other tests.
+	const isolated = "SUB2API_ANTIGRAVITY_ATTACHMENT_LOG_TEST"
+	if os.Getenv(isolated) != "1" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestAntigravityTestConnectionWithPrompt_AttachmentErrorsUseSafeSummaries$", "-test.count=1")
+		cmd.Env = append(os.Environ(), isolated+"=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
+	}
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(previous)
+	const imageData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+	imageURL := "data:image/png;base64," + imageData
+	for _, tc := range []struct {
+		name     string
+		status   int
+		fileText string
+		echo     string
+		model    string
+	}{
+		{name: "FullEcho", status: http.StatusBadRequest, fileText: "私有正文 café\nsecond private line", echo: "私有正文 café\nsecond private line"},
+		{name: "PartialEcho", status: http.StatusBadRequest, fileText: "secret document content", echo: "secret document"},
+		{name: "RateLimitPartialEcho", status: http.StatusTooManyRequests, fileText: "secret document content", echo: "secret document"},
+		{name: "RateLimitStatusMatchesFile", status: http.StatusTooManyRequests, fileText: "RESOURCE_EXHAUSTED", echo: "secret document"},
+		{name: "GeminiImageEcho", status: http.StatusBadRequest, fileText: "secret image instructions", echo: "secret image instructions", model: "gemini-2.5-flash-image"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs.Reset()
+			model := tc.model
+			if model == "" {
+				model = "claude-sonnet-4-6"
+			}
+			fileData := base64.StdEncoding.EncodeToString([]byte(tc.fileText))
+			body, err := json.Marshal(map[string]any{"error": map[string]any{
+				"code": "rejected_attachment", "message": tc.echo + " " + imageData[:24],
+				"status": "RESOURCE_EXHAUSTED", "details": []map[string]any{
+					{"@type": googleRPCTypeErrorInfo, "reason": googleRPCReasonRateLimitExceeded, "metadata": map[string]any{"model": "claude-sonnet-4-6"}},
+					{"@type": googleRPCTypeRetryInfo, "retryDelay": "30s"},
+				},
+			}})
+			require.NoError(t, err)
+			upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{{
+				StatusCode: tc.status, Header: http.Header{"Content-Type": []string{"application/json"}},
+				Body: io.NopCloser(bytes.NewReader(body)),
+			}}}
+			svc := &AntigravityGatewayService{tokenProvider: &AntigravityTokenProvider{}, httpUpstream: upstream}
+			account := &Account{
+				ID: 101, Platform: PlatformAntigravity, Type: AccountTypeOAuth, Concurrency: 1,
+				Credentials: map[string]any{"access_token": "test-token", "project_id": "test-project", "model_mapping": map[string]any{model: model}},
+			}
+			_, err = svc.TestConnectionWithPrompt(context.Background(), account, model, "读取附件", AccountTestOptions{
+				ImageDataURL: imageURL,
+				TextFiles:    []AccountTestTextFile{{Filename: "说明.txt", FileData: "data:text/plain;base64," + fileData}},
+			})
+			require.Error(t, err)
+			require.Equal(t, 1, upstream.callCount, "long rate limits must retain the original classification")
+			if tc.status == http.StatusTooManyRequests {
+				require.ErrorContains(t, err, "当前限流")
+			} else {
+				require.EqualError(t, err, "API 返回 400: "+antigravityTestAttachmentErrorSummary)
+			}
+			ctx := context.WithValue(context.Background(), antigravityTestAttachmentsKey{}, true)
+			testConnectionHandleError(ctx, "[attachment-test]", account, tc.status, nil, body, "claude-sonnet-4-6", 0, "", false)
+			for _, secret := range []string{tc.fileText, tc.echo, fileData, imageURL, imageData[:24]} {
+				require.NotContains(t, err.Error(), secret)
+				require.NotContains(t, logs.String(), secret)
+			}
+			require.Contains(t, logs.String(), antigravityTestAttachmentErrorSummary)
+		})
+	}
+
+	t.Run("SmartRetryExhausted", func(t *testing.T) {
+		logs.Reset()
+		body := []byte(`{"error":{"status":"RESOURCE_EXHAUSTED","message":"secret document","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"model":"claude-sonnet-4-6"}},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"1ms"}]}}`)
+		upstream := &queuedHTTPUpstreamStub{}
+		for i := 0; i < antigravitySmartRetryMaxAttempts; i++ {
+			upstream.responses = append(upstream.responses, &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(bytes.NewReader(body))})
+		}
+		svc := &AntigravityGatewayService{}
+		ctx := context.WithValue(WithSingleAccountRetry(context.Background(), true, false), antigravityTestAttachmentsKey{}, true)
+		params := antigravityRetryLoopParams{
+			ctx: ctx, prefix: "[attachment-test]", account: &Account{ID: 102, Platform: PlatformAntigravity},
+			accessToken: "token", action: "streamGenerateContent", body: []byte(`{"model":"claude-sonnet-4-6","request":{}}`),
+			httpUpstream: upstream, handleError: testConnectionHandleError,
+			errorBodyForLog: func([]byte, int) string { return antigravityTestAttachmentErrorSummary },
+		}
+		resp := &http.Response{StatusCode: http.StatusServiceUnavailable}
+		result := svc.handleSmartRetry(params, resp, body, "https://antigravity.invalid", 0, []string{"https://antigravity.invalid"})
+		require.NotNil(t, result)
+		require.Equal(t, smartRetryActionBreakWithResp, result.action)
+		require.Equal(t, antigravitySmartRetryMaxAttempts, upstream.callCount)
+		require.Contains(t, logs.String(), "smart_retry_exhausted_single_account")
+		require.Contains(t, logs.String(), antigravityTestAttachmentErrorSummary)
+		require.NotContains(t, logs.String(), "secret document")
+		got, err := io.ReadAll(result.resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, body, got)
+	})
+	t.Run("CreditsFailure", func(t *testing.T) {
+		logs.Reset()
+		svc := &AntigravityGatewayService{}
+		resp := &http.Response{StatusCode: http.StatusInternalServerError, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"secret document"}}`))}
+		svc.handleCreditsRetryFailure(context.Background(), "[attachment-test]", "claude-sonnet-4-6", &Account{ID: 103}, resp, nil,
+			func([]byte, int) string { return antigravityTestAttachmentErrorSummary })
+		require.Contains(t, logs.String(), antigravityTestAttachmentErrorSummary)
+		require.NotContains(t, logs.String(), "secret document")
+	})
+}
+
+func TestAntigravityTestAttachmentTransport_PreservesResponsesAndErrorChains(t *testing.T) {
+	body := `{"error":{"message":"secret document","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"1s"}]}}`
+	for _, status := range []int{http.StatusOK, http.StatusBadRequest, http.StatusTooManyRequests, http.StatusInternalServerError} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			upstream := &httpUpstreamStub{resp: &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}}
+			transport := antigravityTestAttachmentTransport{HTTPUpstream: upstream}
+			resp, err := transport.Do(httptest.NewRequest(http.MethodPost, "/", nil), "", 101, 1)
+			require.NoError(t, err)
+			got, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, status, resp.StatusCode)
+			require.Equal(t, body, string(got))
+		})
+	}
+	t.Run("TransportError", func(t *testing.T) {
+		cause := errors.New("upstream rejected secret document")
+		transport := antigravityTestAttachmentTransport{HTTPUpstream: &httpUpstreamStub{err: cause}}
+		_, err := transport.Do(httptest.NewRequest(http.MethodPost, "/", nil), "", 101, 1)
+		require.ErrorIs(t, err, cause)
+		require.EqualError(t, err, antigravityTestAttachmentErrorSummary)
+	})
+}
+
+func TestAntigravityTextTestRequest_ErrorLogFormatting(t *testing.T) {
+	body := []byte(`{"error":{"message":"diagnostic detail"}}`)
+	params := antigravityRetryLoopParams{}
+	require.Equal(t, truncateForLog(body, 200), params.formatErrorBodyForLog(body, 200))
+	params.errorBodyForLog = func([]byte, int) string { return antigravityTestAttachmentErrorSummary }
+	require.Equal(t, antigravityTestAttachmentErrorSummary, params.formatErrorBodyForLog(body, 200))
+}
+
+func TestAntigravityTextTestRequest_TokenBudgetAndDefaults(t *testing.T) {
+	svc := &AntigravityGatewayService{}
+	for _, builder := range []struct {
+		name  string
+		model string
+		build func(string, string, string, ...AccountTestOptions) ([]byte, error)
+	}{
+		{name: "Gemini", model: "gemini-2.5-flash", build: svc.buildGeminiTestRequestWithPrompt},
+		{name: "Claude", model: "claude-sonnet-4-6", build: svc.buildClaudeTestRequestWithPrompt},
+	} {
+		t.Run(builder.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name      string
+				prompt    string
+				opts      []AccountTestOptions
+				wantText  string
+				wantParts int
+				wantMax   int
+			}{
+				{name: "Default", wantText: "hi", wantParts: 1, wantMax: 256},
+				{name: "Whitespace", prompt: " \t\r\n ", wantText: "hi", wantParts: 1, wantMax: 256},
+				{name: "CustomPrompt", prompt: " \n原文 café\n ", wantText: " \n原文 café\n ", wantParts: 1, wantMax: 256},
+				{name: "LiteralMessage", prompt: "(no content)", wantText: "(no content)", wantParts: 1, wantMax: 256},
+				{
+					name: "TextFileOnly", prompt: " \n ", wantText: "hi\n\n--- 说明.txt ---\n文件\n正文\n", wantParts: 1, wantMax: 256,
+					opts: []AccountTestOptions{{TextFiles: []AccountTestTextFile{{
+						Filename: "说明.txt", FileData: "data:text/plain;base64," + base64.StdEncoding.EncodeToString([]byte("文件\n正文\n")),
+					}}}},
+				},
+				{
+					name: "EmptyTextFile", wantText: "hi\n\n--- 空白.txt ---\n", wantParts: 1, wantMax: 256,
+					opts: []AccountTestOptions{{TextFiles: []AccountTestTextFile{{Filename: "空白.txt", FileData: "data:text/plain;base64,"}}}},
+				},
+				{
+					name: "ImageOnly", wantText: "[user sent an image]", wantParts: 2, wantMax: 256,
+					opts: []AccountTestOptions{{ImageDataURL: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="}},
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					raw, err := builder.build("test-project", builder.model, tc.prompt, tc.opts...)
+					require.NoError(t, err)
+					var wrapped antigravity.V1InternalRequest
+					require.NoError(t, json.Unmarshal(raw, &wrapped))
+					require.Len(t, wrapped.Request.Contents, 1)
+					require.Len(t, wrapped.Request.Contents[0].Parts, tc.wantParts)
+					require.Equal(t, tc.wantText, wrapped.Request.Contents[0].Parts[0].Text)
+					require.NotNil(t, wrapped.Request.GenerationConfig)
+					require.Equal(t, tc.wantMax, wrapped.Request.GenerationConfig.MaxOutputTokens)
+				})
+			}
+		})
+	}
+
+	raw, err := svc.buildClaudeTestRequest("test-project", "claude-sonnet-4-6")
+	require.NoError(t, err)
+	var wrapped antigravity.V1InternalRequest
+	require.NoError(t, json.Unmarshal(raw, &wrapped))
+	require.Equal(t, "hi", wrapped.Request.Contents[0].Parts[0].Text)
+	require.Equal(t, 256, wrapped.Request.GenerationConfig.MaxOutputTokens)
+}
+
+func TestAntigravityTestConnectionWithPrompt_InvalidAttachmentsFailBeforeUpstream(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		opts    AccountTestOptions
+		wantErr string
+	}{
+		{name: "RemoteImage", opts: AccountTestOptions{ImageDataURL: "https://example.invalid/image.png"}, wantErr: "invalid reference image"},
+		{name: "ImageBase64", opts: AccountTestOptions{ImageDataURL: "data:image/png;base64,%%%"}, wantErr: "invalid reference image"},
+		{name: "ImageMIME", opts: AccountTestOptions{ImageDataURL: "data:text/plain;base64,aGk="}, wantErr: "reference image must use"},
+		{name: "TextExtension", opts: AccountTestOptions{TextFiles: []AccountTestTextFile{{Filename: "说明.pdf", FileData: "data:text/plain;base64,aGk="}}}, wantErr: "unsupported text filename extension"},
+		{name: "TextBase64", opts: AccountTestOptions{TextFiles: []AccountTestTextFile{{Filename: "说明.txt", FileData: "data:text/plain;base64,%%%"}}}, wantErr: "invalid text file base64"},
+		{name: "TextMIME", opts: AccountTestOptions{TextFiles: []AccountTestTextFile{{Filename: "说明.txt", FileData: "data:application/octet-stream;base64,aGk="}}}, wantErr: "UTF-8 text MIME type"},
+		{name: "TextUTF8", opts: AccountTestOptions{TextFiles: []AccountTestTextFile{{Filename: "说明.txt", FileData: "data:text/plain;base64,//4="}}}, wantErr: "UTF-8"},
+		{name: "TextBinary", opts: AccountTestOptions{TextFiles: []AccountTestTextFile{{Filename: "说明.txt", FileData: "data:text/plain;base64,AAECAwQ="}}}, wantErr: "binary"},
+		{name: "AttachmentCount", opts: AccountTestOptions{ImageDataURLs: make([]string, 17)}, wantErr: "at most 16 attachments"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &queuedHTTPUpstreamStub{}
+			svc := &AntigravityGatewayService{httpUpstream: upstream}
+			for _, model := range []string{"gemini-2.5-flash", "gemini-2.5-flash-image", "claude-sonnet-4-6"} {
+				result, err := svc.TestConnectionWithPrompt(context.Background(), &Account{}, model, "消息", tc.opts)
+				require.ErrorContains(t, err, "构建请求失败: ")
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Nil(t, result)
+			}
+			for _, model := range []string{"gemini-2.5-flash", "gemini-2.5-flash-image"} {
+				_, err := svc.buildGeminiTestRequestWithPrompt("test-project", model, "消息", tc.opts)
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+			_, err := svc.buildClaudeTestRequestWithPrompt("test-project", "claude-sonnet-4-6", "消息", tc.opts)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.Zero(t, upstream.callCount)
+		})
+	}
+}
+
+
+func TestAntigravityBuildGeminiTestRequest_ImageGenerationDefaults(t *testing.T) {
+	svc := &AntigravityGatewayService{}
+	for _, tc := range []struct {
+		name   string
+		prompt string
+		opts   []AccountTestOptions
+		want   string
+	}{
+		{name: "Default", want: defaultGeminiImageTestPrompt},
+		{name: "Whitespace", prompt: " \n\t ", want: defaultGeminiImageTestPrompt},
+		{name: "CustomPrompt", prompt: " 画一只猫\n ", want: " 画一只猫\n "},
+		{
+			name: "TextAttachment", want: defaultGeminiImageTestPrompt + "\n\n--- 说明.txt ---\nhi",
+			opts: []AccountTestOptions{{TextFiles: []AccountTestTextFile{{Filename: "说明.txt", FileData: "data:text/plain;base64,aGk="}}}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := svc.buildGeminiTestRequestWithPrompt("test-project", "gemini-3.1-flash-image", tc.prompt, tc.opts...)
+			require.NoError(t, err)
+			var wrapped map[string]any
+			require.NoError(t, json.Unmarshal(raw, &wrapped))
+			request := wrapped["request"].(map[string]any)
+			contents := request["contents"].([]any)
+			require.Len(t, contents, 1)
+			parts := contents[0].(map[string]any)["parts"].([]any)
+			require.Equal(t, []any{map[string]any{"text": tc.want}}, parts)
+			generation := request["generationConfig"].(map[string]any)
+			require.Equal(t, []any{"TEXT", "IMAGE"}, generation["responseModalities"])
+			require.Equal(t, map[string]any{"aspectRatio": "1:1"}, generation["imageConfig"])
+			require.NotContains(t, generation, "maxOutputTokens")
+		})
+	}
 }
 
 type httpUpstreamStub struct {

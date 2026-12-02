@@ -76,6 +76,30 @@ func setupAccountDataRouter() (*gin.Engine, *stubAdminService) {
 }
 
 
+func TestAccountDataTextAsImageRoundTrip(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		router, adminSvc := setupAccountDataRouter()
+		adminSvc.accounts = []service.Account{{ID: 21, Name: "images", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+			Credentials: map[string]any{"api_key": "test"}, Extra: map[string]any{"openai_images_edits_text_as_image": enabled, "unrelated": "keep"}, Concurrency: 1, Priority: 1, Status: service.StatusActive}}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/data", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		var resp dataResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Equal(t, enabled, resp.Data.Accounts[0].Extra["openai_images_edits_text_as_image"])
+		body, err := json.Marshal(map[string]any{"data": resp.Data, "skip_default_group_bind": true})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/data", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		imported := httptest.NewRecorder()
+		router.ServeHTTP(imported, req)
+		require.Equal(t, http.StatusOK, imported.Code)
+		require.Len(t, adminSvc.createdAccounts, 1)
+		require.Equal(t, enabled, adminSvc.createdAccounts[0].Extra["openai_images_edits_text_as_image"])
+		require.Equal(t, "keep", adminSvc.createdAccounts[0].Extra["unrelated"])
+	}
+}
+
 func TestAccountTextAsImageUpdatePatchBoundary(t *testing.T) {
 	for _, tc := range []struct {
 		name, body       string

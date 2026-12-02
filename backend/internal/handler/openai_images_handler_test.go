@@ -1,6 +1,21 @@
 package handler
 
 import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image/png"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
 	_ "unsafe"
 )
 
@@ -46,6 +61,53 @@ func TestOpenAIImagePreparedSSEHeaderReturnsJSONError(t *testing.T) {
 			require.Equal(t, "application/json; charset=utf-8", w.Result().Header.Get("Content-Type"))
 			require.JSONEq(t, `{"error":{"type":"upstream_error","message":"failed"}}`, w.Body.String())
 		})
+	}
+}
+
+func TestOpenAIImageLocalErrorContract(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, path := range []string{"/v1/images/edits", "/v1/responses", "/v1/chat/completions"} {
+		for _, stream := range []bool{false, true} {
+			for _, status := range []int{400, 500} {
+				t.Run(fmt.Sprintf("%s/stream=%t/status=%d", path, stream, status), func(t *testing.T) {
+					w, c := newOpenAIImagesHandlerTestContext(1, path, "{}")
+					if stream {
+						c.Header("Content-Type", "text/event-stream")
+						c.Writer.WriteHeaderNow()
+					}
+					local := &service.OpenAIImagesTextRenderError{StatusCode: status, ErrorType: "invalid_request_error", Code: "text_reference_invalid", Message: "invalid reference"}
+					if status == 500 {
+						local.ErrorType, local.Code = "api_error", "text_reference_render_failed"
+					}
+					h := &OpenAIGatewayHandler{}
+					require.True(t, h.handleOpenAIImageLocalError(c, fmt.Errorf("prepare: %w", local), stream))
+					require.Contains(t, w.Body.String(), local.Code)
+					if !stream || path != "/v1/responses" {
+						require.Contains(t, w.Body.String(), local.ErrorType)
+					}
+					require.Contains(t, w.Body.String(), local.Message)
+					if !stream {
+						require.Equal(t, status, w.Code)
+						require.JSONEq(t, fmt.Sprintf(`{"error":{"type":%q,"code":%q,"message":%q}}`, local.ErrorType, local.Code, local.Message), w.Body.String())
+					} else if path == "/v1/responses" {
+						require.Contains(t, w.Body.String(), "event: response.failed")
+						require.NotContains(t, w.Body.String(), "event: error")
+					} else {
+						require.Contains(t, w.Body.String(), "event: error")
+					}
+				})
+			}
+		}
+	}
+	for _, err := range []error{context.Canceled, fmt.Errorf("render: %w", context.Canceled)} {
+		w, c := newOpenAIImagesHandlerTestContext(1, "/v1/images/edits", "{}")
+		require.True(t, (&OpenAIGatewayHandler{}).handleOpenAIImageLocalError(c, err, false))
+		require.False(t, c.Writer.Written())
+		require.Empty(t, w.Body.String())
+	}
+	_, c := newOpenAIImagesHandlerTestContext(1, "/v1/images/edits", "{}")
+	for _, err := range []error{nil, context.DeadlineExceeded, errors.New("upstream failure")} {
+		require.False(t, (&OpenAIGatewayHandler{}).handleOpenAIImageLocalError(c, err, false))
 	}
 }
 

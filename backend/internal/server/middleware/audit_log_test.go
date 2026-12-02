@@ -3,12 +3,15 @@ package middleware
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -223,6 +226,89 @@ func TestAuditRecordsEveryMCPOAuthReadWithGrant(t *testing.T) {
 	require.Equal(t, "admin.users.read", logs[0].Action)
 	require.Equal(t, "grant-1", logs[0].Extra["mcp_grant_id"])
 	require.Equal(t, "admin_list_users", logs[0].Extra["mcp_tool"])
+}
+
+func TestAccountConnectionTestRouteOmitsAuditBodyAndPreservesEvent(t *testing.T) {
+	const route = "/api/v1/admin/accounts/:id/test"
+	const prompt = "audit-test-message-canary"
+	const document = "audit-text-file-canary\n第二行"
+	textDataURL := "data:text/plain;base64," + base64.StdEncoding.EncodeToString([]byte(document))
+	imageDataURL := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+	require.Contains(t, auditBodyOmittedRoutes, http.MethodPost+" "+route)
+	for _, other := range []string{
+		http.MethodPut + " " + route,
+		http.MethodPost + " /api/v1/admin/accounts/:id",
+		http.MethodPost + " /api/v1/admin/accounts/:id/test/batch",
+	} {
+		require.NotContains(t, auditBodyOmittedRoutes, other)
+	}
+	for _, tt := range []struct {
+		name string
+		body map[string]any
+	}{
+		{name: "mixed_attachments", body: map[string]any{
+			"model_id": "gpt-5.6-sol", "prompt": prompt, "mode": "default",
+			"image_data_urls": []any{imageDataURL},
+			"text_files":      []any{map[string]any{"filename": "private-notes.txt", "file_data": textDataURL}},
+		}},
+		{name: "without_attachments", body: map[string]any{"model_id": "gpt-5.6-sol", "prompt": prompt, "mode": "default"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			repository := &auditCaptureRepository{}
+			auditService := service.NewAuditLogService(repository, nil)
+			auditService.Start()
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				c.Set(string(ContextKeyUser), AuthSubject{UserID: 77})
+				c.Set(string(ContextKeyUserRole), "admin")
+				c.Set(ContextKeyAuthEmail, "admin@example.com")
+				c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), ctxkey.RequestID, "account-test-audit-request"))
+				c.Next()
+			})
+			router.Use(gin.HandlerFunc(NewAuditLogMiddleware(auditService)))
+			router.POST(route, func(c *gin.Context) {
+				var received map[string]any
+				require.NoError(t, c.ShouldBindJSON(&received))
+				require.Equal(t, tt.body, received, "audit omission must leave the complete request for the handler")
+				SetAuditExtra(c, map[string]any{"result": "success"})
+				c.JSON(http.StatusOK, gin.H{"ok": true})
+			})
+			body, err := json.Marshal(tt.body)
+			require.NoError(t, err)
+			require.Less(t, len(body), 1024, "small attachments must be omitted independently of capture limits")
+			request := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/7/test", bytes.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("User-Agent", "account-test-audit-client")
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, request)
+			require.Equal(t, http.StatusOK, recorder.Code)
+			auditService.Stop()
+			repository.mu.Lock()
+			logs := append([]*service.AuditLog(nil), repository.logs...)
+			repository.mu.Unlock()
+			require.Len(t, logs, 1)
+			entry := logs[0]
+			require.Equal(t, "<credential-bearing body omitted>", entry.RequestBody)
+			require.Equal(t, "admin.accounts.test.create", entry.Action)
+			require.Equal(t, http.MethodPost, entry.Method)
+			require.Equal(t, route, entry.Path)
+			require.Equal(t, http.StatusOK, entry.StatusCode)
+			require.NotNil(t, entry.ActorUserID)
+			require.Equal(t, int64(77), *entry.ActorUserID)
+			require.Equal(t, "admin", entry.ActorRole)
+			require.Equal(t, "admin@example.com", entry.ActorEmail)
+			require.Equal(t, service.AuditAuthMethodJWT, entry.AuthMethod)
+			require.Equal(t, "account-test-audit-request", entry.RequestID)
+			require.Equal(t, "account-test-audit-client", entry.UserAgent)
+			require.Equal(t, map[string]any{"result": "success", "params": map[string]string{"id": "7"}}, entry.Extra)
+			saved, err := json.Marshal(entry)
+			require.NoError(t, err)
+			for _, sensitive := range []string{prompt, document, "private-notes.txt", textDataURL, imageDataURL, "base64"} {
+				require.NotContains(t, string(saved), sensitive)
+			}
+		})
+	}
 }
 
 func TestOpenAIStreamRectifierDiagnosticsAreSensitiveAuditedReads(t *testing.T) {

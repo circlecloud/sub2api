@@ -1233,6 +1233,10 @@ func (h *AccountHandler) Create(c *gin.Context) {
 		response.BadRequest(c, "Account name is required when email is unavailable")
 		return
 	}
+	if err := service.ValidateOpenAIImagesEditsTextAsImageAccount(&service.Account{Platform: req.Platform, Type: req.Type, Credentials: req.Credentials, Extra: req.Extra}); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 	if err := service.ValidateOpenAILongContextBillingExtra(req.Platform, req.Extra); err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -2357,6 +2361,10 @@ func (h *AccountHandler) BatchCreate(c *gin.Context) {
 		return
 	}
 	for _, item := range req.Accounts {
+		if err := service.ValidateOpenAIImagesEditsTextAsImageAccount(&service.Account{Platform: item.Platform, Type: item.Type, Credentials: item.Credentials, Extra: item.Extra}); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
 		if err := service.ValidateOpenAILongContextBillingExtra(item.Platform, item.Extra); err != nil {
 			response.ErrorFrom(c, err)
 			return
