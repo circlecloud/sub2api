@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io/fs"
+	"os"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -14,6 +15,11 @@ import (
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/require"
 )
+
+func migrationChecksum(content string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(content)))
+	return hex.EncodeToString(sum[:])
+}
 
 func TestApplyMigrations_NilDB(t *testing.T) {
 	err := ApplyMigrations(context.Background(), nil)
@@ -104,6 +110,8 @@ func TestMigrationChecksumCompatibilityRules_CoverEditedUpgradeCompatibilityMigr
 		"118_wechat_dual_mode_and_auth_source_defaults.sql",
 		"120_enforce_payment_orders_out_trade_no_unique_notx.sql",
 		"123_fix_legacy_auth_source_grant_on_signup_defaults.sql",
+		"224_user_platform_quotas_add_cn_providers.sql",
+		"227_composite_routes_add_cn_providers.sql",
 	} {
 		rule, ok := migrationChecksumCompatibilityRules[name]
 		require.Truef(t, ok, "missing compatibility rule for %s", name)
@@ -122,6 +130,17 @@ func TestMigrationChecksumCompatibilityRules_MatchCurrentPlatformMigrationFiles(
 		require.Equal(t, migrationChecksum(string(content)), migrationChecksumCompatibilityRules[name].fileChecksum)
 	}
 }
+
+func TestProxyPoolMembersAvailableIndexMigration(t *testing.T) {
+	content, err := fs.ReadFile(os.DirFS("../../migrations"), "156_proxy_pool_members_available_index.sql")
+	require.NoError(t, err)
+
+	sql := string(content)
+	require.Contains(t, sql, "CREATE INDEX IF NOT EXISTS proxy_pool_members_available_idx")
+	require.Contains(t, sql, "ON proxy_pool_members (proxy_id, status, enabled, sort_order, id)")
+	require.Contains(t, sql, "WHERE deleted_at IS NULL")
+}
+
 func TestEnsureAtlasBaselineAligned(t *testing.T) {
 	t.Run("skip_when_no_legacy_table", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
@@ -388,9 +407,4 @@ func TestPgAdvisoryLockAndUnlock_ErrorBranches(t *testing.T) {
 		require.GreaterOrEqual(t, time.Since(start), migrationsLockRetryInterval)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
-}
-
-func migrationChecksum(content string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(content)))
-	return hex.EncodeToString(sum[:])
 }

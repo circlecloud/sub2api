@@ -43,7 +43,23 @@ var (
 	redisNamespaceSeq uint64
 )
 
+func integrationCompileOnlyRequested(args []string) bool {
+	for i, arg := range args {
+		if arg == "-test.run" && i+1 < len(args) && args[i+1] == "^$" {
+			return true
+		}
+		if value, ok := strings.CutPrefix(arg, "-test.run="); ok && value == "^$" {
+			return true
+		}
+	}
+	return false
+}
+
 func TestMain(m *testing.M) {
+	if integrationCompileOnlyRequested(os.Args) {
+		os.Exit(m.Run())
+	}
+
 	ctx := context.Background()
 
 	if err := timezone.Init("UTC"); err != nil {
@@ -345,15 +361,27 @@ func (h prefixHook) prefixCmd(cmd redisclient.Cmder) {
 	switch strings.ToLower(cmd.Name()) {
 	case "get", "set", "setnx", "setex", "psetex", "incr", "decr", "incrby", "expire", "pexpire", "ttl", "pttl",
 		"hgetall", "hget", "hset", "hdel", "hincrbyfloat", "exists",
-		"zadd", "zcard", "zrange", "zrangebyscore", "zrem", "zremrangebyscore", "zrevrange", "zrevrangebyscore", "zscore":
+		"sadd", "scard", "sismember", "smembers", "smismember", "spop", "srandmember", "srem", "sscan",
+		"zadd", "zcard", "zcount", "zrange", "zrangebyscore", "zrem", "zremrangebyscore", "zrevrange", "zrevrangebyscore", "zscore":
 		prefixOne(1)
-	case "mget":
+	case "mget", "sdiff", "sdiffstore", "sinter", "sinterstore", "sunion", "sunionstore":
 		for i := 1; i < len(args); i++ {
 			prefixOne(i)
 		}
-	case "del", "unlink":
+	case "del", "unlink", "watch":
 		for i := 1; i < len(args); i++ {
 			prefixOne(i)
+		}
+	case "smove":
+		prefixOne(1)
+		prefixOne(2)
+	case "sintercard":
+		numKeys, err := strconv.Atoi(fmt.Sprint(args[1]))
+		if err != nil || numKeys <= 0 {
+			return
+		}
+		for i := 0; i < numKeys && 2+i < len(args); i++ {
+			prefixOne(2 + i)
 		}
 	case "eval", "evalsha", "eval_ro", "evalsha_ro":
 		if len(args) < 3 {

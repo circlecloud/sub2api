@@ -3,6 +3,7 @@ package repository
 import (
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/migrations"
 	"github.com/stretchr/testify/require"
 )
 
@@ -82,6 +83,7 @@ func TestKiroOpenCodeMigrationChecksumCompatibility(t *testing.T) {
 		})
 	}
 }
+
 func TestIsMigrationChecksumCompatible(t *testing.T) {
 	t.Run("054历史checksum可兼容", func(t *testing.T) {
 		ok := isMigrationChecksumCompatible(
@@ -236,5 +238,54 @@ func TestIsMigrationChecksumCompatible(t *testing.T) {
 			"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
 		)
 		require.False(t, ok)
+	})
+
+	t.Run("224历史checksum兼容当前文件", func(t *testing.T) {
+		for _, dbChecksum := range []string{
+			"21d81a064828e8a544992f98e949053e45e9a135bc011f129147675d94612ddf",
+			"5227db3c1a6a1e2e422a9f9ba9d1f490c708b6c6dd91ce89f3c48115421a3e55",
+		} {
+			require.True(t, isMigrationChecksumCompatible(
+				"224_user_platform_quotas_add_cn_providers.sql",
+				dbChecksum,
+				"fb996848ce69b36fce9f967257c4a45156beae54f72efdffd3c59748fac197f1",
+			))
+		}
+	})
+
+	t.Run("227历史checksum兼容当前文件", func(t *testing.T) {
+		for _, dbChecksum := range []string{
+			"a80bf4129f12d09818c495b804c81d2ed2a4ea2bbb87fdd39f59fa336c6e0886",
+			"ff6e3323b4bcb195a4f11bfa9b1b22286e77169f551b5c4294ab3d31828d8ff8",
+		} {
+			require.True(t, isMigrationChecksumCompatible(
+				"227_composite_routes_add_cn_providers.sql",
+				dbChecksum,
+				"70079b462105687c174ac72bd3458aa497222f6cfc18486a13f4291536c848be",
+			))
+		}
+	})
+
+	t.Run("224和227未知checksum不兼容", func(t *testing.T) {
+		require.False(t, isMigrationChecksumCompatible(
+			"224_user_platform_quotas_add_cn_providers.sql",
+			"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+			"fb996848ce69b36fce9f967257c4a45156beae54f72efdffd3c59748fac197f1",
+		))
+		require.False(t, isMigrationChecksumCompatible(
+			"224_user_platform_quotas_add_cn_providers.sql",
+			"21d81a064828e8a544992f98e949053e45e9a135bc011f129147675d94612ddf",
+			"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+		))
+		require.False(t, isMigrationChecksumCompatible(
+			"227_composite_routes_add_cn_providers.sql",
+			"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+			"70079b462105687c174ac72bd3458aa497222f6cfc18486a13f4291536c848be",
+		))
+		require.False(t, isMigrationChecksumCompatible(
+			"227_composite_routes_add_cn_providers.sql",
+			"a80bf4129f12d09818c495b804c81d2ed2a4ea2bbb87fdd39f59fa336c6e0886",
+			"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+		))
 	})
 }
