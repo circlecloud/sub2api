@@ -15,6 +15,8 @@ export type AuthInputMethod =
   | 'codex_pat'
   | 'sso_cookie'
   | 'email_password'
+  | 'email_otp_oauth'
+  | 'password_totp'
 
 export interface OAuthState {
   authUrl: string

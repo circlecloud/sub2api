@@ -2,6 +2,8 @@ package admin
 
 import (
 	"context"
+	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -19,11 +21,14 @@ import (
 
 // OpenAIOAuthHandler handles OpenAI OAuth-related operations
 type OpenAIOAuthHandler struct {
-	openaiOAuthService *service.OpenAIOAuthService
-	adminService       service.AdminService
-	quotaService       openAIQuotaService
-	referralService    openAIReferralService
-	rateLimitService   openAIAccountStateRecoverer
+	openaiOAuthService    *service.OpenAIOAuthService
+	adminService          service.AdminService
+	quotaService          openAIQuotaService
+	referralService       openAIReferralService
+	rateLimitService      openAIAccountStateRecoverer
+	tokenCacheInvalidator service.TokenCacheInvalidator
+	resolveProxyIDURL     func(context.Context, *int64, string) (string, error)
+	validateCodexPAT      func(context.Context, string, string) (*service.OpenAITokenInfo, error)
 }
 
 type openAIQuotaService interface {
@@ -80,7 +85,19 @@ func oauthPlatformFromPath(c *gin.Context) string {
 	return service.PlatformOpenAI
 }
 
-// NewOpenAIOAuthHandler creates a new OpenAI OAuth handler
+func bindOptionalOpenAIOAuthJSON(c *gin.Context, req any) error {
+	if err := c.ShouldBindJSON(req); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// NewOpenAIOAuthHandler creates a new OpenAI OAuth handler. The optional
+// rate-limit service keeps legacy three-argument call sites compatible while
+// enabling detached account recovery after reset-credit consumption.
 func NewOpenAIOAuthHandler(
 	openaiOAuthService *service.OpenAIOAuthService,
 	adminService service.AdminService,
@@ -88,8 +105,9 @@ func NewOpenAIOAuthHandler(
 	rateLimitService *service.RateLimitService,
 ) *OpenAIOAuthHandler {
 	h := &OpenAIOAuthHandler{
-		openaiOAuthService: openaiOAuthService,
-		adminService:       adminService,
+		openaiOAuthService:    openaiOAuthService,
+		adminService:          adminService,
+		tokenCacheInvalidator: tokenCacheInvalidator,
 	}
 	// Assign through explicit nil checks: storing a nil *Service in an interface
 	// field yields a non-nil interface, which would silently defeat the
@@ -98,8 +116,12 @@ func NewOpenAIOAuthHandler(
 		h.quotaService = quotaService
 		h.referralService = quotaService
 	}
-	if rateLimitService != nil {
-		h.rateLimitService = rateLimitService
+	if len(rateLimitServices) > 0 && rateLimitServices[0] != nil {
+		h.rateLimitService = rateLimitServices[0]
+	}
+	if openaiOAuthService != nil {
+		h.resolveProxyIDURL = openaiOAuthService.ResolveProxyIDURL
+		h.validateCodexPAT = openaiOAuthService.ValidateCodexPersonalAccessToken
 	}
 	return h
 }
@@ -108,22 +130,41 @@ func NewOpenAIOAuthHandler(
 type OpenAIGenerateAuthURLRequest struct {
 	ProxyID     *int64 `json:"proxy_id"`
 	RedirectURI string `json:"redirect_uri"`
+	AccountType string `json:"account_type,omitempty"`
+	Mode        string `json:"mode,omitempty"`
+	Platform    string `json:"platform,omitempty"`
+	ClientID    string `json:"client_id,omitempty"`
+	OAuthFlow   string `json:"oauth_flow,omitempty"`
+	AccountID   int64  `json:"account_id,omitempty"`
 }
 
 // GenerateAuthURL generates OpenAI OAuth authorization URL
 // POST /api/v1/admin/openai/generate-auth-url
 func (h *OpenAIOAuthHandler) GenerateAuthURL(c *gin.Context) {
 	var req OpenAIGenerateAuthURLRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		// Allow empty body
-		req = OpenAIGenerateAuthURLRequest{}
+	if err := bindOptionalOpenAIOAuthJSON(c, &req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
 	}
 
-	result, err := h.openaiOAuthService.GenerateAuthURL(
+	platform := strings.TrimSpace(req.Platform)
+	if platform == "" {
+		platform = oauthPlatformFromPath(c)
+	}
+	subject, _ := middleware.GetAuthSubjectFromContext(c)
+	result, err := h.openaiOAuthService.GenerateAuthURLForContext(
 		c.Request.Context(),
-		req.ProxyID,
-		req.RedirectURI,
-		oauthPlatformFromPath(c),
+		service.OpenAIAuthURLInput{
+			ProxyID:     req.ProxyID,
+			RedirectURI: req.RedirectURI,
+			Platform:    platform,
+			AccountType: req.AccountType,
+			Mode:        req.Mode,
+			ClientID:    req.ClientID,
+			OAuthFlow:   req.OAuthFlow,
+			AccountID:   req.AccountID,
+			AdminID:     subject.UserID,
+		},
 	)
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -157,6 +198,7 @@ func (h *OpenAIOAuthHandler) ExchangeCode(c *gin.Context) {
 		State:       req.State,
 		RedirectURI: req.RedirectURI,
 		ProxyID:     req.ProxyID,
+		ClientID:    req.ClientID,
 	})
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -233,6 +275,10 @@ func (h *OpenAIOAuthHandler) RefreshToken(c *gin.Context) {
 	if clientID == "" {
 		platform := oauthPlatformFromPath(c)
 		clientID, _ = openai.OAuthClientConfigByPlatform(platform)
+	}
+	if strings.TrimSpace(clientID) == openai.ChatGPTWebOAuthClientID {
+		response.ErrorFrom(c, service.OpenAIChatGPTWebOAuthReauthRequiredError())
+		return
 	}
 
 	tokenInfo, err := h.openaiOAuthService.RefreshTokenWithClientID(c.Request.Context(), refreshToken, proxyURL, clientID)
@@ -352,6 +398,9 @@ func (h *OpenAIOAuthHandler) CreateAccountFromOAuth(c *gin.Context) {
 
 	// Use email as default name if not provided
 	name := req.Name
+	if platform == service.PlatformOpenAI && strings.TrimSpace(name) == "" {
+		name = strings.TrimSpace(tokenInfo.Email)
+	}
 	if name == "" && tokenInfo.Email != "" {
 		name = tokenInfo.Email
 	}
@@ -409,19 +458,33 @@ func (h *OpenAIOAuthHandler) CreateAccountFromCodexPAT(c *gin.Context) {
 		return
 	}
 
-	var proxyURL string
-	if req.ProxyID != nil {
-		proxy, err := h.adminService.GetProxy(c.Request.Context(), *req.ProxyID)
+	var (
+		existing *service.Account
+		err      error
+	)
+	if req.AccountID != nil {
+		existing, err = h.adminService.GetAccount(c.Request.Context(), *req.AccountID)
 		if err != nil {
 			response.ErrorFrom(c, err)
 			return
 		}
-		if proxy != nil {
-			proxyURL = proxy.URL()
+		if !isOpenAICodexCredentialAccount(existing) {
+			response.BadRequest(c, "account_id must reference an OpenAI oauth or web account")
+			return
 		}
 	}
 
-	tokenInfo, err := h.openaiOAuthService.ValidateCodexPersonalAccessToken(c.Request.Context(), req.AccessToken, proxyURL)
+	if h.resolveProxyIDURL == nil || h.validateCodexPAT == nil {
+		response.InternalError(c, "OpenAI OAuth service is not configured")
+		return
+	}
+	proxyURL, err := h.resolveProxyIDURL(c.Request.Context(), req.ProxyID, "https://chatgpt.com/backend-api/accounts/check")
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	tokenInfo, err := h.validateCodexPAT(c.Request.Context(), req.AccessToken, proxyURL)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -437,6 +500,25 @@ func (h *OpenAIOAuthHandler) CreateAccountFromCodexPAT(c *gin.Context) {
 		"imported_at":         time.Now().UTC().Format(time.RFC3339),
 		"access_token_sha256": codexTokenFingerprint(req.AccessToken),
 	})
+
+	if existing != nil {
+		updated, updateErr := h.adminService.UpdateAccountAndClearError(c.Request.Context(), existing.ID, &service.UpdateAccountInput{
+			Credentials:          credentials,
+			Extra:                extra,
+			ProxyID:              req.ProxyID,
+			ProxyPoolConfig:      req.ProxyPoolConfig,
+			RequiredPlatform:     service.PlatformOpenAI,
+			AllowedCurrentTypes:  []string{service.AccountTypeOAuth, service.AccountTypeWeb},
+			OpenAICredentialMode: service.OpenAICredentialModePAT,
+		})
+		if updateErr != nil {
+			response.ErrorFrom(c, updateErr)
+			return
+		}
+		invalidateTokenAfterCommit(c.Request.Context(), h.tokenCacheInvalidator, updated)
+		response.Success(c, dto.AccountFromService(updated))
+		return
+	}
 
 	concurrency := 3
 	if req.Concurrency != nil {

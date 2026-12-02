@@ -24,6 +24,7 @@ type tokenRefreshAccountRepo struct {
 	setTempUnschedCalls          int
 	updateExtraCalls             int
 	lastErrorMessage             string
+	lastTempUnschedUntil         time.Time
 	lastTempUnschedReason        string
 	lastExtraUpdates             map[string]any
 	lastAccount                  *Account
@@ -117,6 +118,7 @@ func (r *tokenRefreshAccountRepo) ClearTempUnschedulable(ctx context.Context, id
 
 func (r *tokenRefreshAccountRepo) SetTempUnschedulable(ctx context.Context, id int64, until time.Time, reason string) error {
 	r.setTempUnschedCalls++
+	r.lastTempUnschedUntil = until
 	r.lastTempUnschedReason = reason
 	return r.setTempUnschedErr
 }
@@ -343,6 +345,39 @@ func (r *tokenRefreshAccountRepo) UpdateExtra(ctx context.Context, id int64, upd
 	return nil
 }
 
+type tokenRefreshCandidateListRepo struct {
+	tokenRefreshAccountRepo
+	accounts       []Account
+	candidateCalls int
+}
+
+func (r *tokenRefreshCandidateListRepo) ListActive(ctx context.Context) ([]Account, error) {
+	panic("unexpected ListActive call")
+}
+
+func (r *tokenRefreshCandidateListRepo) ListOAuthRefreshCandidatePage(_ context.Context, options OAuthRefreshPageOptions) (*OAuthRefreshCandidatePage, error) {
+	r.candidateCalls++
+	return &OAuthRefreshCandidatePage{
+		Accounts:    r.accounts,
+		NextAfterID: options.AfterID + int64(len(r.accounts)),
+	}, nil
+}
+
+func TestTokenRefreshService_ConstructorUsesOAuthRefreshCandidatePager(t *testing.T) {
+	repo := &tokenRefreshCandidateListRepo{accounts: []Account{{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth}}}
+	svc := NewTokenRefreshService(repo, nil, nil, nil, nil, nil, nil, &config.Config{}, nil)
+	t.Cleanup(svc.Stop)
+
+	require.Same(t, repo, svc.candidatePager)
+	page, err := svc.candidatePager.ListOAuthRefreshCandidatePage(context.Background(), OAuthRefreshPageOptions{AfterID: 10})
+
+	require.NoError(t, err)
+	require.Equal(t, 1, repo.candidateCalls)
+	require.Len(t, page.Accounts, 1)
+	require.Equal(t, int64(1), page.Accounts[0].ID)
+	require.Equal(t, int64(11), page.NextAfterID)
+}
+
 type tokenCacheInvalidatorStub struct {
 	calls       int
 	err         error
@@ -382,6 +417,20 @@ func (s *tokenRefreshSchedulerCache) SetAccount(ctx context.Context, account *Ac
 	s.ctxErr = ctx.Err()
 	s.lastAccount = snapshotOAuthRefreshAccount(account)
 	return nil
+}
+
+type tokenRefreshOpenAIOAuthRecoverySchedulerStub struct {
+	calls     int
+	accountID int64
+	trigger   string
+	err       error
+}
+
+func (s *tokenRefreshOpenAIOAuthRecoverySchedulerStub) TryEnqueueOpenAIOAuthRecovery(accountID int64, trigger string) error {
+	s.calls++
+	s.accountID = accountID
+	s.trigger = trigger
+	return s.err
 }
 
 type tempUnschedCacheStub struct {
@@ -886,6 +935,144 @@ func TestTokenRefreshService_RefreshWithRetry_ClearsTempUnschedulable(t *testing
 	require.Equal(t, 1, repo.updateCalls)
 	require.Equal(t, 1, repo.clearTempCalls)   // DB 清除
 	require.Equal(t, 1, tempCache.deleteCalls) // Redis 缓存也应清除
+}
+
+func TestTokenRefreshService_RefreshWithRetry_OpenAIOAuthRecoveryQueuedOnInvalidGrant(t *testing.T) {
+	repo := &tokenRefreshAccountRepo{}
+	cfg := &config.Config{TokenRefresh: config.TokenRefreshConfig{MaxRetries: 3, RetryBackoffSeconds: 0}}
+	service := NewTokenRefreshService(repo, nil, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil)
+	recovery := &tokenRefreshOpenAIOAuthRecoverySchedulerStub{}
+	service.SetOpenAIOAuthRecoveryScheduler(recovery)
+	account := &Account{ID: 19, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	refresher := &tokenRefresherStub{err: errors.New("invalid_grant: token revoked")}
+
+	err := service.refreshWithRetry(context.Background(), account, refresher, refresher, time.Hour)
+
+	require.Error(t, err)
+	require.Equal(t, 1, repo.setTempUnschedCalls)
+	require.WithinDuration(t, time.Now().Add(tokenRefreshTempUnschedDuration), repo.lastTempUnschedUntil, 5*time.Second)
+	require.Contains(t, repo.lastTempUnschedReason, "openai oauth recovery queued")
+	require.Equal(t, 1, recovery.calls)
+	require.Equal(t, int64(19), recovery.accountID)
+	require.Equal(t, "token_refresh_non_retryable", recovery.trigger)
+	require.Equal(t, 0, repo.setErrorCalls)
+}
+
+func TestTokenRefreshService_RefreshWithRetry_OpenAIOAuthRecoveryQueuedOnRefreshTokenReused(t *testing.T) {
+	repo := &tokenRefreshAccountRepo{}
+	cfg := &config.Config{TokenRefresh: config.TokenRefreshConfig{MaxRetries: 3, RetryBackoffSeconds: 0}}
+	service := NewTokenRefreshService(repo, nil, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil)
+	recovery := &tokenRefreshOpenAIOAuthRecoverySchedulerStub{}
+	service.SetOpenAIOAuthRecoveryScheduler(recovery)
+	account := &Account{ID: 20, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	refresher := &tokenRefresherStub{err: errors.New(`OPENAI_OAUTH_TOKEN_REFRESH_FAILED: token refresh failed: status 401, body: {"error":{"code":"refresh_token_reused"}}`)}
+
+	err := service.refreshWithRetry(context.Background(), account, refresher, refresher, time.Hour)
+
+	require.Error(t, err)
+	require.Equal(t, 1, repo.setTempUnschedCalls)
+	require.Equal(t, 1, recovery.calls)
+	require.Equal(t, "token_refresh_non_retryable", recovery.trigger)
+	require.Equal(t, 0, repo.setErrorCalls)
+}
+
+func TestTokenRefreshService_RefreshWithRetry_OpenAIOAuthRecoveryFallbackToSetError(t *testing.T) {
+	tests := []struct {
+		name        string
+		recoveryErr error
+		withRecover bool
+	}{
+		{name: "nil_scheduler"},
+		{name: "enqueue_error", withRecover: true, recoveryErr: errors.New("queue full")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &tokenRefreshAccountRepo{}
+			cfg := &config.Config{TokenRefresh: config.TokenRefreshConfig{MaxRetries: 3, RetryBackoffSeconds: 0}}
+			service := NewTokenRefreshService(repo, nil, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil)
+			blocker := &runtimeBlockRecorder{}
+			service.SetAccountRuntimeBlocker(blocker)
+			recovery := &tokenRefreshOpenAIOAuthRecoverySchedulerStub{err: tt.recoveryErr}
+			if tt.withRecover {
+				service.SetOpenAIOAuthRecoveryScheduler(recovery)
+			}
+			account := &Account{ID: 21, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+			refresher := &tokenRefresherStub{err: errors.New("invalid_grant: token revoked")}
+
+			err := service.refreshWithRetry(context.Background(), account, refresher, refresher, time.Hour)
+
+			require.Error(t, err)
+			require.Equal(t, 1, repo.setErrorCalls)
+			require.Equal(t, 0, repo.setTempUnschedCalls)
+			require.Len(t, blocker.accounts, 1)
+			require.Equal(t, "token_refresh_non_retryable", blocker.reasons[0])
+			require.True(t, blocker.until[0].IsZero())
+			if tt.withRecover {
+				require.Equal(t, 1, recovery.calls)
+			} else {
+				require.Equal(t, 0, recovery.calls)
+			}
+		})
+	}
+}
+
+func TestTokenRefreshService_RefreshWithRetry_OpenAIOAuthRecoveryNotQueuedForOtherNonRetryable(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "access_denied", err: errors.New("access_denied")},
+		{name: "missing_project_id", err: errors.New("missing_project_id")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &tokenRefreshAccountRepo{}
+			cfg := &config.Config{TokenRefresh: config.TokenRefreshConfig{MaxRetries: 3, RetryBackoffSeconds: 0}}
+			service := NewTokenRefreshService(repo, nil, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil)
+			recovery := &tokenRefreshOpenAIOAuthRecoverySchedulerStub{}
+			service.SetOpenAIOAuthRecoveryScheduler(recovery)
+			account := &Account{ID: 22, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+			refresher := &tokenRefresherStub{err: tt.err}
+
+			err := service.refreshWithRetry(context.Background(), account, refresher, refresher, time.Hour)
+
+			require.Error(t, err)
+			require.Equal(t, 1, repo.setErrorCalls)
+			require.Equal(t, 0, repo.setTempUnschedCalls)
+			require.Equal(t, 0, recovery.calls)
+		})
+	}
+}
+
+func TestTokenRefreshService_RefreshWithRetry_NonRetryableGeminiClaudeKeepsSetError(t *testing.T) {
+	tests := []struct {
+		name     string
+		platform string
+	}{
+		{name: "gemini", platform: PlatformGemini},
+		{name: "claude", platform: PlatformAnthropic},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &tokenRefreshAccountRepo{}
+			cfg := &config.Config{TokenRefresh: config.TokenRefreshConfig{MaxRetries: 3, RetryBackoffSeconds: 0}}
+			service := NewTokenRefreshService(repo, nil, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil)
+			recovery := &tokenRefreshOpenAIOAuthRecoverySchedulerStub{}
+			service.SetOpenAIOAuthRecoveryScheduler(recovery)
+			account := &Account{ID: 23, Platform: tt.platform, Type: AccountTypeOAuth}
+			refresher := &tokenRefresherStub{err: errors.New("invalid_grant: token revoked")}
+
+			err := service.refreshWithRetry(context.Background(), account, refresher, refresher, time.Hour)
+
+			require.Error(t, err)
+			require.Equal(t, 1, repo.setErrorCalls)
+			require.Equal(t, 0, repo.setTempUnschedCalls)
+			require.Equal(t, 0, recovery.calls)
+		})
+	}
 }
 
 // TestTokenRefreshService_RefreshWithRetry_NonRetryableErrorAllPlatforms 测试所有平台不可重试错误都 SetError

@@ -7,7 +7,9 @@ import (
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openaisentinel"
 )
 
 // AdminService interface defines admin management operations
@@ -94,6 +96,7 @@ type AdminService interface {
 	// It never creates an account.
 	RecoverDuplicateAccount(ctx context.Context, id int64, actorScope, operationKey string) (*Account, error)
 	UpdateAccount(ctx context.Context, id int64, input *UpdateAccountInput) (*Account, error)
+	UpdateAccountAndClearError(ctx context.Context, id int64, input *UpdateAccountInput) (*Account, error)
 	// UpdateAccountExtra 仅对 Extra 做 JSONB 增量合并（key 级覆盖），不会影响其它字段或运行态键。
 	// 用于刷新流程持久化 account_uuid / org_uuid 等少量键，避免被全量快照覆盖。
 	UpdateAccountExtra(ctx context.Context, id int64, updates map[string]any) error
@@ -692,6 +695,16 @@ type proxyQualityTarget struct {
 
 var proxyQualityTargets = []proxyQualityTarget{
 	{
+		Target: "chatgpt_login",
+		URL:    "https://chatgpt.com/",
+		Method: http.MethodGet,
+		AllowedStatuses: map[int]struct{}{
+			http.StatusOK: {},
+		},
+		BrowserFingerprint: true,
+		UserAgent:          openaisentinel.DefaultUserAgent,
+	},
+	{
 		Target: "openai",
 		URL:    "https://api.openai.com/v1/models",
 		Method: http.MethodGet,
@@ -739,6 +752,8 @@ var ErrRPMStatusUnavailable = infraerrors.New(http.StatusNotImplemented, "RPM_ST
 
 // adminServiceImpl implements AdminService
 type adminServiceImpl struct {
+	tokenCacheInvalidator TokenCacheInvalidator
+
 	cfg                  *config.Config
 	userRepo             UserRepository
 	groupRepo            GroupRepository
@@ -878,6 +893,7 @@ func ProvideAdminService(
 	proxyProber ProxyExitInfoProber,
 	proxyLatencyCache ProxyLatencyCache,
 	authCacheInvalidator APIKeyAuthCacheInvalidator,
+	tokenCacheInvalidator TokenCacheInvalidator,
 	entClient *dbent.Client,
 	settingService *SettingService,
 	defaultSubAssigner DefaultSubscriptionAssigner,
@@ -889,6 +905,7 @@ func ProvideAdminService(
 	compositeRouteRepo CompositeModelRouteRepository,
 	compositeResolver *CompositeRouteResolver,
 	channelCacheInvalidator ChannelCacheInvalidator,
+	userPlatformQuotaRepo UserPlatformQuotaRepository,
 ) AdminService {
 	svc := NewAdminService(
 		cfg,
@@ -917,6 +934,8 @@ func ProvideAdminService(
 		compositeRouteRepo,
 		compositeResolver,
 		channelCacheInvalidator,
+		userPlatformQuotaRepo,
 	).(*adminServiceImpl)
+	svc.tokenCacheInvalidator = tokenCacheInvalidator
 	return svc
 }

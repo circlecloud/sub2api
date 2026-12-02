@@ -149,6 +149,7 @@
               @edit-filtered="openBulkEditFiltered"
               @delete-filtered="openBulkDeleteFiltered"
               @test-filtered="openBatchTestFiltered"
+              @reauth-filtered="openBulkReauthFiltered"
               @refresh-usage-filtered="refreshUsageFiltered"
               @enable-scheduling-filtered="toggleSchedulingFiltered(true)"
               @disable-scheduling-filtered="toggleSchedulingFiltered(false)"
@@ -580,6 +581,7 @@
       @confirm="handleConfirmBulkReauthOptions"
     />
     <AccountBulkOperationDetailsModal
+      :show="Boolean(bulkOperationDetailsItem)"
       :item="bulkOperationDetailsItem"
       :retry-count="bulkOperationDetailsRetryState.count"
       :retry-disabled="bulkOperationDetailsRetryState.disabled"
@@ -593,6 +595,7 @@
       :show="Boolean(bulkReauthAuthorizationState)"
       :state="bulkReauthAuthorizationState"
       @close="closeBulkReauthAuthorization"
+      @cancel="cancelBulkReauthAccount"
       @submit-credentials="submitBulkReauthCredentials"
       @submit-otp="submitBulkReauthOTP"
       @submit-workspace="submitBulkReauthWorkspace"
@@ -761,6 +764,7 @@ const tempUnschedAcc = ref<Account | null>(null)
 const deletingAcc = ref<Account | null>(null)
 const creatingShadowAcc = ref<Account | null>(null)
 const reAuthAcc = ref<Account | null>(null)
+let reAuthRequestVersion = 0
 const testingAcc = ref<Account | null>(null)
 const statsAcc = ref<Account | null>(null)
 const showSchedulePanel = ref(false)
@@ -3030,7 +3034,7 @@ const handleExportData = async () => {
 const accountExportStepUp = useStepUp()
 const closeTestModal = () => { showTest.value = false; testingAcc.value = null }
 const closeStatsModal = () => { showStats.value = false; statsAcc.value = null }
-const closeReAuthModal = () => { showReAuth.value = false; reAuthAcc.value = null }
+const closeReAuthModal = () => { reAuthRequestVersion++; showReAuth.value = false; reAuthAcc.value = null; reAuthFromExcel = false }
 const handleTest = async (a: AccountListItem) => {
   const account = await loadAccountDetails(a)
   if (!account) return
@@ -3054,8 +3058,42 @@ const handleSchedule = async (a: Account) => {
     scheduleModelOptions.value = []
   }
 }
-const closeSchedulePanel = () => { showSchedulePanel.value = false; scheduleAcc.value = null; scheduleModelOptions.value = [] }
-const handleReAuth = (a: Account) => { reAuthAcc.value = a; showReAuth.value = true }
+const closeSchedulePanel = () => { scheduleModelsGeneration++; showSchedulePanel.value = false; scheduleAcc.value = null; scheduleModelOptions.value = [] }
+const reAuthParentRequests = new Map<number, Promise<Account>>()
+const handleReAuth = async (a: Account) => {
+  if (siwcLogin.value.active && siwcLogin.value.account?.id === a.id) {
+    siwcLogin.value.visible = true
+    return
+  }
+  const version = ++reAuthRequestVersion
+  showReAuth.value = false
+  reAuthAcc.value = null
+  let account = a
+  if (isExcelAccount(a)) {
+    const parentId = a.parent_account_id!
+    let request = reAuthParentRequests.get(parentId)
+    if (!request) {
+      request = adminAPI.accounts.getById(parentId).finally(() => reAuthParentRequests.delete(parentId))
+      reAuthParentRequests.set(parentId, request)
+    }
+    try {
+      account = await request
+    } catch (error) {
+      if (version === reAuthRequestVersion) {
+        appStore.showError(extractApiErrorMessage(error, t('common.error')))
+      }
+      return
+    }
+  }
+  if (version !== reAuthRequestVersion) return
+  if (isExcelAccount(a) && (account.platform !== 'openai' || account.parent_account_id != null || !['web', 'oauth'].includes(account.type))) {
+    appStore.showError(t('common.error'))
+    return
+  }
+  reAuthAcc.value = account
+  reAuthFromExcel = isExcelAccount(a)
+  showReAuth.value = true
+}
 const duplicatingAccountIDs = new Set<number>()
 const handleDuplicateAccount = async (a: Account) => {
   if (duplicatingAccountIDs.has(a.id)) return
@@ -3300,7 +3338,7 @@ onMounted(async () => {
   loadUpstreamBillingProbeEnabled()
   const [, groupsResult] = await Promise.allSettled([
     loadProxies(),
-    adminAPI.groups.getAll()
+    adminAPI.groups.getAll({ include_inactive: true })
   ])
   if (groupsResult.status === 'fulfilled') {
     groups.value = groupsResult.value

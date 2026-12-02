@@ -2,7 +2,7 @@
   <BaseDialog
     :show="show"
     :title="t('admin.accounts.reAuthorizeAccount')"
-    width="normal"
+    width="wide"
     @close="handleClose"
   >
     <div v-if="account" class="space-y-4">
@@ -121,28 +121,180 @@
       </div>
 
       <OAuthAuthorizationFlow
+        v-else
+        :key="oauthFlowKey"
         ref="oauthFlowRef"
-        :add-method="addMethod"
+        :add-method="isAnthropic ? addMethod : 'oauth'"
         :auth-url="currentAuthUrl"
         :session-id="currentSessionId"
         :loading="currentLoading"
         :error="currentError"
         :show-help="isAnthropic"
         :show-proxy-warning="isAnthropic"
+        :show-manual-option="true"
         :show-cookie-option="isAnthropic"
-        :show-refresh-token-option="isOpenAI || isAntigravity || isGrok"
+        :show-refresh-token-option="isOpenAIReauthWithOAuthMethods || isAntigravity || isGrok"
+        :refresh-token-submit-disabled="isOpenAIWebCompatible && !openAIWebRTClientId"
+        :show-mobile-refresh-token-option="isOpenAILike"
+        :show-session-token-option="false"
+        :show-access-token-option="false"
+        :show-codex-session-import-option="isOpenAIReauthWithOAuthMethods"
+        :show-agent-identity-option="isOpenAILike"
+        :show-codex-pat-option="isOpenAILike"
         :show-sso-option="isGrok"
         :show-email-password-option="false"
+        :show-email-otp-oauth-option="isOpenAI"
+        :email-otp-oauth-auth-label="openAIEmailOtpAuthLabel"
+        :initial-input-method="isGrok ? grokInitialInputMethod : oauthInputMethod"
+        mode="default"
         :allow-multiple="false"
         :method-label="t('admin.accounts.inputMethod')"
         :platform="isOpenAI ? 'openai' : isGemini ? 'gemini' : isAntigravity ? 'antigravity' : isGrok ? 'grok' : 'anthropic'"
         :show-project-id="isGemini && geminiOAuthType === 'code_assist'"
-        :initial-input-method="grokInitialInputMethod"
         @generate-url="handleGenerateUrl"
+        @exchange-code="handleExchangeCode"
         @cookie-auth="handleCookieAuth"
         @validate-refresh-token="handleValidateRefreshToken"
+        @validate-mobile-refresh-token="handleOpenAIValidateMobileRefreshToken"
+        @import-codex-session="handleOpenAIImportCodexSession"
+        @import-codex-pat="handleOpenAIImportCodexPAT"
         @import-sso="handleGrokImportSSO"
-      />
+        @update:input-method="handleOAuthInputMethodUpdate"
+      >
+        <template #refresh-token-config>
+          <div v-if="isOpenAIWebCompatible" class="mb-4" data-testid="openai-web-rt-client-field">
+            <label class="input-label">{{ t('admin.accounts.openaiLogin.oauthClient.label') }}</label>
+            <select v-model="openAIWebRTClientId" class="input" data-testid="openai-web-rt-client-select">
+              <option value="">{{ t('admin.accounts.openaiLogin.oauthClient.selectRequired') }}</option>
+              <option v-for="option in openAIWebRTClientOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+            </select>
+            <p class="input-hint">{{ t('admin.accounts.openaiLogin.oauthClient.refreshHint') }}</p>
+          </div>
+        </template>
+        <template #codex-session-config>
+          <div v-if="isOpenAIWebCompatible" class="mb-4">
+            <label class="input-label">{{ t('admin.accounts.openaiLogin.oauthClient.label') }}</label>
+            <select v-model="openAIWebImportClientId" class="input" data-testid="openai-web-import-client-select">
+              <option value="">{{ t('admin.accounts.openaiLogin.oauthClient.automatic') }}</option>
+              <option v-for="option in openAIWebOAuthClientOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+            </select>
+            <p class="input-hint">{{ t('admin.accounts.openaiLogin.oauthClient.importHint') }}</p>
+          </div>
+        </template>
+        <template #manual-oauth>
+          <div
+            v-if="isOpenAIWebCompatible"
+            class="rounded-lg border border-blue-300 bg-white/80 p-4 dark:border-blue-600 dark:bg-gray-800/80"
+            data-testid="reauth-openai-web-oauth-client-field"
+          >
+            <div class="flex items-start gap-3">
+              <div
+                class="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-blue-600 text-xs font-bold text-white"
+              >
+                0
+              </div>
+              <div class="flex-1">
+                <label class="input-label">{{ t('admin.accounts.openaiLogin.oauthClient.label') }}</label>
+                <select
+                  :value="openAIWebOAuthClientId"
+                  class="input"
+                  data-testid="reauth-openai-web-oauth-client-select"
+                  @change="handleOpenAIWebOAuthClientChange"
+                >
+                  <option v-for="option in openAIWebOAuthClientOptions" :key="option.value" :value="option.value">
+                    {{ option.label }}
+                  </option>
+                </select>
+                <p class="input-hint">{{ openAIWebOAuthClientHint }}</p>
+              </div>
+            </div>
+          </div>
+        </template>
+        <template #email-otp-oauth>
+          <div class="space-y-4 rounded-lg border border-emerald-200 bg-emerald-50/60 p-4 dark:border-emerald-900/40 dark:bg-emerald-900/10">
+            <div v-if="isOpenAIWebCompatible" data-testid="reauth-openai-web-oauth-client-field">
+              <label class="input-label">{{ t('admin.accounts.openaiLogin.oauthClient.label') }}</label>
+              <select
+                :value="openAIWebOAuthClientId"
+                class="input"
+                data-testid="reauth-openai-web-oauth-client-select"
+                @change="handleOpenAIWebOAuthClientChange"
+              >
+                <option v-for="option in openAIWebOAuthClientOptions" :key="option.value" :value="option.value">
+                  {{ option.label }}
+                </option>
+              </select>
+              <p class="input-hint">{{ openAIWebOAuthClientHint }}</p>
+            </div>
+            <OpenAILoginCredentialFields v-if="oauthInputMethod === 'password_totp'" v-model="openAIPasswordCredentials" :presence="account?.credentials_status" existing />
+            <div v-if="oauthInputMethod !== 'password_totp'">
+              <label class="input-label">{{ t('admin.accounts.openaiLogin.mailProvider') }}</label>
+              <select
+                v-model.number="openAILoginProviderId"
+                class="input"
+                data-testid="reauth-openai-login-provider-select"
+                :disabled="openAILoginLoadingMail || openAILoginProviders.length === 0"
+              >
+                <option :value="null">{{ t('admin.accounts.openaiLogin.manualOtp.selectLabel') }}</option>
+                <option v-for="provider in openAILoginProviders" :key="provider.id" :value="provider.id">
+                  {{ provider.name }}
+                </option>
+              </select>
+            </div>
+            <div v-if="oauthInputMethod !== 'password_totp'">
+              <label class="input-label">{{ t('admin.accounts.openaiLogin.email') }}</label>
+              <OpenAILoginEmailCombobox
+                v-model="openAILoginEmailInput"
+                v-model:selected-mailbox-id="openAILoginMailboxId"
+                :mailboxes="openAILoginMailboxes"
+                :provider-type="selectedOpenAILoginProvider?.type"
+                :disabled="openAILoginLoadingMail"
+                input-test-id="reauth-openai-login-email-input"
+                option-test-id-prefix="reauth-openai-login-mailbox-option-"
+                @open="ensureOpenAILoginMailboxesLoaded"
+                @update:model-value="markOpenAILoginEmailManual"
+              />
+            </div>
+            <div v-if="isOpenAIWebCompatible || isOpenAIOAuthEmailOTP">
+              <label class="input-label">{{ oauthInputMethod === 'password_totp' ? t('admin.accounts.bulkReauth.loginProxy') : isOpenAIWebCompatible ? t('admin.accounts.openaiLogin.emailOtpProxy') : t('admin.accounts.openaiLogin.oauthProxy') }}</label>
+              <ProxySelector
+                :model-value="openAIEmailOtpProxyId"
+                :proxies="props.proxies"
+                :null-label="t('admin.accounts.openaiLogin.useAccountProxy')"
+                data-testid="reauth-openai-oauth-proxy-selector"
+                @update:model-value="handleOpenAIEmailOtpProxyUpdate"
+              />
+              <p class="input-hint">{{ oauthInputMethod === 'password_totp' ? t('admin.accounts.openaiLogin.passwordTotp.proxyHint') : isOpenAIWebCompatible ? t('admin.accounts.openaiLogin.emailOtpProxyHint') : t('admin.accounts.openaiLogin.oauthProxyHint') }}</p>
+            </div>
+            <div v-else>
+              <label class="input-label">{{ t('admin.accounts.openaiLogin.mailbox') }}</label>
+              <select
+                v-model="openAILoginMailboxSelectValue"
+                class="input"
+                data-testid="reauth-openai-login-mailbox-select"
+                :disabled="openAILoginLoadingMail || !openAILoginProviderId"
+                @focus="ensureOpenAILoginMailboxesLoaded"
+                @pointerdown="ensureOpenAILoginMailboxesLoaded"
+              >
+                <option value="">{{ t(openAILoginRequiresConfiguredMailbox ? 'admin.accounts.openaiLogin.selectMailbox' : 'admin.accounts.openaiLogin.customEmail') }}</option>
+                <option v-for="mailbox in openAILoginMailboxes" :key="mailbox.id" :value="mailbox.id">
+                  {{ mailbox.email || mailbox.mailbox }}
+                </option>
+              </select>
+              <p class="input-hint">{{ t(openAILoginRequiresConfiguredMailbox ? 'admin.accounts.openaiLogin.configuredMailboxSearchHint' : 'admin.accounts.openaiLogin.reauthAutoHint') }}</p>
+            </div>
+            <button
+              type="button"
+              :disabled="showOpenAILoginReauthFlow || (oauthInputMethod !== 'password_totp' && openAILoginRequiresConfiguredMailbox && (openAILoginLoadingMail || !matchedOpenAILoginMailbox))"
+              class="btn btn-primary w-full"
+              data-testid="reauth-openai-submit"
+              @click="isOpenAILogin ? handleOpenAILoginReauth() : handleOpenAIOAuthEmailOTPReauth()"
+            >
+              {{ t(oauthInputMethod === 'password_totp' ? 'admin.accounts.openaiLogin.passwordTotp.reauthButton' : 'admin.accounts.openaiLogin.reauthButton') }}
+            </button>
+          </div>
+        </template>
+      </OAuthAuthorizationFlow>
 
     </div>
 
@@ -151,6 +303,17 @@
         <button type="button" class="btn btn-secondary" @click="handleClose">
           {{ t('common.cancel') }}
         </button>
+        <div v-if="isOpenAIWeb" class="flex gap-2">
+          <button
+            type="button"
+            :disabled="openaiLogin.loading.value || showOpenAILoginConvertFlow"
+            class="btn btn-secondary"
+            data-testid="reauth-openai-login-convert-oauth"
+            @click="handleOpenAILoginConvertToOAuth"
+          >
+            {{ t('admin.accounts.openaiLogin.convertToOAuthButton') }}
+          </button>
+        </div>
         <button
           v-if="isManualInputMethod"
           type="button"
@@ -187,6 +350,25 @@
       </div>
     </template>
   </BaseDialog>
+
+  <OpenAILoginFlowLogModal
+    :show="showOpenAILoginConvertFlow"
+    mode="convert-to-oauth"
+    :payload="openAILoginConvertFlowPayload"
+    :account-id="account?.id ?? null"
+    @close="showOpenAILoginConvertFlow = false"
+    @completed="handleOpenAILoginConvertCompleted"
+  />
+
+  <OpenAILoginFlowLogModal
+    :show="showOpenAILoginReauthFlow"
+    :mode="openAILoginReauthFlowMode"
+    :payload="openAILoginReauthFlowPayload"
+    :account-id="account?.id ?? null"
+    :credentials-status="account?.credentials_status"
+    @close="showOpenAILoginReauthFlow = false"
+    @completed="handleOpenAILoginReauthCompleted"
+  />
 </template>
 
 <script setup lang="ts">
@@ -199,7 +381,14 @@ import {
   type AddMethod,
   type AuthInputMethod
 } from '@/composables/useAccountOAuth'
-import { useOpenAIOAuth } from '@/composables/useOpenAIOAuth'
+import {
+  OPENAI_WEB_CHATGPT_CLIENT_ID,
+  OPENAI_WEB_EXCEL_CLIENT_ID,
+  OPENAI_WEB_PLATFORM_CLIENT_ID,
+  useOpenAIOAuth,
+  type OpenAITokenInfo
+} from '@/composables/useOpenAIOAuth'
+import { useOpenAILogin } from '@/composables/useOpenAILogin'
 import { useGeminiOAuth } from '@/composables/useGeminiOAuth'
 import { useAntigravityOAuth } from '@/composables/useAntigravityOAuth'
 import { useGrokOAuth } from '@/composables/useGrokOAuth'
@@ -214,6 +403,16 @@ import type { Account, Proxy } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Icon from '@/components/icons/Icon.vue'
 import OAuthAuthorizationFlow from '@/components/account/OAuthAuthorizationFlow.vue'
+import OpenAILoginFlowLogModal from '@/components/admin/account/OpenAILoginFlowLogModal.vue'
+import OpenAILoginEmailCombobox from '@/components/account/OpenAILoginEmailCombobox.vue'
+import OpenAILoginCredentialFields from '@/components/account/OpenAILoginCredentialFields.vue'
+import { encodeOpenAILoginCredentials, type OpenAILoginCredentials } from '@/composables/useOpenAILogin'
+import ProxySelector from '@/components/common/ProxySelector.vue'
+import { isOpenAIWebAccount } from '@/utils/openaiWebAccount'
+import {
+  readStoredOpenAIEmailOtpOAuthProxyId,
+  writeStoredOpenAIEmailOtpOAuthProxyId
+} from '@/utils/openAIEmailOtpOAuthProxyStorage'
 
 // Type for exposed OAuthAuthorizationFlow component
 // Note: defineExpose automatically unwraps refs, so we use the unwrapped types
@@ -243,6 +442,7 @@ const { t } = useI18n()
 // OAuth composables
 const claudeOAuth = useAccountOAuth()
 const openaiOAuth = useOpenAIOAuth()
+const openaiLogin = useOpenAILogin()
 const geminiOAuth = useGeminiOAuth()
 const antigravityOAuth = useAntigravityOAuth()
 const grokOAuth = useGrokOAuth()
@@ -253,10 +453,87 @@ const oauthFlowRef = ref<OAuthFlowExposed | null>(null)
 // State
 const addMethod = ref<AddMethod>('oauth')
 const geminiOAuthType = ref<'code_assist' | 'google_one' | 'ai_studio'>('code_assist')
+const openAILoginProviders = ref<MailProvider[]>([])
+const openAILoginMailboxes = ref<Mailbox[]>([])
+const openAILoginMailboxesLoadedProviderId = ref<number | null>(null)
+const openAILoginProviderId = ref<number | null>(null)
+const openAILoginMailboxId = ref<number | null>(null)
+const openAILoginEmailInput = ref('')
+const openAILoginProxyId = ref<number | null>(null)
+const openAIOAuthLoginProxyId = ref<number | null>(null)
+const openAILoginLoadingMail = ref(false)
+const openAILoginMailRequestSeq = ref(0)
+const openAILoginAutoFilledEmailInput = ref('')
+type OpenAILoginEmailInputSource = 'empty' | 'account' | 'mailbox' | 'manual'
+const openAILoginEmailInputSource = ref<OpenAILoginEmailInputSource>('empty')
+const oauthInputMethod = ref<AuthInputMethod>('manual')
+const openAIWebOAuthClientId = ref(OPENAI_WEB_PLATFORM_CLIENT_ID)
+const openAIWebRTClientId = ref('')
+const openAIWebImportClientId = ref('')
+const showOpenAILoginConvertFlow = ref(false)
+const openAILoginConvertFlowPayload = ref<Record<string, unknown> | null>(null)
+const showOpenAILoginReauthFlow = ref(false)
+const openAIPasswordCredentials = ref<OpenAILoginCredentials>({ totp_mode: 'auto' })
+watch(showOpenAILoginReauthFlow, (show) => {
+  if (!show) {
+    openAIPasswordCredentials.value = { email: openAIPasswordCredentials.value.email, totp_mode: 'auto' }
+    openAILoginReauthFlowPayload.value = null
+  }
+})
+const openAILoginReauthFlowPayload = ref<Record<string, unknown> | null>(null)
+
 
 // Computed - check platform
 const isOpenAI = computed(() => props.account?.platform === 'openai')
-const isOpenAILike = computed(() => isOpenAI.value)
+const isOpenAIWeb = computed(() => props.account?.platform === 'openai' && props.account?.type === 'web')
+const isOpenAILogin = computed(() => isOpenAIWebAccount(props.account))
+const isOpenAILike = computed(() => isOpenAI.value && props.account?.type === 'oauth')
+const isOpenAIWebCompatible = isOpenAIWeb
+const isOpenAIReauthWithOAuthMethods = computed(() => isOpenAILike.value || isOpenAIWebCompatible.value)
+const savedOpenAIClientId = computed(() => {
+  const creds = (props.account?.credentials || {}) as Record<string, unknown>
+  const session = creds.session && typeof creds.session === 'object' && !Array.isArray(creds.session)
+    ? creds.session as Record<string, unknown>
+    : {}
+  const clientId = [creds.client_id, session.client_id].find(
+    (value): value is string => typeof value === 'string' && [OPENAI_WEB_PLATFORM_CLIENT_ID, OPENAI_WEB_CHATGPT_CLIENT_ID, OPENAI_WEB_EXCEL_CLIENT_ID].includes(value.trim())
+  )
+  return clientId?.trim() || ''
+})
+const openAIWebOAuthClientOptions = computed(() => [
+  { value: OPENAI_WEB_EXCEL_CLIENT_ID, label: t('admin.accounts.openaiLogin.oauthClient.excel') },
+  { value: OPENAI_WEB_PLATFORM_CLIENT_ID, label: t('admin.accounts.openaiLogin.oauthClient.platform') },
+  { value: OPENAI_WEB_CHATGPT_CLIENT_ID, label: t('admin.accounts.openaiLogin.oauthClient.chatgpt') }
+])
+const openAIWebOAuthClientHint = computed(() =>
+  openAIWebOAuthClientId.value === OPENAI_WEB_EXCEL_CLIENT_ID
+    ? t('admin.accounts.openaiLogin.oauthClient.excelHint')
+    : openAIWebOAuthClientId.value === OPENAI_WEB_CHATGPT_CLIENT_ID
+      ? t('admin.accounts.openaiLogin.oauthClient.chatgptHint')
+      : t('admin.accounts.openaiLogin.oauthClient.platformHint')
+)
+const openAIWebRTClientOptions = computed(() =>
+  openAIWebOAuthClientOptions.value.filter(option => option.value !== OPENAI_WEB_CHATGPT_CLIENT_ID)
+)
+const oauthAccountContextKey = computed(() => [
+  props.account?.id ?? 'none',
+  props.account?.platform ?? 'none',
+  props.account?.type ?? 'none',
+  isOpenAIWebCompatible.value ? 'web-compatible' : 'other'
+].join(':'))
+const oauthFlowKey = computed(() => (
+  isOpenAIWebCompatible.value
+    ? `openai-web:${oauthAccountContextKey.value}:${openAIWebOAuthClientId.value}`
+    : `oauth:${oauthAccountContextKey.value}`
+))
+const isOpenAIOAuthEmailOTP = computed(() => isOpenAI.value && (oauthInputMethod.value === 'email_otp_oauth' || oauthInputMethod.value === 'password_totp'))
+const openAIEmailOtpAuthLabel = computed(() =>
+  isOpenAIWebCompatible.value ? t('admin.accounts.openaiLogin.emailOtp') : ''
+)
+const openAIEmailOtpProxyId = computed(() =>
+  isOpenAILogin.value ? openAILoginProxyId.value : openAIOAuthLoginProxyId.value
+)
+const openAILoginReauthFlowMode = computed(() => isOpenAILike.value ? 'reauthorize-oauth' : 'reauthorize')
 const isGemini = computed(() => props.account?.platform === 'gemini')
 const isAnthropic = computed(() => props.account?.platform === 'anthropic')
 const isAntigravity = computed(() => props.account?.platform === 'antigravity')
@@ -277,30 +554,77 @@ const grokInitialInputMethod = computed<AuthInputMethod>(() => {
   return 'sso_cookie'
 })
 
+function toNullableNumber(value: unknown) {
+  const num = Number(value)
+  return Number.isFinite(num) && num > 0 ? num : null
+}
+
+function looksLikeEmail(value: string) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim())
+}
+
+function extractAccountEmail(account: Account | null) {
+  const creds = (account?.credentials || {}) as Record<string, unknown>
+  const credentialEmail = typeof creds.email === 'string' ? creds.email.trim() : ''
+  if (credentialEmail) return credentialEmail
+  const accountName = account?.name?.trim() || ''
+  return looksLikeEmail(accountName) ? accountName : ''
+}
+
+function extractOpenAIPasswordLoginEmail(account: Account | null) {
+  const credentials = account?.credentials || {}
+  const session = credentials.session as Record<string, unknown> | undefined
+  // Login inputs may be newer than the last authorized identity.
+  for (const value of [credentials.email, session?.email, credentials.authorized_email]) {
+    if (typeof value === 'string' && value.trim()) return value.trim()
+  }
+  return extractAccountEmail(account)
+}
+
+function mailboxEmail(mailbox: Mailbox) {
+  return mailbox.email || mailbox.mailbox || ''
+}
+
+function restoreStoredOpenAIEmailOtpProxySelection() {
+  const storedProxyId = readStoredOpenAIEmailOtpOAuthProxyId()
+  const restoredProxyId = storedProxyId && props.proxies.some((proxy) => proxy.id === storedProxyId)
+    ? storedProxyId
+    : null
+  if (isOpenAILogin.value) {
+    openAILoginProxyId.value = restoredProxyId
+    return
+  }
+  openAIOAuthLoginProxyId.value = restoredProxyId
+}
+
+const OPENAI_MOBILE_RT_CLIENT_ID = 'app_LlGpXReQgckcGGUo2JrYvtJK'
+
 // Computed - current OAuth state based on platform
 const currentAuthUrl = computed(() => {
-  if (isOpenAILike.value) return openaiOAuth.authUrl.value
+  if (isOpenAIReauthWithOAuthMethods.value) return openaiOAuth.authUrl.value
   if (isGemini.value) return geminiOAuth.authUrl.value
   if (isAntigravity.value) return antigravityOAuth.authUrl.value
   if (isGrok.value) return grokOAuth.authUrl.value
   return claudeOAuth.authUrl.value
 })
 const currentSessionId = computed(() => {
-  if (isOpenAILike.value) return openaiOAuth.sessionId.value
+  if (isOpenAIReauthWithOAuthMethods.value) return openaiOAuth.sessionId.value
   if (isGemini.value) return geminiOAuth.sessionId.value
   if (isAntigravity.value) return antigravityOAuth.sessionId.value
   if (isGrok.value) return grokOAuth.sessionId.value
   return claudeOAuth.sessionId.value
 })
 const currentLoading = computed(() => {
-  if (isOpenAILike.value) return openaiOAuth.loading.value
+  if (isOpenAIReauthWithOAuthMethods.value) return openaiOAuth.loading.value
+  if (isOpenAILogin.value) return openaiLogin.loading.value
   if (isGemini.value) return geminiOAuth.loading.value
   if (isAntigravity.value) return antigravityOAuth.loading.value
   if (isGrok.value) return grokOAuth.loading.value
   return claudeOAuth.loading.value
 })
 const currentError = computed(() => {
-  if (isOpenAILike.value) return openaiOAuth.error.value
+  if (isOpenAIReauthWithOAuthMethods.value) return openaiOAuth.error.value
+  if (isOpenAILogin.value) return openaiLogin.error.value
   if (isGemini.value) return geminiOAuth.error.value
   if (isAntigravity.value) return antigravityOAuth.error.value
   if (isGrok.value) return grokOAuth.error.value
@@ -330,7 +654,65 @@ const canExchangeCode = computed(() => {
   return authCode.trim() && sessionId && !loading
 })
 
+const openAILoginMailboxSelectValue = computed({
+  get: () => openAILoginMailboxId.value?.toString() ?? '',
+  set: (value: string | number) => {
+    const mailboxId = toNullableNumber(value)
+    openAILoginMailboxId.value = mailboxId
+    if (!mailboxId) return
+
+    const selectedMailbox = openAILoginMailboxes.value.find((mailbox) => mailbox.id === mailboxId)
+    const email = selectedMailbox ? mailboxEmail(selectedMailbox) : ''
+    if (email) {
+      openAILoginEmailInput.value = email
+      openAILoginAutoFilledEmailInput.value = ''
+      openAILoginEmailInputSource.value = 'mailbox'
+    }
+  }
+})
+
+function setOpenAIWebOAuthClient(clientId: string) {
+  if (
+    clientId === OPENAI_WEB_CHATGPT_CLIENT_ID &&
+    (oauthInputMethod.value === 'refresh_token' || oauthInputMethod.value === 'mobile_refresh_token')
+  ) {
+    oauthInputMethod.value = 'manual'
+  }
+  if (clientId === openAIWebOAuthClientId.value) return
+
+  openaiOAuth.resetState()
+  openAIWebOAuthClientId.value = clientId
+}
+
+function handleOpenAIWebOAuthClientChange(event: Event) {
+  setOpenAIWebOAuthClient((event.target as HTMLSelectElement).value)
+}
+
+function syncOpenAIWebOAuthClientFromAccount() {
+  openAIWebRTClientId.value = [OPENAI_WEB_PLATFORM_CLIENT_ID, OPENAI_WEB_EXCEL_CLIENT_ID].includes(savedOpenAIClientId.value)
+    ? savedOpenAIClientId.value : ''
+  openAIWebImportClientId.value = ''
+  setOpenAIWebOAuthClient(
+    [OPENAI_WEB_CHATGPT_CLIENT_ID, OPENAI_WEB_EXCEL_CLIENT_ID].includes(savedOpenAIClientId.value)
+      ? savedOpenAIClientId.value
+      : OPENAI_WEB_PLATFORM_CLIENT_ID
+  )
+}
+
 // Watchers
+watch(
+  oauthAccountContextKey,
+  (newContextKey, oldContextKey) => {
+    if (oldContextKey !== undefined && newContextKey !== oldContextKey) {
+      openaiOAuth.resetState()
+      showOpenAILoginReauthFlow.value = false
+      openAILoginReauthFlowPayload.value = null
+    }
+    syncOpenAIWebOAuthClientFromAccount()
+  },
+  { immediate: true }
+)
+
 watch(
   () => props.show,
   (newVal) => {
@@ -341,6 +723,23 @@ watch(
         (props.account.type === 'oauth' || props.account.type === 'setup-token')
       ) {
         addMethod.value = props.account.type as AddMethod
+      }
+      if (isOpenAIReauthWithOAuthMethods.value) {
+        syncOpenAIWebOAuthClientFromAccount()
+        const credentials = (props.account.credentials || {}) as Record<string, unknown>
+        const credentialEmail = typeof credentials.email === 'string' ? credentials.email.trim() : ''
+        const accountEmail = extractAccountEmail(props.account)
+        openAILoginProviderId.value = toNullableNumber(credentials.mail_provider_id)
+        openAILoginMailboxId.value = toNullableNumber(credentials.mailbox_id)
+        openAILoginMailboxesLoadedProviderId.value = null
+        openAILoginMailboxes.value = []
+        openAILoginEmailInput.value = credentialEmail || accountEmail
+        openAILoginAutoFilledEmailInput.value = openAILoginEmailInput.value && !credentialEmail ? openAILoginEmailInput.value : ''
+        openAILoginEmailInputSource.value = openAILoginAutoFilledEmailInput.value ? 'account' : (openAILoginEmailInput.value ? 'manual' : 'empty')
+        openAILoginProxyId.value = null
+        openAIOAuthLoginProxyId.value = null
+        restoreStoredOpenAIEmailOtpProxySelection()
+        void loadOpenAILoginProviders()
       }
       if (isGemini.value) {
         const creds = (props.account.credentials || {}) as Record<string, unknown>
@@ -354,15 +753,103 @@ watch(
     } else {
       resetState()
     }
-  }
+  },
+  { immediate: true }
 )
 
+watch(
+  [() => props.show, oauthAccountContextKey],
+  ([show]) => {
+    openAIPasswordCredentials.value = {
+      email: show && isOpenAIReauthWithOAuthMethods.value
+        ? extractOpenAIPasswordLoginEmail(props.account) || undefined
+        : undefined,
+      totp_mode: 'auto'
+    }
+  },
+  { immediate: true }
+)
+
+function markOpenAILoginEmailManual() {
+  openAILoginEmailInputSource.value = openAILoginEmailInput.value.trim() ? 'manual' : 'empty'
+}
+
+function restoreOpenAILoginEmailAfterMailboxProviderChange() {
+  if (openAILoginEmailInputSource.value !== 'mailbox') return
+  const accountName = props.account?.name?.trim() || ''
+  if (looksLikeEmail(accountName)) {
+    openAILoginEmailInput.value = accountName
+    openAILoginAutoFilledEmailInput.value = accountName
+    openAILoginEmailInputSource.value = 'account'
+    return
+  }
+  openAILoginEmailInput.value = ''
+  openAILoginAutoFilledEmailInput.value = ''
+  openAILoginEmailInputSource.value = 'empty'
+}
+
+function applyAccountNameAsOpenAIEmail() {
+  if (!isOpenAILoginMailContextActive()) return
+  const accountName = props.account?.name?.trim() || ''
+  if (!looksLikeEmail(accountName)) return
+  const currentEmail = openAILoginEmailInput.value.trim()
+  if (currentEmail && openAILoginEmailInputSource.value !== 'account') return
+  openAILoginEmailInput.value = accountName
+  openAILoginAutoFilledEmailInput.value = accountName
+  openAILoginEmailInputSource.value = 'account'
+  openAILoginMailboxId.value = null
+}
+
+watch([() => props.account?.name, () => props.show, oauthInputMethod], () => {
+  applyAccountNameAsOpenAIEmail()
+})
+
+watch(openAILoginProviderId, async (providerId, oldProviderId) => {
+  const oldProviderStillAvailable = openAILoginProviders.value.some((provider) => provider.id === oldProviderId)
+  if (oldProviderId !== undefined && oldProviderId !== null && providerId !== oldProviderId && oldProviderStillAvailable) {
+    openAILoginMailboxId.value = null
+    restoreOpenAILoginEmailAfterMailboxProviderChange()
+  }
+  openAILoginMailboxes.value = []
+  openAILoginMailboxesLoadedProviderId.value = null
+})
+
+watch(openAILoginMailboxId, (mailboxId) => {
+  const mailbox = openAILoginMailboxes.value.find((item) => item.id === mailboxId)
+  if (!mailbox) return
+  const email = mailboxEmail(mailbox)
+  if (!email) return
+  openAILoginEmailInput.value = email
+  openAILoginAutoFilledEmailInput.value = ''
+  openAILoginEmailInputSource.value = 'mailbox'
+})
+
 // Methods
-const resetState = () => {
+function resetState() {
   addMethod.value = 'oauth'
   geminiOAuthType.value = 'code_assist'
+  openAILoginProviders.value = []
+  openAILoginMailboxes.value = []
+  openAILoginMailboxesLoadedProviderId.value = null
+  openAILoginProviderId.value = null
+  openAILoginMailboxId.value = null
+  openAILoginEmailInput.value = ''
+  openAILoginAutoFilledEmailInput.value = ''
+  openAILoginEmailInputSource.value = 'empty'
+  openAILoginProxyId.value = null
+  openAIOAuthLoginProxyId.value = null
+  openAILoginMailRequestSeq.value++
+  openAILoginLoadingMail.value = false
+  oauthInputMethod.value = 'manual'
+  openAIPasswordCredentials.value = { totp_mode: 'auto' }
+  openAIWebOAuthClientId.value = OPENAI_WEB_PLATFORM_CLIENT_ID
+  showOpenAILoginConvertFlow.value = false
+  openAILoginConvertFlowPayload.value = null
+  showOpenAILoginReauthFlow.value = false
+  openAILoginReauthFlowPayload.value = null
   claudeOAuth.resetState()
   openaiOAuth.resetState()
+  openaiLogin.reset()
   geminiOAuth.resetState()
   antigravityOAuth.resetState()
   grokOAuth.resetState()
@@ -373,10 +860,214 @@ const handleClose = () => {
   emit('close')
 }
 
+function isOpenAILoginMailContextActive() {
+  return props.show && isOpenAI.value
+}
+
+async function loadOpenAILoginProviders() {
+  const requestSeq = ++openAILoginMailRequestSeq.value
+  openAILoginLoadingMail.value = true
+  try {
+    const providers = await listMailProviders()
+    if (requestSeq !== openAILoginMailRequestSeq.value || !isOpenAILoginMailContextActive()) return
+    openAILoginProviders.value = providers.filter((provider) => provider.enabled !== false)
+    if (
+      openAILoginProviderId.value &&
+      !openAILoginProviders.value.some((provider) => provider.id === openAILoginProviderId.value)
+    ) {
+      openAILoginProviderId.value = null
+      openAILoginMailboxId.value = null
+      openAILoginMailboxes.value = []
+      openAILoginMailboxesLoadedProviderId.value = null
+    }
+    if (!openAILoginProviderId.value && openAILoginProviders.value.length > 0) {
+      openAILoginProviderId.value = openAILoginProviders.value[0].id
+    }
+  } catch (error: any) {
+    if (requestSeq !== openAILoginMailRequestSeq.value || !isOpenAILoginMailContextActive()) return
+    openAILoginProviders.value = []
+    appStore.showError(error.response?.data?.message || error.response?.data?.detail || error.message || t('admin.accounts.openaiLogin.loadProvidersFailed'))
+  } finally {
+    if (requestSeq === openAILoginMailRequestSeq.value) {
+      openAILoginLoadingMail.value = false
+    }
+  }
+}
+
+async function loadOpenAILoginMailboxes(providerId: number) {
+  const requestSeq = ++openAILoginMailRequestSeq.value
+  openAILoginLoadingMail.value = true
+  try {
+    const mailboxes = await listMailProviderMailboxes(providerId)
+    if (requestSeq !== openAILoginMailRequestSeq.value || !isOpenAILoginMailContextActive() || openAILoginProviderId.value !== providerId) return
+    const providerType = openAILoginProviders.value.find(provider => provider.id === providerId)?.type
+    openAILoginMailboxes.value = mailboxes.filter(mailbox => isLoginMailboxEligible(mailbox, providerType, props.account?.id))
+    openAILoginMailboxesLoadedProviderId.value = providerId
+  } catch (error: any) {
+    if (requestSeq !== openAILoginMailRequestSeq.value || !isOpenAILoginMailContextActive() || openAILoginProviderId.value !== providerId) return
+    openAILoginMailboxes.value = []
+    openAILoginMailboxesLoadedProviderId.value = null
+    appStore.showError(error.response?.data?.message || error.response?.data?.detail || error.message || t('admin.accounts.openaiLogin.loadMailboxesFailed'))
+  } finally {
+    if (requestSeq === openAILoginMailRequestSeq.value) {
+      openAILoginLoadingMail.value = false
+    }
+  }
+}
+
+function ensureOpenAILoginMailboxesLoaded() {
+  const providerId = openAILoginProviderId.value
+  if (!providerId || openAILoginMailboxesLoadedProviderId.value === providerId) return
+  void loadOpenAILoginMailboxes(providerId)
+}
+
+const handleOAuthInputMethodUpdate = (method: AuthInputMethod) => {
+  oauthInputMethod.value = method
+}
+
+const handleOpenAIEmailOtpProxyUpdate = (proxyId: number | null) => {
+  writeStoredOpenAIEmailOtpOAuthProxyId(proxyId)
+  if (isOpenAILogin.value) {
+    openAILoginProxyId.value = proxyId
+    return
+  }
+  openAIOAuthLoginProxyId.value = proxyId
+}
+
+function buildOpenAIReauthCredentials(
+  tokenInfo: OpenAITokenInfo,
+  options: { fallbackRefreshToken?: string; clientId?: string } = {}
+) {
+  const isWeb = isOpenAIWebCompatible.value
+  // Web applies a credential patch. Shadow credentials contain row-local routing settings.
+  const existingCredentials = isWeb || props.account?.parent_account_id != null ? {} : props.account?.credentials
+  const freshCredentials = openaiOAuth.buildCredentials(tokenInfo)
+  const credentials = isWeb
+    ? Object.fromEntries(Object.entries(freshCredentials).filter(([, value]) =>
+        value != null && (typeof value !== 'string' || value.trim().length > 0)
+      ))
+    : { ...existingCredentials, ...freshCredentials }
+  const returnedRefreshToken = isWeb ? credentials.refresh_token : tokenInfo.refresh_token
+  if (!returnedRefreshToken && options.fallbackRefreshToken) {
+    credentials.refresh_token = options.fallbackRefreshToken
+  }
+  if (options.clientId) {
+    credentials.client_id = options.clientId
+  }
+  return credentials
+}
+
+async function updateOpenAIOAuthAccount(credentials: Record<string, unknown>, extra?: Record<string, unknown>) {
+  if (!props.account) return
+  const updated = isOpenAIWebCompatible.value
+    ? await updateOpenAIWebAccount(credentials, extra)
+    : await adminAPI.accounts.applyOAuthCredentials(props.account.id, {
+        type: 'oauth',
+        credentials,
+        extra
+      })
+  appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
+  emit('reauthorized', updated)
+  handleClose()
+}
+
+async function updateOpenAIWebAccount(credentials: Record<string, unknown>, extra?: Record<string, unknown>): Promise<Account> {
+  if (!props.account) throw new Error('Account is required')
+  return adminAPI.accounts.applyOAuthCredentials(props.account.id, {
+    type: 'web',
+    credentials,
+    ...(extra ? { extra } : {})
+  })
+}
+
+const handleOpenAILoginConvertToOAuth = () => {
+  if (!props.account || !isOpenAIWeb.value) return
+  openAILoginConvertFlowPayload.value = {
+    proxy_id: props.account.proxy_id ?? null
+  }
+  showOpenAILoginConvertFlow.value = true
+}
+
+const handleOpenAILoginConvertCompleted = (account: Account) => {
+  showOpenAILoginConvertFlow.value = false
+  emit('reauthorized', account)
+  handleClose()
+}
+
+const handleOpenAILoginReauth = () => {
+  if (!props.account || !isOpenAILogin.value) return
+
+  const passwordLogin = oauthInputMethod.value === 'password_totp'
+  if (!passwordLogin && openAILoginRequiresConfiguredMailbox.value && !matchedOpenAILoginMailbox.value) {
+    appStore.showError(t('admin.accounts.openaiLogin.configuredMailboxRequired'))
+    return
+  }
+  const mailboxId = !passwordLogin && openAILoginRequiresConfiguredMailbox.value
+    ? matchedOpenAILoginMailbox.value?.id : openAILoginMailboxId.value
+  const email = passwordLogin ? openAIPasswordCredentials.value.email?.trim()
+    : openAILoginRequiresConfiguredMailbox.value ? matchedOpenAILoginMailbox.value?.email : openAILoginEmailInput.value.trim()
+  if (!email && !passwordLogin) {
+    openaiLogin.error.value = t('admin.accounts.openaiLogin.emailRequired')
+    appStore.showError(openaiLogin.error.value)
+    return
+  }
+
+  openAILoginReauthFlowPayload.value = {
+    ...(passwordLogin ? encodeOpenAILoginCredentials(openAIPasswordCredentials.value) : {}),
+    email,
+    ...(openAILoginProviderId.value ? { mail_provider_id: openAILoginProviderId.value } : {}),
+    ...(mailboxId ? { mailbox_id: mailboxId } : {}),
+    ...(openAILoginProxyId.value ? { oauth_proxy_id: openAILoginProxyId.value } : {}),
+    ...(isOpenAIWebCompatible.value ? { client_id: openAIWebOAuthClientId.value } : {})
+  }
+  showOpenAILoginReauthFlow.value = true
+}
+
+const handleOpenAILoginReauthCompleted = (account: Account) => {
+  showOpenAILoginReauthFlow.value = false
+  appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
+  emit('reauthorized', account)
+  handleClose()
+}
+
+const handleOpenAIOAuthEmailOTPReauth = () => {
+  if (!props.account || !isOpenAIOAuthEmailOTP.value) return
+
+  const passwordLogin = oauthInputMethod.value === 'password_totp'
+  if (!passwordLogin && openAILoginRequiresConfiguredMailbox.value && !matchedOpenAILoginMailbox.value) {
+    appStore.showError(t('admin.accounts.openaiLogin.configuredMailboxRequired'))
+    return
+  }
+  const mailboxId = !passwordLogin && openAILoginRequiresConfiguredMailbox.value
+    ? matchedOpenAILoginMailbox.value?.id : openAILoginMailboxId.value
+  const email = passwordLogin ? openAIPasswordCredentials.value.email?.trim()
+    : openAILoginRequiresConfiguredMailbox.value ? matchedOpenAILoginMailbox.value?.email : openAILoginEmailInput.value.trim()
+  if (!email && !passwordLogin) {
+    openaiLogin.error.value = t('admin.accounts.openaiLogin.emailRequired')
+    appStore.showError(openaiLogin.error.value)
+    return
+  }
+
+  openAILoginReauthFlowPayload.value = {
+    ...(passwordLogin ? encodeOpenAILoginCredentials(openAIPasswordCredentials.value) : {}),
+    email,
+    ...(openAILoginProviderId.value ? { mail_provider_id: openAILoginProviderId.value } : {}),
+    ...(mailboxId ? { mailbox_id: mailboxId } : {}),
+    ...(openAIOAuthLoginProxyId.value ? { oauth_proxy_id: openAIOAuthLoginProxyId.value } : {}),
+    ...(isOpenAIWebCompatible.value ? { client_id: openAIWebOAuthClientId.value } : {})
+  }
+  showOpenAILoginReauthFlow.value = true
+}
+
 const handleGenerateUrl = async () => {
   if (!props.account) return
 
-  if (isOpenAILike.value) {
+  if (isOpenAIWebCompatible.value) {
+    await openaiOAuth.generateOpenAIWebAuthUrl({
+      proxyId: props.account.proxy_id,
+      clientId: openAIWebOAuthClientId.value
+    })
+  } else if (isOpenAILike.value) {
     await openaiOAuth.generateAuthUrl(props.account.proxy_id)
   } else if (isGemini.value) {
     const creds = (props.account.credentials || {}) as Record<string, unknown>
@@ -392,13 +1083,168 @@ const handleGenerateUrl = async () => {
   }
 }
 
+const handleValidateRefreshToken = async (refreshTokenInput: string) => {
+  if (!props.account) return
+  if (isGrok.value) {
+    await handleGrokValidateRefreshToken(refreshTokenInput)
+    return
+  }
+
+  const refreshToken = refreshTokenInput
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)[0]
+  if (!refreshToken) return
+
+  if (isOpenAIReauthWithOAuthMethods.value) {
+    if (isOpenAIWebCompatible.value && ![OPENAI_WEB_PLATFORM_CLIENT_ID, OPENAI_WEB_EXCEL_CLIENT_ID].includes(openAIWebRTClientId.value)) return
+    const clientId = isOpenAIWebCompatible.value ? openAIWebRTClientId.value : undefined
+    const tokenInfo = await openaiOAuth.validateRefreshToken(refreshToken, props.account.proxy_id, clientId)
+    if (!tokenInfo) return
+
+    const credentials = buildOpenAIReauthCredentials(tokenInfo, {
+      fallbackRefreshToken: refreshToken,
+      clientId
+    })
+    const extra = openaiOAuth.buildExtraInfo(tokenInfo) as Record<string, unknown>
+
+    try {
+      await updateOpenAIOAuthAccount(credentials, extra)
+    } catch (error: any) {
+      openaiOAuth.error.value = error.response?.data?.detail || t('admin.accounts.oauth.authFailed')
+      appStore.showError(openaiOAuth.error.value)
+    }
+    return
+  }
+
+  if (isAntigravity.value) {
+    const tokenInfo = await antigravityOAuth.validateRefreshToken(refreshToken, props.account.proxy_id, antigravityRequestMode.value)
+    if (!tokenInfo) return
+    try {
+      const updated = await adminAPI.accounts.applyOAuthCredentials(props.account.id, {
+        type: 'oauth',
+        credentials: antigravityOAuth.buildCredentials(tokenInfo, refreshToken)
+      })
+      appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
+      emit('reauthorized', updated)
+      handleClose()
+    } catch (error: any) {
+      antigravityOAuth.error.value = error.response?.data?.detail || t('admin.accounts.oauth.authFailed')
+      appStore.showError(antigravityOAuth.error.value)
+    }
+    return
+  }
+}
+
+const handleOpenAIValidateMobileRefreshToken = async (refreshTokenInput: string) => {
+  if (!props.account || !isOpenAIReauthWithOAuthMethods.value) return
+  const refreshToken = refreshTokenInput.trim()
+  if (!refreshToken) return
+
+  const tokenInfo = await openaiOAuth.validateRefreshToken(
+    refreshToken,
+    props.account.proxy_id,
+    OPENAI_MOBILE_RT_CLIENT_ID
+  )
+  if (!tokenInfo) return
+
+  const credentials = buildOpenAIReauthCredentials(tokenInfo, {
+    fallbackRefreshToken: refreshToken,
+    clientId: OPENAI_MOBILE_RT_CLIENT_ID
+  })
+  const extra = openaiOAuth.buildExtraInfo(tokenInfo) as Record<string, unknown>
+
+  try {
+    await updateOpenAIOAuthAccount(credentials, extra)
+  } catch (error: any) {
+    openaiOAuth.error.value = error.response?.data?.detail || t('admin.accounts.oauth.authFailed')
+    appStore.showError(openaiOAuth.error.value)
+  }
+}
+
+const handleOpenAIImportCodexSession = async (content: string) => {
+  if (!props.account || !isOpenAI.value) return
+  const trimmed = content.trim()
+  if (!trimmed) {
+    openaiOAuth.error.value = t('admin.accounts.oauth.openai.codexSessionEmpty')
+    return
+  }
+  openaiOAuth.loading.value = true
+  openaiOAuth.error.value = ''
+  try {
+    const result = await adminAPI.accounts.importCodexSession({
+      account_id: props.account.id,
+      content: trimmed,
+      type: isOpenAIWebCompatible.value ? 'web' : 'oauth',
+      ...(isOpenAIWebCompatible.value && openAIWebImportClientId.value ? { client_id: openAIWebImportClientId.value } : {}),
+      name: props.account.name,
+      proxy_id: props.account.proxy_id,
+      update_existing: true
+    })
+
+    const warnings = (result.warnings || []).map((item) => `#${item.index}: ${item.message}`).join('\n')
+    if (warnings) appStore.showWarning(warnings)
+    if (result.failed === 0 && result.updated > 0) {
+      const updatedAccount = { ...props.account, status: 'active', error_message: '' } as Account
+      appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
+      emit('reauthorized', updatedAccount)
+      handleClose()
+      return
+    }
+
+    const errors = (result.errors || []).map((item) => `#${item.index}: ${item.message}`).join('\n')
+    openaiOAuth.error.value = errors || t('admin.accounts.oauth.openai.codexSessionImportFailed')
+    appStore.showError(openaiOAuth.error.value)
+  } catch (error: any) {
+    openaiOAuth.error.value =
+      error.response?.data?.detail ||
+      error.response?.data?.message ||
+      error.message ||
+      t('admin.accounts.oauth.openai.codexSessionImportFailed')
+    appStore.showError(openaiOAuth.error.value)
+  } finally {
+    openaiOAuth.loading.value = false
+  }
+}
+
+const handleOpenAIImportCodexPAT = async (accessToken: string) => {
+  if (!props.account || !isOpenAI.value) return
+  const trimmed = accessToken.trim()
+  if (!trimmed) {
+    openaiOAuth.error.value = t('admin.accounts.oauth.openai.codexPatEmpty')
+    return
+  }
+
+  openaiOAuth.loading.value = true
+  openaiOAuth.error.value = ''
+  try {
+    const updated = await adminAPI.accounts.createOpenAICodexPAT({
+      account_id: props.account.id,
+      access_token: trimmed,
+      proxy_id: props.account.proxy_id
+    })
+    appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
+    emit('reauthorized', updated)
+    handleClose()
+  } catch (error: any) {
+    openaiOAuth.error.value =
+      error.response?.data?.detail ||
+      error.response?.data?.message ||
+      error.message ||
+      t('admin.accounts.oauth.openai.codexPatImportFailed')
+    appStore.showError(openaiOAuth.error.value)
+  } finally {
+    openaiOAuth.loading.value = false
+  }
+}
+
 const handleExchangeCode = async () => {
   if (!props.account) return
 
   const authCode = oauthFlowRef.value?.authCode || ''
   if (!authCode.trim()) return
 
-  if (isOpenAILike.value) {
+  if (isOpenAIReauthWithOAuthMethods.value) {
     // OpenAI OAuth flow
     const oauthClient = openaiOAuth
     const sessionId = oauthClient.sessionId.value
@@ -410,6 +1256,28 @@ const handleExchangeCode = async () => {
       return
     }
 
+    if (isOpenAIWebCompatible.value) {
+      try {
+        const updatedAccount = await oauthClient.exchangeOpenAIWebAuthCode(
+          props.account.id,
+          authCode.trim(),
+          sessionId,
+          stateToUse,
+          props.account.proxy_id,
+          openAIWebOAuthClientId.value
+        )
+        if (!updatedAccount) return
+
+        appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
+        emit('reauthorized', updatedAccount as Account)
+        handleClose()
+      } catch (error: any) {
+        oauthClient.error.value = error.response?.data?.detail || t('admin.accounts.oauth.authFailed')
+        appStore.showError(oauthClient.error.value)
+      }
+      return
+    }
+
     const tokenInfo = await oauthClient.exchangeAuthCode(
       authCode.trim(),
       sessionId,
@@ -418,20 +1286,11 @@ const handleExchangeCode = async () => {
     )
     if (!tokenInfo) return
 
-    // Build credentials and extra info
-    const credentials = oauthClient.buildCredentials(tokenInfo)
-    const extra = oauthClient.buildExtraInfo(tokenInfo)
+    const credentials = buildOpenAIReauthCredentials(tokenInfo)
+    const extra = oauthClient.buildExtraInfo(tokenInfo) as Record<string, unknown>
 
     try {
-      const updatedAccount = await adminAPI.accounts.applyOAuthCredentials(props.account.id, {
-        type: 'oauth',
-        credentials,
-        extra
-      })
-
-      appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
-      emit('reauthorized', updatedAccount)
-      handleClose()
+      await updateOpenAIOAuthAccount(credentials, extra)
     } catch (error: any) {
       oauthClient.error.value = error.response?.data?.detail || t('admin.accounts.oauth.authFailed')
       appStore.showError(oauthClient.error.value)
@@ -631,74 +1490,6 @@ const applyGrokReauthTokenInfo = async (tokenInfo: {
   appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
   emit('reauthorized', updatedAccount)
   handleClose()
-}
-
-/** Re-auth the existing account with one refresh token. */
-const handleValidateRefreshToken = async (refreshTokenInput: string) => {
-  if (!props.account) return
-  if (isGrok.value) {
-    await handleGrokValidateRefreshToken(refreshTokenInput)
-    return
-  }
-
-  const refreshToken = refreshTokenInput
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)[0]
-  if (!refreshToken) return
-
-  if (isOpenAILike.value) {
-    openaiOAuth.loading.value = true
-    openaiOAuth.error.value = ''
-    try {
-      const tokenInfo = await openaiOAuth.validateRefreshToken(refreshToken, props.account.proxy_id)
-      if (!tokenInfo) return
-
-      const updatedAccount = await adminAPI.accounts.applyOAuthCredentials(props.account.id, {
-        type: 'oauth',
-        credentials: openaiOAuth.buildCredentials(tokenInfo),
-        extra: openaiOAuth.buildExtraInfo(tokenInfo)
-      })
-      appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
-      emit('reauthorized', updatedAccount)
-      handleClose()
-    } catch (error: any) {
-      openaiOAuth.error.value =
-        error.response?.data?.detail ||
-        error.response?.data?.message ||
-        error.message ||
-        t('admin.accounts.oauth.authFailed')
-      appStore.showError(openaiOAuth.error.value)
-    } finally {
-      openaiOAuth.loading.value = false
-    }
-    return
-  }
-
-  if (!isAntigravity.value) return
-  antigravityOAuth.loading.value = true
-  antigravityOAuth.error.value = ''
-  try {
-    const tokenInfo = await antigravityOAuth.validateRefreshToken(refreshToken, props.account.proxy_id)
-    if (!tokenInfo) return
-
-    const updatedAccount = await adminAPI.accounts.applyOAuthCredentials(props.account.id, {
-      type: 'oauth',
-      credentials: antigravityOAuth.buildCredentials(tokenInfo, refreshToken)
-    })
-    appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
-    emit('reauthorized', updatedAccount)
-    handleClose()
-  } catch (error: any) {
-    antigravityOAuth.error.value =
-      error.response?.data?.detail ||
-      error.response?.data?.message ||
-      error.message ||
-      t('admin.accounts.oauth.authFailed')
-    appStore.showError(antigravityOAuth.error.value)
-  } finally {
-    antigravityOAuth.loading.value = false
-  }
 }
 
 /** Re-auth with a single SSO cookie → Build OAuth (not batch create). */

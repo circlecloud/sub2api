@@ -3,6 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 
 import AccountsView from '../AccountsView.vue'
 import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
+import ReAuthAccountModal from '@/components/admin/account/ReAuthAccountModal.vue'
 import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
@@ -11,6 +12,7 @@ import HelpTooltip from '@/components/common/HelpTooltip.vue'
 // 导致按钮点击无效。本测试通过真实组件引用 emit 该事件,断言父页面接线调用 API。
 const {
   listAccounts,
+  getById,
   listWithEtag,
   getBatchTodayStats,
   getAllProxies,
@@ -22,6 +24,7 @@ const {
   showError
 } = vi.hoisted(() => ({
   listAccounts: vi.fn(),
+  getById: vi.fn(),
   listWithEtag: vi.fn(),
   getBatchTodayStats: vi.fn(),
   getAllProxies: vi.fn(),
@@ -37,6 +40,7 @@ vi.mock('@/api/admin', () => ({
   adminAPI: {
     accounts: {
       list: listAccounts,
+      getById,
       listWithEtag,
       getBatchTodayStats,
       duplicate: duplicateAccount,

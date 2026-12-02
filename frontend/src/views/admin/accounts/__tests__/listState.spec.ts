@@ -177,6 +177,24 @@ describe('admin account list state helpers', () => {
     })).toBe(true)
   })
 
+  it('matches OpenAI plan filters with override, alias, and parent fallback semantics', () => {
+    expect(accountMatchesListFilters(baseAccount({
+      credentials: { plan_type: ' CHATGPTPRO ', chatgpt_plan_type: 'free' }
+    }), { openai_plan_type: 'pro' })).toBe(true)
+
+    expect(accountMatchesListFilters(baseAccount({
+      credentials: { plan_type: 'free', chatgpt_plan_type: 'pro' }
+    }), { openai_plan_type: 'pro' })).toBe(false)
+
+    expect(accountMatchesListFilters(baseAccount({
+      credentials: { plan_type: ' ', chatgpt_plan_type: 'chatgptprolite' }
+    }), { openai_plan_type: 'prolite' })).toBe(true)
+
+    expect(accountMatchesListFilters(baseAccount({
+      credentials: {},
+      parent_plan_type: 'plus'
+    }), { openai_plan_type: 'plus' })).toBe(true)
+
     expect(accountMatchesListFilters(baseAccount({
       credentials: { plan_type: ' SELF_SERVE_BUSINESS_PROLITE ' }
     }), { openai_plan_type: 'self_serve_business_prolite' })).toBe(true)
@@ -191,6 +209,12 @@ describe('admin account list state helpers', () => {
     expect(accountMatchesListFilters(baseAccount({
       credentials: { plan_type: 'self_serve_business_pro' }
     }), { openai_plan_type: 'pro' })).toBe(false)
+
+    expect(accountMatchesListFilters(baseAccount({
+      type: 'apikey',
+      credentials: { plan_type: 'pro' }
+    }), { openai_plan_type: 'pro' })).toBe(false)
+  })
 
   it('matches refresh-token filters with backend-compatible credentials semantics', () => {
     const withRefreshToken = baseAccount({ credentials: { refresh_token: 'rt-123' } })
@@ -275,6 +299,20 @@ describe('admin account list state helpers', () => {
     expect(applyAccountUpdateToList([current], updated, {
       group: '1',
       group_exclude: '2'
+    })).toEqual({
+      accounts: [],
+      removed: true,
+      updated: true,
+      matched: false
+    })
+  })
+
+  it('removes an updated account locally when its effective OpenAI plan changes', () => {
+    const current = baseAccount({ id: 1, credentials: { plan_type: 'pro' } })
+    const updated = baseAccount({ id: 1, credentials: { plan_type: 'free', chatgpt_plan_type: 'pro' } })
+
+    expect(applyAccountUpdateToList([current], updated, {
+      openai_plan_type: 'pro'
     })).toEqual({
       accounts: [],
       removed: true,

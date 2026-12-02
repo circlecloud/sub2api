@@ -1,6 +1,7 @@
 <template>
-  <div class="relative" ref="containerRef">
+  <div class="relative">
     <button
+      ref="triggerRef"
       type="button"
       @click="toggle"
       :disabled="disabled"
@@ -22,29 +23,43 @@
       </span>
     </button>
 
-    <Transition name="select-dropdown">
-      <div v-if="isOpen" class="select-dropdown">
-        <!-- Search and Batch Test Header -->
-        <div class="select-header">
-          <div class="select-search">
-            <Icon name="search" size="sm" class="text-gray-400" />
-            <input
-              ref="searchInputRef"
-              v-model="searchQuery"
-              type="text"
-              :placeholder="t('admin.proxies.searchProxies')"
-              class="select-search-input"
-              @click.stop
-            />
-          </div>
-          <button
-            v-if="proxies.length > 0"
-            type="button"
-            @click.stop="handleBatchTest"
-            :disabled="batchTesting"
-            class="batch-test-btn"
-            :title="t('admin.proxies.batchTest')"
-          >
+    <Teleport to="body">
+      <div
+        v-if="isOpen"
+        class="fixed inset-0 z-[990]"
+        data-testid="proxy-selector-outside-overlay"
+        @pointerdown="closeDropdown"
+      />
+
+      <Transition name="select-dropdown">
+        <div
+          v-if="isOpen"
+          ref="dropdownRef"
+          class="select-dropdown"
+          data-testid="proxy-selector-dropdown"
+          :style="dropdownStyle"
+        >
+          <!-- Search and Batch Test Header -->
+          <div class="select-header">
+            <div class="select-search">
+              <Icon name="search" size="sm" class="text-gray-400" />
+              <input
+                ref="searchInputRef"
+                v-model="searchQuery"
+                type="text"
+                :placeholder="t('admin.proxies.searchProxies')"
+                class="select-search-input"
+                @click.stop
+              />
+            </div>
+            <button
+              v-if="proxies.length > 0"
+              type="button"
+              @click.stop="handleBatchTest"
+              :disabled="batchTesting"
+              class="batch-test-btn"
+              :title="t('admin.proxies.batchTest')"
+            >
             <svg v-if="batchTesting" class="h-4 w-4 animate-spin" fill="none" viewBox="0 0 24 24">
               <circle
                 class="opacity-25"
@@ -71,7 +86,7 @@
             @click="selectOption(null)"
             :class="['select-option', modelValue === null && 'select-option-selected']"
           >
-            <span class="select-option-label">{{ t('admin.accounts.noProxy') }}</span>
+            <span class="select-option-label">{{ nullLabel }}</span>
             <Icon v-if="modelValue === null" name="check" size="sm" class="text-primary-500" />
           </div>
 
@@ -166,15 +181,17 @@
           </div>
         </div>
       </div>
-    </Transition>
+      </Transition>
+    </Teleport>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted, nextTick, watch, type CSSProperties } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
 import Icon from '@/components/icons/Icon.vue'
+import { getFloatingPanelPosition } from '@/utils/floatingPanel'
 import type { Proxy } from '@/types'
 
 const { t } = useI18n()
@@ -193,10 +210,12 @@ interface Props {
   modelValue: number | null
   proxies: Proxy[]
   disabled?: boolean
+  nullLabel?: string
 }
 
 const props = withDefaults(defineProps<Props>(), {
-  disabled: false
+  disabled: false,
+  nullLabel: undefined
 })
 
 const emit = defineEmits<{
@@ -205,8 +224,13 @@ const emit = defineEmits<{
 
 const isOpen = ref(false)
 const searchQuery = ref('')
-const containerRef = ref<HTMLElement | null>(null)
 const searchInputRef = ref<HTMLInputElement | null>(null)
+const triggerRef = ref<HTMLElement | null>(null)
+const dropdownRef = ref<HTMLElement | null>(null)
+const dropdownStyle = ref<CSSProperties>({ position: 'fixed' })
+let visualViewport: VisualViewport | null = null
+let resizeObserver: ResizeObserver | undefined
+let disposed = false
 
 // Test state
 const testResults = reactive<Record<number, ProxyTestResult>>({})
@@ -238,6 +262,8 @@ const proxyAddressLabel = (proxy: Proxy) => {
   return `${proxy.protocol}://${proxy.host}:${proxy.port}`
 }
 
+const nullLabel = computed(() => props.nullLabel || t('admin.accounts.noProxy'))
+
 const selectedLabel = computed(() => {
   if (!selectedProxy.value) {
     return t('admin.accounts.noProxy')
@@ -259,27 +285,90 @@ const filteredProxies = computed(() => {
   })
 })
 
+const updateDropdownPosition = () => {
+  if (disposed || !isOpen.value || !triggerRef.value) return
+  const viewport = window.visualViewport
+  const viewportWidth = viewport?.width ?? (document.documentElement.clientWidth || window.innerWidth)
+  const viewportHeight = viewport?.height ?? window.innerHeight
+  const offsetLeft = viewport?.offsetLeft ?? 0
+  const offsetTop = viewport?.offsetTop ?? 0
+  const rect = triggerRef.value.getBoundingClientRect()
+  const position = getFloatingPanelPosition(
+    { top: rect.top - offsetTop, bottom: rect.bottom - offsetTop, right: rect.right - offsetLeft },
+    viewportWidth,
+    viewportHeight,
+    { viewportPadding: 8, maxWidth: rect.width, mobileBreakpoint: 0 }
+  )
+  // Keep the chosen edge visible even when the modal scrolls the trigger offscreen.
+  const edge = Math.max(8, Math.min(position.top ?? position.bottom ?? 8, viewportHeight - 8))
+  const availableHeight = Math.max(0, viewportHeight - edge - 8)
+  const layoutHeight = document.documentElement.clientHeight || window.innerHeight
+  const nextStyle: CSSProperties = {
+    position: 'fixed',
+    top: position.top == null ? 'auto' : `${offsetTop + edge}px`,
+    bottom: position.top == null ? `${layoutHeight - offsetTop - viewportHeight + edge}px` : 'auto',
+    left: `${offsetLeft + position.left}px`,
+    width: `${position.width}px`,
+    maxHeight: `${Math.min(position.maxHeight, availableHeight)}px`
+  }
+  // A height constraint can notify ResizeObserver again without changing geometry.
+  if (Object.keys(nextStyle).some(key => nextStyle[key as keyof CSSProperties] !== dropdownStyle.value[key as keyof CSSProperties])) {
+    dropdownStyle.value = nextStyle
+  }
+}
+
+const stopPositionTracking = () => {
+  resizeObserver?.disconnect()
+  visualViewport?.removeEventListener('resize', updateDropdownPosition)
+  visualViewport?.removeEventListener('scroll', updateDropdownPosition)
+  visualViewport = null
+  window.removeEventListener('resize', updateDropdownPosition)
+  window.removeEventListener('scroll', updateDropdownPosition, true)
+}
+
+watch([isOpen, dropdownRef], ([open, dropdown]) => {
+  stopPositionTracking()
+  if (!open || !dropdown || !triggerRef.value) return
+  updateDropdownPosition()
+  visualViewport = window.visualViewport
+  visualViewport?.addEventListener('resize', updateDropdownPosition)
+  visualViewport?.addEventListener('scroll', updateDropdownPosition)
+  window.addEventListener('resize', updateDropdownPosition)
+  window.addEventListener('scroll', updateDropdownPosition, true)
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver ??= new ResizeObserver(updateDropdownPosition)
+    resizeObserver.observe(triggerRef.value)
+    resizeObserver.observe(dropdown)
+  }
+}, { flush: 'post' })
+
+watch(filteredProxies, updateDropdownPosition, { flush: 'post' })
+
 const toggle = () => {
   if (props.disabled) return
   isOpen.value = !isOpen.value
   if (isOpen.value) {
+    updateDropdownPosition()
     nextTick(() => {
+      if (disposed || !isOpen.value) return
+      updateDropdownPosition()
       searchInputRef.value?.focus()
     })
   }
 }
 
+const closeDropdown = () => {
+  isOpen.value = false
+  searchQuery.value = ''
+}
+
 watch(() => props.disabled, (disabled) => {
-  if (disabled) {
-    isOpen.value = false
-    searchQuery.value = ''
-  }
+  if (disabled) closeDropdown()
 })
 
 const selectOption = (value: number | null) => {
   emit('update:modelValue', value)
-  isOpen.value = false
-  searchQuery.value = ''
+  closeDropdown()
 }
 
 const handleTestProxy = async (proxy: Proxy) => {
@@ -311,27 +400,19 @@ const handleBatchTest = async () => {
   batchTesting.value = false
 }
 
-const handleClickOutside = (event: MouseEvent) => {
-  if (containerRef.value && !containerRef.value.contains(event.target as Node)) {
-    isOpen.value = false
-    searchQuery.value = ''
-  }
-}
-
 const handleEscape = (event: KeyboardEvent) => {
   if (event.key === 'Escape' && isOpen.value) {
-    isOpen.value = false
-    searchQuery.value = ''
+    closeDropdown()
   }
 }
 
 onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
   document.addEventListener('keydown', handleEscape)
 })
 
 onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
+  disposed = true
+  stopPositionTracking()
   document.removeEventListener('keydown', handleEscape)
 })
 </script>
@@ -366,25 +447,25 @@ onUnmounted(() => {
 }
 
 .select-dropdown {
-  @apply absolute z-[100] mt-2 w-full;
+  @apply z-[1000] flex min-h-0 flex-col;
   @apply bg-white dark:bg-dark-800;
   @apply rounded-xl;
   @apply border border-gray-200 dark:border-dark-700;
   @apply shadow-lg shadow-black/10 dark:shadow-black/30;
-  @apply overflow-hidden;
+  @apply overflow-x-hidden overflow-y-auto;
 }
 
 .select-header {
-  @apply flex items-center gap-2 px-3 py-2;
+  @apply flex shrink-0 items-center gap-2 px-3 py-2;
   @apply border-b border-gray-100 dark:border-dark-700;
 }
 
 .select-search {
-  @apply flex flex-1 items-center gap-2;
+  @apply flex min-w-0 flex-1 items-center gap-2;
 }
 
 .select-search-input {
-  @apply flex-1 bg-transparent text-sm;
+  @apply min-w-0 flex-1 bg-transparent text-sm;
   @apply text-gray-900 dark:text-gray-100;
   @apply placeholder:text-gray-400 dark:placeholder:text-dark-400;
   @apply focus:outline-none;
@@ -398,7 +479,7 @@ onUnmounted(() => {
 }
 
 .select-options {
-  @apply max-h-60 overflow-y-auto py-1;
+  @apply min-h-0 max-h-60 flex-auto overflow-y-auto py-1;
 }
 
 .select-option {

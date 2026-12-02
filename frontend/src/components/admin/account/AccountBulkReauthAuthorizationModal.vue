@@ -57,6 +57,8 @@ import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import OpenAILoginFlowPanel from '@/components/admin/account/OpenAILoginFlowPanel.vue'
 import type { OpenAILoginCredentials } from '@/composables/useOpenAILogin'
+import { codexOAuthProgressKey } from '@/utils/openaiLoginFlowProgress'
+import { resolveOpenAIWorkspaceSelection } from '@/utils/openaiWorkspace'
 import type { AccountBulkLoginTaskKey, AccountBulkReauthFlowState } from '@/views/admin/accounts/useAccountBulkOperations'
 
 const props = defineProps<{
@@ -74,7 +76,11 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const selectedWorkspaceId = ref('')
+const reuseWorkspaceForBatch = ref(false)
 const taskKey = computed(() => props.state?.taskKey ?? props.state?.accountId)
+const canReuseWorkspace = computed(() => props.state?.mode === 'create'
+  && !!resolveOpenAIWorkspaceSelection(props.state.workspaces ?? [], selectedWorkspaceId.value))
+watch(canReuseWorkspace, (canReuse) => { if (!canReuse) reuseWorkspaceForBatch.value = false })
 
 const statusLabel = computed(() => {
   const status = props.state?.status
@@ -89,7 +95,9 @@ const statusLabel = computed(() => {
 
 const currentMessage = computed(() => {
   if (!props.state) return ''
-  const message = props.state.status === 'needs_action'
+  const latestEvent = props.state.logs[props.state.logs.length - 1]
+  const progressKey = props.state.status === 'running' && latestEvent ? codexOAuthProgressKey(latestEvent) : undefined
+  const message = progressKey ? t(progressKey) : props.state.status === 'needs_action'
     ? t('admin.accounts.bulkReauth.needsActionHint')
     : props.state.status === 'unknown'
       ? t('admin.accounts.openaiLogin.batchCreate.unknownHint')
@@ -135,6 +143,10 @@ watch(
   { immediate: true }
 )
 
+const cancelTask = () => {
+  if (taskKey.value != null) emit('cancel', taskKey.value)
+}
+
 const submitCredentials = (credentials: OpenAILoginCredentials) => {
   if (taskKey.value == null) return
   emit('submit-credentials', taskKey.value, credentials)
@@ -146,4 +158,12 @@ const submitOTP = (code: string) => {
   emit('submit-otp', taskKey.value, trimmed)
 }
 
+const submitWorkspace = () => {
+  if (taskKey.value == null || !selectedWorkspaceId.value) return
+  if (canReuseWorkspace.value && reuseWorkspaceForBatch.value) {
+    emit('submit-workspace', taskKey.value, selectedWorkspaceId.value, true)
+  } else {
+    emit('submit-workspace', taskKey.value, selectedWorkspaceId.value)
+  }
+}
 </script>

@@ -1,9 +1,11 @@
 import type { Account } from '@/types'
+import { getAccountOpenAIPlanType, normalizeOpenAIPlanType } from './localFilters'
 
 export interface AccountListFilters {
   platform?: string
   type?: string
   status?: string
+  openai_plan_type?: string
   group?: string
   group_exclude?: string
   group_match?: string
@@ -231,6 +233,12 @@ export function accountMatchesListFilters(
   if (filters.platform && account.platform !== filters.platform) return false
   if (filters.type && account.type !== filters.type) return false
 
+  const openAIPlanType = normalizeOpenAIPlanType(filters.openai_plan_type)
+  if (openAIPlanType) {
+    if (account.platform !== 'openai' || account.type !== 'oauth') return false
+    if (getAccountOpenAIPlanType(account) !== openAIPlanType) return false
+  }
+
   if (filters.status) {
     const now = options.now ?? Date.now()
     const isRateLimited = hasFutureTimestamp(account.rate_limit_reset_at, now)
@@ -289,7 +297,9 @@ export const mergeRuntimeAccountFields = (currentAccount: Account, updatedAccoun
   name: keepIfUndefined(currentAccount, updatedAccount, 'name'),
   platform: keepIfUndefined(currentAccount, updatedAccount, 'platform'),
   type: keepIfUndefined(currentAccount, updatedAccount, 'type'),
+  credentials: keepIfUndefined(currentAccount, updatedAccount, 'credentials'),
   extra: keepIfUndefined(currentAccount, updatedAccount, 'extra'),
+  parent_plan_type: keepIfUndefined(currentAccount, updatedAccount, 'parent_plan_type'),
   group_ids: keepIfUndefined(currentAccount, updatedAccount, 'group_ids'),
   groups: keepIfUndefined(currentAccount, updatedAccount, 'groups'),
   priority: keepIfUndefined(currentAccount, updatedAccount, 'priority'),

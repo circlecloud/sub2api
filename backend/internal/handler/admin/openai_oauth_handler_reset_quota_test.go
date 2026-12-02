@@ -1,5 +1,3 @@
-//go:build unit
-
 package admin
 
 import (
@@ -81,13 +79,18 @@ func (s *openAIAccountStateRecovererStub) RecoverAccountState(ctx context.Contex
 
 type openAIResetAdminServiceStub struct {
 	service.AdminService
-	account *service.Account
-	err     error
-	calls   int
+	account  *service.Account
+	err      error
+	calls    int
+	accounts map[int64]*service.Account
+	errors   map[int64]error
 }
 
-func (s *openAIResetAdminServiceStub) GetAccount(context.Context, int64) (*service.Account, error) {
+func (s *openAIResetAdminServiceStub) GetAccount(_ context.Context, id int64) (*service.Account, error) {
 	s.calls++
+	if s.accounts != nil {
+		return s.accounts[id], s.errors[id]
+	}
 	return s.account, s.err
 }
 
@@ -168,6 +171,7 @@ func recoveredAccountStub() *openAIResetAdminServiceStub {
 	}}
 }
 
+
 func TestOpenAIResetQuota_ResetFailureStopsWorkflow(t *testing.T) {
 	quota := &openAIQuotaWorkflowStub{resetErr: errors.New("upstream reset failed")}
 	recoverer := &openAIAccountStateRecovererStub{}
@@ -217,7 +221,7 @@ func TestOpenAIResetQuota_RecoversAccountStateBeforeRefreshingCache(t *testing.T
 	require.Equal(t, 1, adminService.calls)
 }
 
-func TestOpenAIResetQuota_RecoveryFailureStopsWorkflow(t *testing.T) {
+func TestOpenAIResetQuota_RecoveryFailureStillRefreshesQuotaAndAccount(t *testing.T) {
 	quota := successfulOpenAIQuotaWorkflowStub()
 	recoverer := &openAIAccountStateRecovererStub{err: errors.New("recovery failed")}
 	adminService := recoveredAccountStub()
@@ -232,13 +236,13 @@ func TestOpenAIResetQuota_RecoveryFailureStopsWorkflow(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, service.OpenAIQuotaResetWarningAccountRecoveryFailed, envelope.Data.WarningCode)
 	require.False(t, envelope.Data.AccountStateRecovered)
-	require.False(t, envelope.Data.CacheRefreshed)
-	require.Nil(t, envelope.Data.Quota)
-	require.Nil(t, envelope.Data.Account)
+	require.True(t, envelope.Data.CacheRefreshed)
+	require.NotNil(t, envelope.Data.Quota)
+	require.NotNil(t, envelope.Data.Account)
 	require.Equal(t, 1, recoverer.calls)
-	require.Zero(t, quota.queryCalls)
-	require.Zero(t, quota.cacheCalls)
-	require.Zero(t, adminService.calls)
+	require.Equal(t, 1, quota.queryCalls)
+	require.Equal(t, 1, quota.cacheCalls)
+	require.Equal(t, 1, adminService.calls)
 }
 
 func TestOpenAIResetQuota_MissingRecovererReportsRecoveryFailure(t *testing.T) {
@@ -254,8 +258,12 @@ func TestOpenAIResetQuota_MissingRecovererReportsRecoveryFailure(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, service.OpenAIQuotaResetWarningAccountRecoveryFailed, envelope.Data.WarningCode)
 	require.False(t, envelope.Data.AccountStateRecovered)
-	require.Zero(t, quota.queryCalls)
-	require.Zero(t, adminService.calls)
+	require.True(t, envelope.Data.CacheRefreshed)
+	require.NotNil(t, envelope.Data.Quota)
+	require.NotNil(t, envelope.Data.Account)
+	require.Equal(t, 1, quota.queryCalls)
+	require.Equal(t, 1, quota.cacheCalls)
+	require.Equal(t, 1, adminService.calls)
 }
 
 // A failed cache refresh must not hide the recovered account row: the operator

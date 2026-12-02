@@ -18,6 +18,18 @@ const (
 	// OAuth Client ID for OpenAI (Codex CLI official)
 	ClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
 
+	// WebOAuthClientID is the OpenAI Platform web OAuth client.
+	WebOAuthClientID = "app_2SKx67EdpoN0G6j64rFvigXD"
+
+	// ChatGPTWebOAuthClientID is the ChatGPT web OAuth client used by chatgpt.com.
+	ChatGPTWebOAuthClientID = "app_X8zY6vW2pQ9tR3dE7nK1jL5gH"
+
+	// WebOAuthRedirectURI is the OpenAI Platform web OAuth callback.
+	WebOAuthRedirectURI = "https://platform.openai.com/auth/callback"
+
+	// ChatGPTWebOAuthRedirectURI is the ChatGPT web OAuth callback.
+	ChatGPTWebOAuthRedirectURI = "https://chatgpt.com/api/auth/callback/openai"
+
 	// OAuth endpoints
 	AuthorizeURL = "https://auth.openai.com/oauth/authorize"
 	TokenURL     = "https://auth.openai.com/oauth/token"
@@ -183,19 +195,45 @@ func BuildAuthorizationURL(state, codeChallenge, redirectURI string) string {
 
 // BuildAuthorizationURLForPlatform builds authorization URL by platform.
 func BuildAuthorizationURLForPlatform(state, codeChallenge, redirectURI, platform string) string {
+	authURL, err := BuildAuthorizationURLForContext(AuthorizationURLContext{
+		Platform:      platform,
+		State:         state,
+		CodeChallenge: codeChallenge,
+		RedirectURI:   redirectURI,
+	})
+	if err != nil {
+		return ""
+	}
+	return authURL
+}
+
+// AuthorizationURLContext contains authorization URL routing context.
+type AuthorizationURLContext struct {
+	Platform      string
+	AccountType   string
+	Mode          string
+	ClientID      string
+	State         string
+	CodeChallenge string
+	RedirectURI   string
+}
+
+// BuildAuthorizationURLForContext builds authorization URL by platform/account type context.
+func BuildAuthorizationURLForContext(ctx AuthorizationURLContext) (string, error) {
+	redirectURI := ctx.RedirectURI
 	if redirectURI == "" {
-		redirectURI = DefaultRedirectURI
+		redirectURI = DefaultRedirectURIByContextAndClientID(ctx.Platform, ctx.AccountType, ctx.Mode, ctx.ClientID)
 	}
 
-	clientID, codexFlow := OAuthClientConfigByPlatform(platform)
+	clientID, codexFlow := OAuthClientConfigByContextAndClientID(ctx.Platform, ctx.AccountType, ctx.Mode, ctx.ClientID)
 
 	params := url.Values{}
 	params.Set("response_type", "code")
 	params.Set("client_id", clientID)
 	params.Set("redirect_uri", redirectURI)
 	params.Set("scope", DefaultScopes)
-	params.Set("state", state)
-	params.Set("code_challenge", codeChallenge)
+	params.Set("state", ctx.State)
+	params.Set("code_challenge", ctx.CodeChallenge)
 	params.Set("code_challenge_method", "S256")
 	// OpenAI specific parameters
 	params.Set("id_token_add_organizations", "true")
@@ -203,12 +241,73 @@ func BuildAuthorizationURLForPlatform(state, codeChallenge, redirectURI, platfor
 		params.Set("codex_cli_simplified_flow", "true")
 	}
 
-	return fmt.Sprintf("%s?%s", AuthorizeURL, params.Encode())
+	return fmt.Sprintf("%s?%s", AuthorizeURL, params.Encode()), nil
 }
 
 // OAuthClientConfigByPlatform returns oauth client_id and whether codex simplified flow should be enabled.
 func OAuthClientConfigByPlatform(platform string) (clientID string, codexFlow bool) {
+	return OAuthClientConfigByContext(platform, "", "")
+}
+
+// NormalizeWebOAuthClientID normalizes supported web OAuth client IDs.
+func NormalizeWebOAuthClientID(clientID string) string {
+	switch strings.TrimSpace(clientID) {
+	case ExcelWebOAuthClientID:
+		return ExcelWebOAuthClientID
+	case ChatGPTWebOAuthClientID:
+		return ChatGPTWebOAuthClientID
+	case WebOAuthClientID, "":
+		return WebOAuthClientID
+	default:
+		return WebOAuthClientID
+	}
+}
+
+// OAuthClientConfigByContext returns oauth client_id and whether codex simplified flow should be enabled.
+func OAuthClientConfigByContext(platform, accountType, mode string) (clientID string, codexFlow bool) {
+	return OAuthClientConfigByContextAndClientID(platform, accountType, mode, "")
+}
+
+// OAuthClientConfigByContextAndClientID returns oauth client_id and whether codex simplified flow should be enabled.
+func OAuthClientConfigByContextAndClientID(platform, accountType, mode, clientID string) (string, bool) {
+	if isOpenAIWebOAuthAccountType(accountType) {
+		return NormalizeWebOAuthClientID(clientID), false
+	}
 	return ClientID, true
+}
+
+// DefaultRedirectURIByContext returns the default redirect URI for an OAuth context.
+func DefaultRedirectURIByContext(platform, accountType, mode string) string {
+	return DefaultRedirectURIByContextAndClientID(platform, accountType, mode, "")
+}
+
+// DefaultRedirectURIByContextAndClientID returns the default redirect URI for an OAuth context and client ID.
+func DefaultRedirectURIByContextAndClientID(platform, accountType, mode, clientID string) string {
+	if isOpenAIWebOAuthAccountType(accountType) {
+		switch NormalizeWebOAuthClientID(clientID) {
+		case ExcelWebOAuthClientID:
+			return ExcelWebOAuthRedirectURI
+		case ChatGPTWebOAuthClientID:
+			return ChatGPTWebOAuthRedirectURI
+		}
+		return WebOAuthRedirectURI
+	}
+	return DefaultRedirectURI
+}
+
+// WebOAuthClientAllowsRefresh reports whether a web OAuth client supports refresh-token refresh.
+func WebOAuthClientAllowsRefresh(clientID string) bool {
+	normalized := NormalizeWebOAuthClientID(clientID)
+	return normalized == WebOAuthClientID || normalized == ExcelWebOAuthClientID
+}
+
+func isOpenAIWebOAuthAccountType(accountType string) bool {
+	switch strings.ToLower(strings.TrimSpace(accountType)) {
+	case "web":
+		return true
+	default:
+		return false
+	}
 }
 
 // TokenRequest represents the token exchange request body
@@ -250,17 +349,21 @@ type IDTokenClaims struct {
 	Iat           int64    `json:"iat"`
 
 	// OpenAI specific claims (nested under https://api.openai.com/auth)
-	OpenAIAuth *OpenAIAuthClaims `json:"https://api.openai.com/auth,omitempty"`
+	OpenAIAuth    *OpenAIAuthClaims `json:"https://api.openai.com/auth,omitempty"`
+	OpenAIProfile *struct {
+		Email string `json:"email"`
+	} `json:"https://api.openai.com/profile,omitempty"`
 }
 
 // OpenAIAuthClaims represents the OpenAI specific auth claims
 type OpenAIAuthClaims struct {
-	ChatGPTAccountID string              `json:"chatgpt_account_id"`
-	ChatGPTUserID    string              `json:"chatgpt_user_id"`
-	ChatGPTPlanType  string              `json:"chatgpt_plan_type"`
-	UserID           string              `json:"user_id"`
-	POID             string              `json:"poid"` // organization ID in access_token JWT
-	Organizations    []OrganizationClaim `json:"organizations"`
+	ChatGPTAccountID               string              `json:"chatgpt_account_id"`
+	ChatGPTUserID                  string              `json:"chatgpt_user_id"`
+	ChatGPTPlanType                string              `json:"chatgpt_plan_type"`
+	ChatGPTSubscriptionActiveUntil string              `json:"chatgpt_subscription_active_until"`
+	UserID                         string              `json:"user_id"`
+	POID                           string              `json:"poid"` // organization ID in access_token JWT
+	Organizations                  []OrganizationClaim `json:"organizations"`
 }
 
 // OrganizationClaim represents an organization in the ID Token
@@ -374,13 +477,14 @@ func ParseIDToken(idToken string) (*IDTokenClaims, error) {
 
 // UserInfo represents user information extracted from ID Token claims.
 type UserInfo struct {
-	Email            string
-	ChatGPTAccountID string
-	ChatGPTUserID    string
-	PlanType         string
-	UserID           string
-	OrganizationID   string
-	Organizations    []OrganizationClaim
+	Email                 string
+	ChatGPTAccountID      string
+	ChatGPTUserID         string
+	PlanType              string
+	SubscriptionExpiresAt string
+	UserID                string
+	OrganizationID        string
+	Organizations         []OrganizationClaim
 }
 
 // GetUserInfo extracts user info from ID Token claims
@@ -389,10 +493,15 @@ func (c *IDTokenClaims) GetUserInfo() *UserInfo {
 		Email: c.Email,
 	}
 
+	if strings.TrimSpace(info.Email) == "" && c.OpenAIProfile != nil {
+		info.Email = c.OpenAIProfile.Email
+	}
+
 	if c.OpenAIAuth != nil {
 		info.ChatGPTAccountID = c.OpenAIAuth.ChatGPTAccountID
 		info.ChatGPTUserID = c.OpenAIAuth.ChatGPTUserID
 		info.PlanType = c.OpenAIAuth.ChatGPTPlanType
+		info.SubscriptionExpiresAt = c.OpenAIAuth.ChatGPTSubscriptionActiveUntil
 		info.UserID = c.OpenAIAuth.UserID
 		info.Organizations = c.OpenAIAuth.Organizations
 

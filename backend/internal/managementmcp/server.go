@@ -180,7 +180,7 @@ func executeTool(ctx context.Context, dispatcher http.Handler, spec ToolSpec, ar
 	if decoder.Decode(&result) != nil {
 		return toolError(fmt.Sprintf("Management API returned HTTP %d without a JSON result", response.status))
 	}
-	redactResult(result, spec.RevealCreatedKey && response.status >= 200 && response.status < 300, "")
+	redactHTTPResult(result, spec.RevealCreatedKey && response.status >= 200 && response.status < 300, response.status)
 	encoded, err := json.Marshal(map[string]any{"http_status": response.status, "result": result})
 	if err != nil {
 		return toolError("Cannot encode management result")
@@ -230,6 +230,20 @@ var redactedResultKeys = func() map[string]struct{} {
 	}
 	return keys
 }()
+
+// redactHTTPResult preserves only a reviewed public business code in a top-level
+// HTTP error envelope. Opaque inputs and every nested code remain credentials.
+func redactHTTPResult(value any, revealCreatedKey bool, status int) {
+	envelope, _ := value.(map[string]any)
+	code, _ := envelope["code"].(string)
+	message, _ := envelope["message"].(string)
+	preserveCode := status >= http.StatusBadRequest && status < 600 &&
+		code == "ADMIN_COMPLIANCE_ACK_REQUIRED" && strings.TrimSpace(message) != ""
+	redactResult(value, revealCreatedKey, "")
+	if preserveCode {
+		envelope["code"] = code
+	}
+}
 
 func redactResult(value any, revealCreatedKey bool, path string) {
 	switch v := value.(type) {

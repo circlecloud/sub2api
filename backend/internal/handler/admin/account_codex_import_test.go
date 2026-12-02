@@ -4,13 +4,404 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/imroc/req/v3"
+	"github.com/stretchr/testify/require"
 )
+
+type codexImportProxyRepo struct {
+	service.ProxyRepository
+	proxy *service.Proxy
+	err   error
+}
+
+func (r *codexImportProxyRepo) GetByID(_ context.Context, id int64) (*service.Proxy, error) {
+	if r.proxy != nil && r.proxy.ID != id {
+		return nil, errors.New("unexpected fixture proxy")
+	}
+	return r.proxy, r.err
+}
+
+func TestImportCodexSessionsPlatformAccountLookup(t *testing.T) {
+	const defaultBody = `{"accounts":{"default":{"account":{"account_id":"default-account"}},"paid":{"account":{"account_id":"paid-account","plan_type":"pro"}}}}`
+	const planBody = `{"accounts":{"default":{"account":{"account_id":"default-account","plan_type":"plus"}},"paid":{"account":{"account_id":"paid-account","plan_type":"pro"}}}}`
+	for _, tc := range []struct {
+		name, body, failure, wantID, existing, wantPlan, clientID, accountID string
+		opaque, explicitPlan                                                 bool
+		credentialPlan, jwtPlan, existingPlan                                string
+	}{
+		{name: "default", body: defaultBody, wantID: "default-account"},
+		{name: "default updates existing", body: defaultBody, wantID: "default-account", existing: "refresh"},
+		{name: "existing account proxy", body: planBody, wantID: "default-account", wantPlan: "plus", existing: "access"},
+		{name: "directed account proxy", body: planBody, wantID: "default-account", wantPlan: "plus", existing: "directed"},
+		{name: "unique", body: `{"accounts":{"alias":{"account":{"account_id":"unique-account"}}}}`, wantID: "unique-account"},
+		{name: "ambiguous", body: `{"accounts":{"one":{"account":{"account_id":"one"}},"two":{"account":{"account_id":"two"}}}}`},
+		{name: "missing explicit ID", body: `{"accounts":{"default":{"account":{"id":"database-id"}}}}`},
+		{name: "unauthorized", body: `{}`, failure: "unauthorized"},
+		{name: "invalid JSON", body: `{"accounts":`},
+		{name: "network failure", failure: "network"},
+		{name: "factory failure", failure: "factory"},
+		{name: "JWT without plan", body: planBody, wantID: "default-account", wantPlan: "plus"},
+		{name: "opaque Platform", body: planBody, wantID: "default-account", wantPlan: "plus", opaque: true},
+		{name: "opaque ChatGPT", body: planBody, wantPlan: "plus", clientID: openai.ChatGPTWebOAuthClientID, opaque: true},
+		{name: "known ID matches alias", body: planBody, wantID: "paid-account", wantPlan: "pro", accountID: "paid-account", clientID: openai.ChatGPTWebOAuthClientID},
+		{name: "known ID absent", body: planBody, wantID: "other-account", accountID: "other-account"},
+		{name: "known ID without plan", body: defaultBody, wantID: "default-account", accountID: "default-account"},
+		{name: "explicit plan with missing ID", body: planBody, wantID: "default-account", explicitPlan: true},
+		{name: "JWT plan with missing ID", body: planBody, wantID: "default-account", jwtPlan: "business"},
+		{name: "credential plan override", body: planBody, wantID: "default-account", wantPlan: "team", credentialPlan: "team"},
+		{name: "credential plan override updates existing", body: planBody, wantID: "default-account", wantPlan: "team", existing: "access", credentialPlan: "team"},
+		{name: "existing plan override", body: planBody, wantID: "default-account", wantPlan: "business", existing: "access", existingPlan: "business"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientID := tc.clientID
+			if clientID == "" {
+				clientID = openai.WebOAuthClientID
+			}
+			token := buildCodexImportTestJWT(t, time.Now().Add(time.Hour), map[string]any{
+				"client_id":                      clientID,
+				"https://api.openai.com/profile": map[string]any{"email": "platform@example.com"},
+				"https://api.openai.com/auth": map[string]any{
+					"chatgpt_account_id": tc.accountID,
+					"chatgpt_plan_type":  tc.jwtPlan,
+				},
+			})
+			if tc.opaque {
+				token = "fixture-opaque-access-token"
+			}
+			proxy := &service.Proxy{ID: 17, Protocol: service.ProxyProtocolHTTP, Host: "127.0.0.1", Port: 18080}
+			oauth := service.NewOpenAIOAuthService(&codexImportProxyRepo{proxy: proxy}, nil)
+			defer oauth.Stop()
+			factories, requests := 0, 0
+			oauth.SetPrivacyClientFactory(func(proxyURL string) (*req.Client, error) {
+				factories++
+				require.Equal(t, proxy.URL(), proxyURL)
+				if tc.failure == "factory" {
+					return nil, errors.New("fixture client unavailable")
+				}
+				client := req.C().SetTimeout(time.Second)
+				client.GetTransport().WrapRoundTripFunc(func(http.RoundTripper) req.HttpRoundTripFunc {
+					return func(r *http.Request) (*http.Response, error) {
+						requests++
+						require.Equal(t, http.MethodGet, r.Method)
+						require.Equal(t, "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27", r.URL.String())
+						if r.Header.Get("Authorization") != "Bearer "+token {
+							t.Error("account lookup authorization mismatch")
+						}
+						if tc.failure == "network" {
+							return nil, errors.New("fixture network unavailable")
+						}
+						status := http.StatusOK
+						if tc.failure == "unauthorized" {
+							status = http.StatusUnauthorized
+						}
+						return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(tc.body)), Request: r}, nil
+					}
+				})
+				return client, nil
+			})
+			svc := newCodexImportMemoryAdminService(nil)
+			var value any = token
+			request := CodexSessionImportRequest{Type: service.AccountTypeWeb, ProxyID: &proxy.ID}
+			if tc.opaque {
+				request.ClientID = clientID
+				expiresAt := time.Now().Add(time.Hour).Unix()
+				request.ExpiresAt = &expiresAt
+				value = map[string]any{"access_token": token, "email": "platform@example.com"}
+			}
+			if tc.explicitPlan {
+				value = map[string]any{"access_token": token, "plan_type": "team"}
+			}
+			if tc.credentialPlan != "" {
+				request.CredentialExtras = map[string]any{"chatgpt_plan_type": tc.credentialPlan}
+			}
+			if tc.existing != "" {
+				svc.accounts = []service.Account{{ID: 42, Platform: service.PlatformOpenAI, Type: service.AccountTypeWeb, ProxyID: &proxy.ID, Credentials: map[string]any{"chatgpt_account_id": tc.wantID}}}
+				if tc.existingPlan != "" {
+					svc.accounts[0].Credentials["chatgpt_plan_type"] = tc.existingPlan
+				}
+				if tc.existing == "refresh" {
+					value = map[string]any{"access_token": token, "refresh_token": "fixture-refresh"}
+				} else {
+					svc.accounts[0].Credentials["access_token"] = token
+					request.ProxyID = nil
+					if tc.existing == "directed" {
+						request.AccountID = &svc.accounts[0].ID
+					}
+				}
+			}
+			handler := NewAccountHandler(svc, nil, oauth, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+			result, err := handler.importCodexSessions(context.Background(), request, []codexImportEntry{{Index: 1, Value: value}})
+			require.NoError(t, err)
+			require.Zero(t, result.Failed)
+			var credentials map[string]any
+			if tc.existing != "" {
+				require.Equal(t, 1, result.Updated)
+				require.Zero(t, result.Created)
+				require.Len(t, svc.updatedAccounts, 1)
+				credentials = svc.updatedAccounts[0].input.Credentials
+				require.Equal(t, tc.wantID, credentials["chatgpt_account_id"])
+				require.Equal(t, tc.wantPlan, codexCredentialString(svc.accounts[0].Credentials, "chatgpt_plan_type"))
+			} else {
+				require.Equal(t, 1, result.Created)
+				require.Len(t, svc.createdAccounts, 1)
+				created := svc.createdAccounts[0]
+				credentials = created.Credentials
+				require.Equal(t, tc.wantID, codexCredentialString(credentials, "chatgpt_account_id"))
+				require.Equal(t, "platform@example.com", credentials["email"])
+				require.NotNil(t, created.ProxyID)
+				require.Equal(t, proxy.ID, *created.ProxyID)
+				require.NotContains(t, created.Extra, "privacy_mode")
+			}
+			if tc.wantPlan == "" {
+				require.NotContains(t, credentials, "chatgpt_plan_type")
+			} else {
+				require.Equal(t, tc.wantPlan, credentials["chatgpt_plan_type"])
+			}
+			wantLegacyPlan := tc.jwtPlan
+			if tc.explicitPlan {
+				wantLegacyPlan = "team"
+			}
+			if wantLegacyPlan == "" {
+				require.NotContains(t, credentials, "plan_type")
+			} else {
+				require.Equal(t, wantLegacyPlan, credentials["plan_type"])
+			}
+			require.Equal(t, 1, factories)
+			wantRequests := 1
+			if tc.failure == "factory" {
+				wantRequests = 0
+			}
+			require.Equal(t, wantRequests, requests)
+		})
+	}
+}
+
+func TestImportCodexSessionsPlatformLookupBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name, accountType, clientID, identitySource, proxyFailure string
+	}{
+		{"explicit JSON ID", service.AccountTypeWeb, openai.WebOAuthClientID, "json", ""},
+		{"ID token ID", service.AccountTypeWeb, openai.WebOAuthClientID, "id_token", ""},
+		{"access token ID", service.AccountTypeWeb, openai.WebOAuthClientID, "access_token", ""},
+		{"Excel", service.AccountTypeWeb, openai.ExcelWebOAuthClientID, "", ""},
+		{"ChatGPT", service.AccountTypeWeb, openai.ChatGPTWebOAuthClientID, "", ""},
+		{"OAuth", service.AccountTypeOAuth, openai.WebOAuthClientID, "", ""},
+		{"missing proxy repository", service.AccountTypeWeb, openai.WebOAuthClientID, "", "repository"},
+		{"missing proxy", service.AccountTypeWeb, openai.WebOAuthClientID, "", "missing"},
+		{"proxy lookup error", service.AccountTypeWeb, openai.WebOAuthClientID, "", "error"},
+		{"pool resolver unavailable", service.AccountTypeWeb, openai.WebOAuthClientID, "", "pool"},
+		{"missing client factory", service.AccountTypeWeb, openai.WebOAuthClientID, "", "factory"},
+		{"missing OAuth service", service.AccountTypeWeb, openai.WebOAuthClientID, "", "service"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := map[string]any{"client_id": tc.clientID}
+			if tc.identitySource == "access_token" {
+				claims["https://api.openai.com/auth"] = map[string]any{"chatgpt_account_id": "local-account"}
+			}
+			value := map[string]any{"access_token": buildCodexImportTestJWT(t, time.Now().Add(time.Hour), claims)}
+			switch tc.identitySource {
+			case "json":
+				value["chatgpt_account_id"] = "local-account"
+			case "id_token":
+				value["id_token"] = buildCodexImportTestJWT(t, time.Now().Add(time.Hour), map[string]any{"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": "local-account"}})
+			}
+			if tc.identitySource != "" || tc.clientID == openai.ChatGPTWebOAuthClientID {
+				value["plan_type"] = "team"
+			}
+			var repo service.ProxyRepository = &codexImportProxyRepo{}
+			switch tc.proxyFailure {
+			case "repository":
+				repo = nil
+			case "error":
+				repo = &codexImportProxyRepo{err: errors.New("fixture proxy unavailable")}
+			case "pool":
+				repo = &codexImportProxyRepo{proxy: &service.Proxy{ID: 17, Protocol: service.ProxyProtocolPool}}
+			}
+			oauth := service.NewOpenAIOAuthService(repo, nil)
+			defer oauth.Stop()
+			if tc.proxyFailure != "factory" {
+				oauth.SetPrivacyClientFactory(func(string) (*req.Client, error) {
+					t.Error("account lookup must not create an HTTP client")
+					return nil, errors.New("unexpected lookup")
+				})
+			}
+			if tc.proxyFailure == "service" {
+				oauth = nil
+			}
+			svc := newCodexImportMemoryAdminService(nil)
+			handler := NewAccountHandler(svc, nil, oauth, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+			request := CodexSessionImportRequest{Type: tc.accountType}
+			if tc.proxyFailure != "" {
+				proxyID := int64(17)
+				request.ProxyID = &proxyID
+				if tc.proxyFailure == "pool" {
+					request.ProxyPoolConfig = &service.AccountProxyPoolConfig{Count: 2, Concurrency: 1}
+				}
+			}
+			result, err := handler.importCodexSessions(context.Background(), request, []codexImportEntry{{Index: 1, Value: value}})
+			require.NoError(t, err)
+			require.Equal(t, 1, result.Created)
+			require.Zero(t, result.Failed)
+			wantID := ""
+			if tc.identitySource != "" {
+				wantID = "local-account"
+			}
+			require.Equal(t, wantID, codexCredentialString(svc.createdAccounts[0].Credentials, "chatgpt_account_id"))
+		})
+	}
+}
+
+func TestCodexImportWebClientResolution(t *testing.T) {
+	jwt := func(claims map[string]any) string {
+		return buildCodexImportTestJWT(t, time.Now().Add(time.Hour), claims)
+	}
+	excelAT := jwt(map[string]any{"client_id": openai.ExcelWebOAuthClientID})
+	plainAT := jwt(map[string]any{})
+	cases := []struct {
+		name    string
+		value   any
+		manual  string
+		want    string
+		warning bool
+	}{
+		{"AT only Excel", excelAT, "", openai.ExcelWebOAuthClientID, false},
+		{"AT wins unknown resource audience", map[string]any{"access_token": excelAT, "id_token": jwt(map[string]any{"aud": "resource"})}, "", openai.ExcelWebOAuthClientID, false},
+		{"ID string fallback", map[string]any{"access_token": plainAT, "id_token": jwt(map[string]any{"aud": openai.WebOAuthClientID})}, "", openai.WebOAuthClientID, false},
+		{"ID array unique client", map[string]any{"tokens": map[string]any{"access_token": plainAT, "id_token": jwt(map[string]any{"aud": []any{"resource", openai.ChatGPTWebOAuthClientID, openai.ChatGPTWebOAuthClientID}})}}, "", openai.ChatGPTWebOAuthClientID, false},
+		{"metadata top level", map[string]any{"access_token": plainAT, "client_id": openai.WebOAuthClientID}, "", openai.WebOAuthClientID, false},
+		{"metadata tokens", map[string]any{"tokens": map[string]any{"access_token": plainAT, "client_id": openai.ExcelWebOAuthClientID}}, "", openai.ExcelWebOAuthClientID, false},
+		{"all sources agree", map[string]any{"client_id": openai.ExcelWebOAuthClientID, "tokens": map[string]any{"access_token": excelAT, "refresh_token": "synthetic-refresh", "client_id": openai.ExcelWebOAuthClientID, "id_token": jwt(map[string]any{"aud": openai.ExcelWebOAuthClientID})}}, "", openai.ExcelWebOAuthClientID, false},
+		{"manual mismatch", excelAT, openai.WebOAuthClientID, "", false},
+		{"manual matches", excelAT, openai.ExcelWebOAuthClientID, openai.ExcelWebOAuthClientID, false},
+		{"known AT ID conflict", map[string]any{"access_token": excelAT, "id_token": jwt(map[string]any{"aud": openai.WebOAuthClientID})}, "", "", false},
+		{"known metadata conflict", map[string]any{"access_token": excelAT, "client_id": openai.WebOAuthClientID}, "", "", false},
+		{"metadata sources conflict", map[string]any{"access_token": plainAT, "client_id": openai.WebOAuthClientID, "tokens": map[string]any{"client_id": openai.ExcelWebOAuthClientID}}, "", "", false},
+		{"ambiguous audience", map[string]any{"access_token": plainAT, "id_token": jwt(map[string]any{"aud": []string{openai.WebOAuthClientID, openai.ExcelWebOAuthClientID}})}, "", "", false},
+		{"unknown AT", jwt(map[string]any{"client_id": "unknown-sensitive-client"}), "", "", false},
+		{"missing", plainAT, "", "", false},
+		{"damaged", "damaged.synthetic.jwt", "", "", false},
+		{"invalid aud type", map[string]any{"access_token": plainAT, "id_token": jwt(map[string]any{"aud": 123})}, "", "", false},
+		{"invalid client type", jwt(map[string]any{"client_id": map[string]any{"x": "y"}}), "", "", false},
+		{"unknown manual", plainAT, "not-supported", "", false},
+		{"manual missing", plainAT, openai.WebOAuthClientID, openai.WebOAuthClientID, true},
+		{"manual damaged", "damaged.synthetic.jwt", openai.ExcelWebOAuthClientID, openai.ExcelWebOAuthClientID, true},
+		{"manual unknown", jwt(map[string]any{"client_id": "unknown-sensitive-client"}), openai.ChatGPTWebOAuthClientID, "", false},
+		{"manual conflict", map[string]any{"access_token": excelAT, "client_id": openai.WebOAuthClientID}, openai.WebOAuthClientID, "", false},
+		{"manual ambiguous", map[string]any{"access_token": plainAT, "id_token": jwt(map[string]any{"aud": []string{openai.WebOAuthClientID, openai.ExcelWebOAuthClientID}})}, openai.ExcelWebOAuthClientID, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			item, err := normalizeCodexImportEntryForAccountType(codexImportEntry{Index: 1, Value: tc.value}, service.AccountTypeWeb, tc.manual)
+			if tc.want == "" {
+				if err == nil || !strings.Contains(err.Error(), "手动选择") || strings.Contains(err.Error(), "unknown-sensitive-client") {
+					t.Fatalf("expected safe manual selection error, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			credentials := buildCodexImportCredentials(item, service.AccountTypeWeb, nil)
+			if credentials["client_id"] != tc.want {
+				t.Fatalf("client = %v, want %s", credentials["client_id"], tc.want)
+			}
+			credential, err := service.OpenAIWebSessionCredentialFromAccount(&service.Account{Platform: service.PlatformOpenAI, Type: service.AccountTypeWeb, Credentials: credentials})
+			if err != nil || credential.ClientID != tc.want {
+				t.Fatalf("session client mismatch: %+v, %v", credential, err)
+			}
+			warned := strings.Contains(strings.Join(item.WarningTexts, "\n"), "已使用手动选择")
+			if warned != tc.warning {
+				t.Fatalf("manual warning = %v, want %v", warned, tc.warning)
+			}
+		})
+	}
+}
+
+func TestCodexImportWebClientValidationAndOAuthRegression(t *testing.T) {
+	for _, value := range []any{
+		map[string]any{"refresh_token": "synthetic-refresh"},
+		map[string]any{"access_token": buildCodexImportTestJWT(t, time.Now().Add(-time.Hour), nil)},
+	} {
+		if _, err := normalizeCodexImportEntryForAccountType(codexImportEntry{Value: value}, service.AccountTypeWeb, openai.ExcelWebOAuthClientID); err == nil {
+			t.Fatal("manual client must not bypass required access token or expiry validation")
+		}
+	}
+	item, err := normalizeCodexImportEntryForAccountType(codexImportEntry{Value: map[string]any{"access_token": "synthetic-opaque-token", "refresh_token": "synthetic-refresh"}}, service.AccountTypeOAuth, openai.ExcelWebOAuthClientID)
+	if err != nil || item.Credentials["client_id"] != openai.ClientID {
+		t.Fatalf("OAuth default changed: %+v, %v", item, err)
+	}
+}
+
+func TestCodexImportWebClientMixedBatch(t *testing.T) {
+	for _, manual := range []string{"", openai.ExcelWebOAuthClientID, openai.WebOAuthClientID} {
+		t.Run("manual="+manual, func(t *testing.T) {
+			at := buildCodexImportTestJWT(t, time.Now().Add(time.Hour), map[string]any{"client_id": openai.ExcelWebOAuthClientID, "sub": "synthetic-excel"})
+			content, err := json.Marshal([]any{map[string]any{"tokens": map[string]any{"access_token": at, "refresh_token": "synthetic-refresh"}}, map[string]any{"access_token": "synthetic-unknown-token", "expires_at": time.Now().Add(time.Hour).Unix()}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := CodexSessionImportRequest{Content: string(content), Type: service.AccountTypeWeb, ClientID: manual}
+			entries, err := parseCodexSessionImportEntries(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc := newStubAdminService()
+			svc.accounts = nil
+			handler := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+			result, err := handler.importCodexSessions(context.Background(), req, entries)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantCreated, wantFailed := 1, 1
+			if manual == openai.ExcelWebOAuthClientID {
+				wantCreated, wantFailed = 2, 0
+			}
+			if result.Created != wantCreated || result.Failed != wantFailed {
+				t.Fatalf("unexpected result: %+v", result)
+			}
+			if manual == openai.WebOAuthClientID {
+				if len(result.Errors) != 1 || result.Errors[0].Index != 1 || !strings.Contains(result.Errors[0].Message, "不一致") {
+					t.Fatalf("expected first item client mismatch: %+v", result)
+				}
+				if svc.createdAccounts[0].Credentials["client_id"] != manual {
+					t.Fatal("missing-client fallback not persisted")
+				}
+				return
+			}
+			if svc.createdAccounts[0].Credentials["client_id"] != openai.ExcelWebOAuthClientID {
+				t.Fatal("automatic Excel client not persisted")
+			}
+			if manual == "" {
+				if len(result.Errors) != 1 || result.Errors[0].Index != 2 {
+					t.Fatalf("bad per-item errors: %+v", result.Errors)
+				}
+			} else {
+				if svc.createdAccounts[1].Credentials["client_id"] != manual {
+					t.Fatal("manual client not persisted")
+				}
+				found := false
+				for _, warning := range result.Warnings {
+					if warning.Index == 2 && strings.Contains(warning.Message, "已使用手动选择") {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatal("manual confirmation warning missing")
+				}
+			}
+		})
+	}
+}
 
 func TestParseCodexSessionImportEntriesSupportsRawTokenJSONAndArray(t *testing.T) {
 	token1 := "raw-access-token-1"
@@ -142,6 +533,158 @@ func TestNormalizeCodexSessionJSONExtractsCredentialsAndIgnoresSessionToken(t *t
 	}
 	if item.TokenExpiresAt == nil {
 		t.Fatalf("TokenExpiresAt should be parsed from accessToken")
+	}
+}
+
+func TestImportCodexSessionsCreatesWebAccount(t *testing.T) {
+	expiresAt := time.Now().Add(time.Hour).UTC()
+	accessToken := buildCodexImportTestJWT(t, expiresAt, map[string]any{
+		"email":     "login-import@example.com",
+		"client_id": openai.WebOAuthClientID,
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-import-login",
+		},
+	})
+	entries, err := parseCodexSessionImportEntries(CodexSessionImportRequest{Content: accessToken, Type: service.AccountTypeWeb})
+	if err != nil {
+		t.Fatalf("parseCodexSessionImportEntries error = %v", err)
+	}
+	svc := newStubAdminService()
+	svc.accounts = nil
+	handler := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+	result, err := handler.importCodexSessions(context.Background(), CodexSessionImportRequest{Content: accessToken, Type: service.AccountTypeWeb}, entries)
+
+	if err != nil {
+		t.Fatalf("importCodexSessions error = %v", err)
+	}
+	if result.Created != 1 || result.Updated != 0 || result.Failed != 0 {
+		t.Fatalf("result = %+v, want one created", result)
+	}
+	if svc.lastListAccounts.filters.AccountType != service.AccountTypeWeb {
+		t.Fatalf("list account type filter = %q, want %q", svc.lastListAccounts.filters.AccountType, service.AccountTypeWeb)
+	}
+	if len(svc.createdAccounts) != 1 {
+		t.Fatalf("createdAccounts len = %d, want 1", len(svc.createdAccounts))
+	}
+	created := svc.createdAccounts[0]
+	if created.Type != service.AccountTypeWeb {
+		t.Fatalf("created type = %q, want %q", created.Type, service.AccountTypeWeb)
+	}
+	if created.Platform != service.PlatformOpenAI {
+		t.Fatalf("created platform = %q, want openai", created.Platform)
+	}
+	if created.AutoPauseOnExpired == nil || !*created.AutoPauseOnExpired {
+		t.Fatalf("auto_pause_on_expired = %v, want true", created.AutoPauseOnExpired)
+	}
+	if created.ExpiresAt == nil || *created.ExpiresAt != expiresAt.Unix() {
+		t.Fatalf("expires_at = %v, want %d", created.ExpiresAt, expiresAt.Unix())
+	}
+	if created.Credentials["login_method"] != service.OpenAILoginMethodCodexImport {
+		t.Fatalf("login_method = %v", created.Credentials["login_method"])
+	}
+	if created.Credentials["access_token"] != accessToken {
+		t.Fatalf("access_token not stored on login credentials")
+	}
+	if created.Credentials["chatgpt_account_id"] != "acct-import-login" {
+		t.Fatalf("chatgpt_account_id = %v", created.Credentials["chatgpt_account_id"])
+	}
+	if created.Extra["import_source"] != "codex_session" {
+		t.Fatalf("import_source = %v, want codex_session", created.Extra["import_source"])
+	}
+}
+
+func TestImportCodexSessionsWithAccountIDUpdatesSpecifiedAccount(t *testing.T) {
+	expiresAt := time.Now().Add(time.Hour).UTC()
+	accessToken := buildCodexImportTestJWT(t, expiresAt, map[string]any{
+		"email":     "reauth@example.com",
+		"client_id": openai.ExcelWebOAuthClientID,
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-reauth",
+		},
+	})
+	accountID := int64(42)
+	req := CodexSessionImportRequest{
+		AccountID: &accountID,
+		Content:   accessToken,
+		Type:      service.AccountTypeWeb,
+		ClientID:  openai.ExcelWebOAuthClientID,
+		CredentialExtras: map[string]any{
+			"login_method": "overridden",
+			"session":      map[string]any{"client_id": openai.WebOAuthClientID, "refresh_token": "injected-refresh"},
+			"mailbox_id":   int64(99),
+		},
+	}
+	entries, err := parseCodexSessionImportEntries(req)
+	if err != nil {
+		t.Fatalf("parseCodexSessionImportEntries error = %v", err)
+	}
+	svc := newStubAdminService()
+	svc.getAccountResult = &service.Account{
+		ID:       accountID,
+		Name:     "existing-web",
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeWeb,
+		Credentials: map[string]any{
+			"refresh_token": "existing-refresh",
+			"model_mapping": map[string]any{"alias": "gpt-5"},
+		},
+		Extra: map[string]any{"operator_note": "preserve"},
+	}
+	handler := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+	mismatched := req
+	mismatched.ClientID = openai.WebOAuthClientID
+	rejected, err := handler.importCodexSessions(context.Background(), mismatched, entries)
+	if err != nil || rejected.Failed != 1 || len(svc.updatedAccounts) != 0 {
+		t.Fatalf("mismatched reauthorization must not write credentials: %+v, %v", rejected, err)
+	}
+
+	result, err := handler.importCodexSessions(context.Background(), req, entries)
+
+	if err != nil {
+		t.Fatalf("importCodexSessions error = %v", err)
+	}
+	if result.Updated != 1 || result.Created != 0 || result.Failed != 0 {
+		t.Fatalf("result = %+v, want one updated", result)
+	}
+	if len(svc.createdAccounts) != 0 {
+		t.Fatalf("createdAccounts len = %d, want 0", len(svc.createdAccounts))
+	}
+	if len(svc.updatedAccountIDs) != 1 || svc.updatedAccountIDs[0] != accountID {
+		t.Fatalf("updatedAccountIDs = %v, want [%d]", svc.updatedAccountIDs, accountID)
+	}
+	if svc.updateAccountAndClearErrorCalls != 1 {
+		t.Fatalf("UpdateAccountAndClearError calls = %d, want 1 so credential update and error cleanup stay atomic", svc.updateAccountAndClearErrorCalls)
+	}
+	updated := svc.updatedAccounts[0]
+	if updated.Credentials["access_token"] != accessToken {
+		t.Fatalf("access_token not updated")
+	}
+	if updated.Credentials["login_method"] != service.OpenAILoginMethodCodexImport || updated.Credentials["mailbox_id"] != int64(0) {
+		t.Fatalf("credential extras overwrote identity metadata: %v", updated.Credentials)
+	}
+	if updated.Credentials["client_id"] != openai.ExcelWebOAuthClientID {
+		t.Fatalf("reauthorization client_id = %v", updated.Credentials["client_id"])
+	}
+	session, ok := updated.Credentials["session"].(map[string]any)
+	if !ok || session["client_id"] != openai.ExcelWebOAuthClientID {
+		t.Fatalf("reauthorization session client = %v", session)
+	}
+	if _, ok := updated.Credentials["refresh_token"]; ok {
+		t.Fatalf("handler must pass a credential delta and let the locked service preserve refresh_token: %#v", updated.Credentials)
+	}
+	if _, ok := updated.Credentials["model_mapping"]; ok {
+		t.Fatalf("handler must not copy stale model_mapping into the transaction: %#v", updated.Credentials)
+	}
+	if _, ok := updated.Extra["operator_note"]; ok {
+		t.Fatalf("handler must pass an extra delta and let the locked service preserve operator_note: %#v", updated.Extra)
+	}
+	if updated.RequiredPlatform != service.PlatformOpenAI || len(updated.AllowedCurrentTypes) != 1 || updated.AllowedCurrentTypes[0] != service.AccountTypeWeb {
+		t.Fatalf("transaction requirements = platform %q types %v", updated.RequiredPlatform, updated.AllowedCurrentTypes)
+	}
+	if updated.OpenAICredentialMode != service.OpenAICredentialModeSession {
+		t.Fatalf("OpenAICredentialMode = %q, want session replacement", updated.OpenAICredentialMode)
 	}
 }
 
@@ -1009,6 +1552,34 @@ func (s *codexImportMemoryAdminService) UpdateAccount(ctx context.Context, id in
 	}
 	account := service.Account{ID: id, Status: service.StatusActive, Credentials: cloneCodexImportTestMap(input.Credentials)}
 	return &account, nil
+}
+
+func (s *codexImportMemoryAdminService) UpdateAccountAndClearError(ctx context.Context, id int64, input *service.UpdateAccountInput) (*service.Account, error) {
+	s.updatedAccounts = append(s.updatedAccounts, struct {
+		id    int64
+		input *service.UpdateAccountInput
+	}{id: id, input: input})
+	if s.updateAccountErr != nil {
+		return nil, s.updateAccountErr
+	}
+	for idx := range s.accounts {
+		if s.accounts[idx].ID != id {
+			continue
+		}
+		credentials := service.MergeCredentials(s.accounts[idx].Credentials, input.Credentials)
+		for _, key := range input.CredentialKeysToDelete {
+			delete(credentials, key)
+		}
+		extra := service.MergeCredentials(s.accounts[idx].Extra, input.Extra)
+		delete(extra, "model_rate_limits")
+		delete(extra, "antigravity_quota_scopes")
+		s.accounts[idx].Credentials = credentials
+		s.accounts[idx].Extra = extra
+		s.accounts[idx].Status = service.StatusActive
+		s.accounts[idx].ErrorMessage = ""
+		return &s.accounts[idx], nil
+	}
+	return &service.Account{ID: id, Status: service.StatusActive, Credentials: cloneCodexImportTestMap(input.Credentials)}, nil
 }
 
 func (s *codexImportMemoryAdminService) GetAccount(ctx context.Context, id int64) (*service.Account, error) {

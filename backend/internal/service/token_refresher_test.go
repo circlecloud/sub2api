@@ -249,6 +249,12 @@ func TestOpenAITokenRefresher_CanRefresh(t *testing.T) {
 			want:     true,
 		},
 		{
+			name:     "openai web - can refresh",
+			platform: PlatformOpenAI,
+			accType:  AccountTypeWeb,
+			want:     true,
+		},
+		{
 			name:     "openai apikey - cannot refresh",
 			platform: PlatformOpenAI,
 			accType:  AccountTypeAPIKey,

@@ -5,6 +5,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/redis/go-redis/v9"
 )
+
 const (
 	schedulerCompactSnapshotPrefix         = "sched:compact:"
 	schedulerCompactSnapshotEncodingOpenAI = "openai_compact_v4" // SIWC资格投影；旧版本通过编码检查回源重建。

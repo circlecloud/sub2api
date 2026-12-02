@@ -21,6 +21,7 @@ func ProvideAdminHandlers(
 	backupHandler *admin.BackupHandler,
 	oauthHandler *admin.OAuthHandler,
 	openaiOAuthHandler *admin.OpenAIOAuthHandler,
+	openaiLoginHandler *admin.OpenAILoginHandler,
 	geminiOAuthHandler *admin.GeminiOAuthHandler,
 	antigravityOAuthHandler *admin.AntigravityOAuthHandler,
 	grokOAuthHandler *admin.GrokOAuthHandler,
@@ -69,6 +70,7 @@ func ProvideAdminHandlers(
 		Backup:                 backupHandler,
 		OAuth:                  oauthHandler,
 		OpenAIOAuth:            openaiOAuthHandler,
+		OpenAILogin:            openaiLoginHandler,
 		GeminiOAuth:            geminiOAuthHandler,
 		AntigravityOAuth:       antigravityOAuthHandler,
 		GrokOAuth:              grokOAuthHandler,
@@ -257,6 +259,23 @@ func ProvideHandlers(
 	}
 }
 
+// ProvideAdminOpenAIOAuthHandler adapts the legacy-compatible variadic constructor
+// to the fixed-arity provider signature required by Wire.
+func ProvideAdminOpenAIOAuthHandler(
+	openaiOAuthService *service.OpenAIOAuthService,
+	adminService service.AdminService,
+	quotaService *service.OpenAIQuotaService,
+	tokenCacheInvalidator service.TokenCacheInvalidator,
+	rateLimitService *service.RateLimitService,
+) *admin.OpenAIOAuthHandler {
+	return admin.NewOpenAIOAuthHandlerWithTokenCache(
+		openaiOAuthService,
+		adminService,
+		quotaService,
+		tokenCacheInvalidator,
+		rateLimitService,
+	)
+}
 // ProviderSet is the Wire provider set for all handlers
 var ProviderSet = wire.NewSet(
 	// Top-level handlers
@@ -292,7 +311,8 @@ var ProviderSet = wire.NewSet(
 	admin.NewDataManagementHandler,
 	admin.NewBackupHandler,
 	admin.NewOAuthHandler,
-	admin.NewOpenAIOAuthHandler,
+	ProvideAdminOpenAIOAuthHandler,
+	admin.NewOpenAILoginHandler,
 	admin.NewGeminiOAuthHandler,
 	admin.NewAntigravityOAuthHandler,
 	admin.NewGrokOAuthHandler,

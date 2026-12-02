@@ -935,6 +935,12 @@ func (c *schedulerCache) writeSnapshotVersion(ctx context.Context, bucket servic
 	return c.writeSnapshotAccountIDs(ctx, bucket, version, accountIDs)
 }
 func (c *schedulerCache) writeSnapshotVersionAndReturnAccountIDs(ctx context.Context, bucket service.SchedulerBucket, version string, accounts []service.Account) ([]int64, error) {
+	if isCompactOpenAISnapshotBucket(bucket) {
+		if err := c.setCompactSnapshot(ctx, bucket, version, accounts); err != nil {
+			return nil, err
+		}
+		return compactSnapshotAccountIDs(accounts), nil
+	}
 	accountIDs, err := c.writeAccountIDs(ctx, accounts)
 	if err != nil {
 		return nil, err
@@ -943,6 +949,24 @@ func (c *schedulerCache) writeSnapshotVersionAndReturnAccountIDs(ctx context.Con
 		return nil, err
 	}
 	return accountIDs, nil
+}
+
+func compactSnapshotAccountIDs(accounts []service.Account) []int64 {
+	lastIndexByAccountID := make(map[int64]int, len(accounts))
+	for idx, account := range accounts {
+		lastIndexByAccountID[account.ID] = idx
+	}
+	accountIDs := make([]int64, 0, len(accounts))
+	for idx, account := range accounts {
+		if lastIndexByAccountID[account.ID] != idx {
+			continue
+		}
+		if _, err := encodeCompactOpenAIChunk([]service.Account{account}); err != nil {
+			continue
+		}
+		accountIDs = append(accountIDs, account.ID)
+	}
+	return accountIDs
 }
 
 func (c *schedulerCache) writeSnapshotAccountIDs(ctx context.Context, bucket service.SchedulerBucket, version string, accountIDs []int64) error {
@@ -1873,6 +1897,9 @@ func filterSchedulerCredentials(credentials map[string]any) map[string]any {
 		if value, ok := credentials[key]; ok && value != nil {
 			filtered[key] = value
 		}
+	}
+	if schedulerCredentialHasRefreshToken(credentials) {
+		filtered[service.OpenAIHasRefreshTokenCredentialKey] = true
 	}
 	if len(filtered) == 0 {
 		return nil

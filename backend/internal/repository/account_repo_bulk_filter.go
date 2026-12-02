@@ -26,6 +26,62 @@ func parseBulkAccountSearchFilter(raw string) (string, *int64) {
 	return search, nil
 }
 
+func jsonStringValueExpression(dialectName, jsonColumn, key string) string {
+	var stringTypePredicate string
+	if dialectName == entdialect.Postgres {
+		stringTypePredicate = fmt.Sprintf("jsonb_typeof(%s->'%s') = 'string'", jsonColumn, key)
+	} else {
+		stringTypePredicate = fmt.Sprintf("json_type(%s, '$.%s') = 'text'", jsonColumn, key)
+	}
+	return fmt.Sprintf(
+		"CASE WHEN %s THEN NULLIF(LOWER(TRIM(%s->>'%s')), '') END",
+		stringTypePredicate,
+		jsonColumn,
+		key,
+	)
+}
+
+func buildOpenAIPlanTypePredicate(planType string) dbpredicate.Account {
+	normalized := strings.ToLower(strings.TrimSpace(planType))
+	if normalized == "chatgptpro" {
+		normalized = "pro"
+	} else if normalized == "chatgptprolite" {
+		normalized = "prolite"
+	}
+
+	return dbpredicate.Account(func(s *entsql.Selector) {
+		credentialsColumn := s.C(dbaccount.FieldCredentials)
+		parentAccountIDColumn := s.C(dbaccount.FieldParentAccountID)
+		planTypeExpression := jsonStringValueExpression(s.Dialect(), credentialsColumn, "plan_type")
+		chatGPTPlanTypeExpression := jsonStringValueExpression(s.Dialect(), credentialsColumn, "chatgpt_plan_type")
+		parentPlanTypeExpression := jsonStringValueExpression(s.Dialect(), `parent."credentials"`, "plan_type")
+		parentChatGPTPlanTypeExpression := jsonStringValueExpression(s.Dialect(), `parent."credentials"`, "chatgpt_plan_type")
+		effectivePlanExpression := fmt.Sprintf(
+			`COALESCE(%s, %s, (SELECT COALESCE(%s, %s) FROM "accounts" AS parent WHERE parent."id" = %s))`,
+			planTypeExpression,
+			chatGPTPlanTypeExpression,
+			parentPlanTypeExpression,
+			parentChatGPTPlanTypeExpression,
+			parentAccountIDColumn,
+		)
+
+		plans := []any{normalized}
+		if normalized == "pro" {
+			plans = append(plans, "chatgptpro")
+		} else if normalized == "prolite" {
+			plans = append(plans, "chatgptprolite")
+		}
+		s.Where(entsql.P(func(b *entsql.Builder) {
+			b.WriteString(effectivePlanExpression)
+			if len(plans) == 1 {
+				b.WriteString(" = ").Arg(plans[0])
+				return
+			}
+			b.WriteString(" IN (").Args(plans...).WriteByte(')')
+		}))
+	})
+}
+
 func accountGroupIDInPredicate(groupIDs []int64) dbpredicate.AccountGroup {
 	return dbpredicate.AccountGroup(func(s *entsql.Selector) {
 		if s.Dialect() != entdialect.Postgres {

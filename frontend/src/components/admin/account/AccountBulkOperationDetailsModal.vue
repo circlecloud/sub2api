@@ -153,6 +153,9 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
+const retryLabel = computed(() => props.retrying
+  ? t('admin.accounts.bulkActions.retrying')
+  : t(props.item?.id === 'bulk-create' ? 'admin.accounts.bulkActions.retryFailedAndUnknown' : 'admin.accounts.bulkActions.retryFailed', { count: props.retryCount }))
 const retryUnavailable = computed(() => {
   return !props.item || props.retryDisabled || props.retrying || props.retryCount <= 0 ||
     props.item.status === 'running' || props.item.status === 'needs_action'

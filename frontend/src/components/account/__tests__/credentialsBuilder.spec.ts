@@ -1,4 +1,4 @@
-import { openAIPlanTypeLabel } from '@/utils/planType'
+import { normalizePlanType, openAIPlanTypeKey, openAIPlanTypeLabel, openAIPlanTypes } from '@/utils/planType'
 import { describe, it, expect } from 'vitest'
 import {
   ANTIGRAVITY_PROJECT_ID_CREDENTIAL_KEY,
@@ -480,20 +480,23 @@ describe('validateHeaderOverrideRows session isolation headers', () => {
 
 describe('plan_type helpers', () => {
   describe('planTypeDisplayLabel', () => {
-    it('maps canonical + alias values to friendly labels', () => {
-      expect(planTypeDisplayLabel('plus')).toBe('Plus')
-      expect(planTypeDisplayLabel('pro')).toBe('Pro 200')
-      expect(planTypeDisplayLabel('chatgptpro')).toBe('Pro 200')
-      expect(planTypeDisplayLabel('prolite')).toBe('Pro 100')
+    it('maps all canonical and alias values to friendly labels', () => {
       expect(planTypeDisplayLabel('free')).toBe('Free')
-      expect(planTypeDisplayLabel('team')).toBe('Business')
-      expect(planTypeDisplayLabel('self_serve_business_prolite')).toBe('Business Premium')
+      expect(planTypeDisplayLabel('k12')).toBe('K12')
+      expect(planTypeDisplayLabel('team')).toBe('Team')
+      expect(planTypeDisplayLabel('self_serve_business_prolite')).toBe('Team ProLite')
+      expect(planTypeDisplayLabel('self_serve_business_pro')).toBe('Team Pro')
+      expect(planTypeDisplayLabel('plus')).toBe('Plus')
+      expect(planTypeDisplayLabel('pro')).toBe('Pro')
+      expect(planTypeDisplayLabel('chatgptpro')).toBe('Pro')
+      expect(planTypeDisplayLabel('prolite')).toBe('ProLite')
+      expect(planTypeDisplayLabel('chatgptprolite')).toBe('ProLite')
     })
     it('normalizes case, separators and surrounding blanks', () => {
-      expect(planTypeDisplayLabel('CHATGPTPRO')).toBe('Pro 200')
-      expect(planTypeDisplayLabel('PROLITE')).toBe('Pro 100')
-      expect(planTypeDisplayLabel('  Pro Lite  ')).toBe('Pro 100')
-      expect(planTypeDisplayLabel('self-serve-business-pro-lite')).toBe('Business Premium')
+      expect(planTypeDisplayLabel('CHATGPTPRO')).toBe('Pro')
+      expect(planTypeDisplayLabel('PROLITE')).toBe('ProLite')
+      expect(planTypeDisplayLabel('  Pro Lite  ')).toBe('ProLite')
+      expect(planTypeDisplayLabel('self-serve-business-pro-lite')).toBe('Team ProLite')
     })
     it('returns unknown values verbatim', () => {
       expect(planTypeDisplayLabel('self_serve_business')).toBe('self_serve_business')
@@ -517,12 +520,38 @@ describe('plan_type helpers', () => {
     it('includes all current SKUs with their status labels', () => {
       const opts = buildPlanTypeOptions('', 'Clear')
       expect(opts[0]).toEqual({ value: '', label: 'Clear' })
-      expect(opts).toContainEqual({ value: 'prolite', label: 'Pro 100' })
-      expect(opts).toContainEqual({ value: 'pro', label: 'Pro 200' })
-      expect(opts).toContainEqual({ value: 'promax', label: 'Pro 500' })
+      expect(opts).toContainEqual({ value: 'prolite', label: 'ProLite' })
+      expect(opts).toContainEqual({ value: 'pro', label: 'Pro' })
+      expect(opts).toContainEqual({ value: 'promax', label: 'ProMax' })
       expect(opts).toContainEqual({ value: 'edu_plus', label: 'Edu Plus' })
       expect(opts).toContainEqual({ value: 'edu_pro', label: 'Edu Pro' })
       expect(opts).toContainEqual({ value: 'enterprise_cbp_automation', label: 'Enterprise (Automation)' })
+    })
+    it.each(['promax', 'PROMAX', 'pro_max', ' pro-max '])('preserves the ProMax SKU %s through display and save', (raw) => {
+      const value = raw.trim()
+      const options = buildPlanTypeOptions(raw, 'Clear')
+      expect(planTypeDisplayLabel(raw)).toBe('ProMax')
+      expect(options.filter(option => option.label === 'ProMax')).toEqual([{ value, label: 'ProMax' }])
+      expect(applyPlanType({ access_token: 'at' }, raw)).toEqual({ access_token: 'at', plan_type: value })
+      expect(readPlanType({ plan_type: value })).toBe(value)
+    })
+    it.each([
+      'self_serve_business_usage_based',
+      'selfservebusinessusagebased',
+      ' SELF-SERVE-BUSINESS-USAGE-BASED ',
+      'Self Serve Business Usage Based'
+    ])('preserves the Team Credit SKU %s with one normalized option', (raw) => {
+      const key = 'selfservebusinessusagebased'
+      const value = raw.trim()
+      expect(normalizePlanType(raw)).toBe(key)
+      expect(openAIPlanTypeKey(raw)).toBe(key)
+      expect(planTypeDisplayLabel(raw)).toBe('Team Credit')
+      expect(openAIPlanTypeLabel(raw, 'analytics')).toBe('Business')
+      expect(openAIPlanTypes.filter(sku => openAIPlanTypeKey(sku) === key)).toHaveLength(1)
+      expect(buildPlanTypeOptions(raw, 'Clear').filter(option => openAIPlanTypeKey(option.value) === key))
+        .toEqual([{ value, label: 'Team Credit' }])
+      expect(applyPlanType({ access_token: 'at' }, raw)).toEqual({ access_token: 'at', plan_type: value })
+      expect(readPlanType({ plan_type: value })).toBe(value)
     })
     it('preserves aliases without duplicating the same SKU', () => {
       for (const [alias, canonical] of [['chatgpt_pro', 'pro'], ['pro_lite', 'prolite'], ['selfservebusinessprolite', 'self_serve_business_prolite']]) {
@@ -546,6 +575,94 @@ describe('plan_type helpers', () => {
         expect(buildPlanTypeOptions(value, 'Clear').filter(option => option.value === value)).toHaveLength(1)
       }
     })
+
+    const clear = 'Clear'
+    it('returns clear plus upstream and local presets in strict display order', () => {
+      expect(buildPlanTypeOptions('', clear)).toEqual([
+        { value: '', label: clear },
+        { value: 'free', label: 'Free' },
+        { value: 'go', label: 'Go' },
+        { value: 'plus', label: 'Plus' },
+        { value: 'prolite', label: 'ProLite' },
+        { value: 'pro', label: 'Pro' },
+        { value: 'promax', label: 'ProMax' },
+        { value: 'team', label: 'Team' },
+        { value: 'self_serve_business_usage_based', label: 'Team Credit' },
+        { value: 'self_serve_business_prolite', label: 'Team ProLite' },
+        { value: 'business', label: 'Enterprise' },
+        { value: 'enterprise', label: 'Enterprise' },
+        { value: 'ent26', label: 'Enterprise' },
+        { value: 'enterprise_cbp_usage_based', label: 'Enterprise' },
+        { value: 'enterprise_cbp_automation', label: 'Enterprise (Automation)' },
+        { value: 'edu', label: 'Edu' },
+        { value: 'edu_plus', label: 'Edu Plus' },
+        { value: 'edu_pro', label: 'Edu Pro' },
+        { value: 'unknown', label: 'Unknown' },
+        { value: 'k12', label: 'K12' },
+        { value: 'self_serve_business_pro', label: 'Team Pro' }
+      ])
+    })
+    it('keeps chatgptpro under a single friendly Pro option without rewriting the raw value', () => {
+      const opts = buildPlanTypeOptions('chatgptpro', clear)
+      const pros = opts.filter(o => o.label === 'Pro')
+      expect(pros).toHaveLength(1)
+      expect(pros[0].value).toBe('chatgptpro')
+      expect(opts.map(o => o.value)).toEqual([
+        '',
+        ...openAIPlanTypes.map(value => value === 'pro' ? 'chatgptpro' : value)
+      ])
+    })
+    it('keeps chatgptprolite under a single friendly ProLite option without rewriting the raw value', () => {
+      const opts = buildPlanTypeOptions('chatgptprolite', clear)
+      const proLite = opts.filter(o => o.label === 'ProLite')
+      expect(proLite).toHaveLength(1)
+      expect(proLite[0].value).toBe('chatgptprolite')
+      expect(opts.map(o => o.value)).toEqual([
+        '',
+        ...openAIPlanTypes.map(value => value === 'prolite' ? 'chatgptprolite' : value)
+      ])
+    })
+    it.each([
+      [' self_serve_business_prolite ', 'Team ProLite'],
+      ['self_serve_business_pro', 'Team Pro']
+    ])('keeps the raw business plan value %s under its independent label', (raw, label) => {
+      const trimmed = raw.trim()
+      const opts = buildPlanTypeOptions(raw, clear)
+      const businessOption = opts.find(o => o.label === label)
+
+      expect(businessOption).toEqual({ value: trimmed, label })
+      expect(opts.filter(o => o.label === label)).toHaveLength(1)
+      expect(opts.some(o => o.value === (label === 'Team ProLite' ? 'prolite' : 'pro'))).toBe(true)
+    })
+    it('appends a fully custom value with a raw label', () => {
+      const opts = buildPlanTypeOptions('weird_x', clear)
+      expect(opts.at(-1)).toEqual({ value: 'weird_x', label: 'weird_x' })
+    })
+    it('does not duplicate an exact preset value', () => {
+      const opts = buildPlanTypeOptions('team', clear)
+      expect(opts.filter(o => o.value === 'team')).toHaveLength(1)
+      expect(opts.map(o => o.value)).toEqual([
+        '',
+        ...openAIPlanTypes
+      ])
+    })
+  })
+
+  describe('preset compatibility', () => {
+    const clear = 'Clear'
+    it('does not duplicate a preset value that is the current one', () => {
+      for (const preset of ['pro', 'prolite', 'self_serve_business_prolite']) {
+        const opts = buildPlanTypeOptions(preset, clear)
+        expect(opts.filter(o => o.value === preset)).toHaveLength(1)
+      }
+    })
+    it('keeps a separator-free variant of a preset as its own value', () => {
+      const opts = buildPlanTypeOptions('selfservebusinessprolite', clear)
+      expect(opts.find(o => o.value === 'selfservebusinessprolite')).toEqual({
+        value: 'selfservebusinessprolite',
+        label: 'Team ProLite'
+      })
+    })
   })
 
   describe('applyPlanType', () => {
@@ -562,6 +679,15 @@ describe('plan_type helpers', () => {
     it('trims the value', () => {
       expect(applyPlanType({}, '  pro  ')).toEqual({ plan_type: 'pro' })
     })
+    it.each(['self_serve_business_prolite', 'self_serve_business_pro'])(
+      'saves the independent business plan value %s without rewriting it',
+      (planType) => {
+        expect(applyPlanType({ access_token: 'at' }, ` ${planType} `)).toEqual({
+          access_token: 'at',
+          plan_type: planType
+        })
+      }
+    )
     it('deletes the key when cleared (empty), keeping other keys', () => {
       const out = applyPlanType({ plan_type: 'pro', email: 'a@b.c' }, '')
       expect(out).toEqual({ email: 'a@b.c' })
@@ -572,10 +698,11 @@ describe('plan_type helpers', () => {
 
 describe('Codex subscription analytics labels', () => {
   it.each([
+    ['prolite', 'ProLite'], ['pro', 'Pro'], ['team', 'Business'],
     ['business', 'Business'], ['self_serve_business_prolite', 'Business'],
     ['enterprise_cbp_automation', 'Enterprise'], ['ent26', 'Enterprise'],
     ['edu', 'Education'], ['edu_plus', 'Education'], ['edu_pro', 'Education'],
-    ['unknown', 'Account'], ['promax', 'Pro 500']
+    ['unknown', 'Account'], ['promax', 'ProMax']
   ])('groups %s without changing its status label', (sku, label) => {
     expect(openAIPlanTypeLabel(sku, 'analytics')).toBe(label)
   })

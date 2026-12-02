@@ -280,6 +280,8 @@ type UsageInfo struct {
 	// Antigravity AI Credits 余额
 	AICredits []AICredit `json:"ai_credits,omitempty"`
 
+	// OpenAI Free（Login）账号的 ChatGPT init 额度信息。
+	// 来源：chatgpt.com/backend-api/conversation/init 的 blocked_features / limits_progress。
 	OpenAIFileUpload           *UsageProgress `json:"openai_file_upload,omitempty"`
 	OpenAIChatGPTInitUpdatedAt *time.Time     `json:"openai_chatgpt_init_updated_at,omitempty"`
 	PlusPriority               *UsageProgress `json:"plus_priority,omitempty"`
@@ -395,6 +397,8 @@ func NewAccountUsageService(
 	var cache *UsageCache
 	var identityCache IdentityCache
 	var tlsFPProfileService *TLSFingerprintProfileService
+	var openAIProbeMethodReader openAIUsageProbeMethodReader
+	var settingService *SettingService
 	var proxyResolver *ProxyResolver
 
 	for _, arg := range args {
@@ -409,6 +413,11 @@ func NewAccountUsageService(
 			identityCache = value
 		case *TLSFingerprintProfileService:
 			tlsFPProfileService = value
+		case *SettingService:
+			settingService = value
+			openAIProbeMethodReader = value
+		case openAIUsageProbeMethodReader:
+			openAIProbeMethodReader = value
 		case *ProxyResolver:
 			proxyResolver = value
 		}
@@ -426,6 +435,8 @@ func NewAccountUsageService(
 		cache:                   cache,
 		identityCache:           identityCache,
 		tlsFPProfileService:     tlsFPProfileService,
+		openAIProbeMethodReader: openAIProbeMethodReader,
+		settingService:          settingService,
 		proxyResolver:           proxyResolver,
 	}
 }

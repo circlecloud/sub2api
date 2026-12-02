@@ -69,6 +69,21 @@ type tokenCacheInvalidatorRecorder struct {
 	err      error
 }
 
+type openAIOAuthRecoverySchedulerRecorder struct {
+	calls []openAIOAuthRecoverySchedulerCall
+	err   error
+}
+
+type openAIOAuthRecoverySchedulerCall struct {
+	accountID int64
+	trigger   string
+}
+
+func (r *openAIOAuthRecoverySchedulerRecorder) TryEnqueueOpenAIOAuthRecovery(accountID int64, trigger string) error {
+	r.calls = append(r.calls, openAIOAuthRecoverySchedulerCall{accountID: accountID, trigger: trigger})
+	return r.err
+}
+
 type openAI403CounterCacheStub struct {
 	counts     []int64
 	resetCalls []int64
@@ -98,11 +113,38 @@ func (r *tokenCacheInvalidatorRecorder) InvalidateToken(ctx context.Context, acc
 }
 
 func TestRateLimitService_HandleUpstreamError_OAuth401SetsTempUnschedulable(t *testing.T) {
+	t.Run("openai_enqueue_recovery", func(t *testing.T) {
+		repo := &rateLimitAccountRepoStub{}
+		invalidator := &tokenCacheInvalidatorRecorder{}
+		recovery := &openAIOAuthRecoverySchedulerRecorder{}
+		service := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+		service.SetTokenCacheInvalidator(invalidator)
+		service.SetOpenAIOAuthRecoveryScheduler(recovery)
+		account := &Account{
+			ID:       99,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Credentials: map[string]any{
+				"refresh_token": "rt-99",
+			},
+		}
+
+		shouldDisable := service.HandleUpstreamError(context.Background(), account, 401, http.Header{}, []byte("unauthorized"))
+
+		require.True(t, shouldDisable)
+		require.Equal(t, 0, repo.setErrorCalls)
+		require.Equal(t, 1, repo.tempCalls)
+		require.Len(t, invalidator.accounts, 1)
+		require.Equal(t, []openAIOAuthRecoverySchedulerCall{{accountID: 99, trigger: "oauth_401"}}, recovery.calls)
+	})
+
 	t.Run("gemini", func(t *testing.T) {
 		repo := &rateLimitAccountRepoStub{}
 		invalidator := &tokenCacheInvalidatorRecorder{}
+		recovery := &openAIOAuthRecoverySchedulerRecorder{}
 		service := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
 		service.SetTokenCacheInvalidator(invalidator)
+		service.SetOpenAIOAuthRecoveryScheduler(recovery)
 		account := &Account{
 			ID:       100,
 			Platform: PlatformGemini,
@@ -127,6 +169,7 @@ func TestRateLimitService_HandleUpstreamError_OAuth401SetsTempUnschedulable(t *t
 		require.Equal(t, 0, repo.setErrorCalls)
 		require.Equal(t, 1, repo.tempCalls)
 		require.Len(t, invalidator.accounts, 1)
+		require.Empty(t, recovery.calls)
 	})
 
 	t.Run("antigravity_401_sets_temp_unschedulable", func(t *testing.T) {
@@ -296,9 +339,130 @@ func TestRateLimitService_HandleUpstreamError_OAuth401DoesNotOverwriteCredential
 	require.Nil(t, repo.lastCredentials, "no credentials should have been persisted")
 }
 
-// 缺少 refresh_token 的 OAuth 账号 401 应直接 SetError 永久禁用，
-// 不再走 10 分钟冷却（冷却期内无人能刷新它，结束后还会被选中再 502 一次）。
+// 缺少 refresh_token 的 OpenAI OAuth 账号如果有 email/provider，可进入 recovery queue 自愈；
+// 否则仍直接 SetError 永久禁用。
+func TestRateLimitService_PasswordTOTP401WithoutRefreshTokenEnqueues(t *testing.T) {
+	repo := &rateLimitAccountRepoStub{}
+	recovery := &openAIOAuthRecoverySchedulerRecorder{}
+	svc := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+	svc.SetOpenAIOAuthRecoveryScheduler(recovery)
+	account := &Account{ID: 2886, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{
+		"access_token": "expired", "email": "fixture@example.com", "login_method": OpenAILoginMethodPasswordTOTP,
+		"password": "  P!$  ", "totp_secret": "JBSWY3DPEHPK3PXP", "chatgpt_account_id": "original",
+	}}
+	require.True(t, svc.HandleUpstreamError(context.Background(), account, 401, http.Header{}, []byte("unauthorized")))
+	require.Equal(t, 0, repo.setErrorCalls)
+	require.Equal(t, 1, repo.tempCalls)
+	require.Equal(t, 0, repo.updateCredentialsCalls)
+	require.Equal(t, []openAIOAuthRecoverySchedulerCall{{accountID: account.ID, trigger: "oauth_401"}}, recovery.calls)
+}
+
 func TestRateLimitService_HandleUpstreamError_OAuth401NoRefreshTokenSetsError(t *testing.T) {
+	t.Run("openai_no_refresh_token_with_recovery_input", func(t *testing.T) {
+		repo := &rateLimitAccountRepoStub{}
+		invalidator := &tokenCacheInvalidatorRecorder{}
+		recovery := &openAIOAuthRecoverySchedulerRecorder{}
+		service := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+		service.SetTokenCacheInvalidator(invalidator)
+		service.SetOpenAIOAuthRecoveryScheduler(recovery)
+		account := &Account{
+			ID:       2880,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Credentials: map[string]any{
+				"access_token":     "expired-at",
+				"email":            "user@example.com",
+				"mail_provider_id": int64(42),
+				// no refresh_token
+			},
+		}
+
+		shouldDisable := service.HandleUpstreamError(context.Background(), account, 401, http.Header{}, []byte("unauthorized"))
+
+		require.True(t, shouldDisable)
+		require.Equal(t, 0, repo.setErrorCalls)
+		require.Equal(t, 1, repo.tempCalls)
+		require.Equal(t, 0, repo.updateCredentialsCalls)
+		require.Len(t, invalidator.accounts, 1)
+		require.Equal(t, []openAIOAuthRecoverySchedulerCall{{accountID: 2880, trigger: "oauth_401"}}, recovery.calls)
+	})
+
+	t.Run("openai_no_refresh_token_with_recovery_input_extra_provider", func(t *testing.T) {
+		repo := &rateLimitAccountRepoStub{}
+		recovery := &openAIOAuthRecoverySchedulerRecorder{}
+		service := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+		service.SetOpenAIOAuthRecoveryScheduler(recovery)
+		account := &Account{
+			ID:       2883,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Credentials: map[string]any{
+				"access_token": "expired-at",
+				"email":        "user@example.com",
+				// no refresh_token
+			},
+			Extra: map[string]any{
+				"openai_oauth_mail_provider_id": float64(43),
+			},
+		}
+
+		shouldDisable := service.HandleUpstreamError(context.Background(), account, 401, http.Header{}, []byte("unauthorized"))
+
+		require.True(t, shouldDisable)
+		require.Equal(t, 0, repo.setErrorCalls)
+		require.Equal(t, 1, repo.tempCalls)
+		require.Equal(t, []openAIOAuthRecoverySchedulerCall{{accountID: 2883, trigger: "oauth_401"}}, recovery.calls)
+	})
+
+	t.Run("openai_no_refresh_token_recovery_scheduler_nil", func(t *testing.T) {
+		repo := &rateLimitAccountRepoStub{}
+		service := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+		account := &Account{
+			ID:       2884,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Credentials: map[string]any{
+				"access_token":     "expired-at",
+				"email":            "user@example.com",
+				"mail_provider_id": int64(44),
+				// no refresh_token
+			},
+		}
+
+		shouldDisable := service.HandleUpstreamError(context.Background(), account, 401, http.Header{}, []byte("unauthorized"))
+
+		require.True(t, shouldDisable)
+		require.Equal(t, 1, repo.setErrorCalls)
+		require.Equal(t, 0, repo.tempCalls)
+		require.Contains(t, repo.lastErrorMsg, "refresh_token missing")
+	})
+
+	t.Run("openai_no_refresh_token_recovery_enqueue_error", func(t *testing.T) {
+		repo := &rateLimitAccountRepoStub{}
+		recovery := &openAIOAuthRecoverySchedulerRecorder{err: errors.New("queue full")}
+		service := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+		service.SetOpenAIOAuthRecoveryScheduler(recovery)
+		account := &Account{
+			ID:       2885,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Credentials: map[string]any{
+				"access_token":     "expired-at",
+				"email":            "user@example.com",
+				"mail_provider_id": int64(45),
+				// no refresh_token
+			},
+		}
+
+		shouldDisable := service.HandleUpstreamError(context.Background(), account, 401, http.Header{}, []byte("unauthorized"))
+
+		require.True(t, shouldDisable)
+		require.Equal(t, 1, repo.setErrorCalls)
+		require.Equal(t, 0, repo.tempCalls)
+		require.Contains(t, repo.lastErrorMsg, "recovery enqueue failed")
+		require.Equal(t, []openAIOAuthRecoverySchedulerCall{{accountID: 2885, trigger: "oauth_401"}}, recovery.calls)
+	})
+
 	t.Run("openai_no_refresh_token", func(t *testing.T) {
 		repo := &rateLimitAccountRepoStub{}
 		invalidator := &tokenCacheInvalidatorRecorder{}

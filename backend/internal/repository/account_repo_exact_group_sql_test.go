@@ -1,10 +1,37 @@
 package repository
 
 import (
+	"database/sql/driver"
+	"strconv"
+	"strings"
+	"testing"
+
+	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
 	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/stretchr/testify/require"
 )
 
+func TestOpenAIPlanTypePredicateUsesEffectivePlanPrecedenceAndParentFallback(t *testing.T) {
+	selector := entsql.Dialect(dialect.Postgres).Select().From(entsql.Table(dbaccount.Table))
+	predicates, err := buildAccountFilterPredicates(service.AccountListFilters{OpenAIPlanType: "prolite"})
+	require.NoError(t, err)
+	for _, predicate := range predicates {
+		predicate(selector)
+	}
+
+	query, args := selector.Query()
+
+	require.Contains(t, query, `"accounts"."platform" = $1`)
+	require.Contains(t, query, `"accounts"."type" = $2`)
+	require.Contains(t, query, `COALESCE(CASE WHEN jsonb_typeof("accounts"."credentials"->'plan_type') = 'string' THEN NULLIF(LOWER(TRIM("accounts"."credentials"->>'plan_type')), '') END`)
+	require.Contains(t, query, `CASE WHEN jsonb_typeof("accounts"."credentials"->'chatgpt_plan_type') = 'string' THEN NULLIF(LOWER(TRIM("accounts"."credentials"->>'chatgpt_plan_type')), '') END`)
+	require.Contains(t, query, `SELECT COALESCE(CASE WHEN jsonb_typeof(parent."credentials"->'plan_type') = 'string' THEN NULLIF(LOWER(TRIM(parent."credentials"->>'plan_type')), '') END, CASE WHEN jsonb_typeof(parent."credentials"->'chatgpt_plan_type') = 'string' THEN NULLIF(LOWER(TRIM(parent."credentials"->>'chatgpt_plan_type')), '') END) FROM "accounts" AS parent`)
+	require.Contains(t, query, `parent."id" = "accounts"."parent_account_id"`)
+	require.Contains(t, query, `IN ($3, $4)`)
+	require.Equal(t, []any{service.PlatformOpenAI, service.AccountTypeOAuth, "prolite", "chatgptprolite"}, args)
+}
 
 func TestExactAccountGroupSetPredicateUsesSubquery(t *testing.T) {
 	selector := entsql.Dialect(dialect.Postgres).Select().From(entsql.Table(dbaccount.Table))

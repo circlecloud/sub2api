@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -116,6 +117,17 @@ var (
 // orgID is used to match the correct account when multiple accounts exist (e.g., personal + team).
 // Returns nil on any failure (best-effort, non-blocking).
 func fetchChatGPTAccountInfo(ctx context.Context, clientFactory PrivacyClientFactory, accessToken, proxyURL, orgID string) *ChatGPTAccountInfo {
+	return fetchChatGPTAccountInfoWithSelection(ctx, clientFactory, accessToken, proxyURL, orgID, false)
+}
+
+// fetchChatGPTDefaultAccountInfo requires an explicit account.account_id, even when
+// the selected account has no usable subscription metadata. Other callers retain
+// their existing plan-candidate selection and nil-without-plan contract.
+func fetchChatGPTDefaultAccountInfo(ctx context.Context, clientFactory PrivacyClientFactory, accessToken, proxyURL string) *ChatGPTAccountInfo {
+	return fetchChatGPTAccountInfoWithSelection(ctx, clientFactory, accessToken, proxyURL, "", true)
+}
+
+func fetchChatGPTAccountInfoWithSelection(ctx context.Context, clientFactory PrivacyClientFactory, accessToken, proxyURL, orgID string, preferDefaultAccount bool) *ChatGPTAccountInfo {
 	if accessToken == "" || clientFactory == nil {
 		return nil
 	}
@@ -155,6 +167,20 @@ func fetchChatGPTAccountInfo(ctx context.Context, clientFactory PrivacyClientFac
 	if !ok {
 		slog.Debug("chatgpt_account_check_no_accounts", "body", truncate(resp.String(), 300))
 		return nil
+	}
+	if preferDefaultAccount {
+		if orgID != "" {
+			if acct, ok := accounts[orgID].(map[string]any); ok && chatGPTAccountObjectID(acct, orgID) == orgID {
+				return explicitChatGPTAccountInfo(acct, orgID)
+			}
+			for _, raw := range accounts {
+				if acct, ok := raw.(map[string]any); ok && chatGPTAccountObjectID(acct, "") == orgID {
+					return explicitChatGPTAccountInfo(acct, orgID)
+				}
+			}
+			return nil
+		}
+		return selectDefaultChatGPTAccountInfo(accounts)
 	}
 
 	// 优先匹配 orgID 对应的账号（access_token JWT 中的 poid）
@@ -219,6 +245,61 @@ func fetchChatGPTAccountInfo(ctx context.Context, clientFactory PrivacyClientFac
 	}
 
 	slog.Info("chatgpt_account_check_success", "plan_type", info.PlanType, "subscription_expires_at", info.SubscriptionExpiresAt, "org_id", orgID)
+	return info
+}
+
+// selectDefaultChatGPTAccountInfo keeps identity selection independent from plan
+// eligibility. A default account always wins; without one, every actual account
+// must have an explicit ID and all IDs must agree before identity can be inferred.
+func selectDefaultChatGPTAccountInfo(accounts map[string]any) *ChatGPTAccountInfo {
+	if acct, ok := accounts["default"].(map[string]any); ok {
+		if id := chatGPTAccountObjectID(acct, ""); id != "" {
+			return explicitChatGPTAccountInfo(acct, id)
+		}
+	}
+
+	keys := make([]string, 0, len(accounts))
+	for key := range accounts {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var selected map[string]any
+	var selectedID string
+	unknownAccount := false
+	for _, key := range keys {
+		acct, ok := accounts[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, ok := acct["account"].(map[string]any); !ok {
+			continue
+		}
+		id := chatGPTAccountObjectID(acct, "")
+		if id == "" {
+			unknownAccount = true
+			continue
+		}
+		if selectedID != "" && selectedID != id {
+			slog.Warn("chatgpt_account_check_identity_unresolved", "reason", "multiple_accounts_without_default")
+			return nil
+		}
+		if selectedID == "" {
+			selected, selectedID = acct, id
+		}
+	}
+	if selectedID == "" || unknownAccount {
+		slog.Warn("chatgpt_account_check_identity_unresolved", "reason", "missing_explicit_account_id")
+		return nil
+	}
+	return explicitChatGPTAccountInfo(selected, selectedID)
+}
+
+func explicitChatGPTAccountInfo(acct map[string]any, accountID string) *ChatGPTAccountInfo {
+	info := &ChatGPTAccountInfo{AccountID: accountID}
+	if isUsableChatGPTAccountCandidate(acct, time.Now()) {
+		info.PlanType = extractPlanType(acct)
+		info.SubscriptionExpiresAt = extractEntitlementExpiresAt(acct)
+	}
 	return info
 }
 

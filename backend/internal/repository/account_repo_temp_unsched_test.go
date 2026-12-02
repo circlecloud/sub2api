@@ -11,6 +11,7 @@ import (
 	"time"
 
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
+	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
@@ -271,6 +272,7 @@ func TestAccountRepository_UpdateOpenAIOAuthCredentialsIfUnchanged_UsesExactAtte
 	applied, err := repo.UpdateOpenAIOAuthCredentialsIfUnchanged(
 		context.Background(),
 		42,
+		service.AccountTypeWeb,
 		map[string]any{"refresh_token": "attempted", "_token_version": int64(9)},
 		&proxyID,
 		map[string]any{"refresh_token": "rotated", "_token_version": int64(10)},
@@ -295,7 +297,7 @@ func TestAccountRepository_UpdateOpenAIOAuthCredentialsIfUnchanged_UsesExactAtte
 	require.JSONEq(t, `{"refresh_token":"rotated","_token_version":10}`, arg0)
 	require.Equal(t, int64(42), exec.execArgs[0][1])
 	require.Equal(t, service.PlatformOpenAI, exec.execArgs[0][2])
-	require.Equal(t, service.AccountTypeOAuth, exec.execArgs[0][3])
+	require.Equal(t, service.AccountTypeWeb, exec.execArgs[0][3])
 	arg4, ok := exec.execArgs[0][4].(string)
 	require.True(t, ok)
 	require.JSONEq(t, `{"refresh_token":"attempted","_token_version":9}`, arg4)
@@ -308,7 +310,7 @@ func TestAccountRepository_UpdateOpenAIOAuthCredentialsIfUnchanged_NoMatchDoesNo
 	repo := newAccountRepositoryWithSQL(nil, exec, nil)
 
 	applied, err := repo.UpdateOpenAIOAuthCredentialsIfUnchanged(
-		context.Background(), 42, map[string]any{"refresh_token": "attempted"}, nil,
+		context.Background(), 42, service.AccountTypeOAuth, map[string]any{"refresh_token": "attempted"}, nil,
 		map[string]any{"refresh_token": "rotated"},
 	)
 
@@ -326,7 +328,7 @@ func TestAccountRepository_UpdateOpenAIOAuthCredentialsIfUnchanged_OutboxFailure
 	repo := newAccountRepositoryWithSQL(nil, exec, nil)
 
 	applied, err := repo.UpdateOpenAIOAuthCredentialsIfUnchanged(
-		context.Background(), 42, map[string]any{"refresh_token": "attempted"}, nil,
+		context.Background(), 42, service.AccountTypeOAuth, map[string]any{"refresh_token": "attempted"}, nil,
 		map[string]any{"refresh_token": "rotated"},
 	)
 
@@ -344,6 +346,7 @@ func TestAccountRepository_ListOAuthRefreshCandidatePage_SQLFilter(t *testing.T)
 	var capturedSQL string
 	var capturedArgs []any
 	mock.ExpectQuery("SELECT id").
+		WithArgs(sqlmock.AnyArg(), int64(100), 200, openaipkg.ChatGPTWebOAuthClientID).
 		WillReturnRows(sqlmock.NewRows([]string{"id"})).
 		WillDelayFor(0)
 
@@ -366,11 +369,17 @@ func TestAccountRepository_ListOAuthRefreshCandidatePage_SQLFilter(t *testing.T)
 	require.NotContains(t, normalized, "schedulable = TRUE",
 		"paused (schedulable=false, status=active) accounts must remain OAuth refresh candidates: excluding them lets their stored access_token expire and the usage-window probe then reports a false 'needs re-auth'; permanent rejection is already covered by status = 'active' and refresh failures are bounded by the retry-cooldown exclusion")
 	require.Contains(t, normalized, "status = 'active'")
-	// setup-token 的 access_token 同为 8h 短期令牌，必须与 oauth 一起纳入后台刷新候选
+	// setup-token 的 access_token 同为 8h 短期令牌，必须与 oauth 一起纳入后台刷新候选。
 	require.Contains(t, normalized, "type IN ('oauth', 'setup-token')")
 	require.Contains(t, normalized, "platform = ANY($1)")
 	require.NotContains(t, normalized, "platform IN ('anthropic'",
 		"candidate platforms must come from the refresher registry instead of a second hard-coded list")
+	// Web 支持顶层或 session 刷新字段，并排除必须重新授权的 ChatGPT Web 客户端。
+	require.Contains(t, normalized, "platform = 'openai' AND type = 'web'")
+	require.NotContains(t, normalized, "openai-login")
+	require.Contains(t, normalized, "credentials->'session'->>'refresh_token'")
+	require.Contains(t, normalized, "credentials->'session'->>'client_id'")
+	require.Contains(t, normalized, ") <> $4")
 	require.Contains(t, normalized, "credentials ? 'refresh_token'")
 	require.Contains(t, normalized, "btrim(credentials->>'refresh_token') <> ''")
 	require.Contains(t, normalized, "temp_unschedulable_until > NOW()")
@@ -383,9 +392,10 @@ func TestAccountRepository_ListOAuthRefreshCandidatePage_SQLFilter(t *testing.T)
 	require.Contains(t, normalized, "ORDER BY id ASC")
 	require.Contains(t, normalized, "LIMIT $3")
 	require.NotContains(t, normalized, "credentials->>'expires_at'")
-	require.Len(t, capturedArgs, 3)
+	require.Len(t, capturedArgs, 4)
 	require.Equal(t, int64(100), capturedArgs[1])
 	require.Equal(t, 200, capturedArgs[2])
+	require.Equal(t, openaipkg.ChatGPTWebOAuthClientID, capturedArgs[3])
 	valuer, ok := capturedArgs[0].(interface{ Value() (driver.Value, error) })
 	require.True(t, ok)
 	platforms, err := valuer.Value()

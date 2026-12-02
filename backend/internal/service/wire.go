@@ -127,7 +127,48 @@ func ProvideOpenAIOAuthService(
 	svc := NewOpenAIOAuthService(proxyRepo, oauthClient)
 	svc.SetPrivacyClientFactory(privacyClientFactory)
 	svc.SetProxyResolver(proxyResolver)
+	svc.identityGrantCache = tokenCache
+	svc.SetSIWCDependencies(accountRepo, settingRepo, tokenCache, refreshAPI)
 	return svc
+}
+
+// ProvideOpenAIWebOAuthAuthorizationService wires web-account OAuth exchange-code apply support.
+func ProvideOpenAIWebOAuthAuthorizationService(accountRepo AccountRepository, openaiOAuthService *OpenAIOAuthService, tokenCache GeminiTokenCache) *OpenAIWebOAuthAuthorizationService {
+	return NewOpenAIWebOAuthAuthorizationService(accountRepo, openaiOAuthService, tokenCache)
+}
+
+// ProvideOpenAILoginService creates OpenAILoginService with ChatGPT account enrichment support.
+func ProvideOpenAILoginService(
+	accountRepo AccountRepository,
+	groupRepo GroupRepository,
+	providerRepo MailCodeProviderRepository,
+	mailboxRepo MailCodeMailboxRepository,
+	proxyRepo ProxyRepository,
+	fetcher MailCodeFetcher,
+	loginClient OpenAILoginClient,
+	privacyClientFactory PrivacyClientFactory,
+	proxyResolver *ProxyResolver,
+	loginToOAuthService *OpenAILoginToOAuthService,
+) *OpenAILoginService {
+	svc := newOpenAILoginService(accountRepo, groupRepo, providerRepo, mailboxRepo, proxyRepo, fetcher, loginClient, privacyClientFactory)
+	svc.loginToOAuthService = loginToOAuthService
+	svc.SetProxyResolver(proxyResolver)
+	return svc
+}
+
+// ProvideOpenAIOAuthRecoveryQueue creates OpenAIOAuthRecoveryQueue with default worker settings.
+func ProvideOpenAIOAuthRecoveryQueue(
+	accountRepo AccountRepository,
+	refreshAPI *OAuthRefreshAPI,
+	openaiOAuthService *OpenAIOAuthService,
+	openAILoginToOAuthService *OpenAILoginToOAuthService,
+	cacheInvalidator TokenCacheInvalidator,
+	schedulerCache SchedulerCache,
+	tempUnschedCache TempUnschedCache,
+	proxyResolver *ProxyResolver,
+) *OpenAIOAuthRecoveryQueue {
+	refresher := NewOpenAITokenRefresher(openaiOAuthService, accountRepo, proxyResolver)
+	return NewOpenAIOAuthRecoveryQueue(accountRepo, refreshAPI, refresher, openAILoginToOAuthService, cacheInvalidator, schedulerCache, tempUnschedCache, nil, 0, 0)
 }
 
 // ProvideOAuthService creates OAuthService with unified proxy resolution.
@@ -179,6 +220,7 @@ func ProvideTokenRefreshService(
 	// 调用侧显式注入后台刷新策略，避免策略漂移
 	svc.SetRefreshPolicy(DefaultBackgroundRefreshPolicy())
 	svc.SetAccountRuntimeBlocker(runtimeBlocker)
+	svc.SetOpenAIOAuthRecoveryScheduler(openAIOAuthRecoveryQueue)
 	svc.Start()
 	return svc
 }
@@ -776,6 +818,7 @@ func ProvideRateLimitService(
 	settingService *SettingService,
 	tokenCacheInvalidator TokenCacheInvalidator,
 	ollamaCloudUsage *OllamaCloudUsageService,
+	openAIOAuthRecoveryQueue *OpenAIOAuthRecoveryQueue,
 ) *RateLimitService {
 	svc := NewRateLimitService(accountRepo, usageRepo, cfg, geminiQuotaService, tempUnschedCache)
 	if healthCache, ok := tempUnschedCache.(OpenAIAPIKeyHealthCache); ok {
@@ -786,6 +829,7 @@ func ProvideRateLimitService(
 	svc.SetSettingService(settingService)
 	svc.SetTokenCacheInvalidator(tokenCacheInvalidator)
 	svc.SetOllamaCloudUsageProbeScheduler(ollamaCloudUsage)
+	svc.SetOpenAIOAuthRecoveryScheduler(openAIOAuthRecoveryQueue)
 	return svc
 }
 
@@ -1234,6 +1278,11 @@ var ProviderSet = wire.NewSet(
 	ProvideOAuthService,
 	ProvideClaudeResetCreditService,
 	ProvideOpenAIOAuthService,
+	ProvideOpenAIWebOAuthAuthorizationService,
+	ProvideOpenAILoginService,
+	NewOpenAILoginToOAuthService,
+	NewMailCodeService,
+	ProvideKiroOAuthService,
 	ProvideGrokOAuthService,
 	wire.Bind(new(GrokOAuthTokenService), new(*GrokOAuthService)),
 	ProvideGeminiOAuthService,
@@ -1243,6 +1292,7 @@ var ProviderSet = wire.NewSet(
 	wire.Bind(new(TokenCacheInvalidator), new(*CompositeTokenCacheInvalidator)),
 	NewAntigravityOAuthService,
 	ProvideOAuthRefreshAPI,
+	ProvideOpenAIOAuthRecoveryQueue,
 	ProvideGeminiTokenProvider,
 	ProvideGeminiMessagesCompatService,
 	ProvideAntigravityTokenProvider,

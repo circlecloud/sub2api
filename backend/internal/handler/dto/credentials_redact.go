@@ -23,9 +23,30 @@ func RedactCredentials(in map[string]any) (out map[string]any, status map[string
 			}
 			continue
 		}
-		out[k] = v
+		out[k] = redactNestedCredentialSecrets(v)
 	}
 	return out, status
+}
+
+func redactNestedCredentialSecrets(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for key, item := range typed {
+			if !service.IsSensitiveCredentialKey(key) {
+				out[key] = redactNestedCredentialSecrets(item)
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			out[i] = redactNestedCredentialSecrets(item)
+		}
+		return out
+	default:
+		return value
+	}
 }
 
 // isCredentialValuePresent 判断值是否"存在且非零"。空字符串、nil、false 均视为未配置；

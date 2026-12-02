@@ -47,13 +47,17 @@ var DefaultModels = []Model{
 	{ID: "gpt-image-2.6-sunburst", Object: "model", Created: 1793750400, OwnedBy: "openai", Type: "model", DisplayName: "GPT Image 2.6 Sunburst"},
 }
 
-// DefaultModelIDs returns the default model ID list
-func DefaultModelIDs() []string {
-	ids := make([]string, len(DefaultModels))
-	for i, m := range DefaultModels {
+func modelIDs(models []Model) []string {
+	ids := make([]string, len(models))
+	for i, m := range models {
 		ids[i] = m.ID
 	}
 	return ids
+}
+
+// DefaultModelIDs returns the default model ID list
+func DefaultModelIDs() []string {
+	return modelIDs(DefaultModels)
 }
 
 // DefaultTestModel default model for testing OpenAI accounts
@@ -63,7 +67,7 @@ const DefaultTestModel = "gpt-5.4"
 const CodexUsageProbeModel = "codex-auto-review"
 
 // DefaultInstructions default instructions for non-Codex CLI requests.
-// 内容为真实 Codex CLI 的 GPT-5-Codex base prompt（codex 系模型默认）。
+// 内容为 GPT-6.1 Codex base prompt。
 //
 //go:embed instructions.txt
 var DefaultInstructions string

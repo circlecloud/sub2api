@@ -1013,7 +1013,7 @@ export type KnownAccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigrav
  * `string & {}` 保留内置平台的字面量补全。
  */
 export type AccountPlatform = KnownAccountPlatform | (string & {})
-export type AccountType = 'oauth' | 'setup-token' | 'apikey' | 'upstream' | 'bedrock' | 'service_account'
+export type AccountType = 'oauth' | 'web' | 'setup-token' | 'apikey' | 'upstream' | 'bedrock' | 'service_account' | 'firefly'
 export type OAuthAddMethod = 'oauth' | 'setup-token'
 export type ProxyProtocol = 'http' | 'https' | 'socks5' | 'socks5h'
 
@@ -1555,8 +1555,9 @@ export interface Account {
   platform: AccountPlatform
   type: AccountType
   // 后端响应里 credentials 已脱敏：access_token / refresh_token / id_token /
-  // api_key / session_key / cookie / aws_secret_access_key / aws_session_token /
-  // service_account_json / service_account / private_key 不会出现，
+  // password / session / cookie_header / cookies / api_key / session_key / cookie /
+  // aws_secret_access_key / aws_session_token / service_account_json / service_account /
+  // private_key 不会出现，
   // 改为通过 credentials_status.has_<key> 暴露存在性。
   credentials?: Record<string, unknown>
   credentials_status?: Record<string, boolean>
@@ -1590,6 +1591,7 @@ export interface Account {
       last_result_at?: string
       error_code?: string
     }
+    openai_oauth_images_backend_enabled?: boolean
   } & Record<string, unknown>)
   proxy_id: number | null
   proxy_pool_config?: AccountProxyPoolConfig | null
@@ -1836,6 +1838,10 @@ export interface AccountUsageInfo {
     amount?: number
     minimum_balance?: number
   }> | null
+  // ChatGPT Login（OpenAI free 账户）免费额度
+  openai_image_gen?: UsageProgress | null
+  openai_file_upload?: UsageProgress | null
+  openai_chatgpt_init_updated_at?: string | null
   // Antigravity 403 forbidden 状态
   is_forbidden?: boolean
   forbidden_reason?: string
@@ -2062,8 +2068,12 @@ export interface AdminDataImportResult {
 }
 
 export interface CodexSessionImportRequest {
+  /** Manual Web client fallback for entries the server cannot identify. */
+  client_id?: string
+  account_id?: number
   content?: string
   contents?: string[]
+  type?: 'oauth' | 'web'
   name?: string
   notes?: string | null
   group_ids?: number[]
@@ -2083,6 +2093,7 @@ export interface CodexSessionImportRequest {
 }
 
 export interface OpenAICodexPATCreateRequest {
+  account_id?: number
   access_token: string
   name?: string
   notes?: string | null

@@ -59,6 +59,9 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { parseOpenAILoginCredentialBatch, parseOpenAILoginEmailBatch, type OpenAILoginMethod } from '@/composables/useOpenAILogin'
+import type { Mailbox, MailProviderType } from '@/api/admin/mailServices'
+import { isLoginMailboxEligible, matchLoginMailbox, requiresMailboxCredentials } from '@/utils/mailServices'
 
 const props = withDefaults(defineProps<{
   modelValue: string
@@ -81,7 +84,23 @@ const emit = defineEmits<{
   'update:concurrency': [value: number | string]
 }>()
 const { t } = useI18n()
+const isEmailLogin = computed(() => props.loginMethod === 'email_otp')
+const parsed = computed(() => {
+  if (!isEmailLogin.value) return parseOpenAILoginCredentialBatch(props.modelValue)
+  const result = parseOpenAILoginEmailBatch(props.modelValue)
+  if (!requiresMailboxCredentials(props.providerType) || props.loadingMail) return result
+  const mailboxes = props.mailboxes.filter(mailbox => isLoginMailboxEligible(mailbox, props.providerType))
+  const errors: Array<{ line: number; reason: string }> = [...result.errors]
+  const rows = result.rows.flatMap(row => {
+    const mailbox = matchLoginMailbox(mailboxes, row.email)
+    if (mailbox) return [{ ...row, mailbox_id: mailbox.id }]
+    errors.push({ line: row.line, reason: 'mailbox' })
+    return []
+  })
+  return { rows, previews: rows.map(({ line, email }) => ({ line, email })), errors }
+})
 const count = computed(() => parsed.value.previews.length)
+const valid = computed(() => count.value > 0 && parsed.value.errors.length === 0 && (!isEmailLogin.value || !props.loadingMail))
 const resolvedMaxConcurrency = computed(() => {
   const numeric = Number(props.maxConcurrency)
   return Number.isFinite(numeric) ? Math.max(1, Math.trunc(numeric)) : 50

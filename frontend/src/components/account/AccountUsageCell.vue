@@ -1,8 +1,136 @@
 <template>
-  <div ref="rootRef" v-if="showUsageWindows" :aria-busy="loading || activeQueryLoading">
+  <div :aria-busy="loading || activeQueryLoading">
+  <div v-if="isSIWC" class="space-y-1" data-testid="siwc-local-usage">
+    <div class="flex items-center gap-2 text-xs text-gray-500">
+      <span :title="t('admin.accounts.siwc.localUsageHint')">{{ t('admin.accounts.siwc.localUsage') }}</span>
+      <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer" :aria-label="t('admin.accounts.siwc.officialUsage')" class="text-primary-600 hover:underline">{{ t('admin.accounts.siwc.officialUsage') }}</a>
+    </div>
+    <ApiKeyRecentUsage :account-id="account.id" :refresh-token="manualRefreshToken" :today-stats="todayStats" :today-stats-loading="todayStatsLoading" />
+  </div>
+  <!-- API Key platforms share the same clickable local today-usage summary. -->
+  <ApiKeyRecentUsage
+    v-if="account.type === 'apikey'"
+    :account-id="account.id"
+    :refresh-token="manualRefreshToken"
+    :today-stats="todayStats"
+    :today-stats-loading="todayStatsLoading"
+  />
+  <div ref="rootRef" v-if="showUsageWindows">
+    <!-- 有操作的平台在各自的空态中保留原有操作及可见性判断。 -->
+    <div
+      v-if="showDefaultCachedUsage && account.platform !== 'openai' && account.platform !== 'grok'"
+      data-testid="usage-cache-empty"
+      class="text-xs text-gray-400"
+    >-</div>
+    <!-- OpenAI Login accounts: show local account-list usage stats + ChatGPT 免费额度 -->
+    <FireFlyAdobeUsage v-else-if="isFireFlyAdobeAccount" :usage="usageInfo?.firefly_adobe" :request-failed="Boolean(error || refreshError)" :loading="loading || activeQueryLoading" :active="account.status === 'active'" @refresh="loadActiveUsage" />
+    <template v-else-if="isOpenAILoginAccount">
+      <div v-if="usageInfo?.error" class="text-xs text-amber-600 dark:text-amber-400 truncate max-w-[200px]" :title="usageInfo.error">
+        {{ usageInfo.error }}
+      </div>
+      <div v-else-if="todayStats" class="mb-0.5 flex items-center gap-1.5">
+        <div class="flex items-center gap-1.5 text-[9px] text-gray-500 dark:text-gray-400">
+          <span class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800">
+            {{ formatKeyRequests }} req
+          </span>
+          <span class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800">
+            {{ formatKeyTokens }}
+          </span>
+          <span class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800" :title="t('usage.accountBilled')">
+            A ${{ formatKeyCost }}
+          </span>
+          <span
+            v-if="todayStats.user_cost != null"
+            class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800"
+            :title="t('usage.userBilled')"
+          >
+            U ${{ formatKeyUserCost }}
+          </span>
+        </div>
+      </div>
+      <div
+        v-else-if="account.type !== 'apikey' && todayStatsLoading"
+        class="mb-0.5 flex items-center gap-1"
+      >
+        <div class="h-3 w-10 animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
+        <div class="h-3 w-8 animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
+        <div class="h-3 w-12 animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
+      </div>
+
+      <!-- 媒体生成次数与 ChatGPT 剩余额度是不同口径，单独标注避免混淆。 -->
+      <div v-if="!usageInfo?.error && openAILoginMediaImageCount != null" class="mb-0.5 flex items-center">
+        <span
+          data-testid="openai-login-media-image-usage"
+          class="rounded bg-violet-100 px-1.5 py-0.5 text-[10px] text-violet-700 dark:bg-violet-900/40 dark:text-violet-300"
+        >
+          {{ t('admin.accounts.usageWindow.mediaImageGenerated') }}: {{ openAILoginMediaImageCount }} req
+        </span>
+      </div>
+
+      <!-- ChatGPT 免费额度（image_gen / file_upload） -->
+      <!-- 降级错误：优先复用 usageInfo.error 文案 -->
+      <div v-if="!usageInfo?.error && hasOpenAILoginFreeQuota" class="flex flex-wrap items-center gap-1">
+        <span
+          v-for="row in openAILoginFreeQuotaRows"
+          :key="row.key"
+          class="inline-flex items-center gap-1 rounded bg-gray-100 px-1.5 py-0.5 text-[10px] dark:bg-gray-800"
+        >
+          <span :class="['font-medium', row.labelClass]">{{ row.label }}</span>
+          <span :data-testid="row.testId" :class="['font-semibold', row.valueClass]">{{ row.value }}</span>
+        </span>
+      </div>
+      <div v-else-if="!usageInfo?.error && loading" class="flex items-center gap-1">
+        <div class="h-3 w-[44px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
+        <div class="h-1.5 w-16 animate-pulse rounded-full bg-gray-200 dark:bg-gray-700"></div>
+        <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
+      </div>
+      <div v-else-if="!usageInfo?.error" class="flex flex-wrap items-center gap-1">
+        <span v-if="showDefaultCachedUsage" data-testid="usage-cache-empty" class="text-xs text-gray-400">-</span>
+        <span v-else class="text-[10px] italic text-gray-500 dark:text-gray-400">
+          {{ t('admin.accounts.usageWindow.chatgptInitPending') }}
+        </span>
+      </div>
+      <div
+        v-if="!usageInfo?.error && (refreshError || error)"
+        data-testid="account-usage-refresh-error"
+        class="mt-1 max-w-[200px] truncate text-[10px] text-red-600 dark:text-red-400"
+        :title="refreshError || error || undefined"
+      >
+        {{ truncatedRefreshError }}
+      </div>
+      <OpenAIQuotaResetCell :account="account" class="mt-1" @account-updated="handleQuotaResetAccountUpdated">
+        <template #pre-actions>
+          <button
+            type="button"
+            data-testid="openai-usage-active-query-button"
+            class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-blue-600 transition-colors hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-blue-400 dark:hover:bg-blue-900/30"
+            :disabled="activeQueryLoading || loading"
+            :title="t('admin.accounts.usageWindow.activeQuery')"
+            @click="loadActiveUsage"
+          >
+            <svg
+              class="h-2.5 w-2.5"
+              :class="{ 'animate-spin': activeQueryLoading }"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
+              />
+            </svg>
+            {{ t('admin.accounts.usageWindow.activeQuery') }}
+          </button>
+        </template>
+      </OpenAIQuotaResetCell>
+    </template>
+
     <!-- Anthropic OAuth and Setup Token accounts: fetch real usage data -->
     <template
-      v-if="
+      v-else-if="
         account.platform === 'anthropic' &&
         (account.type === 'oauth' || account.type === 'setup-token')
       "
@@ -29,10 +157,6 @@
         </template>
       </div>
 
-      <!-- Error state -->
-      <div v-else-if="error" class="text-xs text-red-500">
-        {{ error }}
-      </div>
 
       <!-- Usage data -->
       <div v-else-if="usageInfo" class="space-y-1">
@@ -128,7 +252,7 @@
     <!-- OpenAI OAuth accounts: single source from /usage API -->
     <template v-else-if="account.platform === 'openai' && account.type === 'oauth'">
       <div
-        v-if="error || usageInfo?.error || usageInfo?.error_code"
+        v-if="error || refreshError || usageInfo?.error || usageInfo?.error_code"
         role="alert"
         class="mb-1 text-[10px] text-amber-700 dark:text-amber-300"
       >
@@ -429,9 +553,6 @@
           <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
         </div>
       </div>
-      <div v-else-if="error" class="text-xs text-red-500">
-        {{ error }}
-      </div>
       <div v-else-if="needsReauth" class="space-y-1">
         <span class="inline-block rounded px-1.5 py-0.5 text-[10px] font-medium bg-orange-100 text-orange-700 dark:bg-orange-900/40 dark:text-orange-300">
           {{ t('admin.accounts.needsReauth') }}
@@ -442,7 +563,7 @@
           {{ usageInfo?.grok_entitlement_status || t('admin.accounts.forbidden') }}
         </span>
       </div>
-      <div v-else-if="usageInfo" class="space-y-1">
+      <div v-else-if="usageInfo && !showDefaultCachedUsage" class="space-y-1">
         <!-- Free: only rolling 24h soft-gate bar. Paid: 7d + 30d + prepaid money. -->
         <template v-if="grokIsFree">
           <UsageProgressBar
@@ -509,7 +630,7 @@
         <GrokQuotaProbeCell :account="account" compact @probed="handleGrokProbed" />
       </div>
       <div v-else class="space-y-1">
-        <div class="text-xs text-gray-400">-</div>
+        <div :data-testid="showDefaultCachedUsage ? 'usage-cache-empty' : undefined" class="text-xs text-gray-400">-</div>
         <GrokQuotaProbeCell :account="account" compact @probed="handleGrokProbed" />
       </div>
     </template>
@@ -662,9 +783,6 @@
             <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
           </div>
         </div>
-        <div v-else-if="error" class="text-xs text-red-500">
-          {{ error }}
-        </div>
         <!-- Gemini: show daily usage bars when available -->
         <div v-else-if="geminiUsageAvailable" class="space-y-1">
           <UsageProgressBar
@@ -691,6 +809,21 @@
     <template v-else>
       <div class="text-xs text-gray-400">-</div>
     </template>
+
+    <div
+      data-testid="account-usage-refresh-error"
+      class="mt-1 max-w-[200px] truncate text-[10px] text-red-600 dark:text-red-400"
+      :title="refreshError || error || undefined"
+    >
+      {{ truncatedRefreshError }}
+    </div>
+    <button
+      type="button"
+      data-testid="account-usage-retry-button"
+      class="text-[10px] text-blue-600 disabled:opacity-50 dark:text-blue-400"
+      :disabled="activeQueryLoading || loading"
+      @click="loadActiveUsage"
+    >{{ t('admin.accounts.usageWindow.activeQuery') }}</button>
   </div>
 
   <!-- Non-OAuth/Setup-Token accounts -->
@@ -774,14 +907,45 @@
       >-</div>
     </div>
   </div>
+  </div>
 </template>
+
+<script lang="ts">
+// Keep the cache outside setup so remounted cells share account-scoped entries.
+const _usageCache = new Map<number, { data: import('@/types').AccountUsageInfo; ts: number; refreshKey: string; version?: string }>()
+const USAGE_CACHE_TTL = 5 * 60 * 1000 // 5 minutes
+const USAGE_CACHE_MAX_ENTRIES = 500
+
+function pruneUsageCache(now = Date.now()) {
+  for (const [id, entry] of _usageCache) {
+    if (now - entry.ts >= USAGE_CACHE_TTL) _usageCache.delete(id)
+  }
+}
+
+function cacheSuccessfulUsage(id: number, data: import('@/types').AccountUsageInfo, refreshKey: string, version?: string) {
+  if (data.error) return
+  const now = Date.now()
+  pruneUsageCache(now)
+  _usageCache.delete(id)
+  _usageCache.set(id, { data, ts: now, refreshKey, version })
+  if (_usageCache.size > USAGE_CACHE_MAX_ENTRIES) {
+    const oldestId = _usageCache.keys().next().value
+    if (oldestId !== undefined) _usageCache.delete(oldestId)
+  }
+}
+</script>
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, onUnmounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
-import type { Account, AccountUsageInfo, GeminiCredentials, WindowStats } from '@/types'
-import { buildAccountUsageRefreshKey } from '@/utils/accountUsageRefresh'
+import { normalizeAntigravityQuotaIdentifier, normalizeAntigravityQuotaTagPrefix, type AntigravityHiddenQuotaWindow, type AntigravityQuotaTagPrefix } from '@/api/admin/settings'
+import type { GrokQuotaProbeResult } from '@/api/admin/grok'
+import type { Account, AccountUsageInfo, AntigravityQuotaWindow, GeminiCredentials, UsageProgress, WindowStats } from '@/types'
+import { buildAccountUsageRefreshKey, buildOpenAIUsageRefreshKey } from '@/utils/accountUsageRefresh'
+import { extractUsageErrorMessage } from '@/utils/apiError'
+import { isOpenAIWebAccount } from '@/utils/openaiWebAccount'
+import { isOpenAISiwcAccount } from '@/utils/openaiSiwc'
 import { enqueueUsageRequest } from '@/utils/usageLoadQueue'
 import { formatCompactNumber, formatDateTime } from '@/utils/format'
 import { isOfficialGeminiBaseUrl } from '@/utils/geminiExplicitCache'
@@ -803,10 +967,6 @@ import {
   isMultiProtocolApiKeyPlatform
 } from './credentialsBuilder'
 import OpenCodeGoUsageCell from './OpenCodeGoUsageCell.vue'
-
-// Module-level cache shared across all AccountUsageCell instances
-const _usageCache = new Map<number, { data: AccountUsageInfo; ts: number; refreshKey: string }>()
-const USAGE_CACHE_TTL = 5 * 60 * 1000 // 5 minutes
 
 const props = withDefaults(
   defineProps<{
@@ -844,6 +1004,7 @@ onBeforeUnmount(() => { unmounted.value = true })
 const loading = ref(false)
 const activeQueryLoading = ref(false)
 const error = ref<string | null>(null)
+const refreshError = ref<string | null>(null)
 const usageInfo = ref<AccountUsageInfo | null>(null)
 watch(usageInfo, (usage) => {
   if (usage) emit('usage-loaded', usage)
@@ -855,10 +1016,21 @@ const isDesktopViewport = ref(
 const hasEnteredViewport = ref(false)
 const pendingAutoLoad = ref(false)
 const pendingAutoLoadSource = ref<'passive' | 'active' | undefined>(undefined)
+const pendingAutoLoadBypassCache = ref(false)
+
+const truncatedRefreshError = computed(() => {
+  const message = refreshError.value || error.value
+  if (!message) return ''
+  return message.length > 80 ? `${message.slice(0, 80)}…` : message
+})
 
 let desktopViewportMediaQuery: MediaQueryList | null = null
 let desktopViewportListener: ((event: MediaQueryListEvent) => void) | null = null
 let visibilityObserver: IntersectionObserver | null = null
+let latestUsageRequestSequence = 0
+let latestActiveQuerySequence = 0
+let activeQueryBatchPending = false
+let activeQueryBatchLoadingObserved = false
 
 // Gemini 第三方上游 API Key：没有 AI Studio 等级与本地模拟配额
 const isGeminiThirdPartyApiKey = computed(() => {
@@ -872,6 +1044,7 @@ const isGeminiVertex = computed(() => {
 })
 
 // Show usage windows for OAuth and Setup Token accounts
+const isOpenAILoginAccount = computed(() => isOpenAIWebAccount(props.account))
 const showUsageWindows = computed(() => {
   // Gemini: we can always compute local usage windows from DB logs (simulated quotas).
   // 第三方上游 API Key 没有模拟配额，按普通 Key 账号展示今日统计与额度进度条。
@@ -910,6 +1083,17 @@ const cnBalanceCellVisible = computed(() => cnBalanceCellVisibleFn(props.account
 
 const isBatchManaged = computed(() => typeof props.requestBatchedUsage === 'function')
 
+const shouldAutoFetchUsage = computed(() => {
+  return shouldFetchUsage.value && props.account.status === 'active'
+})
+
+const showDefaultCachedUsage = computed(() => {
+  if (props.account.status === 'active' || loading.value || error.value || !usageInfo.value) return false
+  // 缓存未命中的响应只有元信息（five_hour 可能显式为 null）。
+  return Object.entries(usageInfo.value).every(([key, value]) =>
+    value == null || key === 'updated_at' || key === 'source' || key === 'update_method'
+  )
+})
 
 // Vertex 没有本地模拟配额，用量窗口展示今日统计
 const showGeminiTodayStats = computed(() => {
@@ -1573,48 +1757,173 @@ const requestParentBatchUsage = (options?: { force?: boolean }) => {
 
 const syncManagedUsageState = () => {
   if (!isBatchManaged.value) return
-  usageInfo.value = props.batchedUsage ?? null
-  error.value = props.batchedUsageError ?? null
+
+  const nextUsage = props.batchedUsage ?? null
+  const rawError = props.batchedUsageError || nextUsage?.error
+  const nextError = rawError ? extractUsageErrorMessage(rawError, t('common.error')) : null
+
+  if (nextError) {
+    const hasDegradedOpenAIUsage = props.account.platform === 'openai' &&
+      props.account.type === 'oauth' && !isOpenAILoginAccount.value &&
+      Boolean(nextUsage?.five_hour || nextUsage?.seven_day || nextUsage?.plus_priority)
+    const lastSuccessfulUsage = nextUsage?.firefly_adobe ? nextUsage : usageInfo.value ??
+      (nextUsage && (!nextUsage.error || hasDegradedOpenAIUsage) ? nextUsage : null)
+    if (lastSuccessfulUsage) {
+      usageInfo.value = lastSuccessfulUsage
+      refreshError.value = nextError
+      error.value = null
+    } else {
+      error.value = nextError
+      refreshError.value = null
+    }
+  } else if (nextUsage && !nextUsage.error) {
+    usageInfo.value = mergeAntigravityPartialUsage(nextUsage)
+    error.value = null
+    refreshError.value = null
+  }
+
   loading.value = props.batchedUsageLoading === true
 }
 
-const loadUsage = async (options?: { source?: 'passive' | 'active'; bypassCache?: boolean }) => {
+const getAutoLoadSource = (): 'passive' | undefined => {
+  return isAnthropicOAuthOrSetupToken.value ? 'passive' : undefined
+}
+
+interface LoadUsageOptions {
+  source?: 'passive' | 'active'
+  bypassCache?: boolean
+  force?: boolean
+  useGlobalLoading?: boolean
+  errorTarget?: 'primary' | 'refresh'
+}
+
+const loadUsage = async (options?: LoadUsageOptions) => {
   if (!shouldFetchUsage.value) return
+
+  const errorTarget = options?.errorTarget ?? 'primary'
+  if (errorTarget === 'refresh') refreshError.value = null
+
   if (isBatchManaged.value) {
     requestParentBatchUsage({ force: options?.bypassCache === true })
     return
   }
 
-  // Check cache
-  if (!options?.bypassCache) {
-    const cached = _usageCache.get(props.account.id)
-    if (cached && cached.refreshKey === usageRefreshKey.value && Date.now() - cached.ts < USAGE_CACHE_TTL) {
-      usageInfo.value = cached.data
-      loading.value = false
+  const requestAccount = props.account
+  const requestAccountId = requestAccount.id
+  const requestVersion = fireflyUsageVersion.value
+  const useGlobalLoading = options?.useGlobalLoading !== false
+
+  pruneUsageCache()
+  if (!options?.bypassCache || requestAccount.status !== 'active') {
+    const cached = _usageCache.get(requestAccountId)
+    if (
+      cached &&
+      cached.refreshKey === usageRefreshKey.value &&
+      cached.version === requestVersion &&
+      Date.now() - cached.ts < (isFireFlyAdobeAccount.value ? 3 * 60 * 1000 : USAGE_CACHE_TTL)
+    ) {
+      usageInfo.value = mergeAntigravityPartialUsage(cached.data)
+      if (useGlobalLoading) loading.value = false
       return
     }
   }
 
-  loading.value = true
+  const requestSequence = ++latestUsageRequestSequence
+  const isCurrentRequest = () => {
+    return !unmounted.value &&
+      props.account.id === requestAccountId &&
+      fireflyUsageVersion.value === requestVersion &&
+      requestSequence === latestUsageRequestSequence
+  }
+
+  if (useGlobalLoading) loading.value = true
   error.value = null
   const refreshKey = usageRefreshKey.value
 
-  try {
-		const fetchFn = () => options?.source
-			? adminAPI.accounts.getUsage(props.account.id, options.source, options.bypassCache === true)
-			: adminAPI.accounts.getUsage(props.account.id)
-    const result = await enqueueUsageRequest(props.account, fetchFn)
-    if (!unmounted.value) {
-      usageInfo.value = result
-      _usageCache.set(props.account.id, { data: result, ts: Date.now(), refreshKey })
+  const setUsageError = (cause: unknown, fallbackUsage?: AccountUsageInfo) => {
+    const message = extractUsageErrorMessage(cause, t('common.error'))
+    if (errorTarget === 'refresh' || usageInfo.value) {
+      refreshError.value = message
+    } else if (fallbackUsage) {
+      // Keep useful degraded usage visible, without mutating or caching the response.
+      usageInfo.value = { ...fallbackUsage, error: message }
+      refreshError.value = message
+    } else {
+      error.value = message
     }
-  } catch (e: any) {
-    if (!unmounted.value) {
-      error.value = t('common.error')
-      console.error('Failed to load usage:', e)
+  }
+
+  try {
+    const fetchFn = () => options?.force
+      ? adminAPI.accounts.getUsage(requestAccountId, options?.source, { force: true })
+      : options?.source
+        ? adminAPI.accounts.getUsage(requestAccountId, options.source)
+        : adminAPI.accounts.getUsage(requestAccountId)
+    const result = await (isFireFlyAdobeAccount.value
+      ? fetchFireflyUsage(`${requestAccountId}:${requestVersion}`, fetchFn)
+      : enqueueUsageRequest(requestAccount, fetchFn))
+    if (!isCurrentRequest()) return
+
+    if (result.error) {
+      if (result.firefly_adobe) usageInfo.value = result
+      setUsageError(result.error, result)
+      return
+    }
+    usageInfo.value = mergeAntigravityPartialUsage(result)
+    cacheSuccessfulUsage(requestAccountId, result, refreshKey, requestVersion)
+    refreshError.value = null
+  } catch (e: unknown) {
+    if (!isCurrentRequest()) return
+
+    setUsageError(e)
+    console.error('Failed to load usage:', e)
+  } finally {
+    if (isCurrentRequest() && useGlobalLoading) loading.value = false
+  }
+}
+
+const loadActiveUsage = async () => {
+  if (activeQueryLoading.value) return
+  const accountId = props.account.id
+  const activeQuerySequence = ++latestActiveQuerySequence
+  const batchManaged = isBatchManaged.value
+  let batchRequestQueued = false
+  activeQueryLoading.value = true
+  try {
+    await loadUsage({
+      source: 'active',
+      force: true,
+      bypassCache: true,
+      useGlobalLoading: false,
+      errorTarget: 'refresh'
+    })
+    if (batchManaged) {
+      batchRequestQueued = true
+      activeQueryBatchPending = true
+      activeQueryBatchLoadingObserved = props.batchedUsageLoading === true
+      setTimeout(() => {
+        if (
+          activeQueryBatchPending &&
+          !activeQueryBatchLoadingObserved &&
+          props.batchedUsageLoading !== true &&
+          !unmounted.value &&
+          props.account.id === accountId &&
+          activeQuerySequence === latestActiveQuerySequence
+        ) {
+          activeQueryBatchPending = false
+          activeQueryLoading.value = false
+        }
+      }, 0)
     }
   } finally {
-    if (!unmounted.value) loading.value = false
+    if (
+      !batchRequestQueued &&
+      !unmounted.value &&
+      props.account.id === accountId &&
+      activeQuerySequence === latestActiveQuerySequence
+    ) {
+      activeQueryLoading.value = false
+    }
   }
 }
 
@@ -1645,10 +1954,11 @@ const requestAutoLoad = (options?: LoadUsageOptions) => {
   }
   if (shouldLazyLoadOnMobile.value && !hasEnteredViewport.value) {
     pendingAutoLoad.value = true
-    pendingAutoLoadSource.value = source
+    pendingAutoLoadSource.value = options?.source
+    pendingAutoLoadBypassCache.value = pendingAutoLoadBypassCache.value || !!options?.bypassCache
     return
   }
-  loadUsage({ source }).catch((e) => {
+  loadUsage(options).catch((e) => {
     console.error('Failed to auto load usage:', e)
   })
 }
@@ -1703,12 +2013,18 @@ const loadActiveUsage = async () => {
   } finally {
     if (!unmounted.value) activeQueryLoading.value = false
   }
-}
 
-// The probe persists upstream quota state; refresh this cell so its compact
-// bars and entitlement status reflect the newly observed snapshot.
-const handleGrokProbed = async () => {
-  await loadUsage({ source: 'active', bypassCache: true })
+  if (isBatchManaged.value) {
+    requestParentBatchUsage({ force: true })
+    return
+  }
+  await loadUsage({
+    source: 'active',
+    force: true,
+    bypassCache: true,
+    useGlobalLoading: false,
+    errorTarget: 'refresh'
+  })
 }
 
 // ===== API Key quota progress bars =====
@@ -1830,14 +2146,61 @@ onMounted(() => {
     return
   }
 
+  if (shouldFetchUsage.value && !shouldAutoFetchUsage.value) {
+    // 先读前端缓存，未命中再读取后端缓存；异常账号不会触发上游获取。
+    void loadUsage({ source: getAutoLoadSource() })
+    return
+  }
   if (!shouldAutoLoadUsageOnMount.value) return
   requestAutoLoad({ source: getAutoLoadSource() })
 })
 
 watch(
+  [() => props.account.id, shouldAutoFetchUsage],
+  ([nextAccountId, isEligible], [prevAccountId, wasEligible]) => {
+    if (nextAccountId === prevAccountId) return
+
+    latestUsageRequestSequence += 1
+    latestActiveQuerySequence += 1
+    loading.value = false
+    activeQueryLoading.value = false
+    activeQueryBatchPending = false
+    activeQueryBatchLoadingObserved = false
+    error.value = null
+    refreshError.value = null
+    usageInfo.value = null
+    linkCopied.value = false
+    clearPendingAutoLoad()
+
+    if (!isBatchManaged.value && shouldFetchUsage.value && !isEligible) {
+      void loadUsage({ source: getAutoLoadSource() })
+    } else if (!isBatchManaged.value && isEligible && wasEligible) {
+      requestAutoLoad({ source: getAutoLoadSource() })
+    }
+  }
+)
+
+watch(
   () => [props.batchedUsage, props.batchedUsageError, props.batchedUsageLoading, isBatchManaged.value] as const,
-  () => {
+  ([, , batchedUsageLoading, managed]) => {
     syncManagedUsageState()
+
+    if (!activeQueryBatchPending) return
+    if (!managed) {
+      activeQueryBatchPending = false
+      activeQueryBatchLoadingObserved = false
+      activeQueryLoading.value = false
+      return
+    }
+    if (batchedUsageLoading) {
+      activeQueryBatchLoadingObserved = true
+      return
+    }
+    if (activeQueryBatchLoadingObserved) {
+      activeQueryBatchPending = false
+      activeQueryBatchLoadingObserved = false
+      activeQueryLoading.value = false
+    }
   },
   { immediate: true, deep: true }
 )
@@ -1870,11 +2233,21 @@ watch(usageRefreshKey, (nextKey, prevKey) => {
   if (!prevKey || nextKey === prevKey) return
   if (!shouldFetchUsage.value) return
 
-  if (isBatchManaged.value) {
-    requestParentBatchUsage(props.account.platform === 'openai' ? { force: true } : undefined)
-    return
-  }
+    if (isBatchManaged.value) {
+      requestParentBatchUsage(props.account.platform === 'openai'
+        ? { force: false, bypassCache: true }
+        : undefined)
+      return
+    }
 
+    // Keep the last successful snapshot until its replacement succeeds.
+    requestAutoLoad({ source: getAutoLoadSource(), bypassCache: true, errorTarget: 'refresh' })
+  }
+)
+
+watch(fireflyUsageVersion, (next, previous) => {
+  if (!next || next === previous) return
+  latestUsageRequestSequence++
   _usageCache.delete(props.account.id)
   requestAutoLoad(isAnthropicOAuthOrSetupToken.value ? 'passive' : undefined)
 })
@@ -1883,7 +2256,7 @@ watch(
   () => props.manualRefreshToken,
   (nextToken, prevToken) => {
     if (nextToken === prevToken) return
-    if (!shouldFetchUsage.value) return
+    if (!shouldAutoFetchUsage.value) return
 
     if (isBatchManaged.value) {
       requestParentBatchUsage({ force: true })

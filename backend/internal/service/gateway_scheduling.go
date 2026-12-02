@@ -2684,6 +2684,9 @@ func (s *GatewayService) isModelSupportedByAccountWithContext(ctx context.Contex
 		if publicModel, modelOK := RequestedPublicModelFromContext(ctx); modelOK && !explicitModelMappingClaims(*account, publicModel) {
 			return false
 		}
+	if IsOpenAIModelListAccount(account) {
+		return s.isOpenAIModelListModelSupportedByAccount(ctx, account, requestedModel)
+	}
 	}
 	if account.Platform == PlatformAntigravity {
 		if strings.TrimSpace(requestedModel) == "" {
@@ -2732,6 +2735,9 @@ func (s *GatewayService) isOpenAIModelListModelSupportedByAccount(ctx context.Co
 
 // isModelSupportedByAccount 根据账户平台检查模型支持（无 context，用于非 Antigravity 平台）
 func (s *GatewayService) isModelSupportedByAccount(account *Account, requestedModel string) bool {
+	if IsOpenAIModelListAccount(account) {
+		return s.isOpenAIModelListModelSupportedByAccount(context.Background(), account, requestedModel)
+	}
 	if account.Platform == PlatformAntigravity {
 		if strings.TrimSpace(requestedModel) == "" {
 			return true

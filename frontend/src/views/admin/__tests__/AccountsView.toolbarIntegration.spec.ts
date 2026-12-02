@@ -8,9 +8,11 @@ import AccountTableFilters from '@/components/admin/account/AccountTableFilters.
 import CreateAccountModal from '@/components/account/CreateAccountModal.vue'
 import AccountBulkReauthOptionsModal from '@/components/admin/account/AccountBulkReauthOptionsModal.vue'
 import AccountBulkOperationDetailsModal from '@/components/admin/account/AccountBulkOperationDetailsModal.vue'
+import AccountBulkOperationProgressList from '@/components/admin/account/AccountBulkOperationProgressList.vue'
 import AccountBulkReauthAuthorizationModal from '@/components/admin/account/AccountBulkReauthAuthorizationModal.vue'
 import type { OpenAILoginCreateSettings } from '@/composables/useOpenAILogin'
 import type { RunOpenAILoginFlowStreamOptions } from '@/composables/useOpenAILoginFlowStream'
+import { OPENAI_WEB_EXCEL_CLIENT_ID } from '@/composables/useOpenAIOAuth'
 
 const { get, post, del, runLoginStream, bulkHarness } = vi.hoisted(() => ({
   get: vi.fn(), post: vi.fn(), del: vi.fn(), runLoginStream: vi.fn(),
@@ -49,6 +51,7 @@ const account = {
   status: 'active', schedulable: true, concurrency: 2, priority: 1,
   credentials: {}, extra: {}, group_ids: [], groups: []
 }
+let listedAccount = account
 const createSettings: OpenAILoginCreateSettings = {
   mode: 'create-login', name: 'Preserved form name', proxy_id: null, oauth_proxy_id: null,
   concurrency: 7, priority: 2, group_ids: []
@@ -80,6 +83,7 @@ beforeEach(() => {
   get.mockReset().mockImplementation(async (url: string) => {
     let data: unknown = {}
     if (url === '/admin/accounts') data = { items: [listedAccount], total: 1, page: 1, page_size: 20, pages: 1 }
+    else if (url === `/admin/accounts/${listedAccount.id}`) data = listedAccount
     else if (url.includes('groups') || url.includes('/proxies') || url.includes('tls-fingerprint') || url.includes('/mail-services/providers')) data = []
     return { data, status: 200, headers: {} }
   })
@@ -112,7 +116,7 @@ async function mountPage() {
   return wrapper
 }
 
-async function openInlineCreateBatch(page: ReturnType<typeof mount>, settings = createSettings) {
+async function openInlineCreateBatch(page: ReturnType<typeof mount>, settings = createSettings, loginMethod = 'password_totp') {
   await clickText('admin.accounts.createAccount')
   const platform = body().get('[data-tour="account-form-platform"]').findAll('button').find(button => button.text() === 'OpenAI')!
   await platform.trigger('click')
@@ -125,10 +129,12 @@ async function openInlineCreateBatch(page: ReturnType<typeof mount>, settings = 
   state.form.priority = settings.priority
   await body().get('form#create-account-form').trigger('submit')
   await flushPromises()
-  await body().get('input[type="radio"][value="password_totp"]').setValue()
+  const tab = loginMethod === 'email_otp' ? 'email' : 'password'
+  const radio = loginMethod === 'email_otp' ? 'email_otp_oauth' : 'password_totp'
+  await body().get(`input[type="radio"][value="${radio}"]`).setValue()
   await flushPromises()
-  expect(body().get('[data-testid="openai-password-mode-single"]').attributes('aria-selected')).toBe('true')
-  await click('[data-testid="openai-password-mode-batch"]')
+  expect(body().get(`[data-testid="openai-${tab}-mode-single"]`).attributes('aria-selected')).toBe('true')
+  await click(`[data-testid="openai-${tab}-mode-batch"]`)
   expect(page.findComponent(AccountBulkReauthOptionsModal).exists()).toBe(false)
   expect(body().findAll('[role="dialog"][aria-modal="true"]')).toHaveLength(1)
   return create
@@ -245,6 +251,143 @@ describe('AccountsView real toolbar integration', () => {
     expect(bulk.cancelBulkReauth).not.toHaveBeenCalled()
   })
 
+  it.each([
+    { mode: 'create-login', method: 'email_otp', challenge: 'otp' },
+    { mode: 'create-login', method: 'password_totp', challenge: 'credentials' },
+    { mode: 'create-oauth', method: 'password_totp', challenge: 'workspace' }
+  ] as const)('cancels $mode ($method) from its progress bar and starts a new batch while old streams are pending', async ({ mode, method, challenge }) => {
+    let completeOld!: (result: { account: typeof account }) => void
+    let rejectOld!: (error: Error) => void
+    runLoginStream.mockImplementationOnce(() => new Promise(resolve => { completeOld = resolve }))
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectOld = reject }))
+    const page = await mountPage()
+    await openInlineCreateBatch(page, { ...createSettings, mode }, method)
+    const rows = method === 'email_otp'
+      ? 'one@example.invalid\ntwo@example.invalid\nthree@example.invalid'
+      : `${batchCredentials}\nthree@example.invalid----DemoPassword3----JBSWY3DPEHPK3PXP`
+    await body().get('[data-test="bulk-create-credentials"]').setValue(rows)
+    await body().get('[data-test="bulk-reauth-concurrency-input"]').setValue('1')
+    await click('[data-testid="openai-email-otp-oauth-start"]')
+    const bulk = bulkHarness.current!
+    expect(runLoginStream).toHaveBeenCalledTimes(1)
+    const first = runLoginStream.mock.calls[0][0] as RunOpenAILoginFlowStreamOptions
+    expect(first.path).toBe(mode === 'create-oauth' ? '/admin/openai/login/create-oauth/stream' : '/admin/openai/login/create/stream')
+    const interaction = { session_id: 'waiting-session', challenge_id: 'waiting-challenge' }
+    const waiting = challenge === 'credentials' ? first.onCredentialsRequired?.({ ...interaction, required_fields: ['password'] })
+      : challenge === 'workspace' ? first.onWorkspaceRequired?.(interaction.session_id, [{ id: 'fixture-workspace' }], interaction)
+        : first.onOTPRequired?.(interaction.session_id, interaction)
+    const resolved = vi.fn()
+    void Promise.resolve(waiting).then(resolved)
+    await flushPromises()
+    expect(runLoginStream).toHaveBeenCalledTimes(2)
+    const second = runLoginStream.mock.calls[1][0] as RunOpenAILoginFlowStreamOptions
+    second.onEvent?.({ type: 'phase', session_id: 'running-session' })
+    await click('[data-test="bulk-operation-view-details"]')
+    const taskKey = bulk.bulkReauthFlowStates.value[0].taskKey
+    await click(`[data-test="bulk-operation-open-auth-${taskKey}"]`)
+    const authorization = page.getComponent(AccountBulkReauthAuthorizationModal)
+    const details = page.getComponent(AccountBulkOperationDetailsModal)
+    expect(authorization.props('show')).toBe(true)
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await flushPromises()
+    expect(authorization.props('show')).toBe(false)
+    expect(details.props('show')).toBe(true)
+    await click('[aria-label="Close modal"]')
+    expect(details.props('show')).toBe(false)
+    expect(first.signal?.aborted).toBe(false)
+    expect(second.signal?.aborted).toBe(false)
+    expect(resolved).not.toHaveBeenCalled()
+
+    const selector = '[data-test="bulk-operation-dismiss"]'
+    const previousItem = bulk.visibleProgressItems.value[0]
+    const dismiss = body().get(selector)
+    expect(dismiss.attributes('aria-label')).toBe('admin.accounts.bulkReauth.cancelBatchAndClose')
+    expect(dismiss.attributes('title')).toBe('admin.accounts.bulkReauth.cancelBatchAndClose')
+    const toolbar = page.getComponent(AccountTableActions)
+    expect(toolbar.props('disabled')).toBe(true)
+    ;(dismiss.element as HTMLButtonElement).click()
+    expect(bulk.isBulkOperationRunning.value).toBe(false)
+    expect(first.signal?.aborted).toBe(true)
+    expect(second.signal?.aborted).toBe(true)
+    await flushPromises()
+    expect(toolbar.props('disabled')).toBe(false)
+    expect(body().find(selector).exists()).toBe(false)
+    expect(runLoginStream).toHaveBeenCalledTimes(2)
+    expect(resolved).toHaveBeenCalledTimes(1)
+    expect(bulk.bulkReauthFlowStates.value.map(({ status }) => status)).toEqual(['unknown', 'unknown', 'skipped'])
+    expect(post).toHaveBeenCalledWith('/admin/openai/login/sessions/waiting-session/cancel', {})
+    expect(post).toHaveBeenCalledWith('/admin/openai/login/sessions/running-session/cancel', {})
+
+    await startCreateBatch(page)
+    expect(runLoginStream).toHaveBeenCalledTimes(3)
+    const next = runLoginStream.mock.calls[2][0] as RunOpenAILoginFlowStreamOptions
+    expect(toolbar.props('disabled')).toBe(true)
+    page.getComponent(AccountBulkOperationProgressList).vm.$emit('dismiss', previousItem)
+    first.onEvent?.({ type: 'phase', phase: 'late-old-event' })
+    await first.onOTPRequired?.('late-old-session')
+    completeOld({ account: { ...account, id: 91, platform: 'openai', type: 'web' } })
+    rejectOld(new Error('Late old failure'))
+    await flushPromises()
+    expect(next.signal?.aborted).toBe(false)
+    expect(toolbar.props('disabled')).toBe(true)
+    expect(bulk.visibleProgressItems.value[0]).toMatchObject({ id: 'bulk-create', processed: 0, total: 2 })
+    expect(bulk.bulkReauthFlowStates.value[0]).toMatchObject({ status: 'running', logs: [] })
+    expect(runLoginStream).toHaveBeenCalledTimes(3)
+  })
+
+  it('can close completed Web Excel reauthorization and start another batch during its account list reload', async () => {
+    const original = { ...account, platform: 'openai', type: 'web', status: 'error', schedulable: false,
+      error_message: 'Token revoked (401): synthetic old credential',
+      credentials: { email: 'one@example.invalid', client_id: OPENAI_WEB_EXCEL_CLIENT_ID } }
+    listedAccount = original
+    const updated = { ...original, upstream_protocol: 'default', status: 'active', schedulable: true, error_message: '' }
+    let completeAuthorization!: (result: { account: typeof updated }) => void
+    runLoginStream.mockImplementationOnce(() => new Promise(resolve => { completeAuthorization = resolve }))
+    const page = await mountPage()
+    await body().get('tbody input[type="checkbox"]').setValue(true)
+    const startSelected = async () => {
+      await click('[data-test="selected-bulk-operations-menu"]')
+      await click('[data-test="bulk-reauth-selected"]')
+      await body().get('[data-test="bulk-reauth-login-method"]').setValue('password_totp')
+      await click('[data-test="bulk-reauth-start"]')
+    }
+    await startSelected()
+    expect(runLoginStream).toHaveBeenCalledWith(expect.objectContaining({ path: '/admin/openai/login/accounts/42/reauthorize/stream' }))
+    const first = runLoginStream.mock.calls[0][0] as RunOpenAILoginFlowStreamOptions
+    first.onEvent?.({ type: 'phase', session_id: 'completed-session' })
+
+    const loadAccountList = get.getMockImplementation()!
+    let finishReload!: () => void
+    const reloadPending = new Promise<void>(resolve => { finishReload = resolve })
+    get.mockImplementation(async (url: string) => {
+      if (url === '/admin/accounts') await reloadPending
+      return loadAccountList(url)
+    })
+    try {
+      completeAuthorization({ account: updated })
+      await flushPromises()
+      expect(page.getComponent({ name: 'DataTable' }).props('data')).toEqual([expect.objectContaining(updated)])
+      expect(post).not.toHaveBeenCalledWith(expect.stringContaining('/recover-state'), expect.anything())
+      listedAccount = updated
+      const toolbar = page.getComponent(AccountTableActions)
+      expect(toolbar.props('disabled')).toBe(true)
+      expect(body().get('[data-test="bulk-operation-dismiss"]').attributes('aria-label')).toBe('common.close')
+      expect(bulkHarness.current!.visibleProgressItems.value[0].status).toBe('success')
+      await click('[data-test="bulk-operation-dismiss"]')
+      expect(toolbar.props('disabled')).toBe(false)
+      expect(first.signal?.aborted).toBe(false)
+      expect(post).not.toHaveBeenCalledWith('/admin/openai/login/sessions/completed-session/cancel', {})
+      await startSelected()
+      expect(runLoginStream).toHaveBeenCalledTimes(2)
+    } finally {
+      finishReload()
+      await flushPromises()
+    }
+    expect(page.getComponent(AccountTableActions).props('disabled')).toBe(true)
+    expect(body().get('tbody input[type="checkbox"]').element).toHaveProperty('checked', true)
+    expect(bulkHarness.current!.visibleProgressItems.value[0]).toMatchObject({ id: 'bulk-reauth', status: 'running', processed: 0 })
+  })
+
   it('keeps bulk reauthorization running when details close and reopens its current progress', async () => {
     listedAccount = { ...account, platform: 'openai', type: 'oauth', credentials: { email: 'one@example.com' } }
     const page = await mountPage()
@@ -273,6 +416,126 @@ describe('AccountsView real toolbar integration', () => {
     expect(details.props('item')).toMatchObject({ id: 'bulk-reauth', status: 'running', processed: 0, total: 1, skipped: 0 })
     expect(details.props('item')?.logs?.[0]).toMatchObject({ currentStep: 'requesting_authorization' })
     expect(bulk.cancelBulkReauth).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { name: 'Web', selected: { ...account, platform: 'openai', type: 'web', credentials: { email: 'lookup@example.invalid' } }, route: 'reauthorize' },
+    { name: 'Codex', selected: { ...account, platform: 'openai', type: 'oauth', credentials: { email: 'lookup@example.invalid' } }, route: 'reauthorize-oauth' },
+    { name: 'SIWC', selected: savedSIWC(), route: 'reauthorize-oauth' }
+  ])('cancels selected $name reauthorization from the progress bar', async ({ selected, route }) => {
+    listedAccount = selected
+    const page = await mountPage()
+    await body().get('tbody input[type="checkbox"]').setValue(true)
+    await click('[data-test="selected-bulk-operations-menu"]')
+    await click('[data-test="bulk-reauth-selected"]')
+    await body().get('[data-test="bulk-reauth-login-method"]').setValue('password_totp')
+    await click('[data-test="bulk-reauth-start"]')
+    expect(runLoginStream).toHaveBeenCalledTimes(1)
+    const stream = runLoginStream.mock.calls[0][0] as RunOpenAILoginFlowStreamOptions
+    expect(stream.path).toBe(`/admin/openai/login/accounts/42/${route}/stream`)
+    stream.onEvent?.({ type: 'phase', session_id: 'reauth-session' })
+    await click('[data-test="bulk-operation-view-details"]')
+    await click('[aria-label="Close modal"]')
+    expect(stream.signal?.aborted).toBe(false)
+    await click('[data-test="bulk-operation-dismiss"]')
+    expect(stream.signal?.aborted).toBe(true)
+    expect(post).toHaveBeenCalledWith('/admin/openai/login/sessions/reauth-session/cancel', {})
+    expect(page.getComponent(AccountTableActions).props('disabled')).toBe(false)
+    expect(body().get('tbody input[type="checkbox"]').element).toHaveProperty('checked', true)
+  })
+
+  it('dismisses filtered reauthorization during account lookup and isolates its late cleanup from the same account in a new batch', async () => {
+    const loaded = { ...account, id: 51, platform: 'openai', type: 'oauth', credentials: { email: 'lookup@example.invalid' } }
+    let rejectLookup!: (error: Error) => void
+    let lookupSignal: AbortSignal | undefined
+    let lookups = 0
+    const defaultGet = get.getMockImplementation()!
+    get.mockImplementation((url: string, config?: { signal: AbortSignal }) => {
+      if (url !== '/admin/accounts/51') return defaultGet(url, config)
+      if (++lookups === 1) {
+        lookupSignal = config?.signal
+        return new Promise((_, reject) => { rejectLookup = reject })
+      }
+      return Promise.resolve({ data: loaded })
+    })
+    const defaultPost = post.getMockImplementation()!
+    post.mockImplementation((url: string, ...args: unknown[]) => url === '/admin/accounts/bulk-update/resolve'
+      ? Promise.resolve({ data: { items: [{ id: 51 }, { id: 42 }], total: 2 } }) : defaultPost(url, ...args))
+    const page = await mountPage()
+    const startFiltered = async () => {
+      await click('[data-test="bulk-operations-menu"]')
+      await click('[data-test="reauth-filtered"]')
+      await body().get('[data-test="bulk-reauth-login-method"]').setValue('password_totp')
+      await body().get('[data-test="bulk-reauth-concurrency-input"]').setValue('1')
+      await click('[data-test="bulk-reauth-start"]')
+    }
+    await startFiltered()
+    expect(lookups).toBe(1)
+    expect(runLoginStream).not.toHaveBeenCalled()
+    expect(bulkHarness.current!.bulkReauthFlowStates.value.map(({ status }) => status)).toEqual(['queued', 'queued'])
+    await click('[data-test="bulk-operation-dismiss"]')
+    expect(lookupSignal?.aborted).toBe(true)
+    expect(page.getComponent(AccountTableActions).props('disabled')).toBe(false)
+
+    await startFiltered()
+    expect(lookups).toBe(2)
+    expect(runLoginStream).toHaveBeenCalledTimes(1)
+    const newStream = runLoginStream.mock.calls[0][0] as RunOpenAILoginFlowStreamOptions
+    expect(newStream.path).toBe('/admin/openai/login/accounts/51/reauthorize-oauth/stream')
+    rejectLookup(new Error('Late old account lookup rejection'))
+    await flushPromises()
+    expect(page.getComponent(AccountTableActions).props('disabled')).toBe(true)
+    expect(bulkHarness.current!.visibleProgressItems.value[0]).toMatchObject({ id: 'bulk-reauth', processed: 0, total: 2 })
+    const wait = newStream.onOTPRequired?.('new-session')
+    await flushPromises()
+    expect(bulkHarness.current!.bulkReauthFlowStates.value[0]).toMatchObject({ status: 'needs_action', otpSessionId: 'new-session' })
+    await click('[data-test="bulk-operation-dismiss"]')
+    await wait
+    expect(newStream.signal?.aborted).toBe(true)
+    expect(post).toHaveBeenCalledWith('/admin/openai/login/sessions/new-session/cancel', {})
+    expect(runLoginStream).toHaveBeenCalledTimes(1)
+  })
+
+  it('refreshes confirmed creations after cancellation without waiting to unlock the page', async () => {
+    const created = { ...account, id: 91, name: 'Created fixture', platform: 'openai', type: 'web' }
+    runLoginStream.mockResolvedValueOnce({ account: created })
+    const page = await mountPage()
+    await startCreateBatch(page)
+    expect(runLoginStream).toHaveBeenCalledTimes(2)
+    const bulk = bulkHarness.current!
+    expect(bulk.visibleProgressItems.value[0]).toMatchObject({ success: 1, processed: 1, total: 2 })
+    const [first, second] = runLoginStream.mock.calls.map(([stream]) => stream as RunOpenAILoginFlowStreamOptions)
+    const defaultGet = get.getMockImplementation()!
+    let finishReload!: () => void
+    const reloadPending = new Promise<void>(resolve => { finishReload = resolve })
+    get.mockImplementation(async (url: string) => {
+      if (url === '/admin/accounts') await reloadPending
+      return defaultGet(url)
+    })
+    listedAccount = created
+    try {
+      await click('[data-test="bulk-operation-dismiss"]')
+      expect(page.getComponent(AccountTableActions).props('disabled')).toBe(false)
+      expect(page.getComponent({ name: 'DataTable' }).props('data')).toEqual([expect.objectContaining({ id: 42 })])
+      expect(first.signal?.aborted).toBe(false)
+      expect(second.signal?.aborted).toBe(true)
+    } finally {
+      finishReload()
+      await flushPromises()
+    }
+    expect(page.getComponent({ name: 'DataTable' }).props('data')).toEqual([expect.objectContaining({ id: 91 })])
+  })
+
+  it('only closes a completed creation progress bar', async () => {
+    const page = await mountPage()
+    const bulk = await completeCreateBatchWithOneFailure(page)
+    const dismiss = body().get('[data-test="bulk-operation-dismiss"]')
+    expect(dismiss.attributes('aria-label')).toBe('common.close')
+    expect(dismiss.attributes('title')).toBe('common.close')
+    await click('[data-test="bulk-operation-dismiss"]')
+    expect(bulk.visibleProgressItems.value).toEqual([])
+    expect(bulk.progressItems.value[0]).toMatchObject({ status: 'error', processed: 2, success: 1, failed: 1 })
+    expect(runLoginStream.mock.calls.every(([stream]) => !stream.signal.aborted)).toBe(true)
   })
 
   it('collapses a creation authorization and explicitly cancels only its selected task', async () => {

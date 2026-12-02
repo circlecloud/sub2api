@@ -7,15 +7,16 @@ package service
 // Cookie is always stripped: bulk paths may pass an empty platform label, and
 // session-jar residue must never sit next to OAuth tokens on any platform.
 // The platform argument is retained for call-site clarity / future scrubbing.
-func SanitizeStoredCredentials(platform string, creds map[string]any) map[string]any {
-	if creds == nil {
-		return nil
-	}
-	_ = platform
-	for _, key := range []string{
-		"password", "sso_token", "sso", "sso-rw", "clearTextPassword", "cookie",
-	} {
+func SanitizeStoredCredentials(_ string, creds map[string]any) map[string]any {
+	return sanitizeAccountCredentials(creds, false)
+}
+
+func sanitizeAccountCredentials(creds map[string]any, keepOpenAILoginPassword bool) map[string]any {
+	for _, key := range []string{"sso_token", "sso", "sso-rw", "clearTextPassword", "cookie"} {
 		delete(creds, key)
+	}
+	if !keepOpenAILoginPassword {
+		delete(creds, "password")
 	}
 	return creds
 }

@@ -39,6 +39,15 @@
         </button>
         <button
           type="button"
+          data-test="reauth-filtered"
+          class="grid w-full grid-cols-[1rem_minmax(0,1fr)] items-center gap-2 px-4 py-2 text-left text-sm text-blue-600 hover:bg-gray-100 dark:hover:bg-dark-700"
+          @click="emitBulkAction('reauth-filtered')"
+        >
+          <Icon name="link" size="sm" />
+          <span>{{ t('admin.accounts.reAuthorize') }}</span>
+        </button>
+        <button
+          type="button"
           data-test="refresh-usage-filtered"
           class="grid w-full grid-cols-[1rem_minmax(0,1fr)] items-center gap-2 px-4 py-2 text-left text-sm text-sky-600 hover:bg-gray-100 dark:hover:bg-dark-700"
           @click="emitBulkAction('refresh-usage-filtered')"
@@ -95,6 +104,7 @@ const emit = defineEmits<{
   (e: 'edit-filtered'): void
   (e: 'delete-filtered'): void
   (e: 'test-filtered'): void
+  (e: 'reauth-filtered'): void
   (e: 'refresh-usage-filtered'): void
   (e: 'enable-scheduling-filtered'): void
   (e: 'disable-scheduling-filtered'): void
@@ -143,6 +153,10 @@ const emitBulkAction = (event: BulkActionEvent) => {
   }
   if (event === 'test-filtered') {
     emit('test-filtered')
+    return
+  }
+  if (event === 'reauth-filtered') {
+    emit('reauth-filtered')
     return
   }
   if (event === 'refresh-usage-filtered') {

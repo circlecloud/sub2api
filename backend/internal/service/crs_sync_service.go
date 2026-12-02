@@ -606,7 +606,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 			continue
 		}
 
-		credentials := sanitizeCredentialsMap(src.Credentials)
+		credentials := PortableOpenAICredentials(PlatformOpenAI, sanitizeCredentialsMap(src.Credentials))
 		// Normalize token_type
 		if v, ok := credentials["token_type"].(string); !ok || strings.TrimSpace(v) == "" {
 			credentials["token_type"] = "Bearer"
@@ -1463,6 +1463,7 @@ func (s *CRSSyncService) refreshOAuthToken(ctx context.Context, account *Account
 				}
 			}
 			newCredentials = NormalizeOpenAIPersonalAccessTokenCredentials(account, tokenInfo, newCredentials)
+			renewOpenAIAuthorizedIdentity(tokenInfo, newCredentials)
 		}
 	case PlatformGemini:
 		if s.geminiOAuthService == nil {

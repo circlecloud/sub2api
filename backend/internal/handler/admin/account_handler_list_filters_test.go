@@ -1,6 +1,14 @@
 package admin
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 )
 
 func setupAccountListFilterRouter(adminSvc *stubAdminService) *gin.Engine {
@@ -25,6 +33,48 @@ func TestAccountHandlerListNormalizesGroupFilters(t *testing.T) {
 	require.Equal(t, "1,2,3", adminSvc.lastListAccounts.filters.GroupIDs)
 	require.Equal(t, "4,5", adminSvc.lastListAccounts.filters.GroupExcludeIDs)
 	require.True(t, adminSvc.lastListAccounts.filters.GroupExact)
+}
+
+func TestAccountHandlerListNormalizesOpenAIPlanTypeFilter(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "canonical", raw: "K12", want: "k12"},
+		{name: "business prolite preserves raw plan", raw: " SELF_SERVE_BUSINESS_PROLITE ", want: "self_serve_business_prolite"},
+		{name: "business pro preserves raw plan", raw: " self_serve_business_pro ", want: "self_serve_business_pro"},
+		{name: "pro alias", raw: "chatgptpro", want: "pro"},
+		{name: "prolite alias with whitespace", raw: " chatgptprolite ", want: "prolite"},
+		{name: "abnormal compatibility", raw: "abnormal", want: "abnormal"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			adminSvc := newStubAdminService()
+			adminSvc.accounts = []service.Account{{ID: 1, Name: "acc", Status: service.StatusActive}}
+			router := setupAccountListFilterRouter(adminSvc)
+
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts?openai_plan_type="+url.QueryEscape(tt.raw), nil)
+			router.ServeHTTP(rec, req)
+
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, tt.want, adminSvc.lastListAccounts.filters.OpenAIPlanType)
+		})
+	}
+}
+
+func TestAccountHandlerListRejectsInvalidOpenAIPlanTypeFilter(t *testing.T) {
+	adminSvc := newStubAdminService()
+	router := setupAccountListFilterRouter(adminSvc)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts?openai_plan_type=enterprise", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Equal(t, 0, adminSvc.lastListAccounts.calls)
 }
 
 func TestAccountHandlerListPassesRefreshTokenFilter(t *testing.T) {
@@ -67,6 +117,16 @@ func TestAccountHandlerListRejectsInvalidGroupFilter(t *testing.T) {
 
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	require.Equal(t, 0, adminSvc.lastListAccounts.calls)
+}
+
+func TestAccountsListETagIncludesOpenAIPlanTypeFilter(t *testing.T) {
+	proETag := buildAccountsListETag[AccountWithConcurrency](nil, 0, 1, 20, "", "", "", "", "pro", false)
+	freeETag := buildAccountsListETag[AccountWithConcurrency](nil, 0, 1, 20, "", "", "", "", "free", false)
+
+	require.NotEmpty(t, proETag)
+	require.NotEmpty(t, freeETag)
+	require.NotEqual(t, proETag, freeETag)
+	require.Equal(t, proETag, buildAccountsListETag[AccountWithConcurrency](nil, 0, 1, 20, "", "", "", "", "pro", false))
 }
 
 func TestAccountHandlerListOpenAIPlanTypeETag(t *testing.T) {

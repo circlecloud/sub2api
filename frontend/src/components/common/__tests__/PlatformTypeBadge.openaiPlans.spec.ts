@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from 'vitest'
 
 import type { AccountPlatform } from '@/types'
 import PlatformTypeBadge from '../PlatformTypeBadge.vue'
+import { buildPlanTypeOptions, planTypeDisplayLabel, readPlanType } from '@/components/account/credentialsBuilder'
+import { normalizePlanType, openAIPlanTypeLabel } from '@/utils/planType'
 
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
@@ -19,40 +21,80 @@ function mountPlan(platform: AccountPlatform, planType: string) {
 }
 
 describe('PlatformTypeBadge ChatGPT plan tiers', () => {
-  it('labels pro / chatgptpro as Pro 200 with the Pro color', () => {
-    for (const planType of ['pro', 'chatgptpro', 'PRO']) {
+  it.each([
+    ['pro', 'Pro'], ['chatgptpro', 'Pro'], ['chatgpt_pro', 'Pro'],
+    ['promax', 'ProMax'], ['PROMAX', 'ProMax'], ['pro_max', 'ProMax'],
+    ['prolite', 'ProLite'], ['chatgptprolite', 'ProLite'], ['Pro Lite', 'ProLite'],
+    ['team', 'Team'], ['self_serve_business_prolite', 'Team ProLite'],
+    ['self-serve-business-pro-lite', 'Team ProLite'],
+    ['self_serve_business_pro', 'Team Pro'], ['selfservebusinesspro', 'Team Pro'],
+    ['k12', 'K12'], ['free', 'Free'], ['basic', 'Free'], ['plus', 'Plus'],
+    ['enterprise', 'Enterprise'], ['Enterprise', 'Enterprise'],
+    ['edu', 'Edu'], ['Edu', 'Edu'], ['custom_plan', 'custom_plan']
+  ])('uses the same label for list and form options: %s → %s', (raw, label) => {
+    const credentials = { plan_type: raw }
+    expect(mountPlan('openai', raw).get('[data-testid="plan-badge"]').text()).toBe(label)
+    expect(planTypeDisplayLabel(raw)).toBe(label)
+    expect(buildPlanTypeOptions(readPlanType(credentials), 'Clear')).toContainEqual({ value: raw, label })
+    expect(credentials.plan_type).toBe(raw)
+  })
+
+  it('preserves the shared utility unknown-value contract', () => {
+    expect(openAIPlanTypeLabel('custom_plan')).toBe('')
+    expect(planTypeDisplayLabel(' custom_plan ')).toBe(' custom_plan ')
+    expect(openAIPlanTypeLabel(null)).toBe('')
+    expect(openAIPlanTypeLabel(undefined)).toBe('')
+    expect(normalizePlanType(' CHATGPT_Pro ')).toBe('chatgptpro')
+  })
+
+  it('labels pro / chatgptpro as Pro with the Pro color', () => {
+    for (const planType of ['pro', 'chatgptpro', 'PRO', ' chatgpt_pro ']) {
       const wrapper = mountPlan('openai', planType)
 
-      expect(wrapper.text()).toContain('Pro 200')
+      expect(wrapper.get('[data-testid="plan-badge"]').text()).toBe('Pro')
       expect(wrapper.html()).toContain('bg-violet-100')
     }
   })
 
-  it('labels prolite as Pro 100 sharing the Pro color', () => {
+  it('labels prolite aliases as ProLite sharing the Pro color', () => {
     for (const planType of ['prolite', 'PROLITE', 'pro_lite']) {
       const wrapper = mountPlan('openai', planType)
 
-      expect(wrapper.text()).toContain('Pro 100')
+      expect(wrapper.get('[data-testid="plan-badge"]').text()).toBe('ProLite')
       expect(wrapper.html()).toContain('bg-violet-100')
       expect(wrapper.text()).not.toContain('Pro 200')
     }
   })
 
-  it('labels team as Business with the Team color', () => {
-    const wrapper = mountPlan('openai', 'team')
+  it('labels team aliases as Team with the Team color', () => {
+    for (const planType of ['team', ' TEAM ']) {
+      const wrapper = mountPlan('openai', planType)
 
-    expect(wrapper.text()).toContain('Business')
-    expect(wrapper.html()).toContain('bg-indigo-100')
+      expect(wrapper.get('[data-testid="plan-badge"]').text()).toBe('Team')
+      expect(wrapper.html()).toContain('bg-indigo-100')
+    }
   })
 
-  it('labels self_serve_business_prolite as Business Premium sharing the Team color', () => {
+  it('labels self_serve_business_prolite as Team ProLite sharing the Team color', () => {
     for (const planType of ['self_serve_business_prolite', 'selfservebusinessprolite']) {
       const wrapper = mountPlan('openai', planType)
 
-      expect(wrapper.text()).toContain('Business Premium')
+      expect(wrapper.get('[data-testid="plan-badge"]').text()).toBe('Team ProLite')
       expect(wrapper.html()).toContain('bg-indigo-100')
       expect(wrapper.text()).not.toContain('self_serve_business_prolite')
     }
+  })
+
+  it.each([
+    'self_serve_business_usage_based',
+    'selfservebusinessusagebased',
+    ' SELF-SERVE-BUSINESS-USAGE-BASED ',
+    'Self Serve Business Usage Based'
+  ])('labels %s as Team Credit with exactly the Free badge classes', (raw) => {
+    const badge = mountPlan('openai', raw).get('[data-testid="plan-badge"]')
+    const free = mountPlan('openai', 'free').get('[data-testid="plan-badge"]')
+    expect(badge.text()).toBe('Team Credit')
+    expect(badge.classes()).toEqual(free.classes())
   })
 
   it('keeps plus, free and abnormal labels unchanged', () => {
@@ -94,11 +136,12 @@ describe('PlatformTypeBadge ChatGPT plan tiers', () => {
 
 describe('new Codex subscription labels', () => {
   it.each([
-    ['promax', 'Pro 500', 'bg-violet-100'],
+    ['promax', 'ProMax', 'bg-violet-100'],
+    [' PRO-MAX ', 'ProMax', 'bg-violet-100'],
     ['go', 'Go', ''],
     ['ent26', 'Enterprise', 'bg-indigo-100'],
     ['enterprise_cbp_automation', 'Enterprise (Automation)', 'bg-indigo-100'],
-    ['self_serve_business_usage_based', 'Business', 'bg-indigo-100'],
+    ['self_serve_business_usage_based', 'Team Credit', 'bg-gray-100'],
     ['business', 'Enterprise', 'bg-indigo-100'],
     ['edu_plus', 'Edu Plus', 'bg-indigo-100'],
     ['edu_pro', 'Edu Pro', 'bg-indigo-100']
