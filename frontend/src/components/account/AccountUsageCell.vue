@@ -379,25 +379,18 @@
 
     <!-- Antigravity OAuth accounts: fetch usage from API -->
     <template v-else-if="account.platform === 'antigravity' && account.type === 'oauth'">
-      <div v-if="todayStats" class="mb-1 text-[10px] text-gray-500 dark:text-gray-400">
+      <div v-if="todayStats" data-testid="antigravity-today-stats" class="mb-1 text-[10px] text-gray-500 dark:text-gray-400">
         {{ formatKeyRequests }} req · {{ formatKeyTokens }} ·
         <span :title="t('usage.accountBilled')">A ${{ formatKeyCost }}</span>
         <span v-if="todayStats.user_cost != null" :title="t('usage.userBilled')"> · U ${{ formatKeyUserCost }}</span>
       </div>
-      <!-- 账户类型徽章 -->
-      <div v-if="antigravityTierLabel" class="mb-1 flex items-center gap-1">
+      <div v-if="hasIneligibleTiers" class="mb-1 flex items-center">
         <span
-          :class="[
-            'inline-block rounded px-1.5 py-0.5 text-[10px] font-medium',
-            antigravityTierClass
-          ]"
-        >
-          {{ antigravityTierLabel }}
-        </span>
-        <!-- 不合格账户警告图标 -->
-        <span
-          v-if="hasIneligibleTiers"
+          data-testid="antigravity-ineligible-warning"
           class="group relative cursor-help"
+          tabindex="0"
+          :aria-label="t('admin.accounts.ineligibleWarning')"
+          :title="t('admin.accounts.ineligibleWarning')"
         >
           <svg
             class="h-3.5 w-3.5 text-red-500"
@@ -463,79 +456,122 @@
         </span>
       </div>
 
-      <!-- Loading state -->
-      <div v-else-if="loading" class="space-y-1.5">
-        <div class="flex items-center gap-1">
-          <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
-          <div class="h-1.5 w-8 animate-pulse rounded-full bg-gray-200 dark:bg-gray-700"></div>
-          <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
+      <!-- Keep existing windows mounted during refresh; the first load still shows a skeleton. -->
+      <div
+        v-else-if="loading && !antigravityQuotaGroupBars.length && !antigravityModelFallbackBars.length"
+        data-testid="antigravity-usage-skeleton"
+        class="space-y-1"
+      >
+        <template v-for="(row, index) in ['model', 'model', 'stats', 'model', 'model', 'model', 'stats']" :key="index">
+          <div v-if="row === 'stats'" data-testid="antigravity-stats-skeleton" class="flex items-center gap-1 text-[9px]">
+            <div class="h-[calc(1lh+0.25rem)] w-[44px] shrink-0 animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
+            <div class="flex items-center gap-1.5">
+              <div
+                v-for="(width, metric) in ['w-10', 'w-8', 'w-12', 'w-12']"
+                :key="metric"
+                :class="width"
+                class="h-[calc(1lh+0.25rem)] shrink-0 animate-pulse rounded bg-gray-200 dark:bg-gray-700"
+              ></div>
+            </div>
+          </div>
+          <div v-else data-testid="antigravity-model-skeleton" class="flex h-5 items-center gap-1">
+            <div class="h-5 w-[44px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
+            <div class="h-1.5 w-16 animate-pulse rounded-full bg-gray-200 dark:bg-gray-700"></div>
+            <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
+          </div>
+        </template>
+      </div>
+
+      <!-- Each family prefers real quota windows, keeping model fallback for other families. -->
+      <div v-else-if="antigravityVisibleQuotaGroupBars.length || antigravityModelFallbackBars.length" class="min-w-0 max-w-full space-y-1">
+        <div
+          v-for="period in antigravityQuotaPeriods"
+          :key="period.key"
+          data-testid="antigravity-quota-period"
+          :data-window="period.window"
+          :data-account-id="account.id"
+          class="space-y-1"
+          @mouseleave="leaveAntigravitySource(period.key, 'hover')"
+          @focusout="leaveAntigravityPeriodFocus($event, period.key)"
+          @focusin="focusAntigravityHistory($event, period.key)"
+        >
+          <div
+            v-if="period.window === 'weekly' || antigravityHasVisibleStats(period.active.progress)"
+            data-testid="antigravity-period-stats"
+            :data-bucket-id="period.active.progress.bucket_id"
+            :title="antigravityStatsTitle(period.active)"
+            :aria-label="antigravityStatsTitle(period.active)"
+            :data-stale="antigravityStatsStale(period.active.progress)"
+            :data-sampled-at="antigravitySnapshot(period.active.progress)?.sampledAt"
+            class="flex min-w-0 max-w-full items-start overflow-x-auto"
+          >
+            <UsageWindowStats
+              :source-label="period.active.label"
+              :window-stats="antigravityWindowStats(period.active.progress)"
+              :show-empty-stats="period.window !== '5h'"
+            />
+          </div>
+          <div
+            v-for="bar in period.bars"
+            :key="bar.key"
+            :data-bucket-id="bar.progress.bucket_id"
+            :data-active-source="bar.key === period.active.key"
+            :data-highlighted="period.interacting && bar.key === period.active.key"
+            data-testid="antigravity-quota-window"
+            class="rounded"
+          >
+            <UsageProgressBar
+              :label="bar.label"
+              :title="bar.title"
+              :utilization="antigravitySnapshot(bar.progress)?.utilization ?? bar.progress.utilization"
+              :resets-at="bar.progress.resets_at"
+              :color="bar.color"
+              :label-width="bar.labelWidth"
+              truncate-label
+              source-selectable
+              :source-label="period.window === 'weekly' ? `${bar.title}\n${t('admin.accounts.usageWindow.predictionHistory')}` : bar.title"
+              :source-active="period.interacting && bar.key === period.active.key"
+              :source-controls="period.window === 'weekly' ? period.predictionId : undefined"
+              @source-select="(intent, event) => selectAntigravitySource(period.key, bar.key, intent, event)"
+              @source-activate="activateAntigravitySource($event, period.key, bar.key)"
+            />
+          </div>
+          <div
+            v-if="period.window === 'weekly'"
+            :id="period.predictionId"
+            data-testid="antigravity-period-prediction"
+            :aria-label="`${period.active.title}\n${t('admin.accounts.usageWindow.predictionHistory')}`"
+            role="group"
+            tabindex="-1"
+            class="max-w-full overflow-x-auto rounded empty:hidden focus:outline-none focus-visible:outline focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-gray-500 dark:focus-visible:outline-gray-400"
+          >
+            <QuotaWindowPrediction
+              :source-label="period.active.label"
+              :progress="antigravityPredictionProgress(period.active.progress)"
+              :enabled="Boolean(period.active.progress.bucket_id?.trim())"
+              :estimate-enabled="period.active.progress.window_minutes === 10080"
+              :fallback-window-minutes="10080"
+              :sample-max-age-ms="Number.POSITIVE_INFINITY"
+              respect-history-stats-stale
+              :reset-key="period.active.key"
+              :history-id="period.active.historyId"
+              current-test-id="antigravity-seven-day-prediction"
+              history-test-id="antigravity-seven-day-prediction-history"
+            />
+          </div>
         </div>
-      </div>
-
-      <!-- Error state -->
-      <div v-else-if="error" class="text-xs text-red-500">
-        {{ error }}
-      </div>
-
-      <!-- Real 5-hour and weekly windows per quota group (retrieveUserQuotaSummary) -->
-      <div v-else-if="antigravityQuotaGroupBars.length > 0" class="space-y-1">
         <UsageProgressBar
-          v-for="bar in antigravityQuotaGroupBars"
+          v-for="bar in antigravityModelFallbackBars"
           :key="bar.key"
           :label="bar.label"
           :title="bar.title"
-          :utilization="bar.utilization"
-          :resets-at="bar.resetsAt"
+          :utilization="bar.usage.utilization"
+          precise-percent
+          :resets-at="bar.usage.resetTime"
           :color="bar.color"
+          label-width="fixed"
+          truncate-label
         />
-
-        <div v-if="aiCreditsDisplay" class="mt-1 text-[10px] text-gray-500 dark:text-gray-400">
-          💳 {{ t('admin.accounts.aiCreditsBalance') }}: {{ aiCreditsDisplay }}
-        </div>
-      </div>
-
-      <!-- Usage data from API -->
-      <div v-else-if="hasAntigravityQuotaFromAPI" class="space-y-1">
-        <!-- Gemini 3 Pro -->
-        <UsageProgressBar
-          v-if="antigravity3ProUsageFromAPI !== null"
-          :label="t('admin.accounts.usageWindow.gemini3Pro')"
-          :utilization="antigravity3ProUsageFromAPI.utilization"
-          precise-percent
-          :resets-at="antigravity3ProUsageFromAPI.resetTime"
-          color="indigo"
-        />
-
-        <!-- Gemini 3 Flash -->
-        <UsageProgressBar
-          v-if="antigravity3FlashUsageFromAPI !== null"
-          :label="t('admin.accounts.usageWindow.gemini3Flash')"
-          :utilization="antigravity3FlashUsageFromAPI.utilization"
-          precise-percent
-          :resets-at="antigravity3FlashUsageFromAPI.resetTime"
-          color="emerald"
-        />
-
-        <!-- Gemini 3 Image -->
-        <UsageProgressBar
-          v-if="antigravity3ImageUsageFromAPI !== null"
-          :label="t('admin.accounts.usageWindow.gemini3Image')"
-          :utilization="antigravity3ImageUsageFromAPI.utilization"
-          precise-percent
-          :resets-at="antigravity3ImageUsageFromAPI.resetTime"
-          color="purple"
-        />
-
-        <!-- Claude -->
-        <UsageProgressBar
-          v-if="antigravityClaudeUsageFromAPI !== null"
-          :label="t('admin.accounts.usageWindow.claude')"
-          :utilization="antigravityClaudeUsageFromAPI.utilization"
-          precise-percent
-          :resets-at="antigravityClaudeUsageFromAPI.resetTime"
-          color="amber"
-        />
-
         <div v-if="aiCreditsDisplay" class="mt-1 text-[10px] text-gray-500 dark:text-gray-400">
           💳 {{ t('admin.accounts.aiCreditsBalance') }}: {{ aiCreditsDisplay }}
         </div>
@@ -1041,7 +1077,7 @@ function cacheSuccessfulUsage(id: number, data: import('@/types').AccountUsageIn
 </script>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount, onUnmounted, watch } from 'vue'
+import { ref, computed, nextTick, onMounted, onBeforeUnmount, onUnmounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
 import { normalizeAntigravityQuotaIdentifier, normalizeAntigravityQuotaTagPrefix, type AntigravityHiddenQuotaWindow, type AntigravityQuotaTagPrefix } from '@/api/admin/settings'
@@ -1116,6 +1152,7 @@ const activeQueryLoading = ref(false)
 const error = ref<string | null>(null)
 const refreshError = ref<string | null>(null)
 const usageInfo = ref<AccountUsageInfo | null>(null)
+const antigravityRetainedWindows = ref(new Set<string>())
 watch(usageInfo, (usage) => {
   if (usage) emit('usage-loaded', usage)
 })
@@ -1413,87 +1450,360 @@ interface AntigravityUsageResult {
 }
 
 // ===== Antigravity quota groups (usageInfo.antigravity_quota_groups) =====
-// The summary reports each group's real 5-hour and weekly window. When present it replaces the
-// per-model bars below, which show only whichever window is tighter for each model.
+type AntigravityQuotaFamily = 'Gemini' | 'Argon' | 'Other'
+type AntigravityQuotaColor = 'indigo' | 'emerald' | 'purple' | 'amber'
+const antigravityQuotaFamily = (key: string): AntigravityQuotaFamily | null => key === 'gemini' ? 'Gemini'
+  : /^gemini-(?:4-)?argon(?:-|$)/.test(key) ? 'Argon' : key === '3p' ? 'Other' : null
+const antigravityHiddenPairs = computed(() => {
+  const pairs = new Set<string>()
+  for (const entry of props.antigravityHiddenQuotaWindows) {
+    try {
+      pairs.add(JSON.stringify([normalizeAntigravityQuotaIdentifier(entry.group_key), normalizeAntigravityQuotaIdentifier(entry.window)]))
+    } catch { /* Invalid identifiers never hide upstream data. */ }
+  }
+  return pairs
+})
+const antigravityHiddenFamilies = computed(() => new Set([...antigravityHiddenPairs.value].map(pair =>
+  antigravityQuotaFamily((JSON.parse(pair) as [string, string])[0])
+).filter(family => family !== null)))
+const antigravityTagPrefixes = computed(() => {
+  const prefixes = new Map<string, string>()
+  for (const entry of props.antigravityQuotaTagPrefixes) {
+    try {
+      const prefix = normalizeAntigravityQuotaTagPrefix(entry.tag_prefix)
+      if (prefix) prefixes.set(JSON.stringify([normalizeAntigravityQuotaIdentifier(entry.group_key), normalizeAntigravityQuotaIdentifier(entry.window)]), prefix)
+    } catch { /* Invalid display settings retain the original label. */ }
+  }
+  return prefixes
+})
 const antigravityQuotaGroupBars = computed(() => {
-  const groups = usageInfo.value?.antigravity_quota_groups
-  if (!groups || groups.length === 0) return []
   const bars: Array<{
     key: string
+    historyId: string
+    groupKey: string
+    family: AntigravityQuotaFamily | null
     label: string
     title: string
-    utilization: number
-    resetsAt: string | null
-    color: 'indigo' | 'emerald' | 'purple' | 'amber'
+    progress: AntigravityQuotaWindow
+    labelWidth: 'auto' | 'fixed'
+    color: AntigravityQuotaColor
   }> = []
-  for (const group of groups) {
-    // 'gemini' = Gemini models, 'gemini-argon-wtu' = the separate Argon quota of Pro plans,
-    // '3p' (or anything else) = Antigravity's Claude and GPT models.
-    const family = group.key === 'gemini' ? 'Gemini' : group.key.startsWith('gemini-argon') ? 'Argon' : 'Other'
+  for (const group of usageInfo.value?.antigravity_quota_groups || []) {
+    const groupKey = group.key.trim().toLowerCase()
+    const family = antigravityQuotaFamily(groupKey)
+    const familyLabel = family === 'Other' ? 'Claude' : family || group.name || group.key
     for (const window of group.windows || []) {
+      if (antigravityRetainedWindows.value.size &&
+        antigravityRetainedWindows.value.has(antigravityStatsKey(window) ?? '') &&
+        Date.parse(window.resets_at ?? '') <= Math.max(antigravityStatsNow.value, Date.now())) continue
+      // Missing/null quota is unknown, while an explicit zero is a valid empty usage sample.
+      if (typeof window.utilization !== 'number' || !Number.isFinite(window.utilization) ||
+        window.utilization < 0 || !window.window) continue
       const weekly = window.window === 'weekly'
-      const labelKey = `admin.accounts.usageWindow.antigravity${family}${weekly ? 'Weekly' : '5h'}`
-      const color: 'indigo' | 'emerald' | 'purple' | 'amber' =
-        family === 'Gemini' ? (weekly ? 'indigo' : 'emerald') : family === 'Argon' ? 'indigo' : weekly ? 'purple' : 'amber'
+      const identity = window.bucket_id || `${group.key}:${window.window}`
+      const detail = group.description ? `${group.name}\n${group.description}` : group.name || group.key
+      let label = familyLabel
+      try {
+        label = antigravityTagPrefixes.value.get(JSON.stringify([normalizeAntigravityQuotaIdentifier(group.key), normalizeAntigravityQuotaIdentifier(window.window)])) ?? familyLabel
+      } catch { /* Unidentified buckets keep their upstream display name. */ }
       bars.push({
-        key: `${group.key}-${window.window}`,
-        label: t(labelKey),
-        title: group.name,
-        utilization: Math.round(window.utilization ?? 0),
-        resetsAt: window.resets_at ?? null,
-        color
+        key: JSON.stringify([props.account.id, window.window, identity]),
+        historyId: `quota-prediction-history-${props.account.id}-antigravity-${encodeURIComponent(window.window)}-${encodeURIComponent(identity)}`,
+        groupKey: group.key,
+        family,
+        label,
+        title: `${label} · ${weekly ? '7d' : window.window}\n${detail}`,
+        progress: window,
+        labelWidth: 'fixed',
+        color: family === 'Gemini' ? (weekly ? 'indigo' : 'emerald')
+          : family === 'Argon' ? 'indigo' : weekly ? 'purple' : 'amber'
       })
     }
   }
   return bars
 })
 
-// ===== Antigravity quota from API (usageInfo.antigravity_quota) =====
+const antigravityVisibleQuotaGroupBars = computed(() => antigravityQuotaGroupBars.value.filter(bar => {
+  try {
+    const pair = JSON.stringify([normalizeAntigravityQuotaIdentifier(bar.groupKey), normalizeAntigravityQuotaIdentifier(bar.progress.window)])
+    return !antigravityHiddenPairs.value.has(pair)
+  } catch {
+    return true
+  }
+}))
 
-// 检查是否有从 API 获取的配额数据
-const hasAntigravityQuotaFromAPI = computed(() => {
-  return usageInfo.value?.antigravity_quota && Object.keys(usageInfo.value.antigravity_quota).length > 0
+type AntigravitySourceIntent = 'hover' | 'focus' | 'touch'
+type AntigravitySourceSelection = Partial<Record<AntigravitySourceIntent, string>> & { current: AntigravitySourceIntent }
+const antigravitySourceIntents = ref<Record<string, AntigravitySourceSelection>>({})
+const antigravityHoverAnchors = new Map<string, { sourceKey: string; rect: DOMRect }>()
+const antigravityPeriodGroups = computed(() => {
+  const groups = new Map<string, typeof antigravityQuotaGroupBars.value>()
+  for (const bar of antigravityVisibleQuotaGroupBars.value) {
+    const period = bar.progress.window
+    if (!groups.has(period)) groups.set(period, [])
+    groups.get(period)!.push(bar)
+  }
+  const periodOrder = (period: string) => period === '5h' ? 0 : period === 'weekly' ? 1 : 2
+  const familyOrder = (family: AntigravityQuotaFamily | null) => family === 'Gemini' ? 0 : family === 'Other' ? 1 : 2
+  return [...groups].sort(([a], [b]) => periodOrder(a) - periodOrder(b)).map(([window, bars]) => ({
+    key: JSON.stringify([props.account.id, window]),
+    predictionId: `quota-prediction-${props.account.id}-antigravity-${encodeURIComponent(window)}`,
+    window,
+    bars: bars.sort((a, b) => familyOrder(a.family) - familyOrder(b.family))
+  }))
 })
+const antigravityQuotaPeriods = computed(() => antigravityPeriodGroups.value.map(period => {
+  const intents = antigravitySourceIntents.value[period.key]
+  const selected = intents && (intents[intents.current] || intents.focus || intents.hover || intents.touch)
+  const active = period.bars.find(bar => bar.key === selected)
+  return { ...period, active: active || period.bars[0]!, interacting: Boolean(active) }
+}))
+// Reordering and refreshed samples keep both input intents; removed buckets and accounts do not.
+watch(antigravityPeriodGroups, periods => {
+  const sources: Record<string, AntigravitySourceSelection> = {}
+  for (const period of periods) {
+    const previous = antigravitySourceIntents.value[period.key]
+    if (!previous) continue
+    const valid = (key?: string) => period.bars.some(bar => bar.key === key) ? key : undefined
+    const hover = valid(previous.hover)
+    const focus = valid(previous.focus)
+    const touch = valid(previous.touch)
+    if (hover || focus || touch) sources[period.key] = { hover, focus, touch, current: previous.current }
+  }
+  antigravitySourceIntents.value = sources
+  for (const [key, anchor] of antigravityHoverAnchors) {
+    if (!periods.some(period => period.key === key && period.bars.some(bar => bar.key === anchor.sourceKey))) {
+      antigravityHoverAnchors.delete(key)
+    }
+  }
+  void nextTick(() => periods.forEach(period => validateAntigravityFocus(period.key)))
+})
+const hasAntigravityPeriodFocus = (periodKey: string) => {
+  const period = antigravityPeriodGroups.value.find(period => period.key === periodKey)
+  const focused = document.activeElement
+  const element = focused instanceof HTMLElement ? focused.closest('[data-testid="antigravity-quota-period"]') : null
+  return !!period && !!element && !!rootRef.value?.contains(element) &&
+    element.getAttribute('data-window') === period.window
+}
+const selectAntigravitySource = (periodKey: string, barKey: string, intent: AntigravitySourceIntent, event?: MouseEvent) => {
+  if (intent === 'hover' && event) {
+    const anchor = antigravityHoverAnchors.get(periodKey)
+    if (anchor && barKey !== anchor.sourceKey && event.clientX >= anchor.rect.left && event.clientX <= anchor.rect.right &&
+      event.clientY >= anchor.rect.top && event.clientY <= anchor.rect.bottom) return
+    if (anchor && (event.clientX < anchor.rect.left || event.clientX > anchor.rect.right ||
+      event.clientY < anchor.rect.top || event.clientY > anchor.rect.bottom)) antigravityHoverAnchors.delete(periodKey)
+    const period = antigravityQuotaPeriods.value.find(period => period.key === periodKey)
+    const target = period?.bars.find(bar => bar.key === barKey)
+    // A conditional 5h statistics row can move another bucket under a stationary pointer.
+    if (period?.window === '5h' && target && period.active.key !== barKey && event.currentTarget instanceof HTMLElement &&
+      antigravityHasVisibleStats(period.active.progress) !== antigravityHasVisibleStats(target.progress)) {
+      const rect = event.currentTarget.getBoundingClientRect()
+      if (rect.width > 0 && rect.height > 0) antigravityHoverAnchors.set(periodKey, { sourceKey: barKey, rect })
+    }
+  } else if (intent !== 'hover') antigravityHoverAnchors.delete(periodKey)
+  const previous = antigravitySourceIntents.value[periodKey]
+  if (previous?.current === intent && previous[intent] === barKey) return
+  const selection = intent === 'touch' ? { touch: barKey, current: intent }
+    : { hover: previous?.hover, focus: previous?.focus, [intent]: barKey, current: intent }
+  antigravitySourceIntents.value = { ...antigravitySourceIntents.value, [periodKey]: selection }
+  // A source switch may unmount the focused history without a focusout event.
+  void nextTick(() => validateAntigravityFocus(periodKey))
+}
+const leaveAntigravitySource = (periodKey: string, intent: AntigravitySourceIntent) => {
+  if (intent === 'hover') antigravityHoverAnchors.delete(periodKey)
+  const previous = antigravitySourceIntents.value[periodKey]
+  if (!previous) return
+  const sources = { ...antigravitySourceIntents.value }
+  const remaining = { ...previous }
+  delete remaining[intent]
+  if (intent === 'hover' && !hasAntigravityPeriodFocus(periodKey)) delete remaining.focus
+  if (remaining.hover || remaining.focus || remaining.touch) sources[periodKey] = remaining
+  else delete sources[periodKey]
+  antigravitySourceIntents.value = sources
+}
+const validateAntigravityFocus = (periodKey: string) => {
+  if (!unmounted.value && antigravitySourceIntents.value[periodKey]?.focus && !hasAntigravityPeriodFocus(periodKey)) {
+    leaveAntigravitySource(periodKey, 'focus')
+  }
+}
+const leaveAntigravityPeriodFocus = (event: FocusEvent, periodKey: string) => {
+  if (event.currentTarget instanceof HTMLElement && event.relatedTarget instanceof Node &&
+    event.currentTarget.contains(event.relatedTarget)) return
+  leaveAntigravitySource(periodKey, 'focus')
+}
+const focusAntigravityHistory = (event: FocusEvent, periodKey: string) => {
+  if (!(event.target instanceof HTMLElement) ||
+    !event.target.closest('[data-testid="antigravity-period-prediction"]')) return
+  const period = antigravityQuotaPeriods.value.find(period => period.key === periodKey)
+  if (period && !antigravitySourceIntents.value[periodKey]?.touch) selectAntigravitySource(periodKey, period.active.key, 'focus')
+}
+const activateAntigravitySource = async (origin: HTMLElement, periodKey: string, barKey: string) => {
+  if (!origin.isConnected) return
+  const periodElement = origin.closest('[data-testid="antigravity-quota-period"]')
+  // Assistive click activation need not be preceded by pointer or keyboard events.
+  origin.focus({ preventScroll: true })
+  selectAntigravitySource(periodKey, barKey, 'focus')
+  // The shared prediction must finish switching buckets before its control receives focus.
+  await nextTick()
+  const period = antigravityQuotaPeriods.value.find(period => period.key === periodKey)
+  if (unmounted.value || period?.window !== 'weekly' || period.active.key !== barKey || !origin.isConnected) return
+  const prediction = periodElement?.querySelector<HTMLElement>('[data-testid="antigravity-period-prediction"]')
+  const trigger = prediction?.querySelector<HTMLButtonElement>(
+    'button[data-testid="antigravity-seven-day-prediction"], button[data-testid="prediction-history-latest"]'
+  )
+  if (trigger) trigger.focus()
+  else if (prediction?.querySelector('[data-testid="prediction-history-latest"]')) prediction.focus()
+}
+
+// Keep each complete quota/statistics pair until its real window ends.
+const antigravityStatsNow = ref(Date.now())
+const antigravityStatsDeadline = (window: AntigravityQuotaWindow, at: number): number | null => {
+  const minutes = window.window_minutes
+  if (!window.window_stats || !window.bucket_id?.trim() || !Number.isSafeInteger(minutes) ||
+    minutes === undefined || minutes <= 0 || !Number.isSafeInteger(minutes * 60000) ||
+    (window.window === '5h' && minutes !== 300) || (window.window === 'weekly' && minutes !== 10080)) return null
+  const end = Date.parse(window.resets_at ?? '')
+  const start = end - minutes * 60000
+  const sampled = Date.parse(window.utilization_sampled_at ?? '')
+  return Number.isFinite(end) && Number.isFinite(sampled) && start <= sampled && sampled < end &&
+    sampled <= at && at < end ? end : null
+}
+interface AntigravityStatsSnapshot {
+  stats: WindowStats
+  utilization: number
+  sampledAt: string
+  sampledMs: number
+  resetAt: number
+  stale: boolean
+}
+const antigravityStatsSnapshots = ref<Record<string, AntigravityStatsSnapshot>>({})
+const antigravityStatsKey = (window: AntigravityQuotaWindow): string | null => {
+  const minutes = window.window_minutes
+  const reset = Date.parse(window.resets_at ?? '')
+  if (!window.bucket_id?.trim() || !Number.isSafeInteger(minutes) || minutes === undefined || minutes <= 0 ||
+    !Number.isSafeInteger(minutes * 60000) || !Number.isFinite(reset) ||
+    (window.window === '5h' && minutes !== 300) || (window.window === 'weekly' && minutes !== 10080)) return null
+  return JSON.stringify([props.account.id, window.bucket_id, window.window, reset, minutes])
+}
+const antigravitySnapshot = (window: AntigravityQuotaWindow) => {
+  const key = antigravityStatsKey(window)
+  const snapshot = key ? antigravityStatsSnapshots.value[key] : null
+  return snapshot && Math.max(antigravityStatsNow.value, Date.now()) < snapshot.resetAt ? snapshot : null
+}
+const antigravityWindowStats = (window: AntigravityQuotaWindow) => antigravitySnapshot(window)?.stats ?? null
+const antigravityHasVisibleStats = (window: AntigravityQuotaWindow) => {
+  const stats = antigravityWindowStats(window)
+  return !!stats && (window.window !== '5h' || stats.requests > 0 || stats.tokens > 0)
+}
+const antigravityStatsStale = (window: AntigravityQuotaWindow) => Boolean(antigravitySnapshot(window)?.stale)
+const antigravityPredictionProgress = (window: AntigravityQuotaWindow): AntigravityQuotaWindow => {
+  const snapshot = antigravitySnapshot(window)
+  return snapshot ? { ...window, utilization: snapshot.utilization,
+    utilization_sampled_at: snapshot.sampledAt, window_stats: snapshot.stats } : { ...window, window_stats: null }
+}
+const antigravityStatsTitle = (bar: { title: string; progress: AntigravityQuotaWindow }) => {
+  const snapshot = antigravitySnapshot(bar.progress)
+  if (!snapshot) return `${bar.title}\n${t('common.noData')}`
+  return antigravityStatsStale(bar.progress)
+    ? `${bar.title}\n${t('admin.accounts.usageWindow.statsPendingRefresh', { sampledAt: formatDateTime(snapshot.sampledAt) || snapshot.sampledAt })}`
+    : bar.title
+}
+let antigravityStatsTimer: ReturnType<typeof setTimeout> | null = null
+const clearAntigravityStatsExpiry = () => {
+  if (antigravityStatsTimer !== null) clearTimeout(antigravityStatsTimer)
+  antigravityStatsTimer = null
+}
+const scheduleAntigravityStatsExpiry = () => {
+  clearAntigravityStatsExpiry()
+  const at = Math.max(antigravityStatsNow.value, Date.now())
+  antigravityStatsNow.value = at
+  const next: Record<string, AntigravityStatsSnapshot> = {}
+  let deadline = Infinity
+  if (props.account.platform === 'antigravity' && props.account.type === 'oauth') {
+    for (const bar of antigravityQuotaGroupBars.value) {
+      const window = bar.progress
+      const key = antigravityStatsKey(window)
+      if (!key || Date.parse(window.resets_at ?? '') <= at) continue
+      const previous = next[key] || antigravityStatsSnapshots.value[key]
+      const sampled = Date.parse(window.utilization_sampled_at ?? '')
+      // A sample identifies its percentage; corrections to its statistics keep that pairing.
+      if (previous && Number.isFinite(sampled) &&
+        (sampled < previous.sampledMs || (sampled === previous.sampledMs && window.utilization !== previous.utilization))) {
+        next[key] = { ...previous, stale: true }
+      } else {
+        const resetAt = antigravityStatsDeadline(window, at)
+        if (resetAt !== null) {
+          next[key] = { stats: { ...window.window_stats! }, utilization: window.utilization,
+            sampledAt: window.utilization_sampled_at!, sampledMs: sampled, resetAt, stale: false }
+        } else if (previous) {
+          next[key] = { ...previous, stale: true }
+        }
+      }
+      const snapshot = next[key]
+      if (snapshot) deadline = Math.min(deadline, snapshot.resetAt)
+    }
+  }
+  antigravityStatsSnapshots.value = next
+  if (Number.isFinite(deadline)) {
+    antigravityStatsTimer = setTimeout(scheduleAntigravityStatsExpiry, Math.min(deadline - at, 2 ** 31 - 1))
+  }
+  void nextTick(() => antigravityPeriodGroups.value.forEach(period => validateAntigravityFocus(period.key)))
+}
+// Ingest source fields after account/batch synchronization, independently of the display clock.
+watch([
+  () => props.account.id, () => props.account.platform, () => props.account.type,
+  () => (usageInfo.value?.antigravity_quota_groups || []).flatMap(group =>
+    (group.windows || []).map(window => [group.key, window.bucket_id, window.window, window.resets_at,
+      window.utilization, window.window_minutes, window.utilization_sampled_at, window.window_stats,
+      window.window_stats?.requests, window.window_stats?.tokens, window.window_stats?.cost,
+      window.window_stats?.standard_cost, window.window_stats?.user_cost]))
+], scheduleAntigravityStatsExpiry, { immediate: true, flush: 'post' })
+const refreshAntigravityStatsWhenVisible = () => {
+  if (!document.hidden) scheduleAntigravityStatsExpiry()
+}
+onMounted(() => document.addEventListener('visibilitychange', refreshAntigravityStatsWhenVisible))
+onBeforeUnmount(() => {
+  clearAntigravityStatsExpiry()
+  antigravityStatsSnapshots.value = {}
+  document.removeEventListener('visibilitychange', refreshAntigravityStatsWhenVisible)
+})
+
+// ===== Antigravity quota from API (usageInfo.antigravity_quota) =====
 
 // 从 API 配额数据中获取使用率（多模型取最高使用率）
 const getAntigravityUsageFromAPI = (
-  modelNames: string[]
+  models: string[] | ((model: string) => boolean)
 ): AntigravityUsageResult | null => {
   const quota = usageInfo.value?.antigravity_quota
   if (!quota) return null
-
+  const matches = typeof models === 'function' ? models : (model: string) => models.includes(model)
+  let found = false
   let maxUtilization = 0
   let earliestReset: string | null = null
 
-  for (const model of modelNames) {
-    const modelQuota = quota[model]
-    if (!modelQuota) continue
-
-    if (modelQuota.utilization > maxUtilization) {
-      maxUtilization = modelQuota.utilization
-    }
-    if (modelQuota.reset_time) {
-      if (!earliestReset || modelQuota.reset_time < earliestReset) {
-        earliestReset = modelQuota.reset_time
-      }
+  for (const [model, modelQuota] of Object.entries(quota)) {
+    if (!matches(model.trim().toLowerCase()) || !modelQuota ||
+      typeof modelQuota.utilization !== 'number' || !Number.isFinite(modelQuota.utilization) ||
+      modelQuota.utilization < 0) continue
+    found = true
+    maxUtilization = Math.max(maxUtilization, modelQuota.utilization)
+    if (modelQuota.reset_time && Number.isFinite(Date.parse(modelQuota.reset_time)) &&
+      (!earliestReset || Date.parse(modelQuota.reset_time) < Date.parse(earliestReset))) {
+      earliestReset = modelQuota.reset_time
     }
   }
 
-  // 如果没有找到任何匹配的模型
-  if (maxUtilization === 0 && earliestReset === null) {
-    const hasAnyData = modelNames.some((m) => quota[m])
-    if (!hasAnyData) return null
-  }
-
-  return {
-    utilization: maxUtilization,
-    resetTime: earliestReset
-  }
+  return found ? { utilization: maxUtilization, resetTime: earliestReset } : null
 }
 
 // Gemini 3 Pro from API
 const antigravity3ProUsageFromAPI = computed(() =>
   getAntigravityUsageFromAPI(['gemini-3-pro-low', 'gemini-3-pro-high', 'gemini-3-pro-preview'])
+)
+
+// Argon has an independent quota across all current and future model variants.
+const antigravityArgonUsageFromAPI = computed(() =>
+  getAntigravityUsageFromAPI(model => model.startsWith('gemini-4-argon'))
 )
 
 // Gemini 3 Flash from API
@@ -1515,6 +1825,27 @@ const antigravityClaudeUsageFromAPI = computed(() =>
   ])
 )
 
+const antigravityModelFallbackBars = computed(() => {
+  const familiesWithWindows = new Set(antigravityQuotaGroupBars.value.map(bar => bar.family))
+  const models: Array<{
+    key: string
+    family: AntigravityQuotaFamily
+    color: AntigravityQuotaColor
+    usage: AntigravityUsageResult | null
+    title?: string
+  }> = [
+    { key: 'gemini3Pro', family: 'Gemini', color: 'indigo', usage: antigravity3ProUsageFromAPI.value },
+    { key: 'gemini4Argon', family: 'Argon', color: 'indigo', usage: antigravityArgonUsageFromAPI.value,
+      title: t('admin.accounts.usageWindow.gemini4ArgonHint') },
+    { key: 'gemini3Flash', family: 'Gemini', color: 'emerald', usage: antigravity3FlashUsageFromAPI.value },
+    { key: 'gemini3Image', family: 'Gemini', color: 'purple', usage: antigravity3ImageUsageFromAPI.value },
+    { key: 'claude', family: 'Other', color: 'amber', usage: antigravityClaudeUsageFromAPI.value }
+  ]
+  return models.filter((bar): bar is typeof bar & { usage: AntigravityUsageResult } =>
+    !familiesWithWindows.has(bar.family) && !antigravityHiddenFamilies.value.has(bar.family) && bar.usage !== null
+  ).map(bar => ({ ...bar, label: t(`admin.accounts.usageWindow.${bar.key}`) }))
+})
+
 const aiCreditsDisplay = computed(() => {
   const credits = usageInfo.value?.ai_credits
   if (!credits || credits.length === 0) return null
@@ -1523,27 +1854,13 @@ const aiCreditsDisplay = computed(() => {
   return total.toFixed(0)
 })
 
-// Antigravity 账户类型（从 load_code_assist 响应中提取）
-const antigravityTier = computed(() => {
-  const extra = props.account.extra as Record<string, unknown> | undefined
-  if (!extra) return null
-
-  const loadCodeAssist = extra.load_code_assist as Record<string, unknown> | undefined
-  if (!loadCodeAssist) return null
-
-  // 优先取 paidTier，否则取 currentTier
-  const paidTier = loadCodeAssist.paidTier as Record<string, unknown> | undefined
-  if (paidTier && typeof paidTier.id === 'string') {
-    return paidTier.id
-  }
-
-  const currentTier = loadCodeAssist.currentTier as Record<string, unknown> | undefined
-  if (currentTier && typeof currentTier.id === 'string') {
-    return currentTier.id
-  }
-
-  return null
-})
+const kiroCredit = computed(() => usageInfo.value?.kiro_credit ?? null)
+const formatKiroCreditValue = (value?: number | null) => {
+  if (value == null || Number.isNaN(value)) return '-'
+  return Number.isInteger(value) ? value.toFixed(0) : value.toFixed(2)
+}
+const formatKiroCreditUsed = computed(() => formatKiroCreditValue(kiroCredit.value?.used))
+const formatKiroCreditLimit = computed(() => formatKiroCreditValue(kiroCredit.value?.limit))
 
 // Gemini 账户类型（从 credentials 中提取）
 const geminiTier = computed(() => {
@@ -1913,34 +2230,6 @@ const grokRetryAfterLabel = computed(() => {
   return `${minutes}m`
 })
 
-// 账户类型显示标签
-const antigravityTierLabel = computed(() => {
-  switch (antigravityTier.value) {
-    case 'free-tier':
-      return t('admin.accounts.tier.free')
-    case 'g1-pro-tier':
-      return t('admin.accounts.tier.pro')
-    case 'g1-ultra-tier':
-      return t('admin.accounts.tier.ultra')
-    default:
-      return null
-  }
-})
-
-// 账户类型徽章样式
-const antigravityTierClass = computed(() => {
-  switch (antigravityTier.value) {
-    case 'free-tier':
-      return 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300'
-    case 'g1-pro-tier':
-      return 'bg-blue-100 text-blue-600 dark:bg-blue-900/40 dark:text-blue-300'
-    case 'g1-ultra-tier':
-      return 'bg-purple-100 text-purple-600 dark:bg-purple-900/40 dark:text-purple-300'
-    default:
-      return ''
-  }
-})
-
 // 检测账户是否有不合格状态（ineligibleTiers）
 const hasIneligibleTiers = computed(() => {
   const extra = props.account.extra as Record<string, unknown> | undefined
@@ -2005,6 +2294,35 @@ const isAnthropicOAuthOrSetupToken = computed(() => {
 const requestParentBatchUsage = (options?: { force?: boolean; bypassCache?: boolean }) => {
   if (!isBatchManaged.value || !shouldFetchUsage.value) return
   props.requestBatchedUsage?.(props.account, options)
+}
+
+const mergeAntigravityPartialUsage = (nextUsage: AccountUsageInfo): AccountUsageInfo => {
+  if (nextUsage === usageInfo.value) return nextUsage
+  if (props.account.platform !== 'antigravity' || props.account.type !== 'oauth') {
+    antigravityRetainedWindows.value = new Set()
+    return nextUsage
+  }
+  if (nextUsage.antigravity_quota_groups != null) {
+    // Preserve retained-window identity when the parent echoes a partial snapshot.
+    const retained = new Set<string>()
+    for (const group of nextUsage.antigravity_quota_groups) {
+      for (const window of group.windows || []) {
+        const key = antigravityStatsKey(window)
+        if (key && !window.window_stats && antigravityRetainedWindows.value.has(key)) retained.add(key)
+      }
+    }
+    antigravityRetainedWindows.value = retained
+    return nextUsage
+  }
+  const retained = new Set<string>()
+  const groups = (usageInfo.value?.antigravity_quota_groups || []).map(group => ({ ...group,
+    windows: group.windows.filter(window => Boolean(antigravitySnapshot(window))).map(window => {
+      retained.add(antigravityStatsKey(window)!)
+      return { ...window, window_stats: null }
+    })
+  })).filter(group => group.windows.length)
+  antigravityRetainedWindows.value = retained
+  return groups.length ? { ...nextUsage, antigravity_quota_groups: groups } : nextUsage
 }
 
 const syncManagedUsageState = () => {

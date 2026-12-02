@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -100,6 +102,96 @@ func TestQuotaPredictionTargetPoliciesAndPersistedWindow(t *testing.T) {
 		}
 		require.Equal(t, calls, repo.calls)
 	})
+}
+
+func TestQuotaPredictionTargetSampleAgePolicies(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		policy    *QuotaPredictionPolicy
+		age       time.Duration
+		available bool
+	}{
+		{name: "default at five minutes", age: 5 * time.Minute, available: true},
+		{name: "default after five minutes", age: 5*time.Minute + time.Nanosecond},
+		{name: "zero limit is not unlimited", policy: &QuotaPredictionPolicy{}},
+		{name: "negative limit is not unlimited", policy: &QuotaPredictionPolicy{MaxSampleAge: -time.Minute}},
+		{name: "custom limit", policy: &QuotaPredictionPolicy{MaxSampleAge: time.Minute}, age: time.Minute + time.Nanosecond},
+		{name: "explicit unlimited", policy: &QuotaPredictionPolicy{UnlimitedSampleAge: true}, age: 30 * time.Minute, available: true},
+		{name: "explicit unlimited overrides finite limit", policy: &QuotaPredictionPolicy{UnlimitedSampleAge: true, MaxSampleAge: time.Minute}, age: 30 * time.Minute, available: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, cache, repo, target, sample, now := quotaTargetFixture()
+			if tc.policy != nil {
+				target.PolicyForWindow = func(int) QuotaPredictionPolicy { return *tc.policy }
+			}
+			view := s.ObserveTarget(context.Background(), target, &sample, now.Add(tc.age))
+			if tc.available {
+				require.NotNil(t, view.Current)
+				require.Equal(t, sample.SampledAt, view.Current.SampleEnd)
+				require.Equal(t, sample.SampledAt, repo.end)
+			} else {
+				require.Nil(t, view.Current)
+				require.Empty(t, cache.docs)
+				require.Zero(t, repo.calls)
+			}
+		})
+	}
+}
+
+func TestQuotaPredictionTargetOtherPlatformsKeepSampleAgeLimit(t *testing.T) {
+	for _, platform := range []string{PlatformOpenAI, PlatformAnthropic} {
+		for _, minutes := range []int{5 * 60, 7 * 24 * 60} {
+			for _, age := range []time.Duration{5 * time.Minute, 5*time.Minute + time.Nanosecond} {
+				t.Run(fmt.Sprintf("%s/%d/age=%s", platform, minutes, age), func(t *testing.T) {
+					s, cache, repo, _, sample, now := quotaTargetFixture()
+					account := &Account{ID: 71, Platform: platform, CreatedAt: now.Add(-90 * 24 * time.Hour)}
+					target := openAIQuotaPredictionTarget(account)
+					if platform == PlatformAnthropic {
+						target = anthropicQuotaPredictionTarget(account, anthropicQuotaSevenDayScope)
+					}
+					sample.WindowMinutes = minutes
+					require.Equal(t, 5*time.Minute, target.policy(minutes).MaxSampleAge)
+					require.False(t, target.policy(minutes).UnlimitedSampleAge)
+					view := s.ObserveTarget(context.Background(), target, &sample, now.Add(age))
+					if age == 5*time.Minute {
+						require.NotNil(t, view.Current)
+					} else {
+						require.Nil(t, view.Current)
+						require.Empty(t, cache.docs)
+						require.Zero(t, repo.calls)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestQuotaPredictionTargetUnlimitedAgeKeepsSampleValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*QuotaPredictionSample, time.Time)
+	}{
+		{"future sample", func(sample *QuotaPredictionSample, now time.Time) { sample.SampledAt = now.Add(time.Nanosecond) }},
+		{"zero sample time", func(sample *QuotaPredictionSample, _ time.Time) { sample.SampledAt = time.Time{} }},
+		{"invalid window", func(sample *QuotaPredictionSample, _ time.Time) { sample.WindowMinutes = 0 }},
+		{"before window start", func(sample *QuotaPredictionSample, _ time.Time) {
+			sample.SampledAt = sample.ResetAt.Add(-90*time.Minute - time.Nanosecond)
+		}},
+		{"at reset", func(sample *QuotaPredictionSample, _ time.Time) { sample.ResetAt = sample.SampledAt }},
+		{"negative percent", func(sample *QuotaPredictionSample, _ time.Time) { sample.Percent = -1 }},
+		{"nan percent", func(sample *QuotaPredictionSample, _ time.Time) { sample.Percent = math.NaN() }},
+		{"infinite percent", func(sample *QuotaPredictionSample, _ time.Time) { sample.Percent = math.Inf(1) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, cache, repo, target, sample, now := quotaTargetFixture()
+			target.PolicyForWindow = func(int) QuotaPredictionPolicy { return QuotaPredictionPolicy{UnlimitedSampleAge: true} }
+			tc.mutate(&sample, now)
+			view := s.ObserveTarget(context.Background(), target, &sample, now)
+			require.Nil(t, view.Current)
+			require.Empty(t, cache.docs)
+			require.Zero(t, repo.calls)
+		})
+	}
 }
 
 func TestQuotaPredictionTargetResetIsolationAndUnavailableStats(t *testing.T) {

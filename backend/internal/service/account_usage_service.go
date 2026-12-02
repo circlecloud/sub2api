@@ -249,9 +249,16 @@ type AntigravityQuotaGroup struct {
 
 // AntigravityQuotaWindow is one window ("5h" or "weekly") of an Antigravity quota group.
 type AntigravityQuotaWindow struct {
-	Window      string     `json:"window"`
-	Utilization float64    `json:"utilization"` // used percentage, 0-100
-	ResetsAt    *time.Time `json:"resets_at"`
+	// Invalid provider ratios may still be displayed, but cannot become samples.
+	sampleInvalid        bool
+	Window               string           `json:"window"`
+	Utilization          float64          `json:"utilization"` // used percentage, 0-100
+	ResetsAt             *time.Time       `json:"resets_at"`
+	BucketID             string           `json:"bucket_id,omitempty"`
+	WindowMinutes        *int             `json:"window_minutes,omitempty"`
+	UtilizationSampledAt *time.Time       `json:"utilization_sampled_at,omitempty"`
+	WindowStats          *WindowStats     `json:"window_stats,omitempty"`
+	Prediction           *UsagePrediction `json:"prediction,omitempty"`
 }
 
 // AntigravityModelQuota Antigravity 单个模型的配额信息
@@ -2174,10 +2181,10 @@ func (s *AccountUsageService) cachedAntigravityUsage(accountID int64, force bool
 		return nil, false
 	}
 	cache, ok := cached.(*antigravityUsageCache)
-	if !ok || time.Since(cache.timestamp) >= antigravityCacheTTL(cache.usageInfo) {
+	if !ok || cache == nil || cache.usageInfo == nil || time.Since(cache.timestamp) >= antigravityCacheTTL(cache.usageInfo) {
 		return nil, false
 	}
-	usage := cache.usageInfo
+	usage := cloneAntigravityUsage(cache.usageInfo)
 	// 重新计算 RemainingSeconds，避免返回过时的剩余秒数
 	recalcAntigravityRemainingSeconds(usage)
 	return usage, true
@@ -2191,16 +2198,16 @@ func (s *AccountUsageService) getAntigravityUsage(ctx context.Context, account *
 	}
 
 	// 1. 检查缓存
-	if usage, ok := s.cachedAntigravityUsage(account.ID, force); ok {
-		return usage, nil
+	if usage, ok := s.cachedAntigravityUsage(account.ID, force); ok && usage != nil {
+		return s.antigravityUsageWithPrediction(ctx, account, usage, time.Now(), false), nil
 	}
 
 	// 2. singleflight 防止并发击穿
 	flightKey := fmt.Sprintf("ag-usage:%d", account.ID)
 	result, flightErr, _ := s.cache.antigravityFlight.Do(flightKey, func() (any, error) {
 		// 再次检查缓存（等待期间可能已被填充）
-		if usage, ok := s.cachedAntigravityUsage(account.ID, force); ok {
-			return usage, nil
+		if usage, ok := s.cachedAntigravityUsage(account.ID, force); ok && usage != nil {
+			return s.antigravityUsageWithPrediction(ctx, account, usage, time.Now(), false), nil
 		}
 
 		// 使用独立 context，避免调用方 cancel 导致所有共享 flight 的请求失败
@@ -2241,7 +2248,7 @@ func (s *AccountUsageService) getAntigravityUsage(ctx context.Context, account *
 			usageInfo: fetchResult.UsageInfo,
 			timestamp: time.Now(),
 		})
-		return fetchResult.UsageInfo, nil
+		return s.antigravityUsageWithPrediction(fetchCtx, account, fetchResult.UsageInfo, time.Now(), true), nil
 	})
 
 	if flightErr != nil {
@@ -2252,7 +2259,7 @@ func (s *AccountUsageService) getAntigravityUsage(ctx context.Context, account *
 		now := time.Now()
 		return &UsageInfo{UpdatedAt: &now}, nil
 	}
-	return usage, nil
+	return cloneAntigravityUsage(usage), nil
 }
 
 func (s *AccountUsageService) getGrokUsage(ctx context.Context, account *Account, force bool) (*UsageInfo, error) {

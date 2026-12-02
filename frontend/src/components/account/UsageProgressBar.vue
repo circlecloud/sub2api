@@ -1,47 +1,52 @@
 <template>
-  <div>
-    <!-- Window stats row (above progress bar) -->
-    <div
-      v-if="windowStats && (windowStats.requests > 0 || windowStats.tokens > 0)"
-      class="mb-0.5 flex items-center"
-    >
-      <div class="flex items-center gap-1.5 text-[9px] text-gray-500 dark:text-gray-400">
-        <span class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800">
-          {{ formatRequests }} req
-        </span>
-        <span class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800">
-          {{ formatTokens }}
-        </span>
-        <span class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800" :title="t('usage.accountBilled')">
-          A ${{ formatAccountCost }}
-        </span>
-        <span
-          v-if="windowStats?.user_cost != null"
-          class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800"
-          :title="t('usage.userBilled')"
-        >
-          U ${{ formatUserCost }}
-        </span>
-        <span
-          v-if="estimatedTotalCost != null"
-          data-test="estimated-total-cost"
-          class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800"
-          :title="t('admin.accounts.usageWindow.estimatedTotalCostTooltip')"
-        >
-          {{ t('admin.accounts.usageWindow.estimatedTotalCost', { cost: estimatedTotalCost.toFixed(2) }) }}
-        </span>
-      </div>
-    </div>
+  <div
+    @pointerover="trackPointerInput"
+    @pointerdown.passive="startTouchSelection"
+    @pointermove.passive="moveTouchSelection"
+    @pointerup.passive="finishTouchSelection"
+    @pointercancel.passive="cancelTouchSelection"
+    @click="activateSource"
+  >
+    <UsageWindowStats :window-stats="windowStats" :show-empty-stats="showEmptyStats" />
 
     <!-- Progress bar row -->
-    <div class="flex items-center gap-1">
-      <!-- Label badge: minimum width for compact labels, or capped/truncated auto mode. -->
-      <span :class="[labelSizeClass, labelClass]">
+    <div
+      data-testid="usage-progress-content"
+      class="flex items-center gap-1"
+      :class="{ 'w-fit': sourceSelectable }"
+      @mouseover="hoverSource"
+      @mousemove="hoverSource"
+    >
+      <!-- Label badge: minimum width by default, with optional truncation. -->
+      <span
+        data-testid="usage-progress-label"
+        :class="[labelSizeClass, labelClass, sourceFocusClass]"
+        :tabindex="sourceSelectable ? 0 : undefined"
+        :role="sourceSelectable ? 'button' : undefined"
+        :aria-label="sourceSelectable ? sourceLabel : undefined"
+        :aria-pressed="sourceSelectable ? sourceActive : undefined"
+        :aria-controls="sourceSelectable ? sourceControls : undefined"
+        @focus="focusSource"
+        @keydown.enter.prevent="activateSource"
+        @keydown.space.prevent="activateSource"
+      >
         {{ label }}
       </span>
 
       <!-- Progress bar container -->
-      <div class="h-1.5 w-8 shrink-0 overflow-hidden rounded-full bg-gray-200 dark:bg-gray-700">
+      <div
+        data-testid="usage-progress-track"
+        class="h-1.5 w-16 shrink-0 overflow-hidden rounded-full bg-gray-200 dark:bg-gray-700"
+        :class="sourceFocusClass"
+        :tabindex="sourceSelectable ? 0 : undefined"
+        :role="sourceSelectable ? 'button' : undefined"
+        :aria-label="sourceSelectable ? sourceLabel : undefined"
+        :aria-pressed="sourceSelectable ? sourceActive : undefined"
+        :aria-controls="sourceSelectable ? sourceControls : undefined"
+        @focus="focusSource"
+        @keydown.enter.prevent="activateSource"
+        @keydown.space.prevent="activateSource"
+      >
         <div
           :class="['h-full transition-all duration-300', barClass]"
           :style="{ width: barWidth }"
@@ -49,7 +54,7 @@
       </div>
 
       <!-- Percentage -->
-      <span :class="['w-[32px] shrink-0 text-right text-[10px] font-medium', textClass]">
+      <span data-testid="usage-progress-percentage" :class="['w-[32px] shrink-0 text-right text-[10px] font-medium', textClass]">
         {{ displayPercent }}
       </span>
 
@@ -66,7 +71,8 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useIntervalFn } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import type { WindowStats } from '@/types'
-import { formatCompactNumber } from '@/utils/format'
+import { formatDateTime } from '@/utils/format'
+import UsageWindowStats from './UsageWindowStats.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -79,14 +85,92 @@ const props = withDefaults(
     showEmptyStats?: boolean
     showNowWhenIdle?: boolean
     remainingCapacity?: boolean
+    sourceSelectable?: boolean
+    sourceLabel?: string
+    sourceActive?: boolean
+    sourceControls?: string
     /** fixed: 最小宽度居中徽章；auto: 限宽截断左对齐（监控页组合标签） */
     labelWidth?: 'fixed' | 'auto'
+    truncateLabel?: boolean
     precisePercent?: boolean
   }>(),
   { labelWidth: 'fixed', showEmptyStats: false }
 )
 
 const { t } = useI18n()
+const emit = defineEmits<{
+  'source-select': [intent: 'hover' | 'focus' | 'touch', event?: MouseEvent]
+  'source-activate': [origin: HTMLElement]
+}>()
+// Compatibility mouse events from a touch must not activate desktop history navigation.
+let touchInput = false
+let touchGesture: { id: number; x: number; y: number; startedAt: number; valid: boolean; ended: boolean } | null = null
+const firesTouchEvents = (event: Event) => Boolean(
+  (event as Event & { sourceCapabilities?: { firesTouchEvents?: boolean } }).sourceCapabilities?.firesTouchEvents
+)
+const isTouchPointer = (event: PointerEvent) => event.pointerType === 'touch' || event.pointerType === 'pen'
+const trackPointerInput = (event: PointerEvent) => {
+  if (!props.sourceSelectable) return
+  if (isTouchPointer(event)) touchInput = true
+  else if (event.pointerType === 'mouse' && !firesTouchEvents(event)) {
+    touchInput = false
+    touchGesture = null
+  }
+}
+const startTouchSelection = (event: PointerEvent) => {
+  trackPointerInput(event)
+  if (!props.sourceSelectable || !isTouchPointer(event)) return
+  if (event.isPrimary === false) {
+    touchGesture = null
+    return
+  }
+  touchGesture = { id: event.pointerId, x: event.clientX, y: event.clientY, startedAt: Date.now(), valid: true, ended: false }
+}
+const moveTouchSelection = (event: PointerEvent) => {
+  if (touchGesture?.id !== event.pointerId) return
+  if (Math.hypot(event.clientX - touchGesture.x, event.clientY - touchGesture.y) > 10) touchGesture.valid = false
+}
+const finishTouchSelection = (event: PointerEvent) => {
+  if (touchGesture?.id !== event.pointerId) return
+  moveTouchSelection(event)
+  touchGesture.ended = true
+}
+const cancelTouchSelection = (event: PointerEvent) => {
+  if (touchGesture?.id === event.pointerId) touchGesture.valid = false
+}
+const hoverSource = (event: MouseEvent) => {
+  if (props.sourceSelectable && !touchInput && !firesTouchEvents(event)) emit('source-select', 'hover', event)
+}
+const focusSource = (event: FocusEvent) => {
+  if (!props.sourceSelectable) return
+  if (touchInput && (!(event.target instanceof HTMLElement) || !event.target.matches(':focus-visible'))) return
+  touchInput = false
+  touchGesture = null
+  emit('source-select', 'focus')
+}
+const activateSource = (event: KeyboardEvent | MouseEvent) => {
+  if (!props.sourceSelectable || !(event.currentTarget instanceof HTMLElement)) return
+  const touchClick = event instanceof MouseEvent && (
+    isTouchPointer(event as PointerEvent) || firesTouchEvents(event) || (touchInput && event.detail > 0)
+  )
+  if (touchClick) {
+    if (touchGesture?.valid && touchGesture.ended && Date.now() - touchGesture.startedAt < 800) {
+      emit('source-select', 'touch')
+    }
+    touchGesture = null
+    return
+  }
+  touchInput = false
+  touchGesture = null
+  const target = event.target instanceof HTMLElement ? event.target : null
+  const source = target?.closest<HTMLElement>('[data-testid="usage-progress-label"], [data-testid="usage-progress-track"]')
+  const content = target?.closest<HTMLElement>('[data-testid="usage-progress-content"]')
+  const origin = source || content?.querySelector<HTMLElement>('[data-testid="usage-progress-label"]')
+  if (origin && event.currentTarget.contains(origin)) emit('source-activate', origin)
+}
+const sourceFocusClass = computed(() => props.sourceSelectable
+  ? 'cursor-pointer focus:outline-none focus-visible:outline focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-gray-500 dark:focus-visible:outline-gray-400'
+  : undefined)
 
 // Reactive clock for countdown — only runs when a reset time is shown,
 // to avoid creating many idle timers across large account lists.
@@ -127,12 +211,16 @@ const labelClass = computed(() => {
   return colors[props.color]
 })
 
-// Keep short labels aligned, but let longer labels reserve space before the bar.
-const labelSizeClass = computed(() =>
-  props.labelWidth === 'auto'
-    ? 'max-w-[72px] shrink-0 truncate rounded px-1 text-left text-[10px] font-medium'
-    : 'min-w-[32px] shrink-0 whitespace-nowrap rounded px-1 text-center text-[10px] font-medium'
-)
+// Keep short labels aligned and allow longer labels to grow unless truncation is requested.
+const labelSizeClass = computed(() => {
+  if (props.truncateLabel) {
+    return 'w-[44px] shrink-0 whitespace-nowrap truncate rounded px-1 text-center text-[10px] font-medium'
+  }
+  if (props.labelWidth === 'auto') {
+    return 'max-w-[72px] shrink-0 truncate rounded px-1 text-left text-[10px] font-medium'
+  }
+  return 'min-w-[44px] shrink-0 whitespace-nowrap rounded px-1 text-center text-[10px] font-medium'
+})
 
 // Progress bar color based on utilization
 const barClass = computed(() => {
@@ -226,27 +314,6 @@ const formatResetTime = computed(() => {
   } else {
     return `${diffMins}m`
   }
-})
-
-// Window stats formatters
-const formatRequests = computed(() => {
-  if (!props.windowStats) return ''
-  return formatCompactNumber(props.windowStats.requests, { allowBillions: false })
-})
-
-const formatTokens = computed(() => {
-  if (!props.windowStats) return ''
-  return formatCompactNumber(props.windowStats.tokens)
-})
-
-const formatAccountCost = computed(() => {
-  if (!props.windowStats) return '0.00'
-  return props.windowStats.cost.toFixed(2)
-})
-
-const formatUserCost = computed(() => {
-  if (!props.windowStats || props.windowStats.user_cost == null) return '0.00'
-  return props.windowStats.user_cost.toFixed(2)
 })
 
 </script>

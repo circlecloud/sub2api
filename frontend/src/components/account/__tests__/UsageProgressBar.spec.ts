@@ -71,6 +71,7 @@ describe('UsageProgressBar', () => {
     const badges = () => wrapper.findAll('[class~="gap-1.5"] > span').map(badge => badge.text())
     try {
       expect(badges()).toEqual(['9 req', '900', 'A $1.23', 'U $4.56'])
+      expect(wrapper.find('[data-testid="usage-stats-source"]').exists()).toBe(false)
       expect(wrapper.get('.mb-0\\.5').classes()).toEqual(['mb-0.5', 'flex', 'items-center'])
       expect(wrapper.get('[class~="gap-1.5"]').classes()).toEqual([
         'flex', 'items-center', 'gap-1.5', 'text-[9px]', 'text-gray-500', 'dark:text-gray-400'
@@ -311,15 +312,62 @@ describe('UsageProgressBar', () => {
       props: { label, utilization: 30, color }
     })
 
-    const label = wrapper.get('.gap-1 > span')
-    expect(label.classes()).toContain('min-w-[32px]')
-    expect(label.classes()).toContain('whitespace-nowrap')
-    expect(label.classes()).toContain('text-center')
-    expect(label.classes()).not.toContain('max-w-[72px]')
+    try {
+      const badge = wrapper.get('[data-testid="usage-progress-label"]')
+      expect(badge.text()).toBe(label)
+      expect(badge.classes()).toEqual([
+        'min-w-[44px]', 'shrink-0', 'whitespace-nowrap', 'rounded', 'px-1', 'text-center', 'text-[10px]', 'font-medium',
+        `bg-${color}-100`, `text-${color}-700`, `dark:bg-${color}-900/40`, `dark:text-${color}-300`
+      ])
+      expect(badge.classes()).not.toContain('max-w-[72px]')
+      expect(badge.classes()).not.toContain('w-[44px]')
+      expect(wrapper.get('.gap-1').classes()).toEqual(['flex', 'items-center', 'gap-1'])
+      expect(wrapper.get('.h-1\\.5').classes()).toEqual([
+        'h-1.5', 'w-16', 'shrink-0', 'overflow-hidden', 'rounded-full', 'bg-gray-200', 'dark:bg-gray-700'
+      ])
 
-    const percent = wrapper.get('.h-1\\.5 + span')
-    expect(percent.classes()).toContain('w-[32px]')
-    expect(percent.classes()).toContain('text-right')
+      const percent = wrapper.get('.h-1\\.5 + span')
+      expect(percent.text()).toBe('30%')
+      expect(percent.classes()).toEqual([
+        'w-[32px]', 'shrink-0', 'text-right', 'text-[10px]', 'font-medium', 'text-gray-600', 'dark:text-gray-400'
+      ])
+    } finally { wrapper.unmount() }
+  })
+
+  it('触摸仅在有效轻点后的click选择，滑动与取消不选中，兼容鼠标事件不跳历史', () => {
+    const wrapper = mount(UsageProgressBar, { props: { label: 'Claude', color: 'amber', utilization: 20,
+      sourceSelectable: true, sourceLabel: 'Claude weekly' } })
+    const root = wrapper.element
+    const label = wrapper.get('[data-testid="usage-progress-label"]').element
+    const fire = (type: string, x = 10) => root.dispatchEvent(Object.assign(
+      new MouseEvent(type, { bubbles: true, clientX: x, clientY: 10, detail: type === 'click' ? 1 : 0 }),
+      { pointerType: 'touch', pointerId: 1 }
+    ))
+    try {
+      fire('pointerdown')
+      expect(wrapper.emitted('source-select')).toBeUndefined()
+      fire('pointerup')
+      expect(wrapper.emitted('source-select')).toBeUndefined()
+      fire('click')
+      expect(wrapper.emitted('source-select')).toEqual([['touch']])
+      label.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
+      root.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true }))
+      expect(wrapper.emitted('source-activate')).toBeUndefined()
+      fire('pointerdown')
+      fire('pointermove', 60)
+      fire('pointerup', 60)
+      fire('click', 60)
+      fire('pointerdown')
+      fire('pointercancel')
+      fire('pointerup')
+      fire('click')
+      expect(wrapper.emitted('source-select')).toEqual([['touch']])
+      label.dispatchEvent(Object.assign(new MouseEvent('pointerover', { bubbles: true }), { pointerType: 'mouse' }))
+      label.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
+      label.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true }))
+      expect(wrapper.emitted('source-select')).toEqual([['touch'], ['hover', expect.any(MouseEvent)]])
+      expect(wrapper.emitted('source-activate')).toEqual([[label]])
+    } finally { wrapper.unmount() }
   })
 
   it('labelWidth=auto 时标签限宽截断左对齐，百分比列保持不变', () => {

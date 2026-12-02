@@ -418,6 +418,51 @@ func (r *usageLogRepository) GetAccountUsagePredictionInterval(ctx context.Conte
 	return stats, nil
 }
 
+// GetAntigravityUsagePredictionInterval attributes a bounded interval using only
+// the actual model sent upstream. Unknown usage invalidates a partial aggregate;
+// Argon without its own bucket cannot be assumed to belong to ordinary Gemini.
+func (r *usageLogRepository) GetAntigravityUsagePredictionInterval(ctx context.Context, accountID int64, startTime, endTime time.Time, family service.AntigravityUsageFamily, independentArgon bool) (*usagestats.AccountStats, error) {
+	if accountID <= 0 || startTime.IsZero() || !startTime.Before(endTime) {
+		return nil, fmt.Errorf("antigravity prediction requires an account and positive bounded interval")
+	}
+	switch family {
+	case service.AntigravityUsageGemini, service.AntigravityUsageArgon, service.AntigravityUsageThirdParty:
+	default:
+		return nil, nil
+	}
+	query := fmt.Sprintf(`
+		WITH classified AS (
+			SELECT ul.*, CASE
+				WHEN LOWER(BTRIM(COALESCE(ul.upstream_model, ''))) LIKE 'gemini-4-argon%%' THEN 'argon'
+				WHEN LOWER(BTRIM(COALESCE(ul.upstream_model, ''))) LIKE 'gemini-%%' THEN 'gemini'
+				WHEN LOWER(BTRIM(COALESCE(ul.upstream_model, ''))) LIKE 'claude-%%'
+					OR LOWER(BTRIM(COALESCE(ul.upstream_model, ''))) LIKE 'gpt-%%' THEN '3p'
+				ELSE 'unknown'
+			END AS quota_family
+			FROM usage_logs ul
+			WHERE ul.account_id = $1 AND ul.created_at >= $2 AND ul.created_at < $3
+		)
+		SELECT COUNT(*) FILTER (WHERE ul.quota_family = $4),
+		COALESCE(SUM(ul.input_tokens + ul.output_tokens + ul.cache_creation_tokens + ul.cache_read_tokens) FILTER (WHERE ul.quota_family = $4), 0),
+		COALESCE(SUM(COALESCE(ul.account_stats_cost, ul.total_cost) * COALESCE(ul.account_rate_multiplier, 1)) FILTER (WHERE ul.quota_family = $4), 0),
+		COALESCE(SUM(ul.total_cost) FILTER (WHERE ul.quota_family = $4), 0),
+		COALESCE(SUM(%s) FILTER (WHERE ul.quota_family = $4), 0),
+		COUNT(*) FILTER (WHERE ul.quota_family = 'unknown'),
+		COUNT(*) FILTER (WHERE ul.quota_family = 'argon')
+		FROM classified ul %s
+	`, accountStatsDisplayCostSQL, accountStatsDisplayCostJoinSQL)
+	stats := &usagestats.AccountStats{}
+	var unknown, argon int64
+	if err := scanSingleRow(ctx, r.sql, query, []any{accountID, startTime, endTime, string(family)},
+		&stats.Requests, &stats.Tokens, &stats.Cost, &stats.StandardCost, &stats.UserCost, &unknown, &argon); err != nil {
+		return nil, err
+	}
+	if unknown > 0 || (family == service.AntigravityUsageGemini && !independentArgon && argon > 0) {
+		return nil, nil
+	}
+	return stats, nil
+}
+
 // GetAccountWindowStatsBatch 批量获取同一窗口起点下多个账号的统计数据。
 // 返回 map[accountID]*AccountStats，未命中的账号会返回零值统计，便于上层直接复用。
 func (r *usageLogRepository) GetAccountWindowStatsBatch(ctx context.Context, accountIDs []int64, startTime time.Time) (map[int64]*usagestats.AccountStats, error) {
