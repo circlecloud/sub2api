@@ -2,6 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 
 import AccountsView from '../AccountsView.vue'
+
+vi.mock('@/stores/googleSettings', () => ({
+  useGoogleSettingsStore: () => ({ settings: null, loadState: 'idle', catalogRevision: 0, load: vi.fn().mockResolvedValue(null) })
+}))
 import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
 import ReAuthAccountModal from '@/components/admin/account/ReAuthAccountModal.vue'
 import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'

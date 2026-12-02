@@ -682,6 +682,9 @@ type FetchAvailableModelsRequest struct {
 type FetchAvailableModelsResponse struct {
 	Models             map[string]ModelInfo           `json:"models"`
 	DeprecatedModelIDs map[string]DeprecatedModelInfo `json:"deprecatedModelIds,omitempty"`
+	// Preserve recommendation data independently: malformed menu entries must not
+	// prevent callers from reading the complete models catalog.
+	AgentModelSorts json.RawMessage `json:"agentModelSorts,omitempty"`
 }
 
 // FetchAvailableModels 获取可用模型和配额信息，返回解析后的结构体和原始 JSON

@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent, ref } from 'vue'
+
+beforeEach(() => setActivePinia(createPinia()))
 import { flushPromises, mount } from '@vue/test-utils'
 import type { OpenAILoginCreateSettings } from '@/composables/useOpenAILogin'
 

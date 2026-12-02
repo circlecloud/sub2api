@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -453,6 +454,121 @@ func TestAccountAvailableModelsSignature_OpenAIOAuthSeparatesModelListTierAndKee
 	require.Contains(t, paidSignature, "openai_model_list_tier=paid")
 	require.Contains(t, freeSignature, "mapping=alias-model=upstream-model")
 	require.Contains(t, paidSignature, "mapping=alias-model=upstream-model")
+}
+
+func TestAccountAvailableModels_AntigravityTierInheritance(t *testing.T) {
+	repo := newKiroTestSettingRepo()
+	repo.data[SettingKeyAntigravityModelIDs] = `["public-model","claude-opus-4-6"]`
+	repo.data[SettingKeyAntigravityFreeModelIDs] = `["hydrogen-free"]`
+	repo.data[SettingKeyAntigravityPaidModelIDs] = `["hydrogen-paid"]`
+	settings := newKiroTestSettingService(repo)
+	ctx := WithAntigravityModelRequestSnapshot(context.Background())
+	gateway := &GatewayService{settingService: settings}
+	for _, tc := range []struct{ plan, model string }{
+		{"Free", "hydrogen-free"}, {"Pro", "hydrogen-paid"}, {"Ultra", "hydrogen-paid"}, {"free-tier", "hydrogen-free"}, {"g1-pro-tier", "hydrogen-paid"}, {"unknown", "public-model"}, {"", "public-model"},
+	} {
+		t.Run(tc.plan, func(t *testing.T) {
+			account := &Account{Platform: PlatformAntigravity, Credentials: map[string]any{"plan_type": tc.plan, "model_mapping": map[string]any{}}}
+			ids, err := AntigravityDiscoveryModelIDs(ctx, settings, account, PlatformAntigravity)
+			require.NoError(t, err)
+			require.Contains(t, ids, tc.model)
+			require.True(t, gateway.isModelSupportedByAccountWithContext(ctx, account, tc.model))
+			projected, err := hydrateAntigravityModelDefaults(ctx, settings, account)
+			require.NoError(t, err)
+			require.Equal(t, tc.model, mapAntigravityModel(projected, tc.model))
+			require.Nil(t, account.antigravityResolvedModelMapping)
+			require.Empty(t, account.Credentials["model_mapping"])
+			if tc.model == "public-model" {
+				require.Equal(t, "claude-opus-4-6-thinking", mapAntigravityModel(projected, "claude-opus-4-6"))
+			}
+			account.Credentials["model_mapping"] = map[string]any{"saved-alias": "upstream-model"}
+			account.PrepareSharedSnapshot()
+			candidates, err := AntigravityModelCandidateDescriptors(ctx, settings, account)
+			require.NoError(t, err)
+			require.ElementsMatch(t, ids, accountAvailableModelDescriptorIDs(candidates))
+			require.Equal(t, map[string]any{"saved-alias": "upstream-model"}, account.Credentials["model_mapping"])
+			require.Nil(t, account.antigravityResolvedModelMapping)
+			effective, err := AccountDiscoveryModelDescriptors(ctx, settings, account)
+			require.NoError(t, err)
+			require.Equal(t, []string{"saved-alias"}, accountAvailableModelDescriptorIDs(effective))
+		})
+	}
+	require.Equal(t, int64(1), repo.getMultipleCalls.Load())
+
+	// A fresh request observes an authoritative empty tier; null restores inheritance.
+	repo.data[SettingKeyAntigravityFreeModelIDs] = `[]`
+	free := &Account{Platform: PlatformAntigravity, Credentials: map[string]any{"plan_type": "Free"}}
+	ids, err := AntigravityDiscoveryModelIDs(context.Background(), settings, free, PlatformAntigravity)
+	require.NoError(t, err)
+	require.Empty(t, ids)
+	require.False(t, gateway.isModelSupportedByAccountWithContext(context.Background(), free, "public-model"))
+	candidates, err := AntigravityModelCandidateDescriptors(context.Background(), settings, free)
+	require.NoError(t, err)
+	require.Empty(t, candidates)
+	repo.data[SettingKeyAntigravityFreeModelIDs] = `null`
+	ids, err = AntigravityDiscoveryModelIDs(context.Background(), settings, free, PlatformAntigravity)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"public-model", "claude-opus-4-6"}, ids)
+	candidates, err = AntigravityModelCandidateDescriptors(context.Background(), settings, free)
+	require.NoError(t, err)
+	require.ElementsMatch(t, ids, accountAvailableModelDescriptorIDs(candidates))
+	abnormal := &Account{Platform: PlatformAntigravity, Credentials: map[string]any{"plan_type": "Pro"}, Extra: map[string]any{"subscription_status": antigravitySubscriptionAbnormal}}
+	candidates, err = AntigravityModelCandidateDescriptors(context.Background(), settings, abnormal)
+	require.NoError(t, err)
+	require.ElementsMatch(t, ids, accountAvailableModelDescriptorIDs(candidates))
+}
+
+func TestAccountAvailableModels_AntigravityExplicitOverrideAndInvalidMapping(t *testing.T) {
+	repo := newKiroTestSettingRepo()
+	repo.getMultipleErr = errors.New("settings unavailable")
+	settings := newKiroTestSettingService(repo)
+	account := &Account{Platform: PlatformAntigravity, Credentials: map[string]any{"model_mapping": map[string]any{"hydrogen-new": "hydrogen-new", "alias": "gemini-new"}}}
+	account.PrepareSharedSnapshot()
+	ids, err := AntigravityDiscoveryModelIDs(context.Background(), settings, account, PlatformAntigravity)
+	require.NoError(t, err)
+	require.Equal(t, []string{"alias", "hydrogen-new"}, ids)
+	require.Equal(t, "gemini-new", mapAntigravityModel(account, "alias"))
+	require.Empty(t, mapAntigravityModel(account, "gemini-3-flash"))
+	require.True(t, (&GatewayService{settingService: settings}).isModelSupportedByAccountWithContext(context.Background(), account, "hydrogen-new"))
+	require.Zero(t, repo.getMultipleCalls.Load())
+	for _, raw := range []any{"broken", map[string]any{"invalid": 1}, map[string]any{"invalid": ""}, map[string]string{"bad key": "model"}} {
+		invalid := &Account{Platform: PlatformAntigravity, Credentials: map[string]any{"model_mapping": raw}}
+		_, err := AntigravityDiscoveryModelIDs(context.Background(), settings, invalid, PlatformAntigravity)
+		require.Error(t, err)
+		require.Empty(t, invalid.GetModelMapping())
+		require.False(t, invalid.IsModelSupported("gemini-3-flash"))
+	}
+	require.Zero(t, repo.getMultipleCalls.Load())
+	// Candidates always read the inherited directory, even with a concrete override.
+	items, err := AntigravityModelCandidateDescriptors(context.Background(), settings, account)
+	require.ErrorIs(t, err, repo.getMultipleErr)
+	require.Nil(t, items)
+	require.Equal(t, int64(1), repo.getMultipleCalls.Load())
+}
+
+func TestAccountAvailableModels_AntigravityWildcardAndSignature(t *testing.T) {
+	repo := newKiroTestSettingRepo()
+	repo.data[SettingKeyAntigravityModelIDs] = `["gemini-new","gemini-private","claude-blocked"]`
+	settings := newKiroTestSettingService(repo)
+	account := &Account{Platform: PlatformAntigravity, Credentials: map[string]any{"model_mapping": map[string]any{"gemini-*": "gemini-upstream", "hydrogen-new": "gemini-hydrogen", "claude-alias": "claude-opus-4-6"}}}
+	ids, err := AntigravityDiscoveryModelIDs(context.Background(), settings, account, PlatformGemini)
+	require.NoError(t, err)
+	require.Equal(t, []string{"gemini-new", "gemini-private", "hydrogen-new"}, ids)
+	repo.getMultipleErr = errors.New("settings unavailable")
+	ids, err = AntigravityDiscoveryModelIDs(context.Background(), settings, account, PlatformGemini)
+	require.NoError(t, err)
+	require.Equal(t, []string{"hydrogen-new"}, ids)
+	wildcardOnly := &Account{Platform: PlatformAntigravity, Credentials: map[string]any{"model_mapping": map[string]any{"gemini-*": "gemini-upstream"}}}
+	_, err = AntigravityDiscoveryModelIDs(context.Background(), settings, wildcardOnly, PlatformGemini)
+	require.ErrorContains(t, err, "settings unavailable")
+	free := &Account{Platform: PlatformAntigravity, Credentials: map[string]any{"plan_type": "Free"}}
+	paid := &Account{Platform: PlatformAntigravity, Credentials: map[string]any{"plan_type": "Pro"}}
+	require.NotEqual(t, AccountAvailableModelsSignature(free), AccountAvailableModelsSignature(paid))
+	inherited := AccountAvailableModelsSignature(free)
+	free.Credentials["model_mapping"] = map[string]any{}
+	require.Equal(t, inherited, AccountAvailableModelsSignature(free))
+	free.Credentials["model_mapping"] = map[string]any{"hydrogen-free": "hydrogen-free"}
+	require.NotEqual(t, inherited, AccountAvailableModelsSignature(free))
 }
 
 func accountAvailableModelDescriptorIDs(items []AvailableModelDescriptor) []string {

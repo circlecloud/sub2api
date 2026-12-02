@@ -683,9 +683,11 @@ import { useClipboard } from '@/composables/useClipboard'
 import { buildApiUrl } from '@/api/client'
 import { ADMIN_UI_REQUEST_HEADER } from '@/api/adminUIRequest'
 import { adminAPI } from '@/api/admin'
+import { useGoogleSettingsStore } from '@/stores/googleSettings'
 import type { Account, ClaudeModel } from '@/types'
 
 const { t } = useI18n()
+const googleSettings = useGoogleSettingsStore()
 const { copyToClipboard } = useClipboard()
 
 interface OutputLine {
@@ -1216,8 +1218,13 @@ const pickDefaultModelForMode = () => {
 }
 
 watch(
-  () => props.show,
-  async (newVal) => {
+  [() => props.show, () => props.account?.id, () => siwcAuthorizationStatus(props.account), () => JSON.stringify(props.account?.openai_siwc_eligibility)],
+  async ([newVal, accountId], previous) => {
+    modelsGeneration++
+    modelsRefreshPending = false
+    if (accountId !== previous?.[1]) availableModels.value = []
+    if (accountId !== previous?.[1] || (newVal && props.account?.platform !== 'antigravity')) selectedModelId.value = ''
+    resetState()
     if (newVal && props.account) {
       testMode.value = 'default'
       openAIImageTestMode.value = 'image'
@@ -1283,23 +1290,29 @@ const loadAvailableModels = async (options: LoadAvailableModelsOptions = {}) => 
   const generation = ++modelsGeneration
   modelsRefreshPending = false
   loadingModels.value = true
-  selectedModelId.value = '' // Reset selection before loading
   try {
-    const models = await adminAPI.accounts.getAvailableModels(props.account.id)
-    availableModels.value = props.account.platform === 'gemini' || props.account.platform === 'antigravity'
+    const models = options.refresh
+      ? await adminAPI.accounts.getAvailableModels(account.id, { refresh: true })
+      : await adminAPI.accounts.getAvailableModels(account.id)
+    if (generation !== modelsGeneration || !props.show || props.account?.id !== account.id) return
+    if (status.value === 'connecting') {
+      modelsRefreshPending = true
+      return
+    }
+    availableModels.value = account.platform === 'gemini' || account.platform === 'antigravity'
       ? sortTestModels(models)
       : models
-    // Default selection by platform
-    if (availableModels.value.length > 0) {
-      if (props.account.platform === 'gemini') {
-        selectedModelId.value = availableModels.value[0].id
-      } else {
-        // Try to select Sonnet as default, otherwise use first model
-        const sonnetModel = availableModels.value.find((m) => m.id.includes('sonnet'))
-        selectedModelId.value = sonnetModel?.id || availableModels.value[0].id
-      }
+    if (!(isWebSVGOutput.value && selectedModelId.value === 'auto') &&
+      !availableModels.value.some((model) => model.id === selectedModelId.value)) {
+      const sonnet = account.platform === 'gemini' || isOpenAISiwcAccount(account) ? undefined : availableModels.value.find((model) => model.id.includes('sonnet'))
+      selectedModelId.value = sonnet?.id || availableModels.value[0]?.id || ''
     }
   } catch (error) {
+    if (generation !== modelsGeneration || !props.show || props.account?.id !== account.id) return
+    if (status.value === 'connecting') {
+      modelsRefreshPending = true
+      return
+    }
     console.error('Failed to load available models:', error)
     // Fallback to empty list
     availableModels.value = []
@@ -1308,6 +1321,35 @@ const loadAvailableModels = async (options: LoadAvailableModelsOptions = {}) => 
     if (generation === modelsGeneration) loadingModels.value = false
   }
 }
+
+const modelConfiguration = computed(() => JSON.stringify({
+  platform: props.account?.platform,
+  type: props.account?.type,
+  mapping: props.account?.credentials?.model_mapping,
+  plan: props.account?.credentials?.plan_type,
+  legacyPlan: props.account?.credentials?.chatgpt_plan_type,
+  upstreamProtocol: props.account?.upstream_protocol,
+  imageCapabilities: props.account?.credentials?.openai_capabilities,
+  webBackendEnabled: props.account?.extra?.openai_oauth_web_backend_enabled,
+  legacyWebBackendEnabled: props.account?.extra?.openai_oauth_images_backend_enabled,
+  subscriptionStatus: props.account?.extra?.subscription_status,
+  groups: props.account?.group_ids,
+}))
+
+const refreshModelsWhenIdle = () => {
+  if (!props.show || !props.account) return
+  modelsGeneration++
+  modelsRefreshPending = true
+  if (status.value !== 'connecting') void loadAvailableModels()
+}
+
+watch([() => props.account?.id, modelConfiguration, () => props.account?.platform === 'antigravity' ? googleSettings.catalogRevision : 0],
+  ([accountId], [previousId]) => {
+    if (accountId === previousId) refreshModelsWhenIdle()
+  })
+watch(status, (value, previous) => {
+  if (previous === 'connecting' && value !== 'connecting' && modelsRefreshPending) refreshModelsWhenIdle()
+}, { flush: 'post' })
 
 const refreshKiroUpstreamModels = async () => {
   if (!canRefreshKiroUpstreamModels.value || loadingModels.value || status.value === 'connecting') return

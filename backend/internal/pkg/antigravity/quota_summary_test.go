@@ -52,7 +52,7 @@ func TestClient_RetrieveUserQuotaSummaryFromURL(t *testing.T) {
 		t.Fatalf("groups: %+v", summary.Groups)
 	}
 	weekly := summary.Groups[0].Buckets[0]
-	if weekly.BucketID != "gemini-weekly" || weekly.Window != "weekly" || weekly.RemainingFraction != 0.75 ||
+	if weekly.BucketID != "gemini-weekly" || weekly.Window != "weekly" || weekly.RemainingFraction == nil || *weekly.RemainingFraction != 0.75 ||
 		weekly.ResetTime != "2026-11-11T15:52:48Z" {
 		t.Fatalf("weekly bucket: %+v", weekly)
 	}

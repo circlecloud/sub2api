@@ -3,6 +3,10 @@ import { flushPromises, mount } from '@vue/test-utils'
 
 import AccountsView from '../AccountsView.vue'
 
+vi.mock('@/stores/googleSettings', () => ({
+  useGoogleSettingsStore: () => ({ settings: null, loadState: 'idle', catalogRevision: 0, load: vi.fn().mockResolvedValue(null) })
+}))
+
 const { listAccounts } = vi.hoisted(() => ({
   listAccounts: vi.fn()
 }))

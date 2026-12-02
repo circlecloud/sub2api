@@ -2,11 +2,15 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"unicode"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
@@ -76,6 +80,8 @@ func AccountAvailableModelDescriptors(ctx context.Context, settingService *Setti
 	}
 
 	if account.Platform == PlatformAntigravity {
+		items, _ := AccountDiscoveryModelDescriptors(ctx, settingService, account)
+		return items
 	}
 
 	if account.Platform == PlatformKiro {
@@ -100,6 +106,282 @@ func AccountAvailableModelDescriptors(ctx context.Context, settingService *Setti
 		return defaults
 	}
 	return availableModelDescriptorsFromMapping(mapping, defaults)
+}
+
+type antigravityModelSnapshotKey struct{}
+
+type antigravityModelSnapshot struct {
+	once     sync.Once
+	mu       sync.RWMutex
+	settings *GoogleSettings
+	err      error
+}
+
+// WithAntigravityModelRequestSnapshot shares one lazy settings read across accounts.
+// Explicit concrete overrides do not require a settings read.
+func WithAntigravityModelRequestSnapshot(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Value(antigravityModelSnapshotKey{}).(*antigravityModelSnapshot); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, antigravityModelSnapshotKey{}, &antigravityModelSnapshot{})
+}
+
+func antigravitySettingsForRequest(ctx context.Context, settings *SettingService) (*GoogleSettings, error) {
+	if ctx != nil {
+		if snapshot, ok := ctx.Value(antigravityModelSnapshotKey{}).(*antigravityModelSnapshot); ok {
+			snapshot.once.Do(func() {
+				catalog, err := settings.GetGoogleSettings(ctx)
+				snapshot.mu.Lock()
+				snapshot.settings, snapshot.err = catalog, err
+				snapshot.mu.Unlock()
+			})
+			return snapshot.settings, snapshot.err
+		}
+	}
+	return settings.GetGoogleSettings(ctx)
+}
+
+// antigravityExplicitModelMapping distinguishes inheritance from malformed overrides.
+func antigravityExplicitModelMapping(account *Account) (map[string]string, bool, error) {
+	if account == nil {
+		return nil, false, nil
+	}
+	raw := account.Credentials["model_mapping"]
+	var mapping map[string]string
+	switch value := raw.(type) {
+	case nil:
+		return nil, false, nil
+	case map[string]string:
+		if len(value) == 0 {
+			return nil, false, nil
+		}
+		mapping = cloneStringMap(value)
+	case map[string]any:
+		if len(value) == 0 {
+			return nil, false, nil
+		}
+		mapping = make(map[string]string, len(value))
+		for key, rawTarget := range value {
+			target, ok := rawTarget.(string)
+			if !ok {
+				return nil, true, fmt.Errorf("invalid Antigravity model_mapping target for %q", key)
+			}
+			mapping[key] = target
+		}
+	default:
+		return nil, true, fmt.Errorf("invalid Antigravity model_mapping: expected an object")
+	}
+	for key, target := range mapping {
+		if key == "" || target == "" || strings.ContainsFunc(key, unicode.IsSpace) || strings.ContainsFunc(target, unicode.IsSpace) || containsInvalidGoogleIdentifierCharacters(key) || containsInvalidGoogleIdentifierCharacters(target) || strings.Contains(target, "*") {
+			return nil, true, fmt.Errorf("invalid Antigravity model_mapping entry %q", key)
+		}
+	}
+	return mapping, true, nil
+}
+
+func antigravityInheritedModelIDs(settings *GoogleSettings, account *Account) []string {
+	switch antigravityModelListTier(account) {
+	case "free":
+		if settings.AntigravityFreeModelIDs != nil {
+			return *settings.AntigravityFreeModelIDs
+		}
+	case "paid":
+		if settings.AntigravityPaidModelIDs != nil {
+			return *settings.AntigravityPaidModelIDs
+		}
+	}
+	return settings.AntigravityModelIDs
+}
+
+func antigravityMappingFromModelIDs(ids []string) map[string]string {
+	mapping := make(map[string]string, len(ids))
+	for _, id := range ids {
+		if target, ok := domain.DefaultAntigravityModelMapping[id]; ok {
+			mapping[id] = target
+		} else {
+			mapping[id] = id
+		}
+	}
+	return mapping
+}
+
+func antigravityEffectiveModelMapping(account *Account) map[string]string {
+	if account.antigravityResolvedModelMapping != nil {
+		return account.antigravityResolvedModelMapping
+	}
+	mapping, explicit, err := antigravityExplicitModelMapping(account)
+	if explicit || err != nil {
+		return mapping
+	}
+	// Context-free callers retain the public compatibility catalog, never the
+	// entire historical static alias table. Request entry points hydrate settings.
+	return antigravityMappingFromModelIDs(defaultGoogleSettings().AntigravityModelIDs)
+}
+
+func hydrateAntigravityModelDefaults(ctx context.Context, settings *SettingService, account *Account) (*Account, error) {
+	if account == nil || account.Platform != PlatformAntigravity {
+		return account, nil
+	}
+	if account.antigravityResolvedModelMapping != nil {
+		return account, nil
+	}
+	mapping, explicit, err := antigravityExplicitModelMapping(account)
+	if err != nil {
+		return nil, err
+	}
+	if explicit {
+		out := *account
+		out.antigravityResolvedModelMapping = mapping
+		return &out, nil
+	}
+	catalog, err := antigravitySettingsForRequest(ctx, settings)
+	if err != nil {
+		return nil, err
+	}
+	out := *account
+	out.antigravityResolvedModelMapping = antigravityMappingFromModelIDs(antigravityInheritedModelIDs(catalog, account))
+	return &out, nil
+}
+
+func hydrateAntigravityModelAccounts(ctx context.Context, settings *SettingService, accounts []Account) ([]Account, error) {
+	ctx = WithAntigravityModelRequestSnapshot(ctx)
+	out := append([]Account(nil), accounts...)
+	for i := range out {
+		if err != nil {
+			return nil, err
+		}
+		out[i] = *account
+	}
+	return out, nil
+}
+
+// Scheduling isolates unavailable inherited settings from independent overrides
+// and native providers, while retaining the read error for an unsuccessful selection.
+func hydrateAntigravitySchedulingAccounts(ctx context.Context, settings *SettingService, accounts []Account) ([]Account, error) {
+	ctx = WithAntigravityModelRequestSnapshot(ctx)
+	out := make([]Account, 0, len(accounts))
+	var firstErr error
+	for i := range accounts {
+		account, err := hydrateAntigravityModelDefaults(ctx, settings, &accounts[i])
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		out = append(out, *account)
+	}
+	if len(out) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	return out, nil
+}
+
+func antigravitySelectionError(ctx context.Context, err error) error {
+	if err == nil || !strings.Contains(err.Error(), "no available") {
+		return err
+	}
+	if snapshot, ok := ctx.Value(antigravityModelSnapshotKey{}).(*antigravityModelSnapshot); ok {
+		snapshot.mu.RLock()
+		defer snapshot.mu.RUnlock()
+		if snapshot.err != nil {
+			return errors.Join(err, snapshot.err)
+		}
+	}
+	return err
+}
+
+// AntigravityDiscoveryModelIDs exposes explicit keys, or the inherited tier
+// catalog. Global candidates only expand wildcard rules on explicit accounts.
+func AntigravityDiscoveryModelIDs(ctx context.Context, settings *SettingService, account *Account, interfacePlatform string) ([]string, error) {
+	if err != nil {
+		return nil, err
+	}
+	if account == nil {
+		return []string{}, nil
+	}
+	var candidates []string
+	for key := range account.GetModelMapping() {
+		if strings.Contains(key, "*") {
+			catalog, err := antigravitySettingsForRequest(ctx, settings)
+			if err != nil {
+				// Concrete overrides remain authoritative without global candidates.
+				concrete := projectAntigravityDiscoveryModelIDs(account, interfacePlatform, nil)
+				if len(concrete) > 0 {
+					return concrete, nil
+				}
+				return nil, err
+			}
+			candidates = antigravityInheritedModelIDs(catalog, account)
+			break
+		}
+	}
+	return projectAntigravityDiscoveryModelIDs(account, interfacePlatform, candidates), nil
+}
+
+func projectAntigravityDiscoveryModelIDs(account *Account, interfacePlatform string, candidates []string) []string {
+	mapping := account.GetModelMapping()
+	ids := make(map[string]struct{}, len(mapping)+len(candidates))
+	for key := range mapping {
+		if !strings.Contains(key, "*") {
+			ids[key] = struct{}{}
+		}
+	}
+	for _, id := range candidates {
+		if !strings.Contains(id, "*") {
+			ids[id] = struct{}{}
+		}
+	}
+	models := make([]string, 0, len(ids))
+	for id := range ids {
+		if interfacePlatform == PlatformGemini && !IsSafeGeminiModelPathSegment(id) {
+			continue
+		}
+		if strings.TrimSpace(mapAntigravityModel(account, id)) != "" && accountModelCanContributeInventory(account, interfacePlatform, id) {
+			models = append(models, id)
+		}
+	}
+	sort.Strings(models)
+	return models
+}
+
+// AccountDiscoveryModelDescriptors returns the effective account catalog and
+// propagates settings and configuration failures to catalog handlers.
+func AccountDiscoveryModelDescriptors(ctx context.Context, settings *SettingService, account *Account) ([]AvailableModelDescriptor, error) {
+	if account == nil || account.Platform != PlatformAntigravity {
+		return AccountAvailableModelDescriptors(ctx, settings, account), nil
+	}
+	ids, err := AntigravityDiscoveryModelIDs(ctx, settings, account, PlatformAntigravity)
+	if err != nil {
+		return nil, err
+	}
+	return availableModelDescriptorsFromAntigravityModelIDs(ids), nil
+}
+
+// AntigravityModelCandidateDescriptors returns the inherited tier/shared catalog
+// without applying account-local model mappings or capability filters.
+func AntigravityModelCandidateDescriptors(ctx context.Context, settings *SettingService, account *Account) ([]AvailableModelDescriptor, error) {
+	catalog, err := antigravitySettingsForRequest(ctx, settings)
+	if err != nil {
+		return nil, err
+	}
+	return availableModelDescriptorsFromAntigravityModelIDs(antigravityInheritedModelIDs(catalog, account)), nil
+}
+
+func availableModelDescriptorsFromAntigravityModelIDs(ids []string) []AvailableModelDescriptor {
+	defaults := availableModelDescriptorsByID(availableModelDescriptorsFromAntigravity(antigravity.DefaultModels()))
+	items := make([]AvailableModelDescriptor, 0, len(ids))
+	for _, id := range ids {
+		item, ok := defaults[id]
+		if !ok {
+			item = genericAvailableModelDescriptor(id)
+		}
+		items = append(items, item)
+	}
+	return items
 }
 
 // AccountModelCandidateDescriptors returns the configured OAuth/Web catalog for model
@@ -157,6 +439,14 @@ func AccountAvailableModelsSignature(account *Account) string {
 		return "excel|plan=" + account.excelParentPlanType + "|mapping=" + stableAccountModelMappingSignature(excelEffectiveModelMapping(account))
 	}
 	if account.Platform == PlatformAntigravity {
+		mapping, explicit, err := antigravityExplicitModelMapping(account)
+		mode := "inherit"
+		if explicit {
+			mode = "override"
+		}
+		if err != nil {
+			mode = "invalid"
+		}
 	}
 	if account.Platform == PlatformKiro {
 		return PlatformKiro + "|subscription=" + stableKiroSubscriptionSignature(account) + "|mapping=" + stableAccountModelMappingSignature(account.GetModelMapping())

@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent } from 'vue'
-import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { defineComponent, nextTick } from 'vue'
+
+beforeEach(() => {
+  setActivePinia(createPinia())
+  vi.mocked(getGoogleSettings).mockReset().mockResolvedValue({ antigravity_model_ids: ['configured-ag'], antigravity_hidden_quota_windows: [] })
+  vi.mocked(updateGoogleSettings).mockReset()
+})
+import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import {
   BUILTIN_PLATFORM_CATALOG,
   resetPlatformCatalog,
@@ -10,14 +17,18 @@ import {
 const { updateAccountMock, checkMixedChannelRiskMock, previewUpstreamGroup, getAvailableModelsMock, syncUpstreamModelsMock, showErrorMock, authIsSimpleMode } = vi.hoisted(() => ({
   updateAccountMock: vi.fn(),
   previewUpstreamGroup: vi.fn(),
+  getAvailableModelsMock: vi.fn().mockResolvedValue([]),
+  syncUpstreamModelsMock: vi.fn(),
+  showErrorMock: vi.fn(),
   checkMixedChannelRiskMock: vi.fn(),
   authIsSimpleMode: { value: true }
 }))
 
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({
-    showError: vi.fn(),
+    showError: showErrorMock,
     showSuccess: vi.fn(),
+    showWarning: vi.fn(),
     showInfo: vi.fn()
   })
 }))
@@ -54,6 +65,7 @@ vi.mock('@/api/admin', () => ({
 vi.mock('@/api/admin/settings', () => ({ getGoogleSettings: vi.fn().mockResolvedValue({ antigravity_model_ids: ['configured-ag'], antigravity_hidden_quota_windows: [] }), updateGoogleSettings: vi.fn(), getOpenAISettings: vi.fn().mockResolvedValue({ openai_intelligence_detection: { engine: 'lm-detector', enabled: true, rules: [{ model: 'global', mode: 'observe' }] },     }) }))
 
 vi.mock('@/api/admin/accounts', () => ({
+  accountsAPI: { syncUpstreamModels: syncUpstreamModelsMock },
   getAntigravityDefaultModelMapping: vi.fn()
 }))
 
@@ -402,7 +414,7 @@ function mountModal(account = buildAccount(), proxies: any[] = [], renderGroupSe
         Icon: true,
         ProxySelector: ProxySelectorStub,
         GroupSelector: renderGroupSelector ? false : GroupSelectorStub,
-        ModelWhitelistSelector: ModelWhitelistSelectorStub
+        ModelWhitelistSelector: realModels ? false : ModelWhitelistSelectorStub
       }
     }
   })
@@ -438,8 +450,60 @@ function expectOpenAICapabilitySelection(
 }
 
 describe('EditAccountModal', () => {
+  it.each(['loaded', 'failed'])('preserves Antigravity account mappings with a %s display catalog', async mode => {
+    const account = buildAntigravityAccount()
+    account.credentials.model_mapping = { 'custom-*': 'upstream-target', 'hidden-old': 'hidden-target' }
+    const settings = useGoogleSettingsStore()
+    settings.settings = { antigravity_model_ids: ['last-known'], antigravity_hidden_quota_windows: [] }
+    if (mode === 'failed') vi.mocked(getGoogleSettings).mockRejectedValueOnce(new Error('unavailable'))
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const load = vi.spyOn(settings, 'load')
+    getAvailableModelsMock.mockResolvedValueOnce([{ id: 'tier-candidate' }])
+    const wrapper = mountModal(account)
+    await flushPromises()
+    expect(load).toHaveBeenCalledWith({ force: true })
+    expect(getAvailableModelsMock).toHaveBeenCalledWith(account.id, { refresh: true })
+    expect(wrapper.findAll('button').some(button => button.text() === '+ tier-candidate')).toBe(true)
+    vi.mocked(updateGoogleSettings).mockResolvedValueOnce({
+      antigravity_model_ids: ['saved-custom'], antigravity_hidden_quota_windows: []
+    })
+    await settings.save({ antigravity_model_ids: ['saved-custom'] })
+    await flushPromises()
+    expect(wrapper.findAll('button').some(button => button.text() === '+ tier-candidate')).toBe(true)
+    expect(wrapper.findAll<HTMLInputElement>('input[placeholder="admin.accounts.requestModel"]').map(input => input.element.value))
+      .toEqual(['custom-*', 'hidden-old'])
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials.model_mapping).toEqual(account.credentials.model_mapping)
+    wrapper.unmount()
+  })
+
+  it('reloads Antigravity candidates each time the saved account editor opens', async () => {
+    const settings = useGoogleSettingsStore()
+    const load = vi.spyOn(settings, 'load')
+    getAvailableModelsMock.mockResolvedValueOnce([{ id: 'initial-tier' }])
+    const wrapper = mountModal(buildAntigravityAccount())
+    await flushPromises()
+    await wrapper.setProps({ show: false })
+    vi.mocked(getGoogleSettings).mockResolvedValueOnce({
+      antigravity_model_ids: ['reopened-custom'], antigravity_hidden_quota_windows: []
+    })
+    getAvailableModelsMock.mockResolvedValueOnce([{ id: 'reopened-tier' }])
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+    expect(load.mock.calls).toEqual([[{ force: true }], [{ force: true }]])
+    await wrapper.get('[data-testid="antigravity-mode-mapping"]').trigger('click')
+    expect(wrapper.findAll('button').some(button => button.text() === '+ reopened-tier')).toBe(true)
+    wrapper.unmount()
+  })
+
   beforeEach(() => {
     authIsSimpleMode.value = true
+    getAvailableModelsMock.mockReset().mockResolvedValue([])
+    syncUpstreamModelsMock.mockReset().mockResolvedValue({ models: ['configured-ag', 'upstream-new'] })
+    showErrorMock.mockReset()
+    vi.mocked(getAntigravityDefaultModelMapping).mockReset().mockResolvedValue({ 'configured-ag': 'default-target', hidden: 'hidden-target' })
   })
 
   afterEach(() => vi.useRealTimers())
@@ -536,6 +600,110 @@ describe('EditAccountModal', () => {
     expect(payload.extra).not.toHaveProperty('openai_passthrough_model_filter')
     expect(payload.credentials.model_mapping).toEqual(account.credentials.model_mapping)
     expect(payload.group_ids).toEqual([17])
+    wrapper.unmount()
+  })
+
+  it.each(['oauth', 'apikey'])('merges fresh AG tier candidates and upstream models while preserving explicit mappings for %s', async type => {
+    const account = buildAntigravityAccount()
+    account.type = type
+    if (type === 'apikey') Object.assign(account.credentials, { base_url: 'https://ag-relay.example', api_key: 'ag-key' })
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    account.credentials.model_mapping = { saved: 'saved', explicit: 'user-target' }
+    getAvailableModelsMock.mockResolvedValueOnce([{ id: 'old-tier' }])
+    const wrapper = mountModal(account, [], false, true)
+    await flushPromises()
+    const config = () => wrapper.get('[data-testid="antigravity-model-config"]')
+    await config().get('[data-testid="antigravity-mode-whitelist"]').trigger('click')
+    getAvailableModelsMock.mockResolvedValueOnce([{ id: 'configured-ag' }, { id: 'configured-ag' }, { id: 'fresh-tier' }, { id: 'explicit' }])
+    await config().get('[data-testid="fill-related-models"]').trigger('click')
+    await flushPromises()
+    const setup = (wrapper.vm as any).$.setupState
+    expect(setup.antigravityModelDraft.serialize()).toEqual({ saved: 'saved', explicit: 'user-target', 'configured-ag': 'default-target', 'fresh-tier': 'fresh-tier' })
+    expect(syncUpstreamModelsMock).not.toHaveBeenCalled()
+    await config().get('[data-testid="antigravity-mode-mapping"]').trigger('click')
+    await config().get('[data-testid="sync-upstream-models"]').trigger('click')
+    await flushPromises()
+    expect(syncUpstreamModelsMock).toHaveBeenCalledWith(account.id)
+    expect(setup.antigravityModelDraft.serialize()).toMatchObject({ explicit: 'user-target', 'configured-ag': 'default-target', 'upstream-new': 'upstream-new' })
+    await config().get('[data-testid="antigravity-mode-whitelist"]').trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(showErrorMock.mock.calls).toEqual([])
+    expect(updateAccountMock.mock.calls.at(-1)?.[1]?.credentials.model_mapping).toEqual(setup.antigravityModelDraft.serialize())
+    const savedMapping = { ...updateAccountMock.mock.calls.at(-1)![1].credentials.model_mapping }
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true, account: { ...account, credentials: { ...account.credentials, model_mapping: savedMapping } } })
+    await flushPromises()
+    await config().get('[data-testid="antigravity-mode-whitelist"]').trigger('click')
+    expect(setup.antigravityWhitelistModels).toEqual(expect.arrayContaining(['configured-ag', 'explicit']))
+    await config().get('[data-testid="antigravity-mode-mapping"]').trigger('click')
+    const aliasInput = config().findAll<HTMLInputElement>('input[placeholder="admin.accounts.requestModel"]').find(input => input.element.value === 'configured-ag')!
+    await aliasInput.setValue('renamed-alias')
+    await config().get('[data-testid="antigravity-mode-whitelist"]').trigger('click')
+    expect(setup.antigravityWhitelistModels).toContain('renamed-alias')
+    expect(setup.antigravityWhitelistModels).not.toContain('configured-ag')
+    const selectedAlias = config().findAll('span.inline-flex').find(chip => chip.text().includes('renamed-alias'))!
+    await selectedAlias.get('button').trigger('click')
+    await flushPromises()
+    expect(setup.antigravityModelDraft.serialize()).not.toHaveProperty('renamed-alias')
+    expect(setup.antigravityModelDraft.serialize()).not.toHaveProperty('configured-ag')
+    expect(setup.antigravityModelDraft.serialize()).toHaveProperty('explicit', 'user-target')
+    await config().get('[data-testid="clear-all-models"]').trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls.at(-1)?.[1]?.credentials).not.toHaveProperty('model_mapping')
+    expect(updateAccountMock.mock.calls.at(-1)?.[1]?.status).toBe('active')
+    expect(account.credentials.model_mapping).toEqual({ saved: 'saved', explicit: 'user-target' })
+    wrapper.unmount()
+  })
+
+  it('retains legacy AG whitelist entries and leaves the draft intact if selected alias lookup fails', async () => {
+    const account = buildAntigravityAccount()
+    account.credentials = { model_whitelist: ['legacy'] }
+    getAvailableModelsMock.mockResolvedValue([{ id: 'configured-ag' }])
+    const wrapper = mountModal(account, [], false, true)
+    await flushPromises()
+    vi.mocked(getAntigravityDefaultModelMapping).mockRejectedValueOnce(new Error('alias unavailable'))
+    await wrapper.get('[data-testid="antigravity-model-config"] [data-testid="fill-related-models"]').trigger('click')
+    await flushPromises()
+    expect(showErrorMock).toHaveBeenCalledWith('alias unavailable')
+    const setup = (wrapper.vm as any).$.setupState
+    expect(setup.antigravityModelDraft.serialize()).toEqual({ legacy: 'legacy' })
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls.at(-1)?.[1]?.credentials).toMatchObject({ model_mapping: { legacy: 'legacy' } })
+    expect(updateAccountMock.mock.calls.at(-1)?.[1]?.credentials).not.toHaveProperty('model_whitelist')
+    wrapper.unmount()
+  })
+
+  it('ignores delayed AG catalogs after clearing, account changes or manual mapping edits', async () => {
+    const account = buildAntigravityAccount()
+    account.credentials.model_mapping = { explicit: 'user-target' }
+    const wrapper = mountModal(account, [], false, true)
+    await flushPromises()
+    const config = () => wrapper.get('[data-testid="antigravity-model-config"]')
+    let resolve!: (value: unknown) => void
+    for (const action of ['edit', 'clear', 'switch'] as const) {
+      syncUpstreamModelsMock.mockReturnValueOnce(new Promise(done => { resolve = done }))
+      await config().get('[data-testid="sync-upstream-models"]').trigger('click')
+      const submit = wrapper.get('button[form="edit-account-form"]')
+      expect(submit.attributes('disabled')).toBeDefined()
+      updateAccountMock.mockClear()
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      expect(updateAccountMock).not.toHaveBeenCalled()
+      if (action === 'edit') await config().get('input[placeholder="admin.accounts.actualModel"]').setValue('edited-target')
+      if (action === 'clear') await config().get('[data-testid="clear-all-models"]').trigger('click')
+      if (action === 'switch') await wrapper.setProps({ account: { ...account, id: 4, credentials: { model_mapping: { next: 'next' } } } })
+      resolve({ models: ['late-model'] })
+      await flushPromises()
+      const draft = (wrapper.vm as any).$.setupState.antigravityModelDraft.serialize()
+      expect(draft ?? {}).not.toHaveProperty('late-model')
+      if (action === 'edit') expect(draft).toEqual({ explicit: 'edited-target' })
+      if (action === 'clear') expect(draft).toBeNull()
+      if (action === 'switch') expect(draft).toEqual({ next: 'next' })
+      expect(submit.attributes('disabled')).toBeUndefined()
+    }
     wrapper.unmount()
   })
 

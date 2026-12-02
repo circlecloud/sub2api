@@ -150,6 +150,63 @@ func (r *gatewayModelsChannelRepoStub) GetGroupPlatforms(ctx context.Context, gr
 	return out, nil
 }
 
+func TestGatewayHandlerModels_GroupCatalogPreservesForcedPlatform(t *testing.T) {
+	for _, grouped := range []bool{false, true} {
+		t.Run(map[bool]string{false: "single", true: "grouped"}[grouped], func(t *testing.T) {
+			f := newGroupModelsFixtureForTest()
+			group := &f.groups.groups[0]
+			group.CodexModelsManifestConfig = service.GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{1}}
+			group.ModelAllowlist = service.GroupModelAllowlist{Enabled: true, Models: []string{"claude-sonnet-4.6"}}
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: group, GroupID: &group.ID})
+			c.Set(string(middleware.ContextKeyForcePlatform), service.PlatformKiro)
+			if grouped {
+				c.Set(string(middleware.ContextKeyBillingGroupCandidates), []*service.APIKeyGroupSelection{{Group: group}})
+			}
+			f.handler.Models(c)
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			require.Equal(t, []string{"claude-sonnet-4.6"}, ordinaryPinnedModelIDs(t, recorder))
+			require.Contains(t, recorder.Body.String(), `"owned_by":"kiro"`)
+			require.Empty(t, f.upstream.accountIDs())
+		})
+	}
+}
+
+func TestGatewayHandlerModels_GroupCatalogPreservesGrokCapabilities(t *testing.T) {
+	f := newGroupModelsFixtureForTest()
+	group := &f.groups.groups[0]
+	group.Platform = service.PlatformGrok
+	group.CodexModelsManifestConfig = service.GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{1}}
+	f.inventory.byGroup[group.ID][0].Platform = service.PlatformGrok
+	f.inventory.byGroup[group.ID][0].Credentials["model_mapping"] = map[string]any{"grok-4.6": "grok-4.6"}
+	catalog := assertGroupModelsCatalogForTest(t, f, []string{"grok-4.6"})
+	var body gatewayModelsResponseForTest
+	require.NoError(t, json.Unmarshal(catalog.Body.Bytes(), &body))
+	require.Len(t, body.Data, 1)
+	require.Equal(t, "xai", body.Data[0].OwnedBy)
+	require.True(t, body.Data[0].SupportsReasoningEffort)
+	require.Equal(t, "high", body.Data[0].ReasoningEffort)
+	require.Equal(t, []gatewayReasoningEffortOptionForTest{
+		{Value: "low", Label: "Low"},
+		{Value: "medium", Label: "Medium"},
+		{Value: "high", Label: "High", Default: true},
+		{Value: "xhigh", Label: "xHigh"},
+	}, body.Data[0].ReasoningEfforts)
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: group, GroupID: &group.ID})
+	c.Set(string(middleware.ContextKeyBillingGroupCandidates), []*service.APIKeyGroupSelection{{Group: group}})
+	f.handler.Models(c)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.JSONEq(t, catalog.Body.String(), recorder.Body.String())
+	require.Equal(t, catalog.Header().Get("ETag"), recorder.Header().Get("ETag"))
+	require.Empty(t, f.upstream.accountIDs())
+}
+
 func TestGatewayHandlerModels_KiroSingleGroupFallsBackToKiroDefaults(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

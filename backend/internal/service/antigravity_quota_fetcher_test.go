@@ -692,6 +692,59 @@ func TestFetchQuota_QueriesForwardEndpoint(t *testing.T) {
 	}
 }
 
+func TestAntigravityQuotaGroupKey_SharedWithDiscoveryAndIndependentOfRatios(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		buckets []antigravity.QuotaSummaryBucket
+		key     string
+	}{
+		{"consistent without ratio", []antigravity.QuotaSummaryBucket{{BucketID: "gemini-weekly", Window: "weekly"}, {BucketID: "gemini-5h", Window: "5h", RemainingFraction: quotaSummaryFraction(0.5)}}, "gemini"},
+		{"third party", []antigravity.QuotaSummaryBucket{{BucketID: "3p-weekly", Window: "weekly", RemainingFraction: quotaSummaryFraction(0.5)}}, "3p"},
+		{"argon", []antigravity.QuotaSummaryBucket{{BucketID: "gemini-argon-wtu-weekly", Window: "weekly", RemainingFraction: quotaSummaryFraction(0.5)}}, "gemini-argon-wtu"},
+		{"complete future window", []antigravity.QuotaSummaryBucket{{BucketID: " Future-Argon-CUSTOM-14D ", Window: " CUSTOM-14D ", RemainingFraction: quotaSummaryFraction(0.5)}}, "future-argon"},
+		{"unicode settings normalization", []antigravity.QuotaSummaryBucket{{BucketID: " ΟΣ-WEEKLY ", Window: " WEEKLY ", RemainingFraction: quotaSummaryFraction(0.5)}}, "ος"},
+		{"conflicting nil ratio", []antigravity.QuotaSummaryBucket{{BucketID: "3p-weekly", Window: "weekly"}, {BucketID: "gemini-5h", Window: "5h", RemainingFraction: quotaSummaryFraction(0.5)}}, ""},
+		{"suffix mismatch", []antigravity.QuotaSummaryBucket{{BucketID: "gemini-weekly", Window: "5h", RemainingFraction: quotaSummaryFraction(0.5)}}, ""},
+		{"missing ID", []antigravity.QuotaSummaryBucket{{Window: "weekly", RemainingFraction: quotaSummaryFraction(0.5)}}, ""},
+		{"missing window", []antigravity.QuotaSummaryBucket{{BucketID: "gemini-weekly", RemainingFraction: quotaSummaryFraction(0.5)}}, ""},
+		{"empty prefix", []antigravity.QuotaSummaryBucket{{BucketID: "-weekly", Window: "weekly", RemainingFraction: quotaSummaryFraction(0.5)}}, ""},
+		{"control before trim", []antigravity.QuotaSummaryBucket{{BucketID: "\tgemini-weekly", Window: "weekly", RemainingFraction: quotaSummaryFraction(0.5)}}, ""},
+		{"window control", []antigravity.QuotaSummaryBucket{{BucketID: "gemini-weekly", Window: "weekly\n", RemainingFraction: quotaSummaryFraction(0.5)}}, ""},
+		{"byte order mark", []antigravity.QuotaSummaryBucket{{BucketID: "gemini-\uFEFFweekly", Window: "weekly", RemainingFraction: quotaSummaryFraction(0.5)}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := antigravity.QuotaSummaryGroup{DisplayName: "Display name cannot determine identity", Buckets: tc.buckets}
+			require.Equal(t, tc.key, antigravityQuotaGroupKey(group))
+			summary := &antigravity.QuotaSummaryResponse{Groups: []antigravity.QuotaSummaryGroup{group}}
+			usage := buildAntigravityQuotaGroups(summary)
+			require.Len(t, usage, 1)
+			require.Equal(t, tc.key, usage[0].Key)
+			var displayableIDs []string
+			for _, bucket := range tc.buckets {
+				if bucket.RemainingFraction != nil {
+					displayableIDs = append(displayableIDs, bucket.BucketID)
+				}
+			}
+			var usageIDs []string
+			for _, window := range usage[0].Windows {
+				usageIDs = append(usageIDs, window.BucketID)
+			}
+			require.ElementsMatch(t, displayableIDs, usageIDs, "invalid identities must not hide usage windows")
+			discovery := googleQuotaBucketsFromSummary(summary)
+			require.Len(t, discovery.Buckets, len(tc.buckets), "ratio absence must not hide discoverable windows")
+			for i, candidate := range discovery.Buckets {
+				require.Equal(t, tc.key, candidate.GroupKey)
+				require.Equal(t, tc.buckets[i].BucketID, candidate.BucketID)
+				require.Equal(t, tc.key != "", candidate.Mappable)
+				if tc.key == "" {
+					require.NotEmpty(t, candidate.Warning)
+					require.Equal(t, tc.buckets[i].Window, candidate.Window)
+				}
+			}
+		})
+	}
+}
+
 func TestFetchQuota_PaidAccountDoesNotFallbackToProdQuotaOnDailyFailure(t *testing.T) {
 	t.Setenv(antigravityForwardBaseURLEnv, "")
 

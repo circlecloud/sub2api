@@ -29,6 +29,12 @@ import (
 //	          └─ 失败 → 设置模型限流 + 清除粘性绑定 → 切换账号
 func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte, isStickySession bool) (forwardResult *ForwardResult, forwardErr error) {
 	beginUpstreamResponseModelObservation(c)
+	var modelErr error
+	account, modelErr = hydrateAntigravityModelDefaults(ctx, s.settingService, account)
+	if modelErr != nil {
+		_ = s.writeClaudeError(c, http.StatusInternalServerError, "api_error", "Failed to load model configuration")
+		return nil, modelErr
+	}
 	// 上游透传账号直接转发，不走 OAuth token 刷新
 	if account.Type == AccountTypeUpstream {
 		return s.ForwardUpstream(ctx, c, account, body)

@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -40,6 +42,79 @@ func (s *batchAvailableModelsAdminService) GetAccountsModelProjectionByIDs(_ con
 		}
 	}
 	return out, nil
+}
+
+func TestAccountHandlerGetBatchAvailableModels_AntigravityEffectiveAccountIntersection(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &batchAvailableModelsAdminService{stubAdminService: newStubAdminService(), projectionAccounts: []*service.Account{
+		{ID: 1, Platform: service.PlatformAntigravity, Credentials: map[string]any{"model_mapping": map[string]any{"common-*": "gemini-3-flash", "a-only": "gemini-3-flash", "hydrogen-override": "hydrogen-override"}}},
+		{ID: 2, Platform: service.PlatformAntigravity, Type: service.AccountTypeOAuth, Extra: map[string]any{service.AntigravityRequestModeExtraKey: "ide"}, Credentials: map[string]any{"model_mapping": map[string]any{"common-alpha": "gemini-3-flash", "b-only": "gemini-3-flash", "hydrogen-override": "hydrogen-override"}}},
+	}}
+	repo := newSettingHandlerRepoStub(map[string]string{service.SettingKeyAntigravityModelIDs: `["common-alpha","common-beta","a-only","b-only","unsupported"]`})
+	settings := service.NewSettingService(repo, nil)
+	h := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	h.SetSettingService(settings)
+	read := func() batchAvailableModelsResponse {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/models/batch", strings.NewReader(`{"account_ids":[1,2]}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		h.GetBatchAvailableModels(c)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var body struct {
+			Data batchAvailableModelsResponse `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		return body.Data
+	}
+	first := read()
+	require.Equal(t, 2, first.SignatureCount)
+	require.Len(t, first.RepresentativeAccounts, 2)
+	hydrogen := availableModelItem{ID: "hydrogen-override", Type: "model", DisplayName: "hydrogen-override"}
+	require.Equal(t, []availableModelItem{{ID: "common-alpha", Type: "model", DisplayName: "common-alpha"}, hydrogen}, first.Models)
+	ids := []string{"unsupported"}
+	_, err := settings.UpdateGoogleSettings(context.Background(), &service.GoogleSettingsPatch{AntigravityModelIDs: &ids})
+	require.NoError(t, err)
+	second := read()
+	require.Equal(t, 2, second.SignatureCount)
+	require.Equal(t, []availableModelItem{hydrogen}, second.Models)
+	repo.getMultipleErr = errors.New("directory unavailable")
+	require.Equal(t, []availableModelItem{hydrogen}, read().Models)
+	svc.projectionAccounts[0].Credentials = nil
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/models/batch", strings.NewReader(`{"account_ids":[1,2]}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	h.GetBatchAvailableModels(c)
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
+	require.Contains(t, rec.Body.String(), "directory unavailable")
+}
+
+func TestAccountHandlerGetBatchAvailableModels_AntigravitySeparatesInheritedTiers(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &batchAvailableModelsAdminService{stubAdminService: newStubAdminService(), projectionAccounts: []*service.Account{
+		{ID: 1, Platform: service.PlatformAntigravity, Credentials: map[string]any{"plan_type": "Free"}},
+		{ID: 2, Platform: service.PlatformAntigravity, Credentials: map[string]any{"plan_type": "Pro"}},
+	}}
+	repo := newSettingHandlerRepoStub(map[string]string{
+		service.SettingKeyAntigravityModelIDs:     `["public-only"]`,
+		service.SettingKeyAntigravityFreeModelIDs: `["shared","free-only"]`,
+		service.SettingKeyAntigravityPaidModelIDs: `["shared","paid-only"]`,
+	})
+	h := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	h.SetSettingService(service.NewSettingService(repo, nil))
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/models/batch", strings.NewReader(`{"account_ids":[1,2]}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	h.GetBatchAvailableModels(c)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var body struct {
+		Data batchAvailableModelsResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Equal(t, 2, body.Data.SignatureCount)
+	require.Equal(t, []availableModelItem{{ID: "shared", Type: "model", DisplayName: "shared"}}, body.Data.Models)
 }
 
 func TestAccountHandlerGetBatchAvailableModels_OpenAIAPIKeyDefaultsShareSignature(t *testing.T) {

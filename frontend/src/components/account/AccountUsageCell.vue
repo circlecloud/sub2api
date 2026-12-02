@@ -1079,6 +1079,8 @@ const props = withDefaults(
     account: Account
     todayStats?: WindowStats | null
     todayStatsLoading?: boolean
+    antigravityHiddenQuotaWindows?: AntigravityHiddenQuotaWindow[]
+    antigravityQuotaTagPrefixes?: AntigravityQuotaTagPrefix[]
     manualRefreshToken?: number
     batchedUsage?: AccountUsageInfo | null
     batchedUsageError?: string | null
@@ -1088,6 +1090,8 @@ const props = withDefaults(
   {
     todayStats: null,
     todayStatsLoading: false,
+    antigravityHiddenQuotaWindows: () => [],
+    antigravityQuotaTagPrefixes: () => [],
     manualRefreshToken: 0,
     batchedUsage: null,
     batchedUsageError: null,

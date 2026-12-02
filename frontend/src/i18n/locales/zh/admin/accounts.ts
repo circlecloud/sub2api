@@ -1525,6 +1525,8 @@ export default {
       fetchUpstreamModelsSuccess: '已拉取并填入 {count} 个上游模型',
       fetchUpstreamModelsFailed: '拉取上游模型列表失败',
       clearAllModels: '清除所有模型',
+      antigravityEmptyModelsHint: '保存空配置后，将恢复继承站内模型目录。',
+      modelConfigurationFailed: '读取模型配置失败',
       customModelName: '自定义模型名称',
       enterCustomModelName: '输入自定义模型名称',
       addModel: '填入',

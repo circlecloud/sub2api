@@ -4,6 +4,9 @@ import AccountTestModal from '../AccountTestModal.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Select from '@/components/common/Select.vue'
 import { VueDraggable } from 'vue-draggable-plus'
+import { createPinia, setActivePinia } from 'pinia'
+import { useGoogleSettingsStore } from '@/stores/googleSettings'
+
 vi.mock('@/components/auth/TotpStepUpDialog.vue', () => ({
   default: { template: '<div data-testid="step-up-dialog" />' }
 }))
@@ -112,6 +115,8 @@ function mountModal(account: Record<string, unknown> = {
 
 describe('AccountTestModal', () => {
   beforeEach(() => {
+    setActivePinia(createPinia())
+    getAvailableModels.mockReset()
     getAvailableModels.mockResolvedValue([
       { id: 'gemini-2.0-flash', display_name: 'Gemini 2.0 Flash' },
       { id: 'gemini-2.5-flash-image', display_name: 'Gemini 2.5 Flash Image' },

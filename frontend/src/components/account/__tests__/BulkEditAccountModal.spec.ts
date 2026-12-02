@@ -1,12 +1,24 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
 import { nextTick } from 'vue'
+
+beforeEach(() => {
+  setActivePinia(createPinia())
+  vi.mocked(getGoogleSettings).mockReset().mockResolvedValue({ antigravity_model_ids: ['configured-ag'], antigravity_hidden_quota_windows: [] })
+  vi.mocked(updateGoogleSettings).mockReset()
+})
 import BulkEditAccountModal from '../BulkEditAccountModal.vue'
 import ModelWhitelistSelector from '../ModelWhitelistSelector.vue'
 import ExcelFastBillingFields from '../ExcelFastBillingFields.vue'
 import TempUnschedRulesFields from '../TempUnschedRulesFields.vue'
 import { getAccountEditCapabilities } from '@/utils/accountEditCapabilities'
 import { adminAPI } from '@/api/admin'
+import { getGoogleSettings, updateGoogleSettings, getOpenAISettings } from '@/api/admin/settings'
+import { useGoogleSettingsStore } from '@/stores/googleSettings'
+import { defaultOpenAIEndpointCapabilities, visibleOpenAIEndpointCapabilities, serializeOpenAIEndpointCapabilities, isOpenAITextAsImageEligible } from '../credentialsBuilder'
+
+vi.mock('@/api/admin/settings', () => ({ getGoogleSettings: vi.fn().mockResolvedValue({ antigravity_model_ids: ['configured-ag'], antigravity_hidden_quota_windows: [] }), updateGoogleSettings: vi.fn(), getOpenAISettings: vi.fn().mockResolvedValue({    }) }))
 
 const { showError, showSuccess, translate } = vi.hoisted(() => ({
   showError: vi.fn(),
@@ -127,6 +139,132 @@ function expectElementsInDomOrder(wrapper: ReturnType<typeof mountModal>, select
 }
 
 describe('BulkEditAccountModal', () => {
+  it('updates Antigravity bulk candidates while retaining native shared IDs and selected models', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['antigravity', 'gemini'], selectedTypes: ['apikey'],
+      selectedAccounts: [{ id: 1, platform: 'antigravity', type: 'apikey' }, { id: 2, platform: 'gemini', type: 'apikey' }]
+    })
+    await flushPromises()
+    await wrapper.get('#bulk-edit-model-restriction-enabled').setValue(true)
+    const selector = wrapper.getComponent(ModelWhitelistSelector)
+    selector.vm.$emit('update:modelValue', ['saved-hidden'])
+    await nextTick()
+    await selector.get('div.cursor-pointer').trigger('click')
+    const candidateIDs = () => selector.findAll('[data-testid="model-option"]').map(row => row.get('span.truncate').text())
+    expect(candidateIDs()).toContain('configured-ag')
+    expect(candidateIDs()).toContain('gemini-3-flash')
+    expect(candidateIDs()).not.toContain('gemini-4-argon-high')
+    vi.mocked(updateGoogleSettings).mockResolvedValueOnce({ antigravity_model_ids: ['saved-custom'], antigravity_hidden_quota_windows: [] })
+    await useGoogleSettingsStore().save({ antigravity_model_ids: ['saved-custom'] })
+    await flushPromises()
+    expect(candidateIDs()).toContain('saved-custom')
+    expect(candidateIDs()).toContain('saved-hidden')
+    expect(candidateIDs()).not.toContain('configured-ag')
+    expect(selector.props('modelValue')).toEqual(['saved-hidden'])
+    await wrapper.findAll('button').find(button => button.text() === 'admin.accounts.modelMapping')!.trigger('click')
+    expect(wrapper.findAll('button').some(button => button.text() === '+ saved-custom')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it.each(['selected', 'filtered'])('merges each provider catalog for mixed OAuth %s targets', async mode => {
+    const accounts = [
+      { id: 1, platform: 'openai', type: 'oauth', credentials: {}, extra: {} },
+      { id: 2, platform: 'antigravity', type: 'oauth', credentials: {}, extra: {} },
+      { id: 3, platform: 'gemini', type: 'oauth', credentials: {}, extra: {} }
+    ]
+    vi.mocked(adminAPI.accounts.getBatchAvailableModels).mockResolvedValueOnce({
+      models: [{ id: 'openai-public-alias' }, { id: 'gemini-3-flash' }]
+    } as any)
+    if (mode === 'filtered') vi.mocked(adminAPI.accounts.resolveBulkUpdateTargets).mockResolvedValueOnce({ items: accounts, total: accounts.length })
+    const wrapper = mountModal({
+      accountIds: mode === 'filtered' ? [] : [1, 2, 3], selectedAccounts: accounts,
+      selectedPlatforms: ['openai', 'antigravity', 'gemini'], selectedTypes: ['oauth'],
+      ...(mode === 'filtered' ? { target: { mode: 'filtered', filters: { group: '3' },
+        selectedPlatforms: ['openai', 'antigravity', 'gemini'], selectedTypes: ['oauth'],
+        previewCount: 3, capabilities: getAccountEditCapabilities(accounts) } } : {})
+    })
+    await flushPromises()
+    expect(adminAPI.accounts.getBatchAvailableModels).toHaveBeenCalledWith([1])
+    await wrapper.get('#bulk-edit-model-restriction-enabled').setValue(true)
+    const selector = wrapper.getComponent(ModelWhitelistSelector)
+    selector.vm.$emit('update:modelValue', ['saved-outside'])
+    await nextTick()
+    await selector.get('div.cursor-pointer').trigger('click')
+    const candidateIDs = () => selector.findAll('[data-testid="model-option"]').map(row => row.get('span.truncate').text())
+    expect(candidateIDs()).toEqual(expect.arrayContaining(['openai-public-alias', 'gemini-3-flash', 'configured-ag', 'saved-outside']))
+    expect(candidateIDs().filter(id => id === 'gemini-3-flash')).toHaveLength(1)
+    expect(candidateIDs()).not.toContain('gpt-5.4')
+    expect(candidateIDs()).not.toContain('gemini-4-argon-high')
+    vi.mocked(updateGoogleSettings).mockResolvedValueOnce({ antigravity_model_ids: ['saved-ag'], antigravity_hidden_quota_windows: [] })
+    await useGoogleSettingsStore().save({ antigravity_model_ids: ['saved-ag'] })
+    await flushPromises()
+    expect(candidateIDs()).toEqual(expect.arrayContaining(['openai-public-alias', 'gemini-3-flash', 'saved-ag', 'saved-outside']))
+    expect(candidateIDs()).not.toContain('configured-ag')
+    expect(selector.props('modelValue')).toEqual(['saved-outside'])
+    await wrapper.findAll('button').find(button => button.text() === 'admin.accounts.modelMapping')!.trigger('click')
+    const presetLabels = wrapper.findAll('button').map(button => button.text())
+    expect(presetLabels).toContain('+ openai-public-alias')
+    expect(presetLabels).toContain('+ gemini-3-flash')
+    expect(presetLabels).toContain('+ saved-ag')
+    wrapper.unmount()
+  })
+
+  it.each(['empty', 'failure'])('retains Antigravity candidates and selections when the mixed OpenAI catalog is %s', async mode => {
+    if (mode === 'empty') vi.mocked(adminAPI.accounts.getBatchAvailableModels).mockResolvedValueOnce({ models: [] } as any)
+    else vi.mocked(adminAPI.accounts.getBatchAvailableModels).mockRejectedValueOnce(new Error('unavailable'))
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai', 'antigravity'], selectedTypes: ['oauth'],
+      selectedAccounts: [{ id: 1, platform: 'openai', type: 'oauth' }, { id: 2, platform: 'antigravity', type: 'oauth' }]
+    })
+    const selector = wrapper.getComponent(ModelWhitelistSelector)
+    selector.vm.$emit('update:modelValue', ['saved-outside'])
+    await flushPromises()
+    await wrapper.get('#bulk-edit-model-restriction-enabled').setValue(true)
+    await selector.get('div.cursor-pointer').trigger('click')
+    expect(selector.findAll('[data-testid="model-option"]').map(row => row.get('span.truncate').text())).toEqual(['configured-ag', 'saved-outside'])
+    expect(selector.props('modelValue')).toEqual(['saved-outside'])
+    expect(adminAPI.accounts.getBatchAvailableModels).toHaveBeenCalledWith([1])
+    await wrapper.findAll('button').find(button => button.text() === 'admin.accounts.modelMapping')!.trigger('click')
+    expect(wrapper.findAll('button').some(button => button.text() === '+ configured-ag')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('preserves wildcard mapping drafts when saving the display directory after a failed refresh', async () => {
+    const settings = useGoogleSettingsStore()
+    settings.settings = { antigravity_model_ids: ['last-known'], antigravity_hidden_quota_windows: [] }
+    vi.mocked(getGoogleSettings).mockRejectedValueOnce(new Error('unavailable'))
+    const wrapper = mountModal({ selectedAccounts: [1, 2].map(id => ({ id, platform: 'antigravity', type: 'apikey' })) })
+    await flushPromises()
+    await wrapper.get('#bulk-edit-model-restriction-enabled').setValue(true)
+    await wrapper.findAll('button').find(button => button.text() === 'admin.accounts.modelMapping')!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === 'admin.accounts.addMapping')!.trigger('click')
+    await wrapper.get('input[placeholder="admin.accounts.requestModel"]').setValue('custom-*')
+    await wrapper.get('input[placeholder="admin.accounts.actualModel"]').setValue('hidden-target')
+    vi.mocked(updateGoogleSettings).mockResolvedValueOnce({ antigravity_model_ids: ['new-custom'], antigravity_hidden_quota_windows: [] })
+    await settings.save({ antigravity_model_ids: ['new-custom'] })
+    await flushPromises()
+    expect(wrapper.findAll('button').some(button => button.text() === '+ new-custom')).toBe(true)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(getLastBulkUpdatePayload().credentials.model_mapping).toEqual({ 'custom-*': 'hidden-target' })
+    wrapper.unmount()
+  })
+
+  it('force reloads the Antigravity display catalog when bulk editing is reopened', async () => {
+    const load = vi.spyOn(useGoogleSettingsStore(), 'load')
+    const wrapper = mountModal()
+    await flushPromises()
+    await wrapper.setProps({ show: false })
+    vi.mocked(getGoogleSettings).mockResolvedValueOnce({ antigravity_model_ids: ['reopened-custom'], antigravity_hidden_quota_windows: [] })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+    expect(load.mock.calls).toEqual([[{ force: true }], [{ force: true }]])
+    await wrapper.get('#bulk-edit-model-restriction-enabled').setValue(true)
+    await wrapper.getComponent(ModelWhitelistSelector).get('div.cursor-pointer').trigger('click')
+    expect(wrapper.findAll('[data-testid="model-option"]').some(row => row.get('span.truncate').text() === 'reopened-custom')).toBe(true)
+    wrapper.unmount()
+  })
+
   beforeEach(() => {
     vi.mocked(adminAPI.settings.getOpenAISettings).mockReset().mockResolvedValue({ openai_free_model_ids: [], openai_paid_model_ids: [] } as any)
     vi.mocked(adminAPI.accounts.getBatchAvailableModels).mockReset().mockResolvedValue({ models: [{ id: 'replacement' }] } as any)
@@ -976,8 +1114,12 @@ describe('BulkEditAccountModal', () => {
     ])
   })
 
-  it('antigravity 白名单包含 Gemini 图片模型且过滤掉普通 GPT 模型', async () => {
+  it('antigravity 白名单使用配置的 Gemini 图片目录', async () => {
+    vi.mocked(getGoogleSettings).mockResolvedValueOnce({
+      antigravity_model_ids: ['gemini-3.1-flash-image', 'gemini-2.5-flash-image'], antigravity_hidden_quota_windows: []
+    })
     const wrapper = mountModal()
+    await flushPromises()
     const selector = wrapper.findComponent(ModelWhitelistSelector)
     expect(selector.exists()).toBe(true)
 
@@ -988,15 +1130,19 @@ describe('BulkEditAccountModal', () => {
     expect(wrapper.text()).not.toContain('gpt-5.3-codex')
   })
 
-  it('antigravity 映射预设包含图片映射并过滤 OpenAI 预设', async () => {
+  it('antigravity 映射预设使用配置图片模型的 identity mapping', async () => {
+    vi.mocked(getGoogleSettings).mockResolvedValueOnce({
+      antigravity_model_ids: ['gemini-3.1-flash-image', 'gemini-3-pro-image'], antigravity_hidden_quota_windows: []
+    })
     const wrapper = mountModal()
+    await flushPromises()
 
     const mappingTab = wrapper.findAll('button').find((btn) => btn.text().includes('admin.accounts.modelMapping'))
     expect(mappingTab).toBeTruthy()
     await mappingTab!.trigger('click')
 
-    expect(wrapper.text()).toContain('3.1-Flash-Image透传')
-    expect(wrapper.text()).toContain('3-Pro-Image→3.1')
+    expect(wrapper.text()).toContain('+ gemini-3.1-flash-image')
+    expect(wrapper.text()).toContain('+ gemini-3-pro-image')
     expect(wrapper.text()).not.toContain('GPT-5.3 Codex Spark')
   })
 

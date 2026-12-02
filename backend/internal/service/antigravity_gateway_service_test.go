@@ -600,7 +600,13 @@ func (s *antigravitySettingRepoStub) Set(ctx context.Context, key, value string)
 }
 
 func (s *antigravitySettingRepoStub) GetMultiple(ctx context.Context, keys []string) (map[string]string, error) {
-	panic("unexpected GetMultiple call")
+	values := make(map[string]string, len(keys))
+	for _, key := range keys {
+		if value, ok := s.values[key]; ok {
+			values[key] = value
+		}
+	}
+	return values, nil
 }
 
 func (s *antigravitySettingRepoStub) SetMultiple(ctx context.Context, settings map[string]string) error {
@@ -1171,7 +1177,7 @@ func TestAntigravityGatewayService_ForwardGemini_ClearsStickySessionOnGeminiRate
 	})
 	require.NoError(t, err)
 
-	req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-3-flash-preview:generateContent", bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-3-flash:generateContent", bytes.NewReader(body))
 	c.Request = req
 
 	respBody := []byte(`{
@@ -1219,7 +1225,7 @@ func TestAntigravityGatewayService_ForwardGemini_ClearsStickySessionOnGeminiRate
 		context.Background(),
 		c,
 		account,
-		"gemini-3-flash-preview",
+		"gemini-3-flash",
 		"generateContent",
 		false,
 		body,
@@ -1540,6 +1546,8 @@ func TestAntigravityGatewayService_ForwardGemini_SignatureRetryPropagatesFailove
 			},
 		},
 	}
+	account, err = hydrateAntigravityModelDefaults(context.Background(), nil, account)
+	require.NoError(t, err)
 
 	upstream := &queuedHTTPUpstreamStub{
 		responses: []*http.Response{

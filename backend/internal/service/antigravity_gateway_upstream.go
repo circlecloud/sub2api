@@ -14,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/sjson"
 )
 
 // ForwardUpstream 使用 base_url + /v1/messages + 双 header 认证透传上游 Claude 请求
@@ -40,6 +41,21 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 		return nil, fmt.Errorf("missing model")
 	}
 	originalModel := claudeReq.Model
+	if account.Platform == PlatformAntigravity {
+		var err error
+		account, err = hydrateAntigravityModelDefaults(ctx, s.settingService, account)
+		if err != nil {
+			return nil, err
+		}
+		mapped := mapAntigravityModel(account, originalModel)
+		if mapped == "" {
+			return nil, s.writeClaudeError(c, http.StatusForbidden, "permission_error", fmt.Sprintf("model %s not in whitelist", originalModel))
+		}
+		body, err = sjson.SetBytes(body, "model", mapped)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	// 构建上游请求 URL
 	upstreamURL := baseURL + "/v1/messages"

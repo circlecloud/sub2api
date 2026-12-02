@@ -143,6 +143,10 @@ func (h *GatewayHandler) geminiGroupModels(c *gin.Context, apiKey *service.APIKe
 	// checks on their public names; their group filter runs after projection.
 	filterGroup := apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() &&
 		(apiKey.Group.Platform != service.PlatformComposite || forcePlatform != "")
+	listingAllowlist := service.GroupModelAllowlist{}
+	if apiKey.Group != nil {
+		listingAllowlist = apiKey.Group.ModelAllowlist
+	}
 	filterGeminiModels := func(models []gemini.Model) []gemini.Model {
 		filtered := make([]gemini.Model, 0, len(models))
 		for _, model := range models {
@@ -155,10 +159,21 @@ func (h *GatewayHandler) geminiGroupModels(c *gin.Context, apiKey *service.APIKe
 		return filtered
 	}
 
-	agModelIDs, err := h.geminiCompatService.AntigravityGeminiModelIDs(c.Request.Context(), apiKey.GroupID, forcePlatform != service.PlatformAntigravity)
+	agModelIDs, err := h.geminiCompatService.AntigravityGeminiDiscoveryModelIDs(c.Request.Context(), apiKey.GroupID, forcePlatform != service.PlatformAntigravity, h.settingService)
 	if err != nil {
 		googleError(c, http.StatusServiceUnavailable, "Unable to list Antigravity models")
 		return nil
+	}
+	*antigravityModelIDs = agModelIDs
+	// Resource spellings are local to already-authorized concrete AG entries;
+	// native model permissions and the request's group remain unchanged.
+	if filterGroup {
+		listingAllowlist.Models = append([]string{}, listingAllowlist.Models...)
+		for _, id := range agModelIDs {
+			if apiKey.Group.ModelAllowlist.Allows(id) {
+				listingAllowlist.Models = append(listingAllowlist.Models, "models/"+id)
+			}
+		}
 	}
 	// Inventory entries are public IDs; add the protocol resource segment once.
 	agModels := make([]gemini.Model, 0, len(agModelIDs))
@@ -173,6 +188,7 @@ func (h *GatewayHandler) geminiGroupModels(c *gin.Context, apiKey *service.APIKe
 
 	// 分组内 Gemini 账号都声明了 model_mapping 时，列表与 /v1/models 同源（含白名单口径），不透传单个账号的上游列表。
 	if declared, err := h.geminiCompatService.DeclaredModelIDs(c.Request.Context(), apiKey.GroupID); err == nil && len(declared) > 0 {
+		*legacyModelIDs = append([]string{}, declared...)
 		ids := append([]string{}, declared...)
 		for _, id := range agModelIDs {
 			if !slices.Contains(declared, id) {
@@ -211,6 +227,18 @@ func (h *GatewayHandler) geminiGroupModels(c *gin.Context, apiKey *service.APIKe
 			*legacyModelIDs = append(*legacyModelIDs, strings.TrimPrefix(model.Name, "models/"))
 		}
 		return geminiModelsListResult(filterGeminiModels(mergeGeminiModelLists(gemini.DefaultModels(), agModels)))
+	}
+	if res.StatusCode == http.StatusOK {
+		var native struct {
+			Models []struct {
+				Name string `json:"name"`
+			} `json:"models"`
+		}
+		if json.Unmarshal(res.Body, &native) == nil {
+			for _, model := range native.Models {
+				*legacyModelIDs = append(*legacyModelIDs, strings.TrimPrefix(model.Name, "models/"))
+			}
+		}
 	}
 	originalBody := res.Body
 	if res.StatusCode == http.StatusOK && len(agModels) > 0 {

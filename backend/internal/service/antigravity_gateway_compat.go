@@ -34,14 +34,15 @@ const (
 const antigravityCompatMaxTokens = 64000
 
 type antigravityCompatRequest struct {
-	protocol        antigravityCompatProtocol
-	originalBody    []byte
-	claudeBody      []byte
-	originalModel   string
-	clientStream    bool
-	includeUsage    bool
-	startTime       time.Time
-	reasoningEffort *string
+	protocol                antigravityCompatProtocol
+	originalBody            []byte
+	claudeBody              []byte
+	originalModel           string
+	clientStream            bool
+	includeUsage            bool
+	startTime               time.Time
+	reasoningEffort         *string
+	maxTokensBeforeThinking int
 }
 
 type antigravityCompatUpstreamCall struct {
@@ -131,13 +132,14 @@ func (s *AntigravityGatewayService) ForwardAsResponses(
 	}
 
 	return s.forwardAntigravityCompat(ctx, c, account, antigravityCompatRequest{
-		protocol:        antigravityCompatResponses,
-		originalBody:    body,
-		claudeBody:      claudeBody,
-		originalModel:   request.Model,
-		clientStream:    request.Stream,
-		startTime:       time.Now(),
-		reasoningEffort: ExtractResponsesReasoningEffortFromBody(body),
+		protocol:                antigravityCompatResponses,
+		originalBody:            body,
+		claudeBody:              claudeBody,
+		originalModel:           request.Model,
+		clientStream:            request.Stream,
+		startTime:               time.Now(),
+		reasoningEffort:         ExtractResponsesReasoningEffortFromBody(body),
+		maxTokensBeforeThinking: apicompat.ResponsesMaxTokensBeforeThinking(&request),
 	})
 }
 
@@ -215,6 +217,11 @@ func (s *AntigravityGatewayService) forwardAntigravityCompat(
 	request antigravityCompatRequest,
 ) (forwardResult *ForwardResult, forwardErr error) {
 	beginUpstreamResponseModelObservation(c)
+	account, err := hydrateAntigravityModelDefaults(ctx, s.settingService, account)
+	if err != nil {
+		_ = s.writeAntigravityCompatError(c, http.StatusInternalServerError, "api_error", "Failed to load model configuration")
+		return nil, err
+	}
 	call, err := s.prepareAntigravityCompatCall(ctx, c, account, request)
 	if err != nil {
 		return nil, err
@@ -256,11 +263,34 @@ func (s *AntigravityGatewayService) prepareAntigravityCompatCall(
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", "Invalid request body")
 	}
 
-	mappedModel := s.getMappedModelForThinkingLevel(
-		account,
-		request.originalModel,
-		geminiThinkingLevelFromClaudeBody(request.claudeBody, claudeRequest.Thinking),
-	)
+	thinkingLevel := geminiThinkingLevelFromClaudeBody(request.claudeBody, claudeRequest.Thinking)
+	thinkingDisabled := antigravityCompatThinkingExplicitlyDisabled(request.originalBody)
+	if thinkingDisabled {
+		// Compare the ordinary route with the low candidate before changing
+		// tiers, so disabling thoughts cannot select an image-only mapping.
+		thinkingLevel = "high"
+	}
+	mappedModel := s.getMappedModelForThinkingLevel(account, request.originalModel, thinkingLevel)
+	if thinkingDisabled {
+		// Preserve existing image/non-Gemini routes based on both actual
+		// physical selections, including tier mappings to image models.
+		disabledModel := s.getMappedModelForThinkingLevel(account, request.originalModel, "low")
+		ordinaryGemini := strings.HasPrefix(strings.ToLower(mappedModel), "gemini-") &&
+			strings.HasPrefix(strings.ToLower(disabledModel), "gemini-") &&
+			!isGeminiImageGenerationIntent(nil, mappedModel, disabledModel)
+		if ordinaryGemini {
+			mappedModel = disabledModel
+			if mappedModel != mapAntigravityModel(account, request.originalModel) {
+				// Reject automatic higher-tier fallback when low is unavailable;
+				// explicit bare aliases and physical IDs remain intentional.
+				baseModel := strings.TrimPrefix(strings.TrimSpace(request.originalModel), "models/")
+				lowModel := strings.TrimSpace(account.GetModelMapping()[baseModel+"-low"])
+				if lowModel == "" || lowModel != strings.TrimSpace(mappedModel) {
+					mappedModel = ""
+				}
+			}
+		}
+	}
 	if mappedModel == "" {
 		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
 		message := fmt.Sprintf("model %s not in whitelist", request.originalModel)
@@ -291,6 +321,9 @@ func (s *AntigravityGatewayService) prepareAntigravityCompatCall(
 		return nil, err
 	}
 	geminiBody, err := s.buildAntigravityCompatGeminiBody(ctx, request.claudeBody, &claudeRequest, projectID, mappedModel)
+	if err == nil {
+		geminiBody, err = applyAntigravityCompatThinking(geminiBody, account, mappedModel, request.originalBody, request.maxTokensBeforeThinking)
+	}
 	if err != nil {
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", "Invalid request")
 	}

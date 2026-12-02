@@ -346,6 +346,22 @@ func TestGatewayProfitControlTerminalRefreshUsesReplacementObject(t *testing.T) 
 	require.InDelta(t, 0.2, *selected.RateMultiplier, 1e-12, "测试必须替换缓存对象，不能原地修改旧指针")
 }
 
+func TestGatewayProfitControlTerminalRefreshPreservesAntigravityModelSnapshot(t *testing.T) {
+	raw := gatewayProfitTestAccount(146, PlatformAntigravity, 0.2, 1)
+	settings, repo := discoverySettingsForTest(t, "hydrogen-original")
+	selected, err := hydrateAntigravityModelDefaults(context.Background(), settings, &raw)
+	require.NoError(t, err)
+	repo.data[SettingKeyAntigravityModelIDs] = `["hydrogen-next"]`
+	snapshot := NewSchedulerSnapshotService(&gatewayProfitSnapshotCache{account: &raw}, nil, gatewayProfitAccountRepo{}, nil, nil)
+	ctx := context.WithValue(context.Background(), openAIProfitControlGateCtxKey{}, &openAIProfitControlGate{groupID: 1, platform: PlatformAntigravity, threshold: 0.5})
+	latest, vetoed, _ := profitControlVetoLatest(ctx, selected, snapshot)
+	require.False(t, vetoed)
+	require.NotSame(t, &raw, latest)
+	require.Equal(t, "hydrogen-original", mapAntigravityModel(latest, "hydrogen-original"))
+	require.Empty(t, mapAntigravityModel(latest, "hydrogen-next"))
+	require.Nil(t, raw.antigravityResolvedModelMapping)
+}
+
 func TestGatewayProfitControlTerminalRefreshFallsBackFromCacheToDatabase(t *testing.T) {
 	selected := gatewayProfitTestAccount(145, PlatformAnthropic, 0.2, 1)
 	replacement := selected

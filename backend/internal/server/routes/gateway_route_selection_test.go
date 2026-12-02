@@ -21,6 +21,65 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type routeDiscoverySettingsRepo struct {
+	service.SettingRepository
+	modelIDs string
+}
+
+func (r *routeDiscoverySettingsRepo) GetMultiple(context.Context, []string) (map[string]string, error) {
+	return map[string]string{service.SettingKeyAntigravityModelIDs: r.modelIDs}, nil
+}
+
+func (r *routeDiscoverySettingsRepo) SetMultiple(_ context.Context, values map[string]string) error {
+	if ids, ok := values[service.SettingKeyAntigravityModelIDs]; ok {
+		r.modelIDs = ids
+	}
+	return nil
+}
+
+func TestPreferRouteGroupForRequestModel_DiscoverySettingsPreserveBillingGroup(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	first := &service.Group{ID: 91, Platform: service.PlatformAntigravity, Status: service.StatusActive, Hydrated: true}
+	second := &service.Group{ID: 92, Platform: service.PlatformAntigravity, Status: service.StatusActive, Hydrated: true}
+	repo := gatewayLiveRouteSelectionAccountRepo{accountsByGroup: map[int64][]service.Account{
+		first.ID:  {{ID: 1, Platform: service.PlatformAntigravity, Credentials: map[string]any{"model_mapping": map[string]any{"hidden": "gemini-3-flash"}}}},
+		second.ID: {{ID: 2, Platform: service.PlatformAntigravity}},
+	}}
+	settings := service.NewSettingService(&routeDiscoverySettingsRepo{modelIDs: `["hidden"]`}, nil)
+	gateway := service.NewGatewayService(repo,
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil, nil, settings, nil, nil, nil, nil, nil)
+	h := handler.NewGatewayHandler(gateway, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, settings)
+	selectGroup := func() *service.APIKeyGroupSelection {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"hidden"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		selection := &service.APIKeyGroupSelection{Group: first}
+		c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: first, GroupID: &first.ID})
+		c.Set(string(middleware.ContextKeyBillingGroupSelection), selection)
+		c.Set(string(middleware.ContextKeyBillingGroupCandidates), []*service.APIKeyGroupSelection{selection, {Group: second}})
+		preferRouteGroupForRequestModel(c, h)
+		selected, ok := middleware.GetBillingGroupSelectionFromContext(c)
+		require.True(t, ok)
+		return selected
+	}
+	require.Same(t, first, selectGroup().Group)
+	models, err := gateway.GetDiscoveryModelsWithError(context.Background(), &first.ID, first.Platform)
+	require.NoError(t, err)
+	require.Equal(t, []string{"hidden"}, models)
+	ids := []string{"unsupported"}
+	_, err = settings.UpdateGoogleSettings(context.Background(), &service.GoogleSettingsPatch{AntigravityModelIDs: &ids})
+	require.NoError(t, err)
+	models, err = gateway.GetDiscoveryModelsWithError(context.Background(), &first.ID, first.Platform)
+	require.NoError(t, err)
+	require.NotNil(t, models)
+	require.Equal(t, []string{"hidden"}, models, "explicit account aliases remain visible independently of global discovery candidates")
+	require.Same(t, first, selectGroup().Group)
+	require.True(t, gateway.IsModelAvailableInGroup(context.Background(), first, "hidden"))
+	require.False(t, gateway.IsModelAvailableInGroup(context.Background(), first, "unsupported"))
+	require.False(t, gateway.IsModelAvailableInGroup(context.Background(), first, "gemini-3-flash"), "mapped upstream targets do not expand the account whitelist")
+}
+
 func TestApplyRouteGroupSelectionRetainsEarlierActualCandidates(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	groups := []*service.Group{

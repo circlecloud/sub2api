@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,6 +81,9 @@ func TestModelsDiscoveryPreservesSchedulerStorageErrors(t *testing.T) {
 		}
 		require.Equal(t, http.StatusInternalServerError, rec.Code)
 		require.Contains(t, rec.Body.String(), `"error"`)
+		if !codex {
+			require.Contains(t, rec.Body.String(), `"type":"upstream_error"`)
+		}
 	}
 }
 
@@ -177,6 +181,105 @@ func TestModelsDiscoveryAggregatesPinnedGroups(t *testing.T) {
 			require.Len(t, mixedEntries, 3)
 			require.Equal(t, generatedEntries[0], mixedEntries[2])
 			require.Equal(t, "first", mixedEntries[0]["display_name"])
+		})
+	}
+}
+
+func TestCodexModelsScheduledChannelPolicy(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	group := &service.Group{ID: 86101, Platform: service.PlatformOpenAI}
+	account := newPinnedCodexAccount(1, service.StatusActive, true, false)
+	upstream := &codexModelsPinnedHTTPUpstream{bodies: map[int64]string{
+		1: `{"models":[{"slug":"gpt-5.4","custom":"upstream-metadata"},{"slug":"gpt-5.4-mini"}]}`,
+	}}
+	channels := service.NewChannelService(&gatewayModelsChannelRepoStub{
+		channels: []service.Channel{{
+			ID: 1, Status: service.StatusActive, GroupIDs: []int64{group.ID},
+			RestrictModels: true, BillingModelSource: service.BillingModelSourceRequested,
+			ModelMapping: map[string]map[string]string{service.PlatformOpenAI: {"channel-alias": "gpt-5.4"}},
+			ModelPricing: []service.ChannelModelPricing{{Platform: service.PlatformOpenAI, Models: []string{"channel-alias"}}},
+		}},
+		groupPlatforms: map[int64]string{group.ID: service.PlatformOpenAI},
+	}, nil, nil, nil, nil)
+	svc := service.NewOpenAIGatewayService(
+		codexModelsFailoverAccountRepo{accounts: []service.Account{account}},
+		nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple},
+		nil, nil, nil, nil, nil, upstream, nil, nil, nil, nil, channels,
+	)
+	h := &OpenAIGatewayHandler{gatewayService: svc}
+	first := performCodexModelsRequestForGroup(t, h, group, "")
+	require.Equal(t, http.StatusOK, first.Code, first.Body.String())
+	require.Equal(t, []string{"channel-alias"}, codexHandlerManifestSlugs(t, first))
+	require.Contains(t, first.Body.String(), `"custom":"upstream-metadata"`)
+	require.Equal(t, []int64{1}, upstream.accountIDs())
+	etag := first.Header().Get("ETag")
+	require.Equal(t, service.CodexModelsManifestETag(first.Body.Bytes()), etag)
+	again := performCodexModelsRequestForGroup(t, h, group, etag)
+	require.Equal(t, http.StatusNotModified, again.Code)
+	require.Empty(t, again.Body.String())
+}
+
+func TestCodexModelsFinalETagFollowsKeyAllowlist(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream := &codexModelsPinnedHTTPUpstream{bodies: map[int64]string{
+		1: `{"models":[{"slug":"alpha"},{"slug":"private"}]}`,
+		2: `{"models":[{"slug":"beta"},{"slug":"private"}]}`,
+	}}
+	live := newPinnedCodexTestHandler([]service.Account{
+		newPinnedCodexAccount(1, service.StatusActive, true, false),
+		newPinnedCodexAccount(2, service.StatusActive, true, false),
+	}, upstream, 3)
+	gateway := &GatewayHandler{openAIGatewayService: live.gatewayService}
+	first := &service.Group{ID: 86111, Platform: service.PlatformOpenAI,
+		CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{1}}}
+	second := &service.Group{ID: 86112, Platform: service.PlatformOpenAI,
+		CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{2}}}
+
+	for _, tc := range []struct {
+		name    string
+		groups  []*service.APIKeyGroupSelection
+		allowed []string
+	}{
+		{name: "direct", allowed: []string{"alpha"}},
+		{name: "single_preview", groups: []*service.APIKeyGroupSelection{{Group: first}}, allowed: []string{"alpha"}},
+		{name: "ordered", groups: []*service.APIKeyGroupSelection{{Group: second}, {Group: first}}, allowed: []string{"beta", "alpha"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := func(keyID int64, allowlist *service.APIKeyModelAllowlist, etag string) *httptest.ResponseRecorder {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodGet, "/v1/models?client_version=0.147.0", nil)
+				c.Request.Header.Set("If-None-Match", etag)
+				key := &service.APIKey{ID: keyID, Group: first, GroupID: &first.ID, ModelAllowlist: allowlist}
+				if len(tc.groups) > 1 {
+					key.GroupRoute = &service.APIKeyGroupRoute{GroupIDs: []int64{second.ID, first.ID}}
+					key.Group, key.GroupID = second, &second.ID
+				}
+				c.Set(string(middleware2.ContextKeyAPIKey), key)
+				if tc.groups == nil {
+					live.CodexModels(c)
+				} else {
+					c.Set(string(middleware2.ContextKeyBillingGroupCandidates), tc.groups)
+					gateway.CodexModels(c)
+				}
+				return rec
+			}
+			full := request(1, nil, "")
+			require.Equal(t, http.StatusOK, full.Code, full.Body.String())
+			allowlist := &service.APIKeyModelAllowlist{Enabled: true, Models: []string{"alpha", "beta"}}
+			filtered := request(2, allowlist, full.Header().Get("ETag"))
+			require.Equal(t, http.StatusOK, filtered.Code, filtered.Body.String())
+			require.Equal(t, tc.allowed, codexHandlerManifestSlugs(t, filtered))
+			etag := filtered.Header().Get("ETag")
+			require.Equal(t, service.CodexModelsManifestETag(filtered.Body.Bytes()), etag)
+			require.NotEqual(t, full.Header().Get("ETag"), etag)
+			again := request(2, allowlist, etag)
+			require.Equal(t, http.StatusNotModified, again.Code)
+			require.Empty(t, again.Body.String())
+			require.Equal(t, etag, again.Header().Get("ETag"))
+			different := request(3, &service.APIKeyModelAllowlist{Enabled: true, Models: []string{"private"}}, etag)
+			require.Equal(t, http.StatusOK, different.Code, different.Body.String())
+			require.Equal(t, []string{"private"}, codexHandlerManifestSlugs(t, different))
 		})
 	}
 }
@@ -436,6 +539,82 @@ func TestPinnedModelsAllowlistExpandsWildcardsForBothRepresentations(t *testing.
 				require.Contains(t, recorder.Body.String(), `"owned_by":"provider"`)
 			}
 		})
+	}
+}
+
+func TestOrdinaryGroupModels_FinalKeyETagAndRetrieve(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		for _, grouped := range []bool{false, true} {
+			t.Run(map[bool]string{false: "local", true: "discovery"}[enabled]+map[bool]string{false: "/single", true: "/multi"}[grouped], func(t *testing.T) {
+				f := newGroupModelsFixtureForTest()
+				group := &f.groups.groups[0]
+				group.CodexModelsManifestConfig = service.GroupCodexModelsManifestConfig{Enabled: enabled, AccountIDs: []int64{1}}
+				f.upstream.bodies[1] = `{"data":[{"id":"private-upstream-a","custom":"first-a"},{"id":"private-upstream-b","owned_by":"provider","created":321,"capabilities":{"vision":true},"custom":"first-b"}]}`
+				second := &service.Group{ID: 72, Platform: service.PlatformOpenAI}
+				f.inventory.byGroup[second.ID] = []service.Account{{
+					ID: 2, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+					Status: service.StatusActive, Schedulable: true, GroupIDs: []int64{second.ID},
+					Credentials: map[string]any{"model_mapping": map[string]any{"public-b": "second-b", "public-c": "second-c"}},
+				}}
+				request := func(allowlist *service.APIKeyModelAllowlist, etag, modelID string) *httptest.ResponseRecorder {
+					recorder := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(recorder)
+					c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+					c.Request.Header.Set("If-None-Match", etag)
+					if modelID != "" {
+						c.Params = gin.Params{{Key: "model", Value: modelID}}
+					}
+					c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: group, GroupID: &group.ID, ModelAllowlist: allowlist})
+					if grouped {
+						c.Set(string(middleware2.ContextKeyBillingGroupCandidates), []*service.APIKeyGroupSelection{{Group: group}, {Group: second}, {Group: group}})
+					}
+					f.handler.Models(c)
+					if enabled {
+						selected, ok := c.Get(opsAccountIDKey)
+						require.True(t, ok)
+						require.Equal(t, int64(1), selected)
+					}
+					return recorder
+				}
+				unrestricted := request(nil, "", "")
+				require.Equal(t, http.StatusOK, unrestricted.Code, unrestricted.Body.String())
+				wantFull, wantFiltered := []string{"public-a", "public-b"}, []string{"public-b"}
+				if grouped {
+					wantFull, wantFiltered = append(wantFull, "public-c"), append(wantFiltered, "public-c")
+				}
+				require.Equal(t, wantFull, ordinaryPinnedModelIDs(t, unrestricted))
+				allowlist := &service.APIKeyModelAllowlist{Enabled: true, Models: []string{"public-c", "public-b"}}
+				filtered := request(allowlist, unrestricted.Header().Get("ETag"), "")
+				require.Equal(t, http.StatusOK, filtered.Code, filtered.Body.String())
+				require.Equal(t, wantFiltered, ordinaryPinnedModelIDs(t, filtered))
+				etag := filtered.Header().Get("ETag")
+				require.Equal(t, service.CodexModelsManifestETag(filtered.Body.Bytes()), etag)
+				require.NotEqual(t, unrestricted.Header().Get("ETag"), etag)
+				again := request(allowlist, strings.TrimPrefix(etag, "W/"), "")
+				require.Equal(t, http.StatusNotModified, again.Code)
+				require.Empty(t, again.Body.String())
+				require.Equal(t, etag, again.Header().Get("ETag"))
+
+				var catalog struct {
+					Data []json.RawMessage `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(filtered.Body.Bytes(), &catalog))
+				retrieved := request(allowlist, etag, "public-b")
+				require.Equal(t, http.StatusOK, retrieved.Code, retrieved.Body.String())
+				require.JSONEq(t, string(catalog.Data[0]), retrieved.Body.String())
+				require.Empty(t, retrieved.Header().Get("ETag"))
+				require.Equal(t, http.StatusNotFound, request(allowlist, etag, "public-a").Code)
+				if enabled {
+					require.Contains(t, filtered.Body.String(), `"custom":"first-b"`)
+					require.Contains(t, filtered.Body.String(), `"owned_by":"provider"`)
+					require.Contains(t, filtered.Body.String(), `"created":321`)
+					require.Contains(t, filtered.Body.String(), `"capabilities":{"vision":true}`)
+					require.Equal(t, []int64{1}, f.upstream.accountIDs())
+				} else {
+					require.Empty(t, f.upstream.accountIDs())
+				}
+			})
+		}
 	}
 }
 

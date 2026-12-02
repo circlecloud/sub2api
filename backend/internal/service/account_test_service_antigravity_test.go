@@ -4,10 +4,39 @@ package service
 
 import (
 	"encoding/json"
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestAntigravityAPIKeyTest_UsesWildcardMappingOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name, pattern, requested, target string
+		response                         *http.Response
+	}{
+		{"Gemini", "gemini-*", "gemini-4-hydrogen-low", "gemini-3-flash", newJSONResponse(http.StatusOK, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]}}]}\n\ndata: [DONE]\n\n")},
+		{"Claude", "hydrogen-*", "hydrogen-override", "claude-sonnet-4-6", adaptiveCNAnthropicTestResponse()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &Account{ID: 718, Platform: PlatformAntigravity, Type: AccountTypeAPIKey, Credentials: map[string]any{
+				"api_key": "test-key", "base_url": "https://provider.example",
+				"model_mapping": map[string]any{tc.pattern: tc.target, tc.target: "different-target"},
+			}}
+			svc, upstream := adaptiveCNAccountTestService(account, tc.response)
+			c, _ := newTestContext()
+			require.NoError(t, svc.TestAccountConnection(c, account.ID, tc.requested, "hi", ""))
+			require.Len(t, upstream.bodies, 1)
+			if tc.name == "Gemini" {
+				require.Contains(t, upstream.lastReq.URL.Path, "/models/"+tc.target+":")
+			} else {
+				var body map[string]any
+				require.NoError(t, json.Unmarshal(upstream.lastBody, &body))
+				require.Equal(t, tc.target, body["model"])
+			}
+		})
+	}
+}
 
 func TestAntigravityConnectionTestModel(t *testing.T) {
 	t.Parallel()

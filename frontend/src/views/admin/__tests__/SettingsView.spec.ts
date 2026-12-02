@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { defineComponent, h } from "vue";
+import { createPinia } from "pinia";
 import { flushPromises, mount } from "@vue/test-utils";
 
 import enCommon from "@/i18n/locales/en/common";
@@ -17,6 +18,10 @@ import zhLocale from "@/i18n/locales/zh";
 
 const {
   getSettings,
+  getGoogleSettings,
+  updateGoogleSettings,
+  getGoogleModelListAccounts,
+  getOpenAISettings,
   updateSettings,
   updateOpenAISettings,
   getOpenAIModelListAccounts,
@@ -52,6 +57,10 @@ const {
   showSuccess,
 } = vi.hoisted(() => ({
   getSettings: vi.fn(),
+  getGoogleSettings: vi.fn(),
+  updateGoogleSettings: vi.fn(),
+  getGoogleModelListAccounts: vi.fn().mockResolvedValue([]),
+  getOpenAISettings: vi.fn(),
   updateSettings: vi.fn(),
   updateOpenAISettings: vi.fn(),
   getOpenAIModelListAccounts: vi.fn(),
@@ -919,6 +928,7 @@ const baseOpenAISettingsResponse = {
 function mountView() {
   return mount(SettingsView, {
     global: {
+      plugins: [createPinia()],
       stubs: {
         AppLayout: AppLayoutStub,
         RouterLink: true,
@@ -1143,6 +1153,9 @@ function assertOpenAIChatImageObjectStorageDefaults(
 
 describe("admin SettingsView regression guards", () => {
   beforeEach(() => {
+    getGoogleModelListAccounts.mockReset().mockResolvedValue([]);
+    getGoogleSettings.mockReset().mockResolvedValue({ antigravity_model_ids: ['gemini-test'], antigravity_free_model_ids: null, antigravity_paid_model_ids: null, antigravity_hidden_quota_windows: [] });
+    updateGoogleSettings.mockReset().mockImplementation(async (patch) => ({ antigravity_model_ids: ['gemini-test'], antigravity_free_model_ids: null, antigravity_paid_model_ids: null, antigravity_hidden_quota_windows: [], ...patch }));
     getSettings.mockReset();
     getOpenAISettings.mockReset();
     updateSettings.mockReset();

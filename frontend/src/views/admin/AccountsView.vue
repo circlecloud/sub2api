@@ -385,6 +385,8 @@
               :account="row"
               :today-stats="todayStatsByAccountId[String(row.id)] ?? null"
               :today-stats-loading="todayStatsLoading"
+              :antigravity-hidden-quota-windows="antigravityHiddenQuotaWindows"
+              :antigravity-quota-tag-prefixes="antigravityQuotaTagPrefixes"
               :manual-refresh-token="usageManualRefreshToken"
               :batched-usage="usageBatchByAccountId[String(row.id)] ?? null"
               :batched-usage-error="usageBatchErrorByAccountId[String(row.id)] ?? null"
@@ -762,6 +764,22 @@ import type { IntelligenceResult, IntelligenceTaskSnapshot, Account, AccountList
 const { t } = useI18n()
 const appStore = useAppStore()
 const authStore = useAuthStore()
+const googleSettingsStore = useGoogleSettingsStore()
+const antigravityQuotaTagPrefixes = computed(() => googleSettingsStore.loadState === 'error'
+  ? [] : googleSettingsStore.settings?.antigravity_quota_tag_prefixes ?? [])
+const loadGoogleUsageDisplaySettings = () => {
+  void googleSettingsStore.load({ force: googleSettingsStore.loadState !== 'loading' }).catch(() => {
+    // Keep all usage visible when shared display settings cannot be read.
+  })
+}
+let googleSettingsActivatedOnce = false
+onActivated(() => {
+  if (!googleSettingsActivatedOnce) {
+    googleSettingsActivatedOnce = true
+    return
+  }
+  loadGoogleUsageDisplaySettings()
+})
 
 const proxies = ref<AccountProxy[]>([])
 const groups = ref<AdminGroup[]>([])

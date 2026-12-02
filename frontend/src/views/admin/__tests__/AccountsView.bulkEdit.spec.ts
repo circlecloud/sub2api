@@ -6,6 +6,9 @@ import AccountBulkActionsBar from '@/components/admin/account/AccountBulkActions
 import AccountBulkOperationsPanel from '@/components/admin/account/AccountBulkOperationsPanel.vue'
 import AccountsView from '../AccountsView.vue'
 
+vi.mock('@/stores/googleSettings', () => ({
+  useGoogleSettingsStore: () => ({ settings: null, loadState: 'idle', catalogRevision: 0, load: vi.fn().mockResolvedValue(null) })
+}))
 import { getAccountEditCapabilities } from '@/utils/accountEditCapabilities'
 
 enableAutoUnmount(afterEach)

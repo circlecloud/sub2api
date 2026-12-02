@@ -259,6 +259,10 @@ func TestIsModelRateLimited_AntigravityImageDoesNotInheritGeminiFamilyLimit(t *t
 	future := time.Now().Add(10 * time.Minute).Format(time.RFC3339)
 	account := &Account{
 		Platform: PlatformAntigravity,
+		Credentials: map[string]any{"model_mapping": map[string]any{
+			"gemini-3-flash":             "gemini-3-flash",
+			"gemini-3-pro-image-preview": "gemini-3.1-flash-image",
+		}},
 		Extra: map[string]any{
 			modelRateLimitsKey: map[string]any{
 				antigravityGeminiModelRateLimitKey: map[string]any{

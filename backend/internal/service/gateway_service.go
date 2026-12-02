@@ -1985,14 +1985,33 @@ func (s *GatewayService) resolveCompositeModelOwnership(ctx context.Context, gro
 		return CompositeModelOwnership{}, err
 	}
 
+	ctx = WithAntigravityModelRequestSnapshot(ctx)
 	platforms := make(map[string]struct{})
 	ownership := CompositeModelOwnership{}
-	for _, account := range accounts {
-		if explicitModelMappingClaims(account, model) {
+	cacheable := true
+	var claimErr error
+	for i := range accounts {
+		account := &accounts[i]
+		claimed, settingsDependent, err := s.accountModelOwnershipClaims(ctx, account, model)
+		// An override can switch to inheritance without an account-update cache
+		// invalidation; keep every Antigravity contribution request-local.
+		if account.Platform == PlatformAntigravity || settingsDependent || err != nil {
+			cacheable = false
+		}
+		if err != nil {
+			if claimErr == nil {
+				claimErr = err
+			}
+			continue
+		}
+		if claimed {
 			platforms[account.Platform] = struct{}{}
 			ownership.OpenAIGatewayOAuthClaimed = ownership.OpenAIGatewayOAuthClaimed ||
 				(account.IsOAuth() && domain.UsesOpenAIGateway(account.Platform))
 		}
+	}
+	if len(platforms) == 0 && claimErr != nil {
+		return CompositeModelOwnership{}, claimErr
 	}
 
 	if len(platforms) == 1 {
@@ -2004,10 +2023,42 @@ func (s *GatewayService) resolveCompositeModelOwnership(ctx context.Context, gro
 		ownership.Ambiguous = true
 	}
 
-	if s.modelsListCache != nil {
+	if cacheable && s.modelsListCache != nil {
 		s.modelsListCache.Set(cacheKey, ownership, s.modelsListCacheTTL)
 	}
 	return ownership, nil
+}
+
+// accountModelOwnershipClaims admits concrete request keys only. Antigravity's
+// inherited tier catalog is configuration too; wildcard rules do not claim IDs.
+// Settings-dependent results stay request-local so directory edits apply at once.
+func (s *GatewayService) accountModelOwnershipClaims(ctx context.Context, account *Account, model string) (claimed, settingsDependent bool, err error) {
+	if account == nil || model == "" {
+		return false, false, nil
+	}
+	if account.Platform != PlatformAntigravity {
+		return explicitModelMappingClaims(*account, model), false, nil
+	}
+	mapping, explicit, err := antigravityExplicitModelMapping(account)
+	if err != nil {
+		return false, false, err
+	}
+	if !explicit {
+		var settings *SettingService
+		if s != nil {
+			settings = s.settingService
+		}
+		projected, err := hydrateAntigravityCatalogDefaults(ctx, settings, account)
+		if err != nil {
+			return false, true, err
+		}
+		mapping = projected.GetModelMapping()
+	}
+	if strings.Contains(model, "*") {
+		return false, !explicit, nil
+	}
+	mapped, ok := mapping[model]
+	return ok && strings.TrimSpace(mapped) != "", !explicit, nil
 }
 
 func explicitModelMappingClaims(account Account, model string) bool {

@@ -181,6 +181,8 @@ const requestedIds = computed(() => props.enabled ? selectedRows.value.filter((r
 const groupName = (row: SelectedGroup) => row.group?.name ?? t('keys.unknownGroup', { id: row.id })
 // Public model IDs are exact; prefixes, case and inference suffixes stay distinct.
 const normalizeModelId = (model: string) => model.trim()
+const isConcreteModelId = (model: string) => !model.includes('*')
+const isModelOption = (model: string) => props.modelAllowlist?.enabled && isConcreteModelId(model)
 const selectedModelIds = computed(() => [...new Set((props.modelAllowlist?.models ?? []).map(normalizeModelId).filter(Boolean))])
 const selectedModelSet = computed(() => new Set(selectedModelIds.value))
 const search = ref('')
@@ -198,6 +200,9 @@ const rowModels = (id: number) => {
     : models
 }
 const modelsLoading = computed(() => requestedIds.value.some((id) => !states.has(id) || states.get(id)?.status === 'loading'))
+const selectableModelIds = computed(() => [...new Set(requestedIds.value.flatMap((id) => rowModels(id)).filter(isConcreteModelId))])
+const selectableModelSet = computed(() => new Set(selectableModelIds.value))
+const unavailableModelIds = computed(() => selectedModelIds.value.filter((model) => !selectableModelSet.value.has(model)))
 const updateAllowlist = (models: string[]) => {
   if (props.disabled || !props.modelAllowlist?.enabled) return
   emit('update:modelAllowlist', { enabled: true, models: [...models] })

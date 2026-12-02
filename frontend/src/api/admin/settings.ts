@@ -1467,6 +1467,260 @@ export async function updateSettings(
   return data;
 }
 
+export interface AntigravityHiddenQuotaWindow {
+  group_key: string;
+  window: string;
+}
+
+export type GoogleModelListSource = "recommended" | "all";
+
+export interface GoogleModelCatalog {
+  recommended: string[] | null;
+  all: string[];
+  source: GoogleModelListSource | null;
+}
+
+export interface AntigravityQuotaTagPrefix extends AntigravityHiddenQuotaWindow {
+  tag_prefix: string;
+}
+
+export interface AntigravityQuotaBucketCatalogEntry extends AntigravityHiddenQuotaWindow {
+  group_name: string;
+  group_description: string;
+  bucket_ids: string[];
+}
+
+export interface GoogleSettings {
+  antigravity_model_ids: string[];
+  antigravity_free_model_ids: string[] | null;
+  antigravity_paid_model_ids: string[] | null;
+  antigravity_free_model_catalog: GoogleModelCatalog | null;
+  antigravity_paid_model_catalog: GoogleModelCatalog | null;
+  antigravity_hidden_quota_windows: AntigravityHiddenQuotaWindow[];
+  antigravity_quota_tag_prefixes: AntigravityQuotaTagPrefix[];
+  antigravity_quota_bucket_catalog: AntigravityQuotaBucketCatalogEntry[];
+}
+
+export type GoogleSettingsUpdate = Partial<Omit<GoogleSettings, "antigravity_free_model_catalog" | "antigravity_paid_model_catalog">> & {
+  antigravity_free_model_source?: GoogleModelListSource;
+  antigravity_paid_model_source?: GoogleModelListSource;
+};
+export type GoogleModelListTier = "free" | "paid";
+
+export interface GoogleModelListSyncResult extends GoogleSettings {
+  model_sync_warnings?: Array<{ code: string; count?: number }>;
+}
+
+export interface GoogleModelListAccount {
+  id: number;
+  name: string;
+  email: string;
+  plan_type: string;
+  type: string;
+  status: string;
+}
+
+const googleIdentifierInvalidCharacters = /[\p{Cc}\uFEFF]/u;
+
+export function normalizeAntigravityModelIds(values: readonly string[], allowEmpty = false): string[] {
+  const models: string[] = [];
+  for (const raw of values) {
+    if (typeof raw !== "string" || googleIdentifierInvalidCharacters.test(raw)) {
+      throw new Error("Invalid Antigravity model ID");
+    }
+    const model = raw.trim();
+    if (!model) continue;
+    if (/[\s*]/u.test(model)) throw new Error("Invalid Antigravity model ID");
+    if (!models.includes(model)) models.push(model);
+  }
+  if (!allowEmpty && models.length === 0) throw new Error("Antigravity model catalog must not be empty");
+  return models;
+}
+
+export function formatAntigravityModelIdsText(models: readonly string[]): string {
+  return models.map((model) => /[,"\\]/u.test(model) ? JSON.stringify(model) : model).join("\n");
+}
+
+export function parseAntigravityModelIdsText(text: string, allowEmpty = false): string[] {
+  const values: string[] = [];
+  let token = "";
+  let quoted = false;
+  let escaped = false;
+  const append = () => {
+    if (googleIdentifierInvalidCharacters.test(token)) throw new Error("Invalid Antigravity model ID");
+    const value = token.trim();
+    values.push(value.startsWith('"') ? JSON.parse(value) : value);
+    token = "";
+  };
+  for (const character of text) {
+    if (quoted) {
+      token += character;
+      if (escaped) escaped = false;
+      else if (character === "\\") escaped = true;
+      else if (character === '"') quoted = false;
+    } else if (character === "," || character === "\n" || character === "\r") {
+      append();
+    } else {
+      if (character === '"' && token.trim() === "") quoted = true;
+      token += character;
+    }
+  }
+  if (quoted) throw new Error("Unclosed quoted Antigravity model ID");
+  append();
+  return normalizeAntigravityModelIds(values, allowEmpty);
+}
+
+export function normalizeAntigravityQuotaIdentifier(raw: string): string {
+  if (typeof raw !== "string" || googleIdentifierInvalidCharacters.test(raw)) {
+    throw new Error("Invalid Antigravity quota identifier");
+  }
+  const identifier = raw.trim().toLowerCase();
+  if (!identifier) {
+    throw new Error("Invalid Antigravity quota identifier");
+  }
+  return identifier;
+}
+
+export function normalizeAntigravityQuotaTagPrefix(raw: string): string {
+  if (typeof raw !== "string" || /[\p{Cc}\p{Zl}\p{Zp}\uFEFF]/u.test(raw)) {
+    throw new Error("Invalid Antigravity quota tag prefix");
+  }
+  const prefix = raw.trim();
+  if ([...prefix].length > 12) throw new Error("Antigravity quota tag prefix is too long");
+  return prefix;
+}
+
+function parseGoogleModelCatalog(value: unknown): GoogleModelCatalog | null {
+  if (value == null) return null;
+  if (typeof value !== "object") throw new Error("Invalid Google model catalog");
+  const data = value as Record<string, unknown>;
+  if (!Array.isArray(data.all) || (data.recommended != null && !Array.isArray(data.recommended)) ||
+      (data.source != null && data.source !== "recommended" && data.source !== "all")) {
+    throw new Error("Invalid Google model catalog");
+  }
+  return {
+    recommended: data.recommended == null ? null : normalizeAntigravityModelIds(data.recommended as string[], true),
+    all: normalizeAntigravityModelIds(data.all, true),
+    source: data.source as GoogleModelListSource | null ?? null,
+  };
+}
+
+function parseGoogleSettingsResponse(value: unknown): GoogleSettings {
+  if (!value || typeof value !== "object") throw new Error("Invalid Google settings response");
+  const data = value as Record<string, unknown>;
+  if (!Array.isArray(data.antigravity_model_ids) || !Array.isArray(data.antigravity_hidden_quota_windows)) {
+    throw new Error("Invalid Google settings response");
+  }
+  const models = normalizeAntigravityModelIds(data.antigravity_model_ids);
+  const hidden = data.antigravity_hidden_quota_windows.map((entry: unknown) => {
+    if (!entry || typeof entry !== "object") throw new Error("Invalid Google settings response");
+    const row = entry as Record<string, unknown>;
+    if (typeof row.group_key !== "string" || typeof row.window !== "string") {
+      throw new Error("Invalid Google settings response");
+    }
+    return {
+      group_key: normalizeAntigravityQuotaIdentifier(row.group_key),
+      window: normalizeAntigravityQuotaIdentifier(row.window),
+    };
+  });
+  const tierModels = (key: string): string[] | null => {
+    if (data[key] == null) return null;
+    if (!Array.isArray(data[key])) throw new Error("Invalid Google settings response");
+    return normalizeAntigravityModelIds(data[key], true);
+  };
+  const rawCatalog = data.antigravity_quota_bucket_catalog ?? [];
+  if (!Array.isArray(rawCatalog)) throw new Error("Invalid Google quota bucket catalog");
+  const quotaCatalog = rawCatalog.map((entry: unknown): AntigravityQuotaBucketCatalogEntry => {
+    if (!entry || typeof entry !== "object") throw new Error("Invalid Google quota bucket catalog entry");
+    const row = entry as Record<string, unknown>;
+    if (typeof row.group_key !== "string" || typeof row.window !== "string" || typeof row.group_name !== "string" ||
+        (row.group_description != null && typeof row.group_description !== "string") || !Array.isArray(row.bucket_ids)) {
+      throw new Error("Invalid Google quota bucket catalog entry");
+    }
+    const bucketIDs = row.bucket_ids.map((id: unknown) => {
+      if (typeof id !== "string" || !id.trim()) throw new Error("Invalid Google quota bucket ID");
+      return id.trim();
+    });
+    return {
+      group_key: normalizeAntigravityQuotaIdentifier(row.group_key),
+      window: normalizeAntigravityQuotaIdentifier(row.window),
+      group_name: row.group_name.trim(),
+      group_description: row.group_description as string | undefined ?? "",
+      bucket_ids: [...new Set(bucketIDs)],
+    };
+  });
+  const rawPrefixes = data.antigravity_quota_tag_prefixes ?? [];
+  if (!Array.isArray(rawPrefixes)) throw new Error("Invalid Google quota tag prefixes");
+  const prefixes = rawPrefixes.map((entry: unknown): AntigravityQuotaTagPrefix => {
+    if (!entry || typeof entry !== "object") throw new Error("Invalid Google quota tag prefix");
+    const row = entry as Record<string, unknown>;
+    if (typeof row.group_key !== "string" || typeof row.window !== "string" || typeof row.tag_prefix !== "string") {
+      throw new Error("Invalid Google quota tag prefix");
+    }
+    return {
+      group_key: normalizeAntigravityQuotaIdentifier(row.group_key),
+      window: normalizeAntigravityQuotaIdentifier(row.window),
+      tag_prefix: normalizeAntigravityQuotaTagPrefix(row.tag_prefix),
+    };
+  }).filter((row) => row.tag_prefix !== "");
+  return {
+    antigravity_model_ids: models,
+    antigravity_free_model_ids: tierModels("antigravity_free_model_ids"),
+    antigravity_paid_model_ids: tierModels("antigravity_paid_model_ids"),
+    antigravity_free_model_catalog: parseGoogleModelCatalog(data.antigravity_free_model_catalog),
+    antigravity_paid_model_catalog: parseGoogleModelCatalog(data.antigravity_paid_model_catalog),
+    antigravity_hidden_quota_windows: hidden,
+    antigravity_quota_tag_prefixes: prefixes,
+    antigravity_quota_bucket_catalog: quotaCatalog,
+  };
+}
+
+export async function getGoogleModelListAccounts(params: { tier?: GoogleModelListTier; q?: string } = {}): Promise<GoogleModelListAccount[]> {
+  const { data } = await apiClient.get<GoogleModelListAccount[]>("/admin/settings/google/model-lists/accounts", { params });
+  return data;
+}
+
+export async function syncGoogleModelList(params: { tier: GoogleModelListTier; account_id: number }): Promise<GoogleModelListSyncResult> {
+  const { data } = await apiClient.post<unknown>("/admin/settings/google/model-lists/sync", params);
+  const settings = parseGoogleSettingsResponse(data);
+  const warnings = (data as Record<string, unknown>).model_sync_warnings;
+  if (warnings == null) return settings;
+  if (!Array.isArray(warnings)) throw new Error("Invalid Google model sync warnings");
+  return { ...settings, model_sync_warnings: warnings.map((entry: unknown) => {
+    if (!entry || typeof entry !== "object" || typeof (entry as Record<string, unknown>).code !== "string") {
+      throw new Error("Invalid Google model sync warning");
+    }
+    const warning = entry as { code: string; count?: number };
+    return { code: warning.code, ...(Number.isSafeInteger(warning.count) && warning.count! >= 0 ? { count: warning.count } : {}) };
+  }) };
+}
+
+export interface GoogleQuotaBucket {
+  group_key: string;
+  window: string;
+  bucket_id: string;
+  display_name: string;
+  group_name: string;
+  group_description: string;
+  mappable: boolean;
+  warning?: string;
+}
+
+export async function fetchGoogleQuotaBuckets(params: { account_id: number }): Promise<{ buckets: GoogleQuotaBucket[] }> {
+  const { data } = await apiClient.post<{ buckets: GoogleQuotaBucket[] }>("/admin/settings/google/quota-buckets/fetch", params);
+  return data;
+}
+
+export async function getGoogleSettings(): Promise<GoogleSettings> {
+  const { data } = await apiClient.get<unknown>("/admin/settings/google");
+  return parseGoogleSettingsResponse(data);
+}
+
+export async function updateGoogleSettings(settings: GoogleSettingsUpdate): Promise<GoogleSettings> {
+  const { data } = await apiClient.put<unknown>("/admin/settings/google", settings);
+  return parseGoogleSettingsResponse(data);
+}
+
 export async function getOpenAISettings(): Promise<OpenAISettings> {
   const { data } = await apiClient.get<OpenAISettings>("/admin/settings/openai");
   return data;
@@ -2311,6 +2565,11 @@ export async function updateFireFlySettings(
 
 export const settingsAPI = {
   getSettings,
+  getGoogleSettings,
+  updateGoogleSettings,
+  getGoogleModelListAccounts,
+  syncGoogleModelList,
+  fetchGoogleQuotaBuckets,
   getOpenAISettings,
   getOpenAIStreamRectifierAdaptiveStatus,
   getOpenAIStreamRectifierAdaptiveModelStatuses,
