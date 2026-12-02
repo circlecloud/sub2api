@@ -1,5 +1,10 @@
+import { enableAutoUnmount, mount } from '@vue/test-utils'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import AccountActionMenu from '../AccountActionMenu.vue'
+
+enableAutoUnmount(afterEach)
+afterEach(() => vi.useRealTimers())
 
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
@@ -66,6 +71,55 @@ describe('admin/account/AccountActionMenu', () => {
     expect(wrapper.emitted('recover-state')?.[0]?.[0]).toMatchObject(account)
     expect(wrapper.emitted('close')).toHaveLength(1)
     wrapper.unmount()
+  })
+
+  const intelligenceModel = (patch: Record<string, unknown> = {}) => ({
+    model: 'upstream', request_model: 'alias', blocked: true,
+    cooldown_until: modelLimit.rate_limit_reset_at, cooldown_reason: 'intelligence_degraded',
+     history: [], ...patch,
+  })
+  const intelligenceStatus = (patch: Record<string, unknown> = {}) => ({
+    engine: 'lm-detector', enabled: true, applicable: true, history_count: 5, models: [intelligenceModel(patch)],
+  })
+
+  it('有效降智模型冷却复用账号级恢复状态事件', async () => {
+    const account = { status: 'active', extra: { allow_overages: true }, intelligence_status: intelligenceStatus() }
+    const wrapper = mountMenu(account)
+    const button = wrapper.findAll('button').find(button => button.text().includes('admin.accounts.recoverState'))
+    expect(button).toBeTruthy()
+    await button!.trigger('click')
+    expect(wrapper.emitted('recover-state')).toEqual([[wrapper.props('account')]])
+    expect(wrapper.emitted('recover-state')?.[0]?.[0]).toMatchObject(account)
+    expect(wrapper.emitted('close')).toHaveLength(1)
+  })
+
+  it.each([
+    { blocked: false },
+    { cooldown_until: '2000-01-01T00:00:00Z' },
+    { cooldown_until: 'invalid-date' },
+    { cooldown_until: undefined },
+    { cooldown_reason: undefined },
+  ])('历史不匹配或降智冷却无效时不提供恢复项：%j', (patch) => {
+    const wrapper = mountMenu({
+      status: 'active', intelligence_status: intelligenceStatus({ ...patch, history: [{ engine: 'lm-detector', round_id: 'round', checked_at: '2026-01-01', request_model: 'alias', upstream_model: 'upstream', execution: { status: 'completed', completed_samples: 3, total_samples: 3, requests: 3 }, analysis: { status: 'scored', calibrated: true, valid_samples: 3, probability: null }, comparison: { status: 'mismatch' }, policy: { applied: false }, source: {} }] }),
+      extra: { model_rate_limits: {
+        'openai:intelligence:internal-scope-hash': { ...modelLimit, reason: 'intelligence_degraded' },
+        'openai:intelligence:legacy-scope': { ...modelLimit, reason: 'openai:intelligence:openai:intelligence:result:v2:legacy' },
+      } },
+    })
+    expect(wrapper.text()).not.toContain('admin.accounts.recoverState')
+  })
+
+  it('降智冷却到期后移除恢复入口，普通冷却仍可恢复', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
+    vi.setSystemTime(new Date('2026-11-01T00:00:00Z'))
+    const account = { status: 'active', intelligence_status: intelligenceStatus({ cooldown_until: '2026-11-01T00:00:02Z' }) }
+    const wrapper = mountMenu(account)
+    expect(wrapper.text()).toContain('admin.accounts.recoverState')
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(wrapper.text()).not.toContain('admin.accounts.recoverState')
+    await wrapper.setProps({ account: { ...wrapper.props('account')!, extra: { model_rate_limits: { ordinary: modelLimit } } } })
+    expect(wrapper.text()).toContain('admin.accounts.recoverState')
   })
 
   it('emits privacy setting for OpenAI Web accounts', async () => {

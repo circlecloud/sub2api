@@ -22,6 +22,15 @@ async function open() {
   await w.setProps({ show: true }); return w
 }
 describe('temporary unschedulable status requests', () => {
+  it.each(['pending', 'confirmed'])('shows lm-detector %s phase and existing threshold evidence', async phase => {
+    const value = active('condition restriction')
+    mocks.getTempUnschedulableStatus.mockResolvedValueOnce({ ...value, state: { ...value.state, source: 'lm-detector', task_id: 'condition-task', phase, trigger_count: 1, trigger_threshold: 1, trigger_window_minutes: 5 } })
+    const wrapper = await open(); await flushPromises()
+    expect(wrapper.get('[data-testid="temp-unsched-lm-phase"]').text()).toBe(`admin.accounts.tempUnschedulable.${phase === 'pending' ? 'lmPending' : 'lmConfirmed'}`)
+    expect(wrapper.get('[data-testid="temp-unsched-trigger-evidence"]').text()).toBe('admin.accounts.tempUnschedulable.multipleErrorTrigger')
+    expect(wrapper.text()).not.toContain('condition-task')
+  })
+
   it('does not let a late response replace the next account status', async () => {
     const old = deferred()
     mocks.getTempUnschedulableStatus.mockReturnValueOnce(old.promise).mockResolvedValueOnce(active('current-error'))

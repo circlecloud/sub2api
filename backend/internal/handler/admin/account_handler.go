@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
 	"net/http"
@@ -438,6 +439,7 @@ func (h *AccountHandler) buildAccountResponseWithRuntime(ctx context.Context, ac
 	if account == nil {
 		return item, nil
 	}
+	item.Account.IntelligenceStatus = service.BuildIntelligenceStatuses(ctx, h.settingService, h.intelligenceStore, []*service.Account{account})[account.ID]
 
 	if h.concurrencyService != nil {
 		if counts, err := h.concurrencyService.GetAccountConcurrencyBatch(ctx, []int64{account.SchedulingAccountID()}); err == nil {
@@ -1042,6 +1044,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 				accountResponse.GroupIDs = filterSimpleModeGroupIDs(accountResponse.GroupIDs, simpleModeCompositeServiceGroupIDs(acc))
 			}
 		}
+		accountResponse.IntelligenceStatus = intelligenceStatuses[acc.ID]
 		item := AccountWithConcurrency{
 			Account:            accountResponse,
 			simpleMode:         h.isSimpleMode(),

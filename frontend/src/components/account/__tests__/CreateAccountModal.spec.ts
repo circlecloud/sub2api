@@ -92,6 +92,16 @@ vi.mock('@/api/admin/settings', async () => ({
   getOpenAISettings: vi.fn().mockResolvedValue({
     openai_intelligence_detection: { engine: 'lm-detector', enabled: false, rules: [] },
   }),
+  getIntelligenceBank: vi.fn<typeof import('@/api/admin/settings').getIntelligenceBank>().mockResolvedValue({
+    engine: 'lm-detector',
+    configured: false,
+    models: [],
+    hash: '',
+    activation_revision: '',
+    available: false,
+    source: '',
+    auto_update_enabled: false,
+  }),
 }))
 
 vi.mock('@/api/admin/accounts', () => ({
@@ -279,6 +289,26 @@ async function openCodexImportStep(toggleClicks = 0) {
 }
 
 describe('CreateAccountModal OpenAI long-context billing', () => {
+  it('creates a Claude account with its lm-detector detection policy', async () => {
+    const wrapper = mountModal()
+    try {
+      createAccountMock.mockResolvedValueOnce({ id: 71 })
+      await selectButtonByText(wrapper, 'admin.accounts.claudeConsole')
+      await flushPromises()
+      await wrapper.get('form#create-account-form input[type="text"]').setValue('Claude detector')
+      await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key')
+      const detectionMode = wrapper.getComponent('[data-testid="intelligence-account-mode"]')
+      expect(detectionMode.props('disabled')).toBe(false)
+      detectionMode.vm.$emit('update:modelValue', 'disabled')
+      await flushPromises()
+      await wrapper.get('form#create-account-form').trigger('submit.prevent'); await flushPromises()
+      const key = 'intelligence_detection_lm_detector_config'
+      const other = 'unrelated_config'
+      expect(createAccountMock.mock.calls[0][0]).toMatchObject({ platform: 'anthropic', extra: { [key]: { mode: 'disabled' } } })
+      expect(createAccountMock.mock.calls[0][0].extra).not.toHaveProperty(other)
+    } finally { wrapper.unmount() }
+  })
+
   it('creates Antigravity accounts with inherited models until a model is selected', async () => {
     const wrapper = await submitAntigravityUpstreamAccount()
     expect(getGoogleSettings).toHaveBeenCalledTimes(1)
@@ -478,6 +508,36 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     wrapper.unmount()
   })
 
+  it('creates accounts with inherited detection until a policy is configured', async () => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI'); await flushPromises()
+    expect(wrapper.find('[data-testid="intelligence-account-settings"]').exists()).toBe(true)
+    expect(wrapper.getComponent('[data-testid="intelligence-account-mode"]').props('modelValue')).toBe('inherit')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Fingerprint draft')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent'); await flushPromises()
+    await wrapper.get('[data-testid="import-codex-session"]').trigger('click'); await flushPromises()
+    expect(importCodexSessionMock.mock.calls[0][0].extra).not.toHaveProperty('intelligence_detection_lm_detector_config')
+    await wrapper.setProps({ show: false }); await wrapper.setProps({ show: true })
+    await selectButtonByText(wrapper, 'OpenAI'); await flushPromises()
+    expect(wrapper.find('[data-testid="intelligence-account-settings"]').exists()).toBe(true)
+    expect(wrapper.getComponent('[data-testid="intelligence-account-mode"]').props('modelValue')).toBe('inherit')
+    wrapper.unmount()
+  })
+  it.each(['oauth', 'apikey'] as const)('restores inherited detection configuration for OpenAI %s after reopening', async type => {
+    const wrapper = mountModal([], [{ id: 17, name: 'pool', protocol: 'pool', status: 'active' }])
+    for (const reopened of [false, true]) {
+      if (reopened) {
+        await wrapper.setProps({ show: false })
+        await wrapper.setProps({ show: true })
+      }
+      await selectButtonByText(wrapper, 'OpenAI')
+      if (type === 'apikey') await selectButtonByText(wrapper, 'API Key')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="intelligence-account-settings"]').exists()).toBe(true)
+      expect(wrapper.getComponent('[data-testid="intelligence-account-mode"]').props('modelValue')).toBe('inherit')
+    }
+    wrapper.unmount()
+  })
   beforeEach(() => {
     authIsSimpleMode.value = true
     createAccountMock.mockReset().mockResolvedValue({ id: 42, platform: 'openai', type: 'apikey' })

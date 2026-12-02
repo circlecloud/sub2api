@@ -159,6 +159,21 @@ func resolveGeminiThinkingVariant(account *Account, requestedModel string, body 
 // 调用方负责按自身协议推导 preferred 档位（Gemini 原生读 generationConfig.thinkingConfig，
 // Claude/OpenAI 兼容层读 thinking.budget_tokens），此处只做映射查找与降级。
 func resolveGeminiThinkingVariantForLevel(account *Account, requestedModel string, preferred string) (string, bool) {
+	if preferred == "" {
+		preferred = "high"
+	}
+	order := []string{preferred}
+	for _, level := range []string{"high", "medium", "low", "tiered"} {
+		if level != preferred {
+			order = append(order, level)
+		}
+	}
+	return resolveGeminiThinkingVariantInOrder(account, requestedModel, order)
+}
+
+// resolveGeminiThinkingVariantInOrder shares whitelist and alias handling while
+// leaving each caller's default thinking policy independent.
+func resolveGeminiThinkingVariantInOrder(account *Account, requestedModel string, order []string) (string, bool) {
 	if account == nil {
 		return "", false
 	}
@@ -181,15 +196,6 @@ func resolveGeminiThinkingVariantForLevel(account *Account, requestedModel strin
 		return "", false
 	}
 
-	if preferred == "" {
-		preferred = "high"
-	}
-	order := []string{preferred}
-	for _, level := range []string{"high", "medium", "low", "tiered"} {
-		if level != preferred {
-			order = append(order, level)
-		}
-	}
 	for _, level := range order {
 		candidate := model + "-" + level
 		var (

@@ -16,6 +16,7 @@ import (
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
@@ -27,6 +28,15 @@ func (s *adminServiceImpl) ListAccounts(ctx context.Context, page, pageSize int,
 		if err := s.ValidateAccountGroupBindings(ctx, []int64{groupID}); err != nil {
 			return nil, 0, err
 		}
+type bulkUpdateResolvedTargetsContextKey struct{}
+
+type accountBulkFilterUpdater interface {
+	BulkUpdateByFilter(ctx context.Context, filter AccountBulkFilter, updates AccountBulkUpdate) (int64, error)
+}
+
+type accountBatchGroupBinder interface {
+	BindGroupsBatch(ctx context.Context, accountIDs []int64, groupIDs []int64) error
+}
 
 // Account management implementations
 	}
@@ -160,12 +170,17 @@ var duplicateAccountDiscardedExtraKeys = map[string]struct{}{
 }
 
 func duplicateAccountExtra(value map[string]any) (map[string]any, error) {
-	cloned, err := cloneAccountJSONMap(value)
+	cloned, err := cloneAccountJSONMap(PortableIntelligenceAccountExtra(value))
 	if err != nil {
 		return nil, err
 	}
 	for key := range duplicateAccountDiscardedExtraKeys {
 		delete(cloned, key)
+	}
+	for _, key := range []string{IntelligenceDetectionLMDetectorConfigExtraKey} {
+		if config, ok := cloned[key].(map[string]any); ok {
+			delete(config, "activation_revision")
+		}
 	}
 	return cloned, nil
 }
@@ -418,6 +433,49 @@ func normalizeOpenAILongContextBillingUpdateExtra(account *Account, input *Updat
 
 // Grok media eligibility helpers live in account_grok_media_eligibility.go.
 
+// ValidateOpenAIImagesEditsTextAsImageExtra rejects malformed new writes and unsupported opt-ins.
+func ValidateOpenAIImagesEditsTextAsImageExtra(platform, accountType string, extra map[string]any) error {
+	raw, exists := extra[openAIImagesEditsTextAsImageKey]
+	if !exists {
+		return nil
+	}
+	enabled, ok := raw.(bool)
+	if !ok {
+		return infraerrors.BadRequest("OPENAI_IMAGES_EDITS_TEXT_AS_IMAGE_INVALID", "openai_images_edits_text_as_image must be a boolean")
+	}
+	if enabled && (platform != PlatformOpenAI || accountType != AccountTypeAPIKey) {
+		return infraerrors.BadRequest("OPENAI_IMAGES_EDITS_TEXT_AS_IMAGE_UNSUPPORTED", "openai_images_edits_text_as_image can only be enabled for OpenAI API key accounts")
+	}
+	return nil
+}
+
+// ValidateOpenAIImagesEditsTextAsImageAccount validates a complete account configuration.
+func ValidateOpenAIImagesEditsTextAsImageAccount(account *Account) error {
+	if err := ValidateOpenAIImagesEditsTextAsImageExtra(account.Platform, account.Type, account.Extra); err != nil {
+		return err
+	}
+	if enabled, _ := account.Extra[openAIImagesEditsTextAsImageKey].(bool); enabled && !account.SupportsOpenAIImagesEditsTextAsImage() {
+		return infraerrors.BadRequest("OPENAI_IMAGES_EDITS_TEXT_AS_IMAGE_UNSUPPORTED", "openai_images_edits_text_as_image requires Images Edits, Seedream or native Responses capability (including Responses mode and support settings)")
+	}
+	return nil
+}
+
+// normalizeImagesEditsTextAsImageUpdate checks the final state, but only treats
+// the actual patch as an explicit opt-in. Never mutate a caller's shared map.
+func normalizeImagesEditsTextAsImageUpdate(account *Account, requested map[string]any) error {
+	if err := ValidateOpenAIImagesEditsTextAsImageExtra(account.Platform, account.Type, requested); err != nil {
+		return err
+	}
+	if enabled, _ := requested[openAIImagesEditsTextAsImageKey].(bool); enabled {
+		return ValidateOpenAIImagesEditsTextAsImageAccount(account)
+	}
+	if enabled, _ := account.Extra[openAIImagesEditsTextAsImageKey].(bool); enabled && !account.SupportsOpenAIImagesEditsTextAsImage() {
+		account.Extra = maps.Clone(account.Extra)
+		account.Extra[openAIImagesEditsTextAsImageKey] = false
+	}
+	return nil
+}
+
 // ResolveOpenAIAccountCreateName defaults a blank new OpenAI account name to its known email.
 // Existing accounts must not use this helper when refreshing credentials.
 func ResolveOpenAIAccountCreateName(platform, name string, credentials, extra map[string]any) string {
@@ -439,6 +497,11 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 		return nil, errors.New("typesafe accounts only support apikey credentials")
 	}
 	if err := validateSeedreamAccountCredentials(&Account{Platform: input.Platform, Type: input.Type, Credentials: input.Credentials}, input.Credentials); err != nil {
+		return nil, err
+	}
+	accountExtra = IntelligenceAccountCanonicalView(&Account{Extra: accountExtra}).Extra
+	accountExtra, err := normalizeIntelligenceAccountPolicyExtra(nil, accountExtra, accountExtra)
+	if err != nil {
 		return nil, err
 	}
 	if err := ValidateOpenAIImagesEditsTextAsImageAccount(&Account{Platform: input.Platform, Type: input.Type, Credentials: input.Credentials, Extra: accountExtra}); err != nil {
@@ -517,6 +580,28 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 		account.LoadFactor = input.LoadFactor
 	}
 	return account, nil
+}
+
+func (s *adminServiceImpl) ensureAccountProxyPoolAssignmentBestEffort(ctx context.Context, operation string, account *Account) {
+	if s == nil || s.proxyResolver == nil || account == nil {
+		return
+	}
+	if _, handled := account.EffectiveProxyPoolConfig(); !handled {
+		return
+	}
+	if _, err := s.proxyResolver.EnsureAccountProxyPoolAssignment(ctx, account); err != nil {
+		proxyID := int64(0)
+		if account.Proxy != nil {
+			proxyID = account.Proxy.ID
+		}
+		slog.Warn("admin account proxy pool assignment ensure failed",
+			"operation", operation,
+			"account_id", account.ID,
+			"binding_account_id", account.ProxyPoolBindingAccountID(),
+			"proxy_id", proxyID,
+			"error", err,
+		)
+	}
 }
 
 func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccountInput) (*Account, error) {
@@ -1612,6 +1697,10 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	}
 	// Guard the caller's Extra, not the typed proxy patch synthesized below.
 	callerExtra := maps.Clone(input.Extra)
+	if err := validateIntelligenceAccountPolicyPatch(callerExtra); err != nil {
+		return nil, err
+	}
+	_, intelligencePolicySelected := callerExtra[IntelligenceDetectionLMDetectorConfigExtraKey]
 	inputCopy := *input
 	input = &inputCopy
 	input.Extra = maps.Clone(input.Extra)
@@ -2231,6 +2320,24 @@ func upstreamBillingProbeIdentity(account *Account) map[string]any {
 		}
 	}
 	return identity
+}
+
+func isFilterOnlySchedulableBulkUpdate(input *BulkUpdateAccountsInput) bool {
+	if input == nil || input.Filters == nil || len(input.AccountIDs) > 0 || input.Schedulable == nil || input.GroupIDs != nil {
+		return false
+	}
+	return input.Name == "" &&
+		input.ProxyID == nil &&
+		input.ProxyPoolConfig == nil &&
+		input.Concurrency == nil &&
+		input.Priority == nil &&
+		input.RateMultiplier == nil &&
+		input.LoadFactor == nil &&
+		input.Status == "" &&
+		input.ExpiresAt == nil &&
+		input.AutoPauseOnExpired == nil &&
+		len(input.Credentials) == 0 &&
+		len(input.Extra) == 0
 }
 
 func (s *adminServiceImpl) resolveBulkUpdateTargetIDs(ctx context.Context, filters *BulkUpdateAccountFilters) ([]int64, error) {

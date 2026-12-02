@@ -1403,6 +1403,14 @@ export interface TempUnschedulableRule {
   scope?: TempUnschedulableScope
 }
 
+export interface IntelligenceConditionRule extends Omit<TempUnschedulableRule, 'description' | 'scope'> {
+  scope: TempUnschedulableScope
+  window_minutes: number
+  threshold: number
+  on_trigger: 'continue' | 'pause'
+  description?: string
+}
+
 export interface TempUnschedulableState {
   until_unix: number
   triggered_at_unix: number
@@ -1415,6 +1423,9 @@ export interface TempUnschedulableState {
   trigger_count?: number
   trigger_threshold?: number
   trigger_window_minutes?: number
+  source?: string
+  task_id?: string
+  phase?: 'pending' | 'confirmed'
 }
 
 export interface TempUnschedulableStatus {
@@ -1626,7 +1637,181 @@ export interface AccountProxyPoolAssignment {
   proxy_concurrency_slots?: ProxyPoolConcurrencySlot[]
 }
 
+export type IntelligenceEngine = 'lm-detector'
+export type IntelligenceResult = LMDetectorResult
+
+export interface LMDetectorSample {
+  index: number
+  prompt: string
+  answer: string
+  status: string
+  valid: boolean
+  reason?: string
+  target_count?: number
+  expected_count?: number | null
+  received_count?: number | null
+  completion?: string
+}
+export interface LMDetectorResult {
+  engine: 'lm-detector'
+  evidence_key?: string
+  round_id: string
+  checked_at: string
+  request_model: string
+  upstream_model: string
+  require_compact?: boolean
+  response_model?: string
+  expected_model_id?: string
+  prediction?: string
+  execution: { status: string; reason?: string; completed_samples: number; total_samples: number; requests: number }
+  analysis: { status: 'scored' | 'partial' | 'unscorable' | 'not_model'; calibrated: boolean; valid_samples: number; probability_status?: string; probability: number | null; candidates?: Array<{ model_id: string; model_name?: string; rank: number; score: number; probability: number | null }> }
+  comparison: { status: 'match' | 'mismatch' | 'prediction_only' | 'unknown'; mismatch_action?: 'block' | 'warn' }
+  policy: { applied: boolean; reason?: string; cooldown_until?: string; linked_cooldown_applied?: boolean }
+  source: { sdk_version?: string; engine_commit?: string; bank_hash?: string; built_at?: string; source?: string; [key: string]: unknown }
+  samples?: LMDetectorSample[]
+  duration_ms?: number
+  request_parameters?: Record<string, unknown>
+  usage?: { input_tokens: number; output_tokens: number; total_tokens: number }
+  total_cost?: number | null
+}
+export type LMDetectorModel = IntelligenceModelStatus & { history: LMDetectorResult[] }
+
+
+// Short-lived task output only; never persist prompts or answers with probe history.
+export interface IntelligenceTestSample {
+  expected_count?: number | null
+  received_count?: number | null
+  completion?: string
+  index: number
+  prompt: string
+  answer: string
+  status: 'completed' | 'failed'
+  valid: boolean
+  reason?: string
+}
+export interface IntelligenceTestStart {
+  mapping_warning?: string
+  account_id: number
+  request_model: string
+  upstream_model: string
+  expected_model_id: string
+  mode: string
+  total: number
+}
+export interface IntelligenceTaskSnapshot extends Omit<IntelligenceTestStart, 'total'> {
+  engine: IntelligenceEngine
+  linked_group_id?: string
+  linked_request_model?: string
+  trigger_request_model?: string
+  next_allowed_at?: string
+  reused?: boolean
+  snapshot_expired?: boolean
+  task_id: string
+  version: number
+  source: 'manual' | 'background' | 'condition'
+  total: number
+  status: 'running' | 'completed' | 'cancelled' | 'failed'
+  samples: Array<Omit<IntelligenceTestSample, 'status'> & { status: 'queued' | 'pending' | 'running' | 'completed' | 'failed'; truncated?: boolean }>
+  result?: IntelligenceManualResult
+  saved: boolean
+  discarded?: boolean
+  reason?: string
+  truncated?: boolean
+  started_at: string
+  updated_at: string
+}
+export interface IntelligenceManualResult {
+  result?: IntelligenceResult
+  discarded?: boolean
+  saved: boolean
+  reason?: string
+}
+export type IntelligenceTestEvent =
+  | { event: 'snapshot'; data: IntelligenceTaskSnapshot }
+  | { event: 'observation_error'; data: { reason: string } }
+  | { event: 'start'; data: IntelligenceTestStart }
+  | { event: 'progress'; data: { index: number; total: number; prompt: string; delta?: string; status?: 'pending' | 'running'; expected_count?: number | null; received_count?: number | null } }
+  | { event: 'sample'; data: IntelligenceTestSample }
+  | { event: 'result'; data: IntelligenceManualResult }
+  | { event: 'done'; data: IntelligenceManualResult }
+
+export interface IntelligenceLinkedPeriod {
+  group_id: string
+  task_id: string
+  source: IntelligenceTaskSnapshot['source']
+  trigger_request_model: string
+  request_model: string
+  upstream_model: string
+  status: IntelligenceTaskSnapshot['status']
+  reason?: string
+  started_at: string
+  next_allowed_at: string
+  config_valid: boolean
+}
+export type IntelligenceSchedulingState = 'normal' | 'observation' | 'blocked' | 'unknown'
+
+export interface IntelligenceLinkedSource {
+  paused_reason?: string
+  group_id: string
+  request_model: string
+  upstream_model: string
+  is_member: boolean
+  blocked: boolean
+  scheduling_state?: IntelligenceSchedulingState
+  cooldown_until?: string
+  cooldown_reason?: string
+  latest?: LMDetectorResult
+  latest_attempt?: LMDetectorResult
+  latest_available: boolean
+  latest_attempt_available: boolean
+  period?: IntelligenceLinkedPeriod
+}
+
+export interface IntelligenceModelStatus {
+  linked_sources?: IntelligenceLinkedSource[]
+  mapping_warning?: string
+  task_id?: string
+  task_source?: 'manual' | 'background' | 'condition'
+  task_request_model?: string
+  task_upstream_model?: string
+  running?: boolean
+  running_until?: string
+  cooldown_until?: string
+  cooldown_reason?: 'intelligence_degraded'
+  mode?: 'observe' | 'enable' | 'disabled'
+  request_model?: string
+  require_compact?: boolean
+  evidence_key?: string
+  expected_model_id?: string
+  model: string
+  blocked: boolean
+  scheduling_state?: IntelligenceSchedulingState
+  last_attempt_at?: string
+  history: LMDetectorResult[]
+  latest?: LMDetectorResult
+  latest_available?: boolean
+  latest_attempt?: LMDetectorResult
+  latest_attempt_available?: boolean
+  paused_reason?: string
+}
+
+export interface IntelligenceStatus {
+  engine: IntelligenceEngine
+  supported_models?: string[]
+  history_available?: boolean
+  runtime_available?: boolean
+  mode?: string
+  mode_valid?: boolean
+  global_enabled?: boolean
+  global_default_enabled?: boolean
+  enabled: boolean
+  applicable: boolean
+  history_count: number
+  models: IntelligenceModelStatus[]
+}
+
 export interface Account {
+  intelligence_status?: IntelligenceStatus
   id: number
   name: string
   notes?: string | null
@@ -1658,8 +1843,10 @@ export interface Account {
     expires_at?: string
   }>
   // Extra fields including Codex usage, OpenAI compact capability, and model-level rate limits.
-  extra?: (CodexUsageSnapshot & OpenAICompactState & {
-    model_rate_limits?: Record<string, { rate_limited_at: string; rate_limit_reset_at: string }>
+  extra?: (CodexUsageSnapshot & OpenAICompactState & OpenAIResponsesState & {
+    intelligence_detection_lm_detector_config?: import('@/utils/openaiIntelligenceDetection').IntelligenceAccountConfig | null
+    model_rate_limits?: Record<string, { rate_limited_at: string; rate_limit_reset_at: string; reason?: string }>
+    antigravity_request_mode?: AntigravityRequestMode | ''
     antigravity_credits_overages?: Record<string, { activated_at: string; active_until: string }>
     upstream_billing_probe_enabled?: boolean
     upstream_billing_group_sync_enabled?: boolean

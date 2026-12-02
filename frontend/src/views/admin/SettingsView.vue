@@ -6561,6 +6561,15 @@
         </div>
         <!-- /Tab: Kiro -->
 
+        <!-- Tab: Intelligence -->
+        <div v-show="activeTab === 'intelligence'" id="settings-panel-intelligence" role="tabpanel" aria-labelledby="settings-tab-intelligence" class="space-y-6">
+          <SettingsIntelligenceDetection
+            ref="settingsIntelligenceDetectionRef"
+            :config="form.openai_intelligence_detection"
+            :suggested-models="intelligenceSuggestedModels"
+          />
+        </div>
+
         <!-- Tab: IDE Extension -->
         <div v-show="activeTab === 'ideExtension'" class="space-y-6">
           <SettingsIDEExtension ref="settingsIDEExtensionRef" />
@@ -9265,6 +9274,8 @@ import Toggle from "@/components/common/Toggle.vue";
 import ProxySelector from "@/components/common/ProxySelector.vue";
 import ImageUpload from "@/components/common/ImageUpload.vue";
 import SettingsOpenAIExtension from "@/views/admin/SettingsOpenAIExtension.vue";
+import SettingsIntelligenceDetection from "@/views/admin/SettingsIntelligenceDetection.vue";
+import { useGoogleSettingsStore } from "@/stores/googleSettings";
 import SettingsGoogleExtension from "@/views/admin/SettingsGoogleExtension.vue";
 import { normalizeExcelRetryTags } from "@/components/common/ExcelRetryTagsInput.vue";
 import {
@@ -9401,6 +9412,7 @@ const settingsTabs = [
     icon: "bolt" as const,
     platform: "kiro" as const,
   },
+  { key: "intelligence" as SettingsTab, icon: "sparkles" as const },
   { key: "ideExtension" as SettingsTab, icon: "terminal" as const },
   { key: "payment" as SettingsTab, icon: "creditCard" as const },
   { key: "email" as SettingsTab, icon: "mail" as const },
@@ -9499,6 +9511,8 @@ watch(activeTab, (tab) => {
 const settingsOpenAIExtensionRef = ref<InstanceType<
   typeof SettingsOpenAIExtension
 > | null>(null);
+const settingsIntelligenceDetectionRef = ref<InstanceType<typeof SettingsIntelligenceDetection> | null>(null);
+const googleSettingsStore = useGoogleSettingsStore();
 const openAIResponsesDeveloperPrefixModelOptions = computed(() => normalizeStringList([
   ...getModelsByPlatform("openai"),
   ...form.openai_free_model_ids,
@@ -9506,6 +9520,15 @@ const openAIResponsesDeveloperPrefixModelOptions = computed(() => normalizeStrin
   ...form.openai_excel_free_models,
   ...form.openai_excel_paid_models,
 ]));
+const intelligenceSuggestedModels = computed(() => [...new Set([
+  ...form.openai_free_model_ids,
+  ...form.openai_paid_model_ids,
+  ...form.openai_excel_free_models,
+  ...form.openai_excel_paid_models,
+  ...(googleSettingsStore.settings?.antigravity_model_ids ?? []),
+  ...(googleSettingsStore.settings?.antigravity_free_model_ids ?? []),
+  ...(googleSettingsStore.settings?.antigravity_paid_model_ids ?? []),
+])]);
 const settingsImageGenerationRef = ref<InstanceType<
   typeof SettingsImageGeneration
 > | null>(null);
@@ -12945,6 +12968,21 @@ async function saveSettings() {
       await saveOpenAISettings();
       return;
     }
+    if (activeTab.value === "intelligence") {
+      try {
+        settingsIntelligenceDetectionRef.value?.validate();
+      } catch (error: unknown) {
+        appStore.showError(error instanceof Error ? error.message : t("common.error"));
+        return;
+      }
+      const detection = intelligenceDetectionPayload(form.openai_intelligence_detection);
+      const updated = await adminAPI.settings.updateOpenAISettings({
+        openai_intelligence_detection: detection,
+      });
+      form.openai_intelligence_detection = normalizeIntelligenceDetection(updated.openai_intelligence_detection ?? detection);
+      appStore.showSuccess(t("admin.settings.settingsSaved"));
+      return;
+    }
     if (activeTab.value === "firefly") {
       await settingsImageGenerationRef.value?.saveImageSettings();
       return;
@@ -13600,8 +13638,12 @@ async function saveSettings() {
       appStore.showError(t("admin.settings.security.stepUpEnableRequiresTotp"));
       return;
     }
+    const status = (error as { response?: { status?: number }; status?: number })?.response?.status
+      ?? (error as { status?: number })?.status;
     appStore.showError(
-      extractApiErrorMessage(error, t("admin.settings.failedToSave")),
+      activeTab.value === "intelligence" && status === 413
+        ? t("admin.settings.openaiIntelligenceDetection.requestTooLarge")
+        : extractApiErrorMessage(error, t("admin.settings.failedToSave")),
     );
   } finally {
     saving.value = false;

@@ -62,6 +62,16 @@ func appendOpenAISettingsUpdates(updates map[string]string, settings *SystemSett
 	if err := appendOpenAIExcelSettingsUpdates(updates, settings); err != nil {
 		return err
 	}
+	intelligence, err := NormalizeOpenAIIntelligenceDetectionConfig(settings.OpenAIIntelligenceDetection)
+	if err != nil {
+		return err
+	}
+	intelligenceJSON, err := intelligenceStorageJSON(intelligence)
+	if err != nil {
+		return err
+	}
+	updates[SettingKeyOpenAIIntelligenceDetection] = string(intelligenceJSON)
+	updates[intelligenceEngineSettingsKey(intelligence.engine())] = string(intelligenceJSON)
 	if err := settings.OpenAIModelRouterBlock.Validate(); err != nil {
 		return err
 	}
@@ -174,6 +184,7 @@ func applyOpenAISettingsFromMap(result *SystemSettings, settings map[string]stri
 	result.OpenAIExcelTempUnschedulableRules = cloneOpenAIExcelTempUnschedulableRules(excel.TempUnschedulableRules)
 	result.OpenAIExcelBlankDeltaThreshold = excel.BlankDeltaThreshold
 	result.OpenAIExcelBlankDeltaAction = excel.BlankDeltaAction
+	result.OpenAIIntelligenceDetection = parseIntelligenceConfig(settings[SettingKeyOpenAIIntelligenceDetection])
 	result.OpenAIModelRouterBlock = OpenAIModelRouterBlockConfig{}.Clone()
 	if raw, exists := settings[SettingKeyOpenAIModelRouterBlock]; exists {
 		if err := json.Unmarshal([]byte(raw), &result.OpenAIModelRouterBlock); err != nil {
@@ -244,6 +255,7 @@ func copyOpenAISettings(target *SystemSettings, source *SystemSettings) {
 	if target == nil || source == nil {
 		return
 	}
+	target.OpenAIIntelligenceDetection = source.OpenAIIntelligenceDetection.Clone()
 	target.OpenAIModelRouterBlock = source.OpenAIModelRouterBlock.Clone()
 	target.EnableOpenAIStreamRectifier = source.EnableOpenAIStreamRectifier
 	target.EnableOpenAIStreamResponseHeaderRectifier = source.EnableOpenAIStreamResponseHeaderRectifier
@@ -450,7 +462,13 @@ func (s *SettingService) UpdateOpenAISettingsWithAdditionalUpdates(ctx context.C
 	if settings == nil {
 		return nil
 	}
+	callerSettings := settings
 	normalizedSettings := *settings
+	intelligence, err := s.prepareIntelligenceConfig(ctx, settings.OpenAIIntelligenceDetection)
+	if err != nil {
+		return err
+	}
+	normalizedSettings.OpenAIIntelligenceDetection = intelligence
 	adaptiveDefaults := defaultOpenAIStreamRectifierAdaptiveSettingsFromConfig(s.cfg)
 	normalizedSettings.OpenAIStreamRectifierAdaptiveSettings = normalizeOpenAIStreamRectifierAdaptiveSettingsWithDefaults(
 		normalizedSettings.OpenAIStreamRectifierAdaptiveSettings,
@@ -508,6 +526,7 @@ func (s *SettingService) UpdateOpenAISettingsWithAdditionalUpdates(ctx context.C
 	// shared batch snapshot instead of publishing a partially reconstructed list.
 	expireGatewayForwardingSettingsCache()
 	gatewayForwardingSF.Forget("gateway_forwarding")
+	callerSettings.OpenAIIntelligenceDetection = s.annotateIntelligenceAvailability(ctx, settings.OpenAIIntelligenceDetection)
 	return nil
 }
 

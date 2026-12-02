@@ -28,6 +28,7 @@ func (s *RateLimitService) tryExcelLocalTempUnschedulable(ctx context.Context, a
 	if s == nil || account == nil || !account.IsBasispointsExcelShadow() || status < 400 || status >= 600 {
 		return false
 	}
+	s.observeIntelligenceCondition(ctx, account, status, body, model)
 	for _, match := range matchTempUnschedulableRuleSet(s.tempUnschedulableRules(ctx, account), status, body) {
 		if match.rule.DurationMinutes <= 0 {
 			continue

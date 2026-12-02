@@ -28,16 +28,38 @@ func (s *OpenAIGatewayService) openAIResponsesTargetURL(account *Account) (strin
 	if account != nil && account.IsOpenAISiwc() {
 		return OpenAISiwcResponsesURL, nil
 	}
-	return normalized, nil
+	if (account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok) || IsOpenAIChatGPTCodexAccount(account) {
+		return chatgptCodexURL, nil
+	}
+	if account.Type == AccountTypeSetupToken && account.IsOpenAIOAuthLike() {
+		return chatgptCodexURL, nil
+	}
+	if account.Type == AccountTypeAPIKey {
+		baseURL := account.GetOpenAIBaseURL()
+		if account.UsesNativeCNResponses() && account.IsAdaptiveAPIProtocol() {
+			baseURL = account.GetCNProtocolBaseURL(APIProtocolResponses)
+		}
+		if baseURL != "" {
+			validatedURL, err := s.validateUpstreamBaseURL(baseURL)
+			if err != nil {
+				return "", err
+			}
+			return buildOpenAIResponsesURLForPlatform(account.Platform, validatedURL), nil
+		}
+	}
+	return openaiPlatformAPIURL, nil
 }
 
-// validateOutboundURL 按 security.url_allowlist 策略校验网关主动连接的出站 URL。
-func (s *OpenAIGatewayService) validateOutboundURL(raw string) (string, error) {
-	if s.cfg == nil {
-		return urlvalidator.ValidateURLFormat(raw, false)
+// buildOpenAIAuthenticatedRequest only constructs the outbound POST and auth.
+// Callers retain their own cancellation, identity and session/header policies.
+func (s *OpenAIGatewayService) buildOpenAIAuthenticatedRequest(ctx context.Context, account *Account, targetURL string, body []byte, token string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAI), http.MethodPost, targetURL, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
 	}
-	if !s.cfg.Security.URLAllowlist.Enabled {
-		return urlvalidator.ValidateURLFormat(raw, s.cfg.Security.URLAllowlist.AllowInsecureHTTP)
+	authHeaders, err := s.buildOpenAIAuthenticationHeaders(ctx, account, token)
+	if err != nil {
+		return nil, fmt.Errorf("build openai authentication headers: %w", err)
 	}
 	for key, values := range authHeaders {
 		for _, value := range values {

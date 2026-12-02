@@ -1427,6 +1427,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	if _, ok := openAIForwardModelFromContext(ctx); !ok {
 		ctx = WithOpenAIForwardModel(ctx, requestedModel, requireCompact)
 	}
+	ctx = s.withIntelligenceScheduling(ctx, OpenAIAccountScheduleRequest{GroupID: groupID, Platform: platform, SessionHash: sessionHash, RequestedModel: requestedModel, RequireCompact: requireCompact, RequiredCapability: requiredCapability})
 	if s != nil && s.proxyResolver != nil {
 		s.proxyResolver.RegisterAccountProxyPoolSession(ctx, sessionHash)
 	}

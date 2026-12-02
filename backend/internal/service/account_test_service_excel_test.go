@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proberequest"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -25,9 +26,59 @@ type excelTestHTTP struct {
 	do    func(*http.Request, string, int64, int) (*http.Response, error)
 }
 
+func (h *excelTestHTTP) Do(r *http.Request, p string, id int64, n int) (*http.Response, error) {
+	if proberequest.Enabled(r.Context()) {
+		if err := proberequest.Acquire(r.Context()); err != nil {
+			return nil, err
+		}
+	}
+	h.calls++
+	resp, err := h.do(r, p, id, n)
+	proberequest.ObserveResponse(r.Context(), resp)
+	return resp, err
+}
 func (h *excelTestHTTP) DoWithTLS(r *http.Request, p string, id int64, n int, _ *tlsfingerprint.Profile) (*http.Response, error) {
 	return h.Do(r, p, id, n)
 }
+func TestExcelTestHTTPProbeBudgetScopeCancellation(t *testing.T) {
+	for _, scoped := range []bool{false, true} {
+		for _, tls := range []bool{false, true} {
+			t.Run(fmt.Sprintf("scoped_%t/tls_%t", scoped, tls), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var budget *proberequest.Budget
+				if scoped {
+					ctx, budget = proberequest.WithBudget(ctx, 1)
+				}
+				cancel()
+				called := false
+				transport := &excelTestHTTP{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+					called = true
+					require.ErrorIs(t, req.Context().Err(), context.Canceled)
+					return nil, req.Context().Err()
+				}}
+				req := httptest.NewRequest(http.MethodGet, "https://probe.example/reference.png", nil).WithContext(ctx)
+				var err error
+				if tls {
+					_, err = transport.DoWithTLS(req, "", 1, 1, nil)
+				} else {
+					_, err = transport.Do(req, "", 1, 1)
+				}
+				require.ErrorIs(t, err, context.Canceled)
+				if scoped {
+					require.False(t, called)
+					require.Zero(t, transport.calls)
+					require.Zero(t, budget.Used())
+					require.Equal(t, 1, budget.Remaining())
+				} else {
+					require.True(t, called)
+					require.Equal(t, 1, transport.calls)
+				}
+			})
+		}
+	}
+}
+
 func excelTestParent() *Account {
 	return &Account{ID: 41, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 4, Credentials: map[string]any{"access_token": "parent-token", "chatgpt_account_id": "parent-account"}}
 }

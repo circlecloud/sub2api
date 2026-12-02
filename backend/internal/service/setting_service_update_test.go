@@ -31,6 +31,17 @@ func (s *settingUpdateRepoStub) Get(ctx context.Context, key string) (*Setting, 
 }
 
 func (s *settingUpdateRepoStub) GetValue(ctx context.Context, key string) (string, error) {
+	if err := s.getValueErrs[key]; err != nil {
+		return "", err
+	}
+	// Updates read the selected intelligence policy and may fall back to the independent LM configuration.
+	if s.allowGetValue || key == SettingKeyOpenAIIntelligenceDetection || key == intelligenceEngineSettingsKey(IntelligenceEngineLMDetector) {
+		value, ok := s.values[key]
+		if !ok {
+			return "", ErrSettingNotFound
+		}
+		return value, nil
+	}
 	panic("unexpected GetValue call")
 }
 
@@ -93,7 +104,11 @@ func (s *settingGetAllRepoStub) Get(ctx context.Context, key string) (*Setting, 
 }
 
 func (s *settingGetAllRepoStub) GetValue(ctx context.Context, key string) (string, error) {
-	panic("unexpected GetValue call")
+	value, ok := s.values[key]
+	if !ok {
+		return "", ErrSettingNotFound
+	}
+	return value, nil
 }
 
 func (s *settingGetAllRepoStub) Set(ctx context.Context, key, value string) error {
@@ -215,6 +230,39 @@ type defaultSubGroupReaderStub struct {
 	byID  map[int64]*Group
 	errBy map[int64]error
 	calls []int64
+}
+
+func TestSettingService_GetAllSettings_ReadsSelectedAndIndependentLMConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		values map[string]string
+		want   int
+	}{
+		{name: "defaults", want: 20},
+		{name: "selection", values: map[string]string{SettingKeyOpenAIIntelligenceDetection: `{"engine":"lm-detector","interval_minutes":30}`, intelligenceEngineSettingsKey(IntelligenceEngineLMDetector): `{"interval_minutes":40}`}, want: 30},
+		{name: "independent LM configuration", values: map[string]string{intelligenceEngineSettingsKey(IntelligenceEngineLMDetector): `{"interval_minutes":40}`}, want: 40},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := NewSettingService(&settingGetAllRepoStub{values: tc.values}, &config.Config{})
+			settings, err := svc.GetAllSettings(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, IntelligenceEngineLMDetector, settings.OpenAIIntelligenceDetection.Engine)
+			require.Equal(t, tc.want, settings.OpenAIIntelligenceDetection.IntervalMinutes)
+		})
+	}
+}
+
+func TestSettingService_UpdateSettings_PropagatesIntelligenceReadErrors(t *testing.T) {
+	for _, key := range []string{SettingKeyOpenAIIntelligenceDetection, intelligenceEngineSettingsKey(IntelligenceEngineLMDetector)} {
+		t.Run(key, func(t *testing.T) {
+			readErr := errors.New("intelligence setting read unavailable")
+			repo := &settingUpdateRepoStub{getValueErrs: map[string]error{key: readErr}}
+			svc := NewSettingService(repo, &config.Config{})
+			err := svc.UpdateSettings(context.Background(), &SystemSettings{})
+			require.ErrorIs(t, err, readErr)
+			require.Nil(t, repo.updates)
+		})
+	}
 }
 
 func TestSettingService_AffiliateAdminRechargeSetting(t *testing.T) {

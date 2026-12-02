@@ -60,6 +60,32 @@ describe('model tag keyboard navigation', () => {
     expect(wrapper.emitted('update:models')).toBeUndefined()
   })
 
+  it.each([
+    { name: 'empty candidates', suggestedModels: [], suggestionsLoading: false, value: 'pending' },
+    { name: 'unavailable candidates', suggestedModels: undefined, suggestionsLoading: false, value: 'pending' },
+    { name: 'loading candidates', suggestedModels: ['allowed'], suggestionsLoading: true, value: 'allowed' },
+    { name: 'invalid model', suggestedModels: ['allowed'], suggestionsLoading: false, value: 'other' },
+    { name: 'search prefix', suggestedModels: ['allowed'], suggestionsLoading: false, value: 'allow' },
+  ])('allows Tab and Shift+Tab with $name', async ({ suggestedModels, suggestionsLoading, value }) => {
+    const wrapper = mount(ModelTagInput, { props: { models: [], restrictToSuggestions: true, suggestedModels, suggestionsLoading } })
+    const input = wrapper.get('input')
+    await input.setValue(value)
+    for (const shift of [false, true]) {
+      expect(pressTab(input.element, shift).defaultPrevented).toBe(false)
+    }
+    expect(wrapper.emitted('update:models')).toBeUndefined()
+  })
+
+  it('commits an exact allowed candidate with Tab', async () => {
+    const wrapper = mount(ModelTagInput, { props: { models: [], restrictToSuggestions: true, suggestedModels: ['allowed'] } })
+    const input = wrapper.get('input')
+    await input.setValue('allowed')
+    expect(pressTab(input.element).defaultPrevented).toBe(true)
+    await nextTick()
+    expect(wrapper.emitted('update:models')).toEqual([[['allowed']]])
+    expect(pressTab(input.element).defaultPrevented).toBe(false)
+  })
+
   it('exposes pending drafts and commits them without requiring blur', async () => {
     const wrapper = mount(ModelTagInput, { props: { models: ['Model'], inputId: 'model-tags' } })
     const input = wrapper.get('input')

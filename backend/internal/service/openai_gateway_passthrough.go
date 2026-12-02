@@ -1391,6 +1391,7 @@ func recordOpenAIStreamKeepaliveBytes(c *gin.Context, written int) {
 
 const (
 	openAIStreamAttemptOutputBoundaryKey = "openai_stream_attempt_output_boundary"
+	openAIStreamConditionEventKey        = "openai_stream_condition_event"
 	openAIIDEStreamEventBytesKey         = "openai_ide_stream_event_bytes"
 )
 
@@ -1406,6 +1407,10 @@ func RecordOpenAIIDEStreamEventBytes(c *gin.Context, written int) {
 }
 
 func beginOpenAIStreamAttemptOutput(c *gin.Context) {
+	if c != nil {
+		// Keep attempt state off the parent request context used by later retries.
+		c.Set(openAIStreamConditionEventKey, &intelligenceConditionEvent{})
+	}
 	if c != nil && c.Writer != nil {
 		boundary := -1
 		if written := c.GetInt(openAIIDEStreamEventBytesKey); written > 0 {
@@ -2195,6 +2200,55 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffects(
 	headers http.Header,
 	canonicalModel ...string,
 ) (int, bool) {
+	ctx := context.Background()
+	if c != nil && c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	if c != nil {
+		if event, ok := c.Get(openAIStreamConditionEventKey); ok {
+			ctx = context.WithValue(ctx, intelligenceConditionEventKey{}, event)
+		}
+	}
+	observationStatus := openAIStreamErrorStatusCode(payload, message)
+	if observationStatus < 400 || observationStatus > 599 {
+		// Invalid embedded statuses cannot hide a later valid status or the
+		// existing overload observation semantics.
+		observationStatus = 0
+		for _, path := range []string{"response.error.status_code", "response.error.status", "error.status_code", "error.status", "status_code", "status"} {
+			if code := int(gjson.GetBytes(payload, path).Int()); code >= 400 && code <= 599 {
+				observationStatus = code
+				break
+			}
+		}
+		if observationStatus == 0 && isOpenAIUpstreamCapacityShedEvent(payload) {
+			observationStatus = 529
+		}
+	}
+	return s.handleOpenAIStreamTerminalAccountSideEffectsContext(ctx, account, payload, message, headers, observationStatus, canonicalModel...)
+}
+
+func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffectsContext(
+	ctx context.Context,
+	account *Account,
+	payload []byte,
+	message string,
+	headers http.Header,
+	observationStatus int,
+	canonicalModel ...string,
+) (int, bool) {
+	stateCtx, cancel := openAIAccountStateContext(ctx)
+	defer cancel()
+	model := firstNonEmpty(canonicalModel...)
+	if s != nil && s.rateLimitService != nil && account != nil && account.Platform == PlatformOpenAI &&
+		isOpenAIUpstreamCapacityShedEvent(payload) {
+		if ShouldRetryProxyPoolSwitchFailover(account, observationStatus) {
+			if event, _ := stateCtx.Value(intelligenceConditionEventKey{}).(*intelligenceConditionEvent); event != nil {
+				event.seen.Store(true)
+			}
+		} else {
+			s.rateLimitService.observeIntelligenceCondition(stateCtx, account, observationStatus, openAICapacityShedRuleBody(payload), model)
+		}
+	}
 	statusCode := openAIStreamFailureStatus(payload, message)
 	if statusCode == http.StatusServiceUnavailable && (account == nil || account.Platform != PlatformOpenAI) {
 		return statusCode, false
@@ -2206,11 +2260,6 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffects(
 		}
 		fallthrough
 	case http.StatusUnauthorized, http.StatusTooManyRequests, http.StatusServiceUnavailable, 529:
-		ctx := context.Background()
-		if c != nil && c.Request != nil {
-			ctx = c.Request.Context()
-		}
-		model := firstNonEmpty(canonicalModel...)
 		if model == "" {
 			model = firstNonEmpty(gjson.GetBytes(payload, "model").String(), gjson.GetBytes(payload, "response.model").String())
 		}
@@ -2220,7 +2269,7 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffects(
 			// 只有 OAuth/SetupToken 的 Spark 配额 429 才需要保留 headers 读取明确的 5h/7d reset。
 			accountHeaders = openAIWSSemantic429Headers(account, model, headers)
 		}
-		return statusCode, s.handleOpenAIAccountUpstreamError(ctx, account, statusCode, accountHeaders, payload, model)
+		return statusCode, s.handleOpenAIAccountUpstreamError(stateCtx, account, statusCode, accountHeaders, payload, model)
 	default:
 		return statusCode, false
 	}

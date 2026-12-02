@@ -82,7 +82,7 @@ func (s *failingAuthSourceSettingsRepoStub) Get(ctx context.Context, key string)
 }
 
 func (s *failingAuthSourceSettingsRepoStub) GetValue(ctx context.Context, key string) (string, error) {
-	panic("unexpected GetValue call")
+	return s.values[key], nil
 }
 
 func (s *failingAuthSourceSettingsRepoStub) Set(ctx context.Context, key, value string) error {

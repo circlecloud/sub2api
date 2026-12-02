@@ -3363,6 +3363,7 @@
         </div>
       </div>
 
+      <IntelligenceDetectionFields v-if="isIntelligenceEligible(account)" v-model="intelligenceConfig" :account-id="account?.id" />
       <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <div>
           <label class="input-label">{{ t('common.status') }}</label>
@@ -4817,6 +4818,10 @@ const form = reactive({
 const selectedProxy = computed(() => props.proxies.find(proxy => proxy.id === form.proxy_id) ?? null)
 const excelFastBillingConfig = ref<ExcelFastBillingConfig | null>(null)
 const intelligenceConfig = ref<IntelligenceAccountConfig | null>(null)
+watch(activeIntelligenceEngine, () => {
+  const saved = props.account?.extra?.[intelligenceAccountConfigKey()]
+  intelligenceConfig.value = saved ? intelligenceAccountPayload(saved) : null
+})
 const currentProxyPoolAssignment = computed(() => {
   if (form.proxy_id !== props.account?.proxy_id) return null
   return props.account?.proxy_pool_assignment ?? null
@@ -5012,6 +5017,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   // Load mixed scheduling setting (only for antigravity accounts)
   mixedScheduling.value = false
   allowOverages.value = false
+  const savedIntelligenceConfig = newAccount.extra?.[intelligenceAccountConfigKey()]
+  intelligenceConfig.value = savedIntelligenceConfig ? intelligenceAccountPayload(savedIntelligenceConfig) : null
+  excelFastBillingConfig.value = normalizeExcelFastBilling(newAccount.credentials?.excel_fast_billing)
 	const extra = newAccount.extra as Record<string, unknown> | undefined
   upstreamRequestIdHeader.value = readUpstreamRequestIdHeader(extra)
   openAIImagesEditsTextAsImage.value = extra?.openai_images_edits_text_as_image === true
@@ -5965,6 +5973,11 @@ const normalizeConcurrency = () => {
 
 const handleSubmit = async () => {
   if (antigravityModelsPending.value) return
+  const intelligenceError = isIntelligenceEligible(props.account) && validateIntelligenceAccount(intelligenceConfig.value)
+  if (intelligenceError) {
+    appStore.showError(t(`admin.settings.openaiIntelligenceDetection.${intelligenceError}`))
+    return
+  }
 
   if (!props.account) return
   const accountID = props.account.id
@@ -6850,6 +6863,9 @@ const handleSubmit = async () => {
       } else {
         delete updatePayload.extra
       }
+    }
+    if (isIntelligenceEligible(props.account) && intelligenceConfig.value) {
+      updatePayload.extra = { ...(updatePayload.extra || (isShadow.value ? {} : props.account.extra) || {}), [intelligenceAccountConfigKey()]: intelligenceAccountPayload(intelligenceConfig.value) }
     }
     const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {
       await submitUpdateAccount(accountID, updatePayload)

@@ -540,7 +540,7 @@ func createTestPayload(modelID string, opts ...AccountTestOptions) (map[string]a
 		"metadata": map[string]string{
 			"user_id": sessionID,
 		},
-		"max_tokens": 1024,
+		"max_tokens": accountTestOutputTokens(firstAccountTestOptions(opts), 1024),
 		"stream":     true,
 	}
 	if !claude.RejectsTemperature(modelID) {
@@ -562,10 +562,14 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 	ctx := c.Request.Context()
 	testOpts := firstAccountTestOptions(opts)
 
-	// Get account
-	account, err := s.accountRepo.GetByID(ctx, accountID)
-	if err != nil {
-		return s.sendErrorAndEnd(c, "Account not found")
+	// Internal text probes retain the account snapshot accepted for their round.
+	account := testOpts.accountSnapshot
+	if account == nil {
+		var err error
+		account, err = s.accountRepo.GetByID(ctx, accountID)
+		if err != nil || account == nil {
+			return s.sendErrorAndEnd(c, "Account not found")
+		}
 	}
 	audit.platform = account.Platform
 	bindAccountTestPlatform(c, account)
@@ -3043,6 +3047,10 @@ func (s *AccountTestService) testAntigravityAccountConnection(c *gin.Context, ac
 	// 调用 AntigravityGatewayService.TestConnectionWithPrompt（复用协议转换逻辑）
 	result, err := s.antigravityGatewayService.TestConnectionWithPrompt(ctx, account, testModelID, prompt)
 	if err != nil {
+		var responseErr *antigravityTestResponseError
+		if errors.As(err, &responseErr) {
+			return s.sendAccountTestError(c, responseErr.code, err.Error())
+		}
 		return s.sendErrorAndEnd(c, err.Error())
 	}
 
@@ -3199,6 +3207,9 @@ func (s *AccountTestService) processGeminiStream(c *gin.Context, body io.Reader)
 		line, err := reader.ReadString('\n')
 		if err != nil {
 			if err == io.EOF {
+				if c.Request.Context().Value(intelligenceTextEventKey{}) != nil {
+					return s.sendErrorAndEnd(c, "missing_terminal")
+				}
 				s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
 				return nil
 			}
@@ -3327,6 +3338,9 @@ func (s *AccountTestService) processClaudeStream(c *gin.Context, body io.Reader)
 		line, err := reader.ReadString('\n')
 		if err != nil {
 			if err == io.EOF {
+				if c.Request.Context().Value(intelligenceTextEventKey{}) != nil {
+					return s.sendErrorAndEnd(c, "missing_terminal")
+				}
 				s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
 				return nil
 			}
@@ -5197,6 +5211,12 @@ func (s *AccountTestService) sendEvent(c *gin.Context, event TestEvent) {
 	}
 	event = withAccountTestDiagnostics(c, event)
 	event = withAccountTestAttachmentPrivacy(c, event)
+	if c.Request != nil {
+		if consume, _ := c.Request.Context().Value(intelligenceTextEventKey{}).(func(TestEvent)); consume != nil {
+			consume(event)
+			return
+		}
+	}
 	if event.Type == "error" {
 		c.Set(accountTestLastErrorKey, event)
 	}

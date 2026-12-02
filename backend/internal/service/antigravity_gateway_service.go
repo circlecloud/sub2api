@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proberequest"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
@@ -659,7 +660,7 @@ func prepareAntigravityGeminiTestRequest(model, prompt string, options AccountTe
 			},
 		},
 		"generationConfig": map[string]any{
-			"maxOutputTokens": antigravityTestMaxOutputTokens,
+			"maxOutputTokens": accountTestOutputTokens(options, antigravityTestMaxOutputTokens),
 		},
 		"toolConfig": map[string]any{
 			"functionCallingConfig": map[string]any{
@@ -708,7 +709,7 @@ func prepareAntigravityClaudeTestRequest(mappedModel, prompt string, options Acc
 				Content: json.RawMessage(content),
 			},
 		},
-		MaxTokens: antigravityTestMaxOutputTokens,
+		MaxTokens: accountTestOutputTokens(options, antigravityTestMaxOutputTokens),
 		Stream:    false,
 	}
 	return antigravity.TransformClaudeToGemini(claudeReq, projectID, mappedModel)
@@ -778,6 +779,7 @@ func extractContentFromSSEResponse(respBody []byte) (string, []TestConnectionIma
 			response = data
 		}
 		if response["error"] != nil {
+			return "", nil, &antigravityTestResponseError{code: "upstream_error", message: "上游响应包含错误事件"}
 		}
 		if feedback, ok := response["promptFeedback"].(map[string]any); ok {
 			if reason, ok := feedback["blockReason"].(string); ok && reason != "" {
@@ -827,7 +829,47 @@ func extractContentFromSSEResponse(respBody []byte) (string, []TestConnectionIma
 		}
 	}
 
-	return strings.Join(texts, ""), images
+	text := strings.Join(texts, "")
+	code := "missing_text"
+	switch {
+	case blockReason != "":
+		code = "model_blocked"
+	case finishReason == "MAX_TOKENS":
+		code = "output_tokens_exhausted"
+	case finishReason != "" && finishReason != "STOP":
+		code = "incomplete_output"
+	}
+	if strings.TrimSpace(text) == "" && len(images) == 0 {
+		message := "上游未返回可见文本或图片"
+		switch blockReason {
+		case "SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "IMAGE_SAFETY", "OTHER":
+			message += "（promptFeedback.blockReason: " + blockReason + "）"
+		case "":
+			switch finishReason {
+			case "STOP", "MAX_TOKENS", "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MALFORMED_FUNCTION_CALL", "IMAGE_SAFETY", "OTHER":
+				message += "（finishReason: " + finishReason + "）"
+			}
+		default:
+			message += "（请求被拦截）"
+		}
+		return "", nil, &antigravityTestResponseError{code: code, message: message}
+	}
+	// A numeric sample needs a completed answer, not merely a successful HTTP
+	// response or visible text before an unmarked EOF. Ordinary connectivity tests
+	// retain compatibility with providers that omit terminal metadata.
+	if firstAccountTestOptions(opts).requireCompleteResponse {
+		switch {
+		case blockReason != "":
+			return "", nil, &antigravityTestResponseError{code: code, message: "上游响应被模型策略拦截"}
+		case finishReason == "":
+			return "", nil, &antigravityTestResponseError{code: "missing_terminal", message: "上游响应缺少 finishReason 完成标记"}
+		case finishReason == "MAX_TOKENS":
+			return "", nil, &antigravityTestResponseError{code: code, message: "上游响应未完整完成（finishReason: MAX_TOKENS）"}
+		case finishReason != "STOP":
+			return "", nil, &antigravityTestResponseError{code: code, message: "上游响应未完整完成"}
+		}
+	}
+	return text, images, nil
 }
 
 // injectIdentityPatchToGeminiRequest 为 Gemini 格式请求注入身份提示词

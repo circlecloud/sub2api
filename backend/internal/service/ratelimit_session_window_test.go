@@ -17,6 +17,9 @@ type sessionWindowMockRepo struct {
 	sessionWindowCalls []swCall
 	updateExtraCalls   []ueCall
 	clearRateLimitIDs  []int64
+	modelRateLimits    map[string]any
+	allModelClears     int
+	transientClears    int
 }
 
 var _ AccountRepository = (*sessionWindowMockRepo)(nil)
@@ -52,6 +55,17 @@ func (m *sessionWindowMockRepo) ClearAntigravityQuotaScopes(_ context.Context, _
 	return nil
 }
 func (m *sessionWindowMockRepo) ClearModelRateLimits(_ context.Context, _ int64) error {
+	m.allModelClears++
+	clear(m.modelRateLimits)
+	return nil
+}
+func (m *sessionWindowMockRepo) ClearModelRateLimitsExceptIntelligence(_ context.Context, _ int64) error {
+	m.transientClears++
+	for scope := range m.modelRateLimits {
+		if !IsIntelligenceCooldownScope(scope) {
+			delete(m.modelRateLimits, scope)
+		}
+	}
 	return nil
 }
 
@@ -181,6 +195,41 @@ func (m *sessionWindowMockRepo) ListShadowsByParent(context.Context, int64) ([]*
 // newRateLimitServiceForTest creates a RateLimitService with the given mock repo.
 func newRateLimitServiceForTest(repo AccountRepository) *RateLimitService {
 	return &RateLimitService{accountRepo: repo}
+}
+
+func TestUpdateSessionWindow_OpenAIAnthropicAllowedPreservesIntelligence(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy_%t", legacy), func(t *testing.T) {
+			now, until := time.Now().UTC(), time.Now().UTC().Add(time.Hour)
+			account := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, UpstreamProtocol: APIProtocolAnthropic, RateLimitResetAt: &until, Extra: map[string]any{}}
+			target := IntelligenceTarget{AccountID: 42, RequestModel: "M", Model: "upstream-M", RuleDigest: "current"}
+			store := intelligenceConfiguredStore(t)
+			seedLMTestCooldown(t, store, IntelligenceAccountTarget{Target: target}, DefaultOpenAIIntelligenceDetectionConfig())
+			setAccountModelRateLimitSnapshot(account, "N", until, "429", now)
+			limits := account.Extra[modelRateLimitsKey].(map[string]any)
+
+			repo := &sessionWindowMockRepo{modelRateLimits: limits}
+			svc := newRateLimitServiceForTest(repo)
+			// This is the common response-window hook also called by native
+			// Anthropic forwarding for OpenAI API-key accounts after model N.
+			headers := http.Header{}
+			headers.Set("anthropic-ratelimit-unified-5h-status", "allowed")
+			svc.UpdateSessionWindow(context.Background(), account, headers)
+			if len(repo.clearRateLimitIDs) != 1 || repo.clearRateLimitIDs[0] != 42 {
+				t.Fatalf("ordinary account cooldown was not cleared: %v", repo.clearRateLimitIDs)
+			}
+			if repo.allModelClears != 0 || repo.transientClears != 1 {
+				t.Fatalf("unexpected clear path: all=%d transient=%d", repo.allModelClears, repo.transientClears)
+			}
+			if _, exists := limits["N"]; exists {
+				t.Fatal("ordinary model cooldown was not cleared")
+			}
+			if store.lmCooldown(context.Background(), target) == nil {
+				t.Fatal("model N recovery removed LM cooldown")
+			}
+
+		})
+	}
 }
 
 func TestUpdateSessionWindow_UsesResetHeader(t *testing.T) {

@@ -3,8 +3,104 @@
  * Handles AI platform account management for administrators
  */
 
-import { apiClient } from '../client'
-import type { OpenAIReferralRefreshResult, OpenAIReferralSendResult } from '@/types/openaiReferrals'
+import { apiClient, buildApiUrl } from '../client'
+import { ADMIN_UI_REQUEST_HEADER } from '@/api/adminUIRequest'
+import type { IntelligenceTestEvent } from '@/types'
+
+/** Streaming requests use the server's bounded deadline, not the JSON client's timeout. */
+export async function testIntelligence(id: number, requestModel: string, signal: AbortSignal, onEvent: (event: IntelligenceTestEvent) => void, upstreamModel?: string): Promise<void> {
+  return intelligenceStream(`/admin/accounts/${id}/intelligence/test`, signal, onEvent, { request_model: requestModel, ...(upstreamModel ? { upstream_model: upstreamModel } : {}) })
+}
+
+/** Observing or reconnecting never starts a paid detection. */
+export async function observeIntelligence(id: number, taskId: string, signal: AbortSignal, onEvent: (event: IntelligenceTestEvent) => void): Promise<void> {
+  return intelligenceStream(`/admin/accounts/${id}/intelligence/tasks/${encodeURIComponent(taskId)}/events`, signal, onEvent)
+}
+
+export async function cancelIntelligence(id: number, taskId: string): Promise<void> {
+  await apiClient.post(`/admin/accounts/${id}/intelligence/tasks/${encodeURIComponent(taskId)}/cancel`)
+}
+
+async function intelligenceStream(path: string, signal: AbortSignal, onEvent: (event: IntelligenceTestEvent) => void, body?: { request_model: string; upstream_model?: string }): Promise<void> {
+  const response = await fetch(buildApiUrl(path), {
+    method: body ? 'POST' : 'GET',
+    headers: { Authorization: `Bearer ${localStorage.getItem('auth_token')}`, 'Content-Type': 'application/json', [ADMIN_UI_REQUEST_HEADER]: '1' },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+    signal
+  })
+  if (signal.aborted) { await response.body?.cancel(); return }
+  if (!response.ok) {
+    let reason = 'request_failed'
+    try {
+      const payload = await response.json()
+      if (typeof payload?.reason === 'string') reason = payload.reason
+      else if (typeof payload?.code === 'string') reason = payload.code.toLowerCase()
+      else if (typeof payload?.error === 'string' && /^[a-z_]+$/.test(payload.error)) reason = payload.error
+    } catch { /* Never expose an upstream body as a diagnostic. */ }
+    throw new Error(reason)
+  }
+  const reader = response.body?.getReader()
+  if (!reader) throw new Error('stream_incomplete')
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let eventName = ''
+  let data: string[] = []
+  let completed = false
+  const dispatch = () => {
+    if (!data.length) { eventName = ''; return }
+    const name = eventName
+    const payload = data.join('\n')
+    eventName = ''; data = []
+    if (!['snapshot', 'observation_error', 'start', 'progress', 'sample', 'result', 'done'].includes(name)) return
+    let parsed: unknown
+    try { parsed = JSON.parse(payload) } catch { throw new Error('stream_incomplete') }
+    if (!parsed || typeof parsed !== 'object') throw new Error('stream_incomplete')
+    if (signal.aborted) return
+    const frame = parsed as { engine?: unknown; result?: { engine?: unknown; result?: { engine?: unknown } } }
+    if (name === 'snapshot' && frame.engine !== 'lm-detector') return
+    if (name === 'snapshot' && frame.result?.result && frame.result.result.engine !== 'lm-detector') {
+      frame.result = { ...frame.result, result: undefined }
+    } else if ((name === 'result' || name === 'done') && frame.result && frame.result.engine !== 'lm-detector') {
+      frame.result = undefined
+    }
+    onEvent({ event: name, data: parsed } as IntelligenceTestEvent)
+    if (name === 'done' || name === 'observation_error' || (name === 'snapshot' && ['completed', 'cancelled', 'failed'].includes((parsed as { status: string }).status))) completed = true
+  }
+  const line = (value: string) => {
+    const normalized = value.endsWith('\r') ? value.slice(0, -1) : value
+    if (!normalized) dispatch()
+    else if (normalized.startsWith('event:')) eventName = normalized.slice(6).trim()
+    else if (normalized.startsWith('data:')) data.push(normalized.slice(5).replace(/^ /, ''))
+  }
+  try {
+    while (!completed) {
+      const chunk = await reader.read()
+      if (signal.aborted) return
+      buffer += decoder.decode(chunk.value, { stream: !chunk.done })
+      let newline: number
+      while ((newline = buffer.indexOf('\n')) >= 0) {
+        line(buffer.slice(0, newline)); buffer = buffer.slice(newline + 1)
+        if (completed) break
+      }
+      if (chunk.done) {
+        if (buffer) line(buffer)
+        dispatch()
+        break
+      }
+    }
+    if (!completed && !signal.aborted) throw new Error('stream_incomplete')
+  } finally {
+    await reader.cancel().catch(() => {})
+    reader.releaseLock()
+  }
+}
+export interface AccountCapacitySnapshot {
+  current_concurrency?: number
+  proxy_pool_assignment?: Account['proxy_pool_assignment'] | null
+  active_sessions?: number | null
+  current_rpm?: number | null
+}
+
 import type {
   Account,
   AccountListItem,
@@ -269,8 +365,15 @@ export async function listWithEtag(
  * @param id - Account ID
  * @returns Account details
  */
-export async function getById(id: number): Promise<Account> {
-  const { data } = await apiClient.get<Account>(`/admin/accounts/${id}`)
+export async function getById(id: number, signal?: AbortSignal): Promise<Account> {
+  const { data } = signal
+    ? await apiClient.get<Account>(`/admin/accounts/${id}`, { signal })
+    : await apiClient.get<Account>(`/admin/accounts/${id}`)
+  return data
+}
+
+export async function getCapacity(id: number, signal?: AbortSignal): Promise<AccountCapacitySnapshot> {
+  const { data } = await apiClient.get<AccountCapacitySnapshot>(`/admin/accounts/${id}/capacity`, { signal })
   return data
 }
 

@@ -355,7 +355,7 @@
             <AccountCapacityCell :account="row" :snapshot-scope="accountSnapshotScope" @test-intelligence="openIntelligenceTest" @refresh-intelligence="refreshIntelligenceAccount" @intelligence-terminal="finishIntelligenceObservation" @intelligence-terminal-pending="beginIntelligenceCompletion" @merge-capacity="mergeCapacitySnapshot" @merge-intelligence="mergeIntelligenceSnapshot" />
           </template>
           <template #cell-status="{ row }">
-            <div class="flex items-center gap-1.5">
+            <div class="flex flex-wrap items-center gap-1.5">
               <AccountStatusIndicator :account="row" @show-temp-unsched="handleShowTempUnsched" />
             </div>
           </template>
@@ -538,6 +538,8 @@
     <EditAccountModal :show="showEdit" :account="edAcc" :proxies="proxies" :groups="groups" @close="showEdit = false" @updated="handleAccountUpdated" />
     <ReAuthAccountModal :show="showReAuth" :account="reAuthAcc" @close="closeReAuthModal" @reauthorized="handleAccountUpdated" />
     <AccountTestModal :show="showTest" :account="testingAcc" @close="closeTestModal" />
+    <IntelligenceTip :tip="intelligenceTip" />
+    <AccountIntelligenceTestModal :show="!!intelligenceAccount" :account="intelligenceAccount" :request-model="intelligenceRequestModel" :selected-round="intelligenceSelectedRound" :initial-snapshot="intelligenceInitialSnapshot" :upstream-model="intelligenceUpstreamModel" :snapshot-scope="accountSnapshotScope" @close="intelligenceAccount = null" @open-source="(request, upstream) => intelligenceAccount && openIntelligenceTest(intelligenceAccount, request, undefined, upstream)" @terminal="finishIntelligenceObservation" @terminal-pending="beginIntelligenceCompletion" @refresh="refreshIntelligenceAccount" />
     <AccountBatchTestModal
       :show="showBatchTest"
       :account-ids="batchTestAccountIds"
@@ -652,7 +654,14 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, onUnmounted, toRaw, watch } from 'vue'
+import { ref, shallowRef, reactive, computed, onMounted, onActivated, onUnmounted, toRaw, watch, provide } from 'vue'
+import { useGoogleSettingsStore } from '@/stores/googleSettings'
+import { preserveIntelligenceHistory } from '@/utils/intelligenceHistory'
+import { activeIntelligenceEngine, findIntelligenceEngine, setActiveIntelligenceEngine } from '@/utils/intelligenceEngine'
+import { createIntelligenceTip, intelligenceTipKey } from '@/composables/useIntelligenceTip'
+import IntelligenceTip from '@/components/account/IntelligenceTip.vue'
+const intelligenceTip = createIntelligenceTip()
+provide(intelligenceTipKey, intelligenceTip)
 import { useIntervalFn } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -701,6 +710,7 @@ import AccountTodayStatsCell from '@/components/account/AccountTodayStatsCell.vu
 import AccountGroupsCell from '@/components/account/AccountGroupsCell.vue'
 import AccountGroupsEditModal from '@/components/account/AccountGroupsEditModal.vue'
 import AccountCapacityCell from '@/components/account/AccountCapacityCell.vue'
+import { refreshIntelligenceAccount as refreshObservedIntelligenceAccount } from '@/utils/intelligenceObserver'
 import { type AccountCapacitySnapshot } from '@/api/admin/accounts'
 import { getOpenAISettings } from '@/api/admin/settings'
 async function loadIntelligenceEngine() {
@@ -710,6 +720,55 @@ async function loadIntelligenceEngine() {
     const selection = findIntelligenceEngine(settings.openai_intelligence_detection?.engine)
     if (selection) setActiveIntelligenceEngine(selection.id)
   } catch { /* Account management remains available when settings cannot be read. */ }
+}
+const intelligenceAccount = ref<Account | null>(null)
+const intelligenceRequestModel = ref('')
+const intelligenceSelectedRound = ref<IntelligenceResult>()
+const intelligenceUpstreamModel = ref<string>()
+const intelligenceInitialSnapshot = shallowRef<IntelligenceTaskSnapshot>()
+function openIntelligenceTest(account: Account, requestModel: string, round?: IntelligenceResult, upstream?: string, initialSnapshot?: IntelligenceTaskSnapshot) {
+  intelligenceAccount.value = account
+  intelligenceRequestModel.value = requestModel
+  intelligenceSelectedRound.value = round
+  intelligenceUpstreamModel.value = upstream
+  intelligenceInitialSnapshot.value = initialSnapshot
+  void refreshIntelligenceAccount(account.id)
+}
+const intelligenceRefreshGenerations = new Map<number, number>()
+function beginIntelligenceCompletion(accountId: number, scope: number | undefined, previous: Account['intelligence_status']) {
+  if (accountSnapshotsDisposed || scope !== accountSnapshotScope.value) return
+  if (accounts.value.find(row => row.id === accountId)?.intelligence_status !== previous) return
+  intelligenceRefreshGenerations.set(accountId, (intelligenceRefreshGenerations.get(accountId) || 0) + 1)
+}
+async function refreshIntelligenceAccount(accountId: number) {
+  const generation = intelligenceRefreshGenerations.get(accountId) || 0
+  const scope = accountSnapshotScope.value
+  const previous = accounts.value.find(row => row.id === accountId)?.intelligence_status
+  const updated = await refreshObservedIntelligenceAccount(accountId).catch(() => {
+    if (!accountSnapshotsDisposed && scope === accountSnapshotScope.value && generation === (intelligenceRefreshGenerations.get(accountId) || 0)) appStore.showError(t('admin.accounts.intelligence.refreshFailed'))
+    return null
+  })
+  if (updated && generation === (intelligenceRefreshGenerations.get(accountId) || 0)) mergeIntelligenceSnapshot(accountId, updated.intelligence_status, scope, previous)
+}
+function finishIntelligenceObservation(accountId: number, updated: Account | undefined, scope: number | undefined, previous: Account['intelligence_status']) {
+  if (accountSnapshotsDisposed || scope !== accountSnapshotScope.value) return
+  const current = accounts.value.find(row => row.id === accountId)
+  if (!current || current.intelligence_status !== previous) return
+  if (!updated || updated.id !== accountId || !updated.intelligence_status) {
+    appStore.showError(t('admin.accounts.intelligence.refreshFailed'))
+    return
+  }
+  mergeIntelligenceSnapshot(accountId, updated.intelligence_status, scope, previous)
+}
+function mergeIntelligenceSnapshot(accountId: number, status: Account['intelligence_status'], scope: number | undefined, previous: Account['intelligence_status']) {
+  if (accountSnapshotsDisposed || scope !== accountSnapshotScope.value) return
+  const current = accounts.value.find(row => row.id === accountId)
+  if (!current || current.intelligence_status !== previous) return
+  const patch = { intelligence_status: preserveIntelligenceHistory(status, current.intelligence_status) }
+  pendingAutoRefreshCapacityPatches?.set(accountId, { ...pendingAutoRefreshCapacityPatches.get(accountId), ...patch })
+  accounts.value = accounts.value.map(row => row.id === accountId ? { ...row, ...patch } : row)
+  if (intelligenceAccount.value?.id === accountId) intelligenceAccount.value = { ...intelligenceAccount.value, ...patch }
+  if (menu.show && menu.acc?.id === accountId) menu.acc = { ...menu.acc, ...patch }
 }
 const accountSnapshotScope = ref(0)
 let accountSnapshotsDisposed = false
@@ -1486,6 +1545,20 @@ const {
   }
 })
 
+watch(activeIntelligenceEngine, (version, previous) => {
+  if (!previous || version === previous) return
+  intelligenceTip.close()
+  intelligenceAccount.value = null
+  intelligenceSelectedRound.value = undefined
+  intelligenceRefreshGenerations.clear()
+  accounts.value = accounts.value.map(account => ({ ...account, intelligence_status: undefined }))
+  void baseLoadPreservingPage()
+})
+watch(accounts, rows => {
+  const engine = rows.map(account => account.intelligence_status?.engine).find(engine => !!findIntelligenceEngine(engine))
+  if (engine && !activeIntelligenceEngine.value) setActiveIntelligenceEngine(engine)
+})
+
 const {
   selectedIds: selIds,
   allVisibleSelected,
@@ -2172,6 +2245,16 @@ const buildProxyPoolAssignmentRefreshKey = (account: Account) => {
   })
 }
 
+const buildIntelligenceCooldownRefreshKey = (account: Account) => {
+  const status = account.intelligence_status
+  if (!status) return ''
+  // Compare current cooldown identity and state without serializing probe history.
+  return JSON.stringify(status.models.map(model => JSON.stringify([
+    model.request_model || model.model, model.model, !!model.require_compact,
+    model.blocked, model.cooldown_reason || '', model.cooldown_until || '',
+  ])).sort())
+}
+
 const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
   return (
     buildProxyPoolAssignmentRefreshKey(current) !== buildProxyPoolAssignmentRefreshKey(next) ||
@@ -2201,7 +2284,7 @@ const syncAccountRefs = (nextAccount: Account) => {
   if (reAuthAcc.value?.id === nextAccount.id) reAuthAcc.value = nextAccount
   if (tempUnschedAcc.value?.id === nextAccount.id) tempUnschedAcc.value = nextAccount
   if (deletingAcc.value?.id === nextAccount.id) deletingAcc.value = nextAccount
-  if (menu.acc?.id === nextAccount.id) menu.acc = nextAccount
+  if (menu.show && menu.acc?.id === nextAccount.id) menu.acc = nextAccount
 }
 
 const normalizeAutoRefreshRuntimeSnapshot = (account: Account): Account => ({
@@ -2221,6 +2304,7 @@ const mergeAccountsIncrementally = (nextRows: Account[], capacityPatches: Map<nu
       changed = true
       return nextRow
     }
+    nextRow.intelligence_status = preserveIntelligenceHistory(nextRow.intelligence_status, currentRow.intelligence_status)
     if (shouldReplaceAutoRefreshRow(currentRow, nextRow)) {
       changed = true
       syncAccountRefs(nextRow)
@@ -3691,8 +3775,28 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-.account-tools-menu-item {
-  @apply flex w-full items-center gap-3 rounded-md px-3 py-2 text-sm text-gray-700 transition-colors hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-dark-700;
+@media (max-width: 767px) {
+  :deep([data-field='capacity']:has(.intelligence-status) > span) {
+    flex-shrink: 0;
+  }
+
+  :deep([data-field='capacity']:has(.intelligence-status) > div) {
+    flex: 1;
+    min-width: 0;
+  }
+
+  :deep([data-field='capacity']:has(.intelligence-status) [data-testid='account-concurrency-row']) {
+    justify-content: flex-end;
+  }
+
+  :deep([data-field='usage_7d_remaining']:has(.antigravity-usage-cell)) {
+    column-gap: 0.75rem;
+  }
+
+  :deep([data-field='usage_7d_remaining']:has(.antigravity-usage-cell) > span) {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
 }
 
 .account-tools-menu-item {

@@ -75,6 +75,33 @@ func setupAccountDataRouter() (*gin.Engine, *stubAdminService) {
 	return router, adminSvc
 }
 
+func TestAccountDataIntelligenceRulesRoundTrip(t *testing.T) {
+	router, adminSvc := setupAccountDataRouter()
+	config := map[string]any{"mode": "enabled", "activation_revision": "source-server", "rules": []any{map[string]any{"model": "private-model", "mode": "disabled"}}}
+	adminSvc.accounts = []service.Account{{ID: 21, Name: "oauth", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Credentials: map[string]any{"access_token": "test"}, Extra: map[string]any{service.IntelligenceDetectionConfigExtraKey: config}, Concurrency: 1, Priority: 1, Status: service.StatusActive}}
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/data", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	var resp dataResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	exported := resp.Data.Accounts[0].Extra[service.IntelligenceDetectionConfigExtraKey].(map[string]any)
+	require.NotContains(t, exported, "activation_revision")
+	require.Equal(t, "enabled", exported["mode"])
+	require.Equal(t, config["rules"], exported["rules"])
+	require.Contains(t, config, "activation_revision")
+	exported["activation_revision"] = "foreign-server"
+	body, err := json.Marshal(map[string]any{"data": resp.Data, "skip_default_group_bind": true})
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/data", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	imported := httptest.NewRecorder()
+	router.ServeHTTP(imported, req)
+	require.Equal(t, http.StatusOK, imported.Code)
+	require.Len(t, adminSvc.createdAccounts, 1)
+	actual := adminSvc.createdAccounts[0].Extra[service.IntelligenceDetectionConfigExtraKey].(map[string]any)
+	require.NotContains(t, actual, "activation_revision")
+	require.Equal(t, config["rules"], actual["rules"])
+}
 
 func TestAccountDataTextAsImageRoundTrip(t *testing.T) {
 	for _, enabled := range []bool{true, false} {

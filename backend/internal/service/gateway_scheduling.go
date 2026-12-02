@@ -1272,7 +1272,8 @@ func (s *GatewayService) isAccountSchedulableForModelSelection(ctx context.Conte
 	if account == nil {
 		return false
 	}
-	return account.IsSchedulableForModelWithContext(ctx, requestedModel)
+	return account.IsSchedulableForModelWithContext(ctx, requestedModel) &&
+		!s.settingService.intelligenceModelBlocked(ctx, account, requestedModel)
 }
 
 // isAccountInGroup checks if the account belongs to the specified group.

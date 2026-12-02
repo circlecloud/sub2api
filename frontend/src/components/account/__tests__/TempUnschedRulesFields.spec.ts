@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { DOMWrapper, enableAutoUnmount, mount } from '@vue/test-utils'
 import { defineComponent, nextTick, ref } from 'vue'
 import TempUnschedRulesFields from '../TempUnschedRulesFields.vue'
 import type { TempUnschedRuleForm } from '@/utils/tempUnschedRules'

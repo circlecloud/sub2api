@@ -76,7 +76,7 @@ func openAIAccountStateContext(ctx context.Context) (context.Context, context.Ca
 	if ctx != nil {
 		base = context.WithoutCancel(ctx)
 	}
-	return context.WithTimeout(base, openAIAccountStateUpdateTimeout)
+	return context.WithTimeout(withIntelligenceConditionEvent(base), openAIAccountStateUpdateTimeout)
 }
 
 func isOpenAIOAuthAccount(account *Account) bool {
@@ -272,8 +272,14 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamErrorOutcomeWithImageI
 		// An explicit model-scoped rule overrides the default retry policy without
 		// turning a request-level overload into an account-wide health failure.
 		model := firstRequestedModel(canonicalModel)
-		if s != nil && s.rateLimitService != nil && model != "" && account.IsTempUnschedulableEnabled() {
-			ruleBody := openAICapacityShedRuleBody(responseBody)
+		stateCtx, cancel := openAIAccountStateContext(ctx)
+		defer cancel()
+		ruleBody := openAICapacityShedRuleBody(responseBody)
+		if s != nil && s.rateLimitService != nil && !ShouldRetryProxyPoolSwitchFailover(account, statusCode) {
+			s.rateLimitService.observeIntelligenceCondition(stateCtx, account, statusCode, ruleBody, model)
+		}
+		if s != nil && s.rateLimitService != nil && model != "" && account.IsTempUnschedulableEnabled() &&
+			(!account.IsPoolMode() || account.IsCustomErrorCodesEnabled()) {
 			matches := matchTempUnschedulableRules(account, statusCode, ruleBody)
 			if len(matches) > 0 && matches[0].rule.Scope == TempUnschedScopeModel {
 				outcome.shouldDisable = s.rateLimitService.HandleTempUnschedulable(stateCtx, account, statusCode, ruleBody, model)
@@ -347,6 +353,7 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamErrorOutcomeWithImageI
 		return outcome
 	}
 
+	stateCtx = withIntelligenceConditionEvent(stateCtx)
 	stateCtx = withTempUnschedulableModel(stateCtx, canonicalModel)
 	if s.rateLimitService != nil && len(canonicalModel) > 0 && s.rateLimitService.HandleUpstreamModelNotFound(stateCtx, account, canonicalModel[0], statusCode, responseBody) {
 		outcome.shouldDisable = true
@@ -600,16 +607,24 @@ func (s *OpenAIGatewayService) blockAccountSchedulingLocked(account *Account, un
 		blockUntil = now.Add(openAIStopSchedulingBridgeCooldown)
 	}
 	sharedUntil := time.Time{}
+	nonIntelligenceUntil := time.Time{}
+	nonIntelligenceDiscoveryUntil := time.Time{}
 	discoveryUntil := time.Time{}
 	if previous, ok := s.openaiAccountRuntimeBlockUntil.Load(account.ID); ok {
 		if previousUntil, valid := previous.(time.Time); valid && previousUntil.After(now) {
 			// Unproven active history remains shared, even after a local renewal.
 			sharedUntil = previousUntil
+			nonIntelligenceUntil = previousUntil
+			nonIntelligenceDiscoveryUntil = previousUntil
 			discoveryUntil = previousUntil
 			previousGeneration, _ := s.openaiAccountRuntimeBlockGeneration.Load(account.ID)
 			value, _ := s.openaiAccountRuntimeBlockSource.Load(account.ID)
 			if source, valid := value.(openAIAccountRuntimeBlockSource); valid && source.generation != 0 && source.generation == previousGeneration && source.until.Equal(previousUntil) {
 				sharedUntil = source.sharedUntil
+				if source.intelligenceClassified {
+					nonIntelligenceUntil = source.nonIntelligenceUntil
+					nonIntelligenceDiscoveryUntil = source.nonIntelligenceDiscoveryUntil
+				}
 				discoveryUntil = source.sharedUntil
 				if source.discoveryClassified {
 					discoveryUntil = source.discoveryUntil
@@ -632,6 +647,9 @@ func (s *OpenAIGatewayService) blockAccountSchedulingLocked(account *Account, un
 		if blockUntil.After(discoveryUntil) {
 			discoveryUntil = blockUntil
 		}
+		if reason != IntelligenceConditionSource && blockUntil.After(nonIntelligenceDiscoveryUntil) {
+			nonIntelligenceDiscoveryUntil = blockUntil
+		}
 	}
 	generation := s.openaiAccountRuntimeBlockSequence.Add(1)
 	s.openaiAccountRuntimeBlockGeneration.Store(account.ID, generation)
@@ -641,6 +659,7 @@ func (s *OpenAIGatewayService) blockAccountSchedulingLocked(account *Account, un
 		defer func() {
 			value, _ := s.openaiAccountRuntimeBlockUntil.Load(account.ID)
 			aggregateUntil, _ := value.(time.Time)
+			s.openaiAccountRuntimeBlockSource.Store(account.ID, openAIAccountRuntimeBlockSource{generation: generation, until: aggregateUntil, sharedUntil: sharedUntil, nonIntelligenceUntil: nonIntelligenceUntil, nonIntelligenceDiscoveryUntil: nonIntelligenceDiscoveryUntil, intelligenceClassified: true, discoveryUntil: discoveryUntil, discoveryClassified: true})
 		}()
 	}
 
@@ -910,13 +929,50 @@ func (s *OpenAIGatewayService) clearOpenAIAccountRuntimeBlockIfUnchanged(account
 	s.openaiAccountRuntimeBlockGeneration.Store(accountID, s.openaiAccountRuntimeBlockSequence.Add(1))
 }
 
-// isOpenAIAccountRequestRuntimeBlocked treats persisted cooldown fields on the
-// scheduling Account as source of truth. When TempUnschedulableUntil,
-// RateLimitResetAt, and OverloadUntil are all inactive, a stale local account
-// block is dropped with generation+deadline CAS. Model-scoped transient blocks
-// are left alone. This is fail-open if a DB write failed or the snapshot has
-// not caught up yet: empty cooldown fields drop the local account-level block.
-func (s *OpenAIGatewayService) isOpenAIAccountRequestRuntimeBlocked(account *Account, requestedModel string) bool {
+// Recover only the LM contribution, preserving independent deadlines and their
+// discovery classification. Newer notifications are protected by the same CAS.
+func (s *OpenAIGatewayService) recoverOpenAIIntelligenceRuntimeBlockIfUnchanged(accountID int64, snapshot openAIAccountRuntimeBlockSnapshot) {
+	if s == nil || accountID <= 0 || !snapshot.blocked {
+		return
+	}
+	mu := s.openAIAccountRuntimeBlockLock(accountID)
+	mu.Lock()
+	defer mu.Unlock()
+	generation, ok := s.openaiAccountRuntimeBlockGeneration.Load(accountID)
+	value, _ := s.openaiAccountRuntimeBlockUntil.Load(accountID)
+	until, valid := value.(time.Time)
+	metadata, _ := s.openaiAccountRuntimeBlockSource.Load(accountID)
+	source, classified := metadata.(openAIAccountRuntimeBlockSource)
+	if !ok || generation != snapshot.generation || !valid || !until.Equal(snapshot.until) || !classified || !source.intelligenceClassified || source.generation != snapshot.generation || !source.until.Equal(until) || !source.nonIntelligenceUntil.Before(until) {
+		return
+	}
+	nextGeneration := s.openaiAccountRuntimeBlockSequence.Add(1)
+	s.openaiAccountRuntimeBlockGeneration.Store(accountID, nextGeneration)
+	if !source.nonIntelligenceUntil.After(time.Now()) {
+		s.openaiAccountRuntimeBlockUntil.Delete(accountID)
+		s.openaiAccountRuntimeBlockSource.Delete(accountID)
+		s.openaiOAuth429RetryStartedAt.Delete(accountID)
+		return
+	}
+	source.generation, source.until = nextGeneration, source.nonIntelligenceUntil
+	source.discoveryUntil = source.nonIntelligenceDiscoveryUntil
+	s.openaiAccountRuntimeBlockUntil.Store(accountID, source.until)
+	s.openaiAccountRuntimeBlockSource.Store(accountID, source)
+}
+
+type openAIAccountRequestRuntimeBlockReason string
+
+const (
+	openAIAccountRequestRuntimeBlockNone    openAIAccountRequestRuntimeBlockReason = ""
+	openAIAccountRequestRuntimeBlockAccount openAIAccountRequestRuntimeBlockReason = "account_runtime_blocked"
+	openAIAccountRequestRuntimeBlockModel   openAIAccountRequestRuntimeBlockReason = "model_runtime_blocked"
+)
+
+// openAIAccountRequestRuntimeBlockReason treats persisted cooldown fields on the
+// scheduling Account as source of truth. Inactive fields drop a stale local
+// account block with generation+deadline CAS, even if persistence failed or the
+// snapshot has not caught up. Model-scoped transient blocks are left alone.
+func (s *OpenAIGatewayService) openAIAccountRequestRuntimeBlockReason(account *Account, requestedModel string, requireCompact ...bool) openAIAccountRequestRuntimeBlockReason {
 	if s == nil {
 		return openAIAccountRequestRuntimeBlockNone
 	}

@@ -536,6 +536,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		if apiKey.GroupID != nil && *apiKey.GroupID > 0 {
 			forwardCtx = service.WithHTTPUpstreamPoolGroupID(forwardCtx, *apiKey.GroupID)
 		}
+		c.Request = c.Request.WithContext(service.WithIntelligenceConditionRequestModel(c.Request.Context(), forwardModel))
+		forwardCtx = service.WithIntelligenceConditionRequestModel(forwardCtx, forwardModel)
 		h.writeOpenAIStreamInitialEvents(c, &streamStarted, reqStream, apiKey, subscription)
 		writerSizeBeforeForward := c.Writer.Size()
 		result, err := func() (*service.OpenAIForwardResult, error) {

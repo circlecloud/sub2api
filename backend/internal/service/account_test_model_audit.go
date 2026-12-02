@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proberequest"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/tidwall/gjson"
 )
@@ -44,6 +45,7 @@ type accountTestModelAudit struct {
 	platform  string
 	sent      string
 	observer  upstreamResponseModelObserver
+	usage     IntelligenceUsage
 }
 
 // The transport observes the final serialized request, not the picker or mapping.
@@ -62,6 +64,11 @@ func (t accountTestAuditTransport) DoWithTLS(req *http.Request, proxy string, id
 	return observeAccountTestExchange(req, func() (*http.Response, error) { return t.HTTPUpstream.DoWithTLS(req, proxy, id, concurrency, profile) })
 }
 func observeAccountTestExchange(req *http.Request, send func() (*http.Response, error)) (*http.Response, error) {
+	return observeAccountTestDiagnostics(req, func() (*http.Response, error) {
+		resp, err := observeAccountTestModelExchange(req, send)
+		proberequest.ObserveResponse(req.Context(), resp)
+		return resp, err
+	})
 }
 func observeAccountTestModelExchange(req *http.Request, send func() (*http.Response, error)) (*http.Response, error) {
 	audit, _ := req.Context().Value(accountTestModelAuditKey{}).(*accountTestModelAudit)
@@ -97,6 +104,7 @@ func observeAccountTestModelResponse(req *http.Request, send func() (*http.Respo
 	audit, _ := req.Context().Value(accountTestModelAuditKey{}).(*accountTestModelAudit)
 	resp, err := send()
 	if audit != nil && err == nil && resp != nil && resp.Body != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		resp.Body = &accountTestAuditBody{ReadCloser: resp.Body, mu: &audit.mu, observer: &audit.observer, usage: &audit.usage, sse: strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream")}
 	}
 	return resp, err
 }
@@ -107,6 +115,7 @@ type accountTestAuditBody struct {
 	io.ReadCloser
 	mu       *sync.Mutex
 	observer *upstreamResponseModelObserver
+	usage    *IntelligenceUsage
 	pending  []byte
 	event    string
 	sse      bool
@@ -121,6 +130,9 @@ func (b *accountTestAuditBody) observe(payload []byte) {
 	b.observer.ObserveOpenAI(payload, event)
 	b.observer.ObserveAnthropic(payload)
 	b.observer.ObserveGemini(payload)
+	if b.usage != nil {
+		intelligenceTextUsage(payload, b.usage)
+	}
 }
 func (b *accountTestAuditBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)

@@ -109,6 +109,14 @@ const {
   showSuccess: vi.fn(),
 }));
 
+vi.mock('@/api/admin/settings', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/api/admin/settings')>(),
+  getGoogleSettings,
+  updateGoogleSettings,
+  getGoogleModelListAccounts,
+  getIntelligenceBank: vi.fn().mockResolvedValue({ engine: 'lm-detector', configured: true, available: true, models: ['gpt-test'], hash: 'hash', activation_revision: 'rev', source: 'upload', auto_update_enabled: false }),
+}));
+
 const localeRef = vi.hoisted(() => ({ value: "zh-CN" }));
 const settingsFireFlyExtensionSave = vi.hoisted(() => vi.fn());
 const settingsKiroExtensionSave = vi.hoisted(() => vi.fn());

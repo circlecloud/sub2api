@@ -4653,6 +4653,9 @@ import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
 import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
 import Toggle from '@/components/common/Toggle.vue'
+import IntelligenceDetectionFields from '@/components/account/IntelligenceDetectionFields.vue'
+import { intelligenceAccountConfigKey } from '@/utils/intelligenceEngine'
+import { intelligenceAccountPayload, validateIntelligenceAccount, type IntelligenceAccountConfig } from '@/utils/openaiIntelligenceDetection'
 import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
 import CnBaseUrlPresets from '@/components/account/CnBaseUrlPresets.vue'
 import { applyExplicitCacheUpstreamCredentials, isOfficialGeminiBaseUrl } from '@/utils/geminiExplicitCache'
@@ -4778,10 +4781,17 @@ const oauthStepTitle = computed(() => {
 // Platform-specific hints for API Key type
 // 上游ID：直接上游声明请求标识的响应头名，留空不记录。
 const upstreamRequestIdHeader = ref('')
-const withUpstreamRequestIdHeader = <T extends Record<string, unknown> | undefined>(extra: T): T | Record<string, unknown> => {
+const intelligenceConfig = ref<IntelligenceAccountConfig | null>(null)
+const withAccountExtra = <T extends Record<string, unknown> | undefined>(extra: T): T | Record<string, unknown> => {
   const name = upstreamRequestIdHeader.value.trim()
-  if (!name) return extra
-  return { ...(extra || {}), upstream_request_id_header: name }
+  const intelligenceError = validateIntelligenceAccount(intelligenceConfig.value)
+  if (intelligenceError) throw new Error(t(`admin.settings.openaiIntelligenceDetection.${intelligenceError}`))
+  if (!name && !intelligenceConfig.value) return extra
+  return {
+    ...(extra || {}),
+    ...(name ? { upstream_request_id_header: name } : {}),
+    ...(intelligenceConfig.value ? { [intelligenceAccountConfigKey()]: intelligenceAccountPayload(intelligenceConfig.value) } : {}),
+  }
 }
 
 const baseUrlHint = computed(() => {
@@ -7032,6 +7042,11 @@ const buildKiroCredentialsForType = (type: 'oauth' | 'apikey') =>
   sanitizeKiroCredentialsForAccountType(form.credentials, type)
 
 const handleSubmit = async () => {
+  const intelligenceError = validateIntelligenceAccount(intelligenceConfig.value)
+  if (intelligenceError) {
+    appStore.showError(t(`admin.settings.openaiIntelligenceDetection.${intelligenceError}`))
+    return
+  }
   if (antigravityModelsPending.value) return
   if (form.platform === 'kiro' && form.type === 'apikey') {
     if (!form.name.trim()) {
@@ -7356,7 +7371,7 @@ const handleSubmit = async () => {
   await doCreateAccount({
     ...form,
     group_ids: form.group_ids,
-    extra: withUpstreamRequestIdHeader(extra),
+    extra: withAccountExtra(extra),
     upstream_billing_probe_enabled: upstreamBillingAutoProbeEnabled.value,
     upstream_billing_group_sync_enabled: upstreamGroupSyncEnabled.value,
     auto_pause_on_expired: autoPauseOnExpired.value
@@ -7436,7 +7451,7 @@ const createAccountAndFinish = async (
   }
   if (!applyCreateHeaderOverrides(credentials, platform, type)) return
   // Inject quota limits for apikey/bedrock/service_account accounts
-  let finalExtra = withUpstreamRequestIdHeader(extra)
+  let finalExtra = withAccountExtra(extra)
   if (supportsAccountQuota(type)) {
     const quotaExtra: Record<string, unknown> = { ...(finalExtra || {}) }
     if (editQuotaLimit.value != null && editQuotaLimit.value > 0) {
@@ -7559,7 +7574,7 @@ const handleGrokValidateRT = async (refreshTokenInput: string) => {
           platform: 'grok',
           type: 'oauth',
           credentials,
-          extra: withUpstreamRequestIdHeader(extra),
+          extra: withAccountExtra(extra),
           proxy_id: form.proxy_id,
           proxy_pool_config: effectiveProxyPoolConfig.value,
           concurrency: form.concurrency,
@@ -7738,7 +7753,7 @@ const handleGrokAuthorizePassword = async (emailPasswordInput: string) => {
           platform: 'grok',
           type: 'oauth',
           credentials,
-          extra: withUpstreamRequestIdHeader(extra),
+          extra: withAccountExtra(extra),
           proxy_id: form.proxy_id,
           proxy_pool_config: effectiveProxyPoolConfig.value,
           concurrency: form.concurrency,
@@ -7915,7 +7930,7 @@ const handleOpenAIExchange = async (authCode: string) => {
         platform: 'openai',
         type: 'oauth',
         credentials,
-        extra: withUpstreamRequestIdHeader(extra),
+        extra: withAccountExtra(extra),
         proxy_id: form.proxy_id,
           proxy_pool_config: effectiveProxyPoolConfig.value,
         concurrency: form.concurrency,
@@ -8039,7 +8054,7 @@ const handleOpenAIImportCodexSession = async (content: string) => {
       expires_at: form.expires_at,
       auto_pause_on_expired: autoPauseOnExpired.value,
       credential_extras: Object.keys(credentialExtras).length > 0 ? credentialExtras : undefined,
-      extra: withUpstreamRequestIdHeader(extra),
+      extra: withAccountExtra(extra),
       update_existing: true
     })
 
@@ -8118,7 +8133,7 @@ const handleOpenAIImportCodexPAT = async (accessToken: string) => {
       expires_at: form.expires_at,
       auto_pause_on_expired: autoPauseOnExpired.value,
       credential_extras: Object.keys(credentialExtras).length > 0 ? credentialExtras : undefined,
-      extra: withUpstreamRequestIdHeader(extra)
+      extra: withAccountExtra(extra)
     })
 
     appStore.showSuccess(t('admin.accounts.accountCreated'))
@@ -8316,7 +8331,7 @@ const handleAntigravityValidateRT = async (refreshTokenInput: string) => {
           platform: 'antigravity',
           type: 'oauth',
           credentials,
-          extra: withUpstreamRequestIdHeader(buildAntigravityExtra()),
+          extra: withAccountExtra(buildAntigravityExtra()),
           proxy_id: form.proxy_id,
           proxy_pool_config: effectiveProxyPoolConfig.value,
           concurrency: form.concurrency,
@@ -8691,7 +8706,7 @@ const handleCookieAuth = async (sessionKey: string) => {
           platform: form.platform,
           type: addMethod.value, // Use addMethod as type: 'oauth' or 'setup-token'
           credentials,
-          extra: withUpstreamRequestIdHeader(extra),
+          extra: withAccountExtra(extra),
           proxy_id: form.proxy_id,
           proxy_pool_config: effectiveProxyPoolConfig.value,
           concurrency: form.concurrency,

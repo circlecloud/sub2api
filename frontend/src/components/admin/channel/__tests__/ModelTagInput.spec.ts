@@ -32,6 +32,19 @@ function mountInput(models: string[] = []) {
 }
 
 describe('ModelTagInput suggestions', () => {
+  it('shows the hint by default and hides it only when requested', async () => {
+    const wrapper = mountInput()
+    expect(wrapper.props('hideHint')).toBe(false)
+    expect(wrapper.get('p').text()).toBe('Press Enter to add, supports paste for batch import.')
+    await wrapper.setProps({ hideHint: true })
+    expect(wrapper.find('p').exists()).toBe(false)
+    await wrapper.get('input').setValue('custom-model')
+    expect(wrapper.vm.commitPending()).toBe(true)
+    expect(wrapper.emitted('update:models')).toEqual([[['custom-model']]])
+    await wrapper.setProps({ hideHint: false })
+    expect(wrapper.find('p').exists()).toBe(true)
+  })
+
   it('closes suggestions on Escape without committing pending text', async () => {
     const wrapper = mountInput()
     const input = wrapper.get('input')

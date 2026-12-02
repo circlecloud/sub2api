@@ -15,7 +15,7 @@ import (
 // 该字段曾因漏写而永远无法持久化。
 func TestAllowUserViewErrorRequests_PersistsToDB(t *testing.T) {
 	// bmUpdateRepoStub 已在 setting_service_backend_mode_test.go 中定义（同 package）。
-	// 本测试不触及需要 GetValue 的设置项，getValueFn 设为 nil 即可，无需 stub。
+	// 默认 stub 将智能检测配置视为未设置，保留更新前读取策略版本的语义。
 	repo := &bmUpdateRepoStub{}
 	svc := NewSettingService(repo, &config.Config{})
 

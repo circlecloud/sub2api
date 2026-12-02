@@ -1047,8 +1047,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketFromClient(
 	}
 
 	agentTaskRecoveryTried := false
-	var acquireTurnLease func(int, string, bool, bool) (*openAIWSConnLease, error)
-	acquireTurnLease = func(turn int, preferred string, forcePreferredConn bool, forceNewConn bool) (*openAIWSConnLease, error) {
+	var acquireTurnLease func(int, string, bool, bool, bool, string, []byte) (*openAIWSConnLease, error)
+	acquireTurnLease = func(turn int, preferred string, forcePreferredConn bool, forceNewConn bool, imageIntent bool, originalModel string, payload []byte) (*openAIWSConnLease, error) {
+		ctx := withIntelligenceConditionAttempt(ctx, originalModel, gjson.GetBytes(payload, "model").String())
 		req := cloneOpenAIWSAcquireRequest(baseAcquireReq)
 		req.PreferredConnID = strings.TrimSpace(preferred)
 		req.ForcePreferredConn = forcePreferredConn
@@ -1255,6 +1256,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketFromClient(
 				mappedModelBytes = []byte(mappedModel)
 			}
 		}
+		// Reconnect replays and adjacent turns own separate events. Keep the
+		// actual wire model independent of account-health model selection.
+		ctx := withIntelligenceConditionAttempt(ctx, originalModel, mappedModel)
 		for {
 			upstreamMessage, readErr := lease.ReadMessageWithContextTimeout(ctx, s.openAIWSReadTimeout())
 			if readErr != nil {

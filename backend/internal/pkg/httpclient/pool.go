@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proberequest"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyutil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
@@ -188,6 +189,12 @@ func (t *validatedTransport) isValidatedHost(host string, now time.Time) bool {
 	}
 	t.validatedHosts.Delete(host)
 	return false
+}
+
+// WithProbeRequestBudget keeps destination validation ahead of acquisition.
+// The validation cache is request-scoped instead of copying a live sync.Map.
+func (t *validatedTransport) WithProbeRequestBudget() http.RoundTripper {
+	return &validatedTransport{base: proberequest.WrapTransport(t.base), now: t.now}
 }
 
 func (t *validatedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
