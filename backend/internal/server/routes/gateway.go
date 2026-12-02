@@ -141,6 +141,42 @@ func RegisterGatewayRoutes(
 		if c.IsAborted() {
 			return
 		}
+		handler.DispatchCompositePlatform(c, compositeResolver, func(c *gin.Context) {
+			if isOpenAIMessagesCompatibleGatewayPlatform(c) {
+				h.OpenAIGateway.Messages(c)
+				return
+			}
+			h.Gateway.Messages(c)
+		})
+	}
+	responsesHandler := func(c *gin.Context) {
+		preferRouteGroupForRequestModel(c, h.Gateway)
+		if c.IsAborted() {
+			return
+		}
+		handler.DispatchCompositePlatform(c, compositeResolver, func(c *gin.Context) {
+			if isOpenAIResponsesCompatibleGatewayPlatform(c) {
+				h.OpenAIGateway.Responses(c)
+				return
+			}
+			h.Gateway.Responses(c)
+		})
+	}
+	chatCompletionsHandler := func(c *gin.Context) {
+		preferRouteGroupForRequestModel(c, h.Gateway)
+		if c.IsAborted() {
+			return
+		}
+		handler.DispatchCompositePlatform(c, compositeResolver, func(c *gin.Context) {
+			if isOpenAIResponsesCompatibleGatewayPlatform(c) {
+				h.OpenAIGateway.ChatCompletions(c)
+				return
+			}
+			h.Gateway.ChatCompletions(c)
+		})
+	}
+	geminiGenerationHandler := func(c *gin.Context) {
+		handler.DispatchCompositePlatform(c, compositeResolver, h.Gateway.GeminiV1BetaModels)
 	}
 	codexModelsHandler := func(c *gin.Context) {
 		dispatchCodexModelsGateway(c, h.OpenAIGateway.CodexModels, h.Gateway.CodexModels)
@@ -350,32 +386,14 @@ func RegisterGatewayRoutes(
 		gateway.POST("/live", liveCreateHandler)
 		gateway.GET("/live/:call_id", liveSidebandHandler)
 		// OpenAI Responses API: auto-route based on group platform
-		gateway.POST("/responses", func(c *gin.Context) {
-			if isOpenAIResponsesCompatibleGatewayPlatform(c) {
-				h.OpenAIGateway.Responses(c)
-				return
-			}
-			h.Gateway.Responses(c)
-		})
-		gateway.POST("/responses/*subpath", guardResponsesSubpath(func(c *gin.Context) {
-			if isOpenAIResponsesCompatibleGatewayPlatform(c) {
-				h.OpenAIGateway.Responses(c)
-				return
-			}
-			h.Gateway.Responses(c)
-		}))
+		gateway.POST("/responses", responsesHandler)
+		gateway.POST("/responses/*subpath", guardResponsesSubpath(responsesHandler))
 		gateway.POST("/alpha/search", h.OpenAIGateway.AlphaSearch)
 		gateway.GET("/responses", func(c *gin.Context) {
 			h.OpenAIGateway.ResponsesWebSocket(c)
 		})
 		// OpenAI Chat Completions API: auto-route based on group platform
-		gateway.POST("/chat/completions", func(c *gin.Context) {
-			if isOpenAIResponsesCompatibleGatewayPlatform(c) {
-				h.OpenAIGateway.ChatCompletions(c)
-				return
-			}
-			h.Gateway.ChatCompletions(c)
-		})
+		gateway.POST("/chat/completions", chatCompletionsHandler)
 		gateway.POST("/embeddings", func(c *gin.Context) {
 			preferRouteGroupForPlatform(c, service.PlatformOpenAI)
 			if !isOpenAIOnlyEndpointGatewayPlatform(c) {
@@ -536,14 +554,7 @@ func RegisterGatewayRoutes(
 		gemini.DELETE("/cachedContents/:cacheID", h.Gateway.GeminiCachedContentsDelete)
 	}
 
-	// OpenAI Responses API（不带v1前缀的别名）— auto-route based on group platform
-	responsesHandler := func(c *gin.Context) {
-		if isOpenAIResponsesCompatibleGatewayPlatform(c) {
-			h.OpenAIGateway.Responses(c)
-			return
-		}
-		h.Gateway.Responses(c)
-	}
+	// 根路径 Responses 别名与 /v1 使用相同的 terminal dispatcher。
 	// 根路径别名共用中间件链：白名单准入在 apiKeyAuth 之后、compositeTarget
 	// 之前，避免逐条路由手工维护链导致漏挂。
 	rootRoute := func(method, path string, limit gin.HandlerFunc, handler gin.HandlerFunc) {
@@ -578,14 +589,13 @@ func RegisterGatewayRoutes(
 		codexDirect.GET("/models", codexModelsHandler)
 	}
 	// OpenAI Chat Completions API（不带v1前缀的别名）— auto-route based on group platform
-	rootRoute(http.MethodPost, "/chat/completions", bodyLimit, func(c *gin.Context) {
-		if isOpenAIResponsesCompatibleGatewayPlatform(c) {
-			h.OpenAIGateway.ChatCompletions(c)
+	rootRoute(http.MethodPost, "/chat/completions", bodyLimit, chatCompletionsHandler)
+	rootRoute(http.MethodPost, "/embeddings", textBodyLimit, func(c *gin.Context) {
+		preferRouteGroupForPlatform(c, service.PlatformOpenAI)
+		preferRouteGroupForRequestModel(c, h.Gateway)
+		if c.IsAborted() {
 			return
 		}
-		h.Gateway.ChatCompletions(c)
-	})
-	rootRoute(http.MethodPost, "/embeddings", textBodyLimit, func(c *gin.Context) {
 		if !isOpenAIOnlyEndpointGatewayPlatform(c) {
 			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
 			c.JSON(http.StatusNotFound, gin.H{
@@ -1191,6 +1201,9 @@ func compositeTargetPlatformMiddleware(resolver *service.CompositeRouteResolver)
 		if c.Request != nil {
 			c.Set(middleware.BillingGroupCompositeEndpointKey, compositeRouteEndpointForPath(c.Request.URL.Path))
 		}
+		if !captureCompositeGenerationRequest(c, c.GetString(middleware.BillingGroupCompositeEndpointKey)) {
+			return
+		}
 		apiKey, ok := middleware.GetAPIKeyFromContext(c)
 		if !ok || apiKey == nil || apiKey.Group == nil || apiKey.Group.Platform != service.PlatformComposite {
 			c.Next()
@@ -1220,7 +1233,7 @@ func compositeTargetPlatformMiddleware(resolver *service.CompositeRouteResolver)
 		routePath := c.FullPath()
 		model := requestmodel.FromBodyForRoute(routePath, c.GetHeader("Content-Type"), body)
 		if model != "" {
-			decision, err := resolver.Resolve(c.Request.Context(), apiKey.Group.ID, model, compositeRouteEndpointForPath(c.Request.URL.Path))
+			decision, err := resolveInitialCompositeDecision(c, resolver, apiKey.Group.ID, model, compositeRouteEndpointForPath(c.Request.URL.Path))
 			if err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"type": "server_error", "message": "Failed to resolve composite model route"}})
 				c.Abort()
@@ -1262,11 +1275,16 @@ func compositeGeminiTargetPlatformMiddleware(resolver *service.CompositeRouteRes
 		resolver = service.NewCompositeRouteResolver(nil)
 	}
 	return func(c *gin.Context) {
+		c.Set(middleware.BillingGroupCompositeResolverKey, resolver)
+		c.Set(middleware.BillingGroupCompositeEndpointKey, service.CompositeRouteEndpointGemini)
+		if !captureCompositeGenerationRequest(c, service.CompositeRouteEndpointGemini) {
+			return
+		}
 		apiKey, ok := middleware.GetAPIKeyFromContext(c)
 		if ok && apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite {
 			model := compositeGeminiModelFromParams(c)
 			if model != "" {
-				decision, err := resolver.Resolve(c.Request.Context(), apiKey.Group.ID, model, service.CompositeRouteEndpointGemini)
+				decision, err := resolveInitialCompositeDecision(c, resolver, apiKey.Group.ID, model, service.CompositeRouteEndpointGemini)
 				if err != nil {
 					c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"type": "server_error", "message": "Failed to resolve composite model route"}})
 					c.Abort()
@@ -1374,4 +1392,74 @@ func captureCompositeGenerationRequest(c *gin.Context, endpoint string) bool {
 	}
 	handler.CaptureCompositePlatformRequest(c, endpoint, model, body)
 	return !c.IsAborted()
+}
+
+// Only generation requests with a Composite option use this dispatch-aware
+// preselection. Inventory hints must not discard a group whose later candidate
+// is compatible with the inbound protocol.
+func selectCompositeGenerationGroup(c *gin.Context, candidates []*service.APIKeyGroupSelection, model string) (*service.APIKeyGroupSelection, bool) {
+	involved := false
+	for _, candidate := range candidates {
+		if candidate != nil && candidate.Group != nil && candidate.Group.Platform == service.PlatformComposite {
+			involved = true
+			break
+		}
+	}
+	if !involved {
+		return nil, false
+	}
+	value, _ := c.Get(middleware.BillingGroupCompositeResolverKey)
+	resolver, _ := value.(*service.CompositeRouteResolver)
+	if resolver == nil {
+		resolver = service.NewCompositeRouteResolver(nil)
+	}
+	endpoint := c.GetString(middleware.BillingGroupCompositeEndpointKey)
+	state, _ := middleware.GetBillingGroupRouteStateFromContext(c)
+	for _, candidate := range candidates {
+		if candidate == nil || candidate.Group == nil || !candidate.Group.IsActive() || (state != nil && state.SelectionProcessed(candidate)) {
+			continue
+		}
+		if err := middleware.ValidateBillingGroupModelAllowlist(c, candidate.Group); err != nil {
+			if state != nil {
+				state.RecordSelectionFailureFromError(candidate, service.GroupFailurePhaseHandler, err)
+			}
+			continue
+		}
+		if candidate.Group.Platform != service.PlatformComposite {
+			if handler.CompositePlatformDecisionCompatible(endpoint, service.CompositeRouteDecision{Matched: true, TargetPlatform: candidate.Group.Platform, UpstreamModel: model}) {
+				return candidate, true
+			}
+			continue
+		}
+		decisions, err := resolver.ResolveCandidates(c.Request.Context(), candidate.Group.ID, model, endpoint)
+		if err != nil {
+			// Resolution errors remain local errors of this selected group.
+			return candidate, true
+		}
+		for _, decision := range decisions {
+			if handler.CompositePlatformDecisionCompatible(endpoint, decision) || decision.OAuthAmbiguous() {
+				return candidate, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func resolveInitialCompositeDecision(c *gin.Context, resolver *service.CompositeRouteResolver, groupID int64, model, endpoint string) (service.CompositeRouteDecision, error) {
+	_, captured := handler.CompositePlatformRequestModel(c)
+	if captured || (endpoint == service.CompositeRouteEndpointGemini && c.Request.Method == http.MethodGet && !middleware.HasForcePlatform(c)) {
+		decisions, err := resolver.ResolveCandidates(c.Request.Context(), groupID, model, endpoint)
+		if err != nil {
+			return service.CompositeRouteDecision{}, err
+		}
+		for _, decision := range decisions {
+			if handler.CompositePlatformDecisionCompatible(endpoint, decision) {
+				return decision, nil
+			}
+		}
+		if len(decisions) > 0 {
+			return decisions[0], nil
+		}
+	}
+	return resolver.Resolve(c.Request.Context(), groupID, model, endpoint)
 }

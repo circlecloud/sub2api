@@ -58,11 +58,15 @@ func (r *CompositeRouteResolver) ListExactPublicModels(ctx context.Context, grou
 		return nil, err
 	}
 	models := make([]string, 0, len(routes))
+	seen := make(map[string]struct{}, len(routes))
 	for _, route := range routes {
 		if route.Enabled && route.MatchType == CompositeRouteMatchExact &&
 			(endpoint == "" || normalizeCompositeRouteEndpoint(route.Endpoint) == CompositeRouteEndpointAny || normalizeCompositeRouteEndpoint(route.Endpoint) == endpoint) {
 			if model := strings.TrimSpace(route.PublicModel); model != "" {
-				models = append(models, model)
+				if _, exists := seen[model]; !exists {
+					seen[model] = struct{}{}
+					models = append(models, model)
+				}
 			}
 		}
 	}
@@ -95,6 +99,13 @@ func filterSystemOneRouteModels(routes []CompositeModelRoute, models []string, e
 }
 
 func (r *CompositeRouteResolver) Resolve(ctx context.Context, groupID int64, model, endpoint string) (CompositeRouteDecision, error) {
+	candidates, err := r.ResolveCandidates(ctx, groupID, model, endpoint)
+	return candidates[0], err
+}
+
+// ResolveCandidates returns the ordered routes in the strongest matching tier.
+// A request without an explicit match retains the single existing fallback decision.
+func (r *CompositeRouteResolver) ResolveCandidates(ctx context.Context, groupID int64, model, endpoint string) ([]CompositeRouteDecision, error) {
 	model = strings.TrimSpace(model)
 	endpoint = normalizeCompositeRouteEndpoint(endpoint)
 	decision := CompositeRouteDecision{
@@ -104,32 +115,43 @@ func (r *CompositeRouteResolver) Resolve(ctx context.Context, groupID int64, mod
 	}
 	if model == "" {
 		decision.Reason = "model is required"
-		return decision, nil
+		return []CompositeRouteDecision{decision}, nil
 	}
 
 	if r != nil && r.repo != nil && groupID > 0 {
 		routes, err := r.repo.ListByGroup(ctx, groupID, false)
 		if err != nil {
-			return decision, fmt.Errorf("list composite routes: %w", err)
+			return []CompositeRouteDecision{decision}, fmt.Errorf("list composite routes: %w", err)
 		}
-		if route, ok := matchCompositeRoute(routes, model, endpoint); ok {
-			upstreamModel := strings.TrimSpace(route.UpstreamModel)
-			if upstreamModel == "" {
-				upstreamModel = model
+		if matched := matchCompositeRouteCandidates(routes, model, endpoint); len(matched) > 0 {
+			candidates := make([]CompositeRouteDecision, 0, len(matched))
+			for i := range matched {
+				route := &matched[i]
+				upstreamModel := strings.TrimSpace(route.UpstreamModel)
+				if upstreamModel == "" {
+					upstreamModel = model
+				}
+				candidates = append(candidates, CompositeRouteDecision{
+					Matched:        true,
+					Source:         CompositeRouteSourceExplicit,
+					GroupID:        groupID,
+					PublicModel:    model,
+					TargetPlatform: route.TargetPlatform,
+					UpstreamModel:  upstreamModel,
+					Endpoint:       endpoint,
+					Route:          route,
+				})
 			}
-			return CompositeRouteDecision{
-				Matched:        true,
-				Source:         CompositeRouteSourceExplicit,
-				GroupID:        groupID,
-				PublicModel:    model,
-				TargetPlatform: route.TargetPlatform,
-				UpstreamModel:  upstreamModel,
-				Endpoint:       endpoint,
-				Route:          &route,
-			}, nil
+			return candidates, nil
 		}
 	}
 
+	decision, err := r.resolveDefault(ctx, decision)
+	return []CompositeRouteDecision{decision}, err
+}
+
+func (r *CompositeRouteResolver) resolveDefault(ctx context.Context, decision CompositeRouteDecision) (CompositeRouteDecision, error) {
+	groupID, model, endpoint := decision.GroupID, decision.PublicModel, decision.Endpoint
 	if r != nil && r.modelOwnershipResolver != nil && groupID > 0 {
 		ownership, err := r.modelOwnershipResolver(ctx, groupID, model)
 		if err != nil {
@@ -180,8 +202,16 @@ func (r *CompositeRouteResolver) Resolve(ctx context.Context, groupID int64, mod
 }
 
 func matchCompositeRoute(routes []CompositeModelRoute, model, endpoint string) (CompositeModelRoute, bool) {
-	if len(routes) == 0 {
+	candidates := matchCompositeRouteCandidates(routes, model, endpoint)
+	if len(candidates) == 0 {
 		return CompositeModelRoute{}, false
+	}
+	return candidates[0], true
+}
+
+func matchCompositeRouteCandidates(routes []CompositeModelRoute, model, endpoint string) []CompositeModelRoute {
+	if len(routes) == 0 {
+		return nil
 	}
 
 	type candidate struct {
@@ -192,6 +222,9 @@ func matchCompositeRoute(routes []CompositeModelRoute, model, endpoint string) (
 	}
 	candidates := make([]candidate, 0, len(routes))
 	for _, route := range routes {
+		if !route.Enabled {
+			continue
+		}
 		route.Endpoint = normalizeCompositeRouteEndpoint(route.Endpoint)
 		if route.Endpoint != endpoint && route.Endpoint != CompositeRouteEndpointAny {
 			continue
@@ -230,7 +263,7 @@ func matchCompositeRoute(routes []CompositeModelRoute, model, endpoint string) (
 		})
 	}
 	if len(candidates) == 0 {
-		return CompositeModelRoute{}, false
+		return nil
 	}
 
 	sort.SliceStable(candidates, func(i, j int) bool {
@@ -249,5 +282,13 @@ func matchCompositeRoute(routes []CompositeModelRoute, model, endpoint string) (
 		}
 		return a.route.ID < b.route.ID
 	})
-	return candidates[0].route, true
+	best := candidates[0]
+	matched := make([]CompositeModelRoute, 0, len(candidates))
+	for _, candidate := range candidates {
+		if candidate.matchStrength != best.matchStrength || candidate.endpointWeight != best.endpointWeight || candidate.prefixLen != best.prefixLen {
+			break
+		}
+		matched = append(matched, candidate.route)
+	}
+	return matched
 }

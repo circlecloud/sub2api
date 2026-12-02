@@ -133,6 +133,35 @@ func stampForwardRequestedReasoningEffort(result *service.ForwardResult, request
 	result.RequestedReasoningEffort = requested
 }
 
+func stampAnthropicForwardReasoningEffort(result *service.ForwardResult, c *gin.Context, parsed *service.ParsedRequest) {
+	if result == nil {
+		return
+	}
+	if c != nil && c.Request != nil {
+		stampForwardRequestedReasoningEffort(result, service.RequestedReasoningEffortFromContext(c.Request.Context()))
+	}
+	if parsed == nil {
+		return
+	}
+	if result.ReasoningEffortCaptured {
+		// Never restore an explicit effort omitted from the accepted wire body.
+		if result.ReasoningEffort != nil || result.RequestedReasoningEffort != nil || strings.TrimSpace(parsed.OutputEffort) != "" {
+			return
+		}
+	} else if result.ReasoningEffort == nil {
+		result.ReasoningEffort = service.NormalizeClaudeOutputEffort(parsed.OutputEffort)
+	}
+	// Providers without an explicit client effort retain their existing
+	// thinking-enabled default; this is not an upstream-reported effort.
+	if result.ReasoningEffort == nil && parsed.ThinkingEnabled {
+		protocolModel := result.UpstreamModel
+		if protocolModel == "" {
+			protocolModel = result.Model
+		}
+		result.ReasoningEffort = service.DefaultEffortForThinkingEnabled(protocolModel)
+	}
+}
+
 func applyOpenAIReasoningEffortPolicyForRequest(c *gin.Context, apiKey *service.APIKey, body []byte) ([]byte, bool, error) {
 	bindRequestedReasoningEffort(c, body, strings.TrimSpace(gjson.GetBytes(body, "model").String()))
 	maxEffort, mappings, overLimit, ok := openAIReasoningEffortPolicyForRequest(c, apiKey)

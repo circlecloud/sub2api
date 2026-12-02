@@ -708,7 +708,13 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					rectifierState.reset()
 					rectifierRetrySelection = nil
 					if switchCount >= maxAccountSwitches {
+						if tryYieldCompositePlatform(c, failoverErr, streamStarted, false, result != nil) {
+							return
+						}
 						if advanceToNextEligibleChatCompletionsBillingGroup(billingGroupSelectionFailoverCause(err, lastFailoverErr)) {
+							if compositePlatformYieldPending(c) {
+								return
+							}
 							refreshChatCompletionsBillingGroupRouteContext()
 							reqLog.Warn("openai_chat_completions.upstream_failover_billing_group_switching",
 								zap.Int64("account_id", account.ID),
@@ -722,7 +728,13 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					}
 					switchCount++
 					if h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
+						if tryYieldCompositePlatform(c, failoverErr, streamStarted, false, result != nil) {
+							return
+						}
 						if advanceToNextEligibleChatCompletionsBillingGroup(billingGroupSelectionFailoverCause(err, lastFailoverErr)) {
+							if compositePlatformYieldPending(c) {
+								return
+							}
 							refreshChatCompletionsBillingGroupRouteContext()
 							reqLog.Warn("openai_chat_completions.rate_limit_billing_group_switching",
 								zap.Int64("account_id", account.ID),

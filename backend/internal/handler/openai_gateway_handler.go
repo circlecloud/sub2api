@@ -755,6 +755,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		parsedReq = &service.ParsedRequest{Model: reqModel, Stream: reqStream, Body: bodyRef}
 	}
 	defer func() {
+		if !compositePlatformYieldPending(c) {
+			writeOpenAIStreamRectifierQueueFinalClearEvent(c, &streamStarted, reqStream)
+		}
 	}()
 	if reqStream {
 		bindOpenAIStreamQueueNotifier(c, &streamStarted)
@@ -1992,6 +1995,11 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	bindOpenAIReasoningEffortPolicyForMessagesRequest(c, apiKey, body)
 	preferredMappedModel := resolveOpenAIMessagesDispatchMappedModel(c, apiKey, reqModel)
 	reqStream := gjson.GetBytes(body, "stream").Bool()
+	defer func() {
+		if !compositePlatformYieldPending(c) {
+			writeOpenAIStreamRectifierQueueFinalClearEvent(c, &streamStarted, reqStream)
+		}
+	}()
 	if reqStream {
 		bindOpenAIStreamQueueNotifier(c, &streamStarted)
 	}
@@ -2237,8 +2245,13 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				return
 			}
 			recordCurrentBillingGroupAccountFailure(c, service.ErrNoAvailableAccounts, streamStarted, false)
+			if advanceToNextEligibleMessagesBillingGroup(billingGroupSelectionFailoverCause(service.ErrNoAvailableAccounts, lastFailoverErr)) {
+				if compositePlatformYieldPending(c) {
+					return
+				}
 				refreshMessagesBillingGroupRouteContext()
 				continue
+			}
 			if h.handleAnthropicMultiGroupRouteUnavailable(c, streamStarted) {
 				return
 			}
@@ -2369,7 +2382,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		}
 		// Forward 与错误一起返回的部分结果：流中断/客户端断开排水前上游已计量的
 		// usage 照常入账，避免上游已产生消耗的请求完全漏记（#5148，对齐 anthropic
-		// 网关同名修复）。failover 错误恒定 result=nil，不会重复计费。
+		// 网关同名修复）。首内容前的空 failover 快照仍可沿既有写出边界切换。
 		submitMessagesUsage := func(res *service.OpenAIForwardResult) {
 			if res == nil || (account.IsBasispointsExcelShadow() && !res.HasExcelBillableUsage()) {
 				return
@@ -2479,9 +2492,10 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 						)
 						return
 					}
-					if !openAIForwardMayFailover(c, writerSizeBeforeForward, failoverErr) {
+					if resultBlocksReplay || !openAIForwardMayFailover(c, writerSizeBeforeForward, failoverErr) {
 						h.gatewayService.ObserveOpenAIAccountHealthFailure(c.Request.Context(), account, err)
-						h.handleAnthropicFailoverExhausted(c, failoverErr, true)
+						h.handleAnthropicFailoverExhausted(c, failoverErr, streamStarted || c.Writer.Size() != writerSizeBeforeForward)
+						submitMessagesUsage(result)
 						return
 					}
 					// Only keepalive bytes were written, so failover may continue, but
@@ -2528,6 +2542,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					rectifierState.reset()
 					rectifierRetrySelection = nil
 					if switchCount >= maxAccountSwitches {
+						if tryYieldCompositePlatform(c, failoverErr, streamStarted, false, resultBlocksReplay) {
+							return
+						}
 						if advanceToNextEligibleMessagesBillingGroup(billingGroupSelectionFailoverCause(err, lastFailoverErr)) {
 							if compositePlatformYieldPending(c) {
 								return
@@ -4675,6 +4692,25 @@ func (h *OpenAIGatewayHandler) handleOpenAIProfitVetoExhausted(
 	h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", profitVetoExhaustedMessage, streamStarted)
 }
 
+// openAIAccountSlotExhaustionCause classifies a terminal slot-acquisition
+// failure. Infrastructure and session-admission errors retain their identity;
+// only an explicit account-capacity miss authorizes another platform.
+func openAIAccountSlotExhaustionCause(err error) error {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if errors.Is(err, service.ErrNoAvailableAccounts) || service.IsAccountWaitPlanInvalid(err) {
+		return service.ErrNoAvailableAccounts
+	}
+	var concurrencyErr *ConcurrencyError
+	var queueErr *WaitQueueFullError
+	if (errors.As(err, &concurrencyErr) && concurrencyErr.SlotType == "account") ||
+		(errors.As(err, &queueErr) && queueErr.Scope == "account") {
+		return service.ErrNoAvailableAccounts
+	}
+	return err
+}
+
 func shouldRetryOpenAIAccountSlotAfterCapacityMiss(decision service.OpenAIAccountScheduleDecision, err error) bool {
 	if service.IsAccountWaitPlanInvalid(err) {
 		return true
@@ -4776,8 +4812,12 @@ func (h *OpenAIGatewayHandler) acquireResponsesAccountSlotWithDecisionOptions(
 ) (func(), openAIAccountSlotAcquireStatus, error) {
 	if selection == nil || selection.Account == nil {
 		markOpsRoutingCapacityLimited(c)
-		writeError(http.StatusServiceUnavailable, "api_error", "", "No available accounts")
-		return nil, openAISlotAcquireFailed
+		if options.validateAccountAdmission && tryYieldCompositePlatform(c, service.ErrNoAvailableAccounts, *streamStarted, false, false) {
+			releaseAcquiredAccountSelection(selection)
+			return nil, openAIAccountSlotAcquireFailed, service.ErrNoAvailableAccounts
+		}
+		h.handleOpenAINoAvailableAccounts(c, http.StatusServiceUnavailable, groupID, nil, "", service.OpenAIAccountScheduleDecision{}, service.ErrNoAvailableAccounts, 0, *streamStarted)
+		return nil, openAIAccountSlotAcquireFailed, service.ErrNoAvailableAccounts
 	}
 
 	// 终检与准入后绑定使用选号结果携带的门：composite 等跨分组调度解析出的

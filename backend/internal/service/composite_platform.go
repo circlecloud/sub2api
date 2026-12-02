@@ -3,12 +3,91 @@ package service
 import (
 	"context"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+type compositeRequestAdmissionScopeKey struct{}
+type compositeBillingSelectionContextKey struct{}
+
+type compositeBillingSelectionKey struct {
+	groupID   int64
+	sortOrder int
+	bound     bool
+}
+
+type compositeRPMAdmissionKey struct {
+	userID    int64
+	apiKeyID  int64
+	selection compositeBillingSelectionKey
+}
+
+type compositeRequestAdmissionScope struct {
+	mu        sync.Mutex
+	rpm       map[compositeRPMAdmissionKey]struct{}
+	pricingAt time.Time
+}
+
+// WithCompositeRequestAdmissionScope installs request-local admission state for
+// safe Composite redispatch. Reinstalling it preserves the same request scope.
+func WithCompositeRequestAdmissionScope(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if HasCompositeRequestAdmissionScope(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, compositeRequestAdmissionScopeKey{}, &compositeRequestAdmissionScope{
+		rpm: make(map[compositeRPMAdmissionKey]struct{}),
+	})
+}
+
+func compositeRequestAdmissionScopeFromContext(ctx context.Context) *compositeRequestAdmissionScope {
+	if ctx == nil {
+		return nil
+	}
+	scope, _ := ctx.Value(compositeRequestAdmissionScopeKey{}).(*compositeRequestAdmissionScope)
+	return scope
+}
+
+// HasCompositeRequestAdmissionScope reports whether this request participates
+// in safe Composite redispatch; ordinary admission paths remain unchanged.
+func HasCompositeRequestAdmissionScope(ctx context.Context) bool {
+	return compositeRequestAdmissionScopeFromContext(ctx) != nil
+}
+
+// WithCompositeBillingSelection binds admission to a stable route entry rather
+// than a selection pointer, which may change when funding is refreshed.
+func WithCompositeBillingSelection(ctx context.Context, selection *APIKeyGroupSelection) context.Context {
+	if !HasCompositeRequestAdmissionScope(ctx) {
+		return ctx
+	}
+	key := compositeBillingSelectionKey{}
+	if selection != nil && selection.Group != nil {
+		key = compositeBillingSelectionKey{groupID: selection.Group.ID, sortOrder: selection.SortOrder, bound: true}
+	}
+	return context.WithValue(ctx, compositeBillingSelectionContextKey{}, key)
+}
+
+// CompositeRequestFrozenPricingTime freezes the first nonzero pricing instant
+// across handler families while preserving ordinary request pricing behavior.
+func CompositeRequestFrozenPricingTime(ctx context.Context, candidate time.Time) time.Time {
+	scope := compositeRequestAdmissionScopeFromContext(ctx)
+	if scope == nil {
+		return candidate
+	}
+	scope.mu.Lock()
+	defer scope.mu.Unlock()
+	if scope.pricingAt.IsZero() {
+		scope.pricingAt = candidate
+	}
+	return scope.pricingAt
+}
 
 // WithResolvedTargetPlatform stores the concrete provider chosen for a request
 // made through a composite group.
