@@ -248,3 +248,149 @@ func parseOpenAIStickySessionNoSlotActionSettingOrDefault(settings map[string]st
 	return NormalizeOpenAIStickySessionNoSlotAction(defaultValue)
 }
 
+func defaultOpenAIImageStreamKeepaliveEnabledFromConfig(cfg *config.Config) bool {
+	return defaultOpenAIImageStreamKeepaliveIntervalFromConfig(cfg) > 0
+}
+
+func defaultOpenAIImageStreamKeepaliveIntervalFromConfig(cfg *config.Config) int {
+	if cfg == nil || cfg.Gateway.ImageStreamKeepaliveInterval <= 0 {
+		return 10
+	}
+	return NormalizeOpenAIImageStreamKeepaliveIntervalSeconds(cfg.Gateway.ImageStreamKeepaliveInterval)
+}
+
+func NormalizeOpenAIImageStreamKeepaliveIntervalSeconds(value int) int {
+	if value <= 0 {
+		return 0
+	}
+	if value < 5 {
+		return 5
+	}
+	return value
+}
+
+func defaultOpenAILoginImageRequestCooldownSeconds() int {
+	return 60
+}
+
+func NormalizeOpenAILoginImageRequestCooldownSeconds(value int) int {
+	if value <= 0 {
+		return 0
+	}
+	if value > 3600 {
+		return 3600
+	}
+	return value
+}
+
+func (s *SettingService) GetOpenAILoginImageRequestCooldownSeconds(ctx context.Context) int {
+	if s == nil || s.settingRepo == nil {
+		return defaultOpenAILoginImageRequestCooldownSeconds()
+	}
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyOpenAILoginImageRequestCooldownSeconds)
+	if err != nil {
+		return defaultOpenAILoginImageRequestCooldownSeconds()
+	}
+	return NormalizeOpenAILoginImageRequestCooldownSeconds(parseIntSettingOrDefault(
+		map[string]string{SettingKeyOpenAILoginImageRequestCooldownSeconds: value},
+		SettingKeyOpenAILoginImageRequestCooldownSeconds,
+		defaultOpenAILoginImageRequestCooldownSeconds(),
+	))
+}
+
+func ParseOpenAIChatImageObjectStorageConfig(raw string) OpenAIChatImageObjectStorageConfig {
+	if strings.TrimSpace(raw) == "" {
+		return normalizeOpenAIChatImageObjectStorageConfig(OpenAIChatImageObjectStorageConfig{})
+	}
+	var cfg OpenAIChatImageObjectStorageConfig
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return normalizeOpenAIChatImageObjectStorageConfig(OpenAIChatImageObjectStorageConfig{})
+	}
+	return normalizeOpenAIChatImageObjectStorageConfig(cfg)
+}
+
+func (s *SettingService) GetOpenAIChatImageObjectStorageConfig(ctx context.Context) (OpenAIChatImageObjectStorageConfig, error) {
+	if s == nil || s.settingRepo == nil {
+		return normalizeOpenAIChatImageObjectStorageConfig(OpenAIChatImageObjectStorageConfig{}), nil
+	}
+	raw, err := s.settingRepo.GetValue(ctx, SettingKeyOpenAIChatImageObjectStorageConfig)
+	if err != nil {
+		return normalizeOpenAIChatImageObjectStorageConfig(OpenAIChatImageObjectStorageConfig{}), nil
+	}
+	return ParseOpenAIChatImageObjectStorageConfig(raw), nil
+}
+
+func (s *SettingService) UpdateOpenAISettings(ctx context.Context, settings *SystemSettings) error {
+	return s.UpdateOpenAISettingsWithAdditionalUpdates(ctx, settings, nil)
+}
+
+func (s *SettingService) UpdateOpenAISettingsWithAdditionalUpdates(ctx context.Context, settings *SystemSettings, additionalUpdates map[string]string) error {
+	if settings == nil {
+		return nil
+	}
+	normalizedSettings := *settings
+	adaptiveDefaults := defaultOpenAIStreamRectifierAdaptiveSettingsFromConfig(s.cfg)
+	normalizedSettings.OpenAIStreamRectifierAdaptiveSettings = normalizeOpenAIStreamRectifierAdaptiveSettingsWithDefaults(
+		normalizedSettings.OpenAIStreamRectifierAdaptiveSettings,
+		adaptiveDefaults,
+	)
+	normalizedSettings.OpenAIStreamResponseHeaderRectifierTimeouts = normalizeOpenAIStreamRectifierTimeouts(
+		normalizedSettings.OpenAIStreamResponseHeaderRectifierTimeouts,
+		defaultOpenAIResponseHeaderRectifierTimeoutsFromConfig(s.cfg),
+	)
+	normalizedSettings.OpenAIStreamFirstTokenRectifierTimeouts = normalizeOpenAIStreamRectifierTimeouts(
+		normalizedSettings.OpenAIStreamFirstTokenRectifierTimeouts,
+		defaultOpenAIFirstTokenRectifierTimeoutsFromConfig(s.cfg),
+	)
+	normalizedSettings.OpenAIImageStreamKeepaliveIntervalSeconds = NormalizeOpenAIImageStreamKeepaliveIntervalSeconds(normalizedSettings.OpenAIImageStreamKeepaliveIntervalSeconds)
+	normalizedSettings.OpenAILoginImageRequestCooldownSeconds = NormalizeOpenAILoginImageRequestCooldownSeconds(normalizedSettings.OpenAILoginImageRequestCooldownSeconds)
+	applyOpenAIWarmPoolSanitizationToSystemSettings(&normalizedSettings, defaultOpenAIWarmPoolSettingsFromConfig(s.cfg))
+	settings = &normalizedSettings
+
+	updates := map[string]string{}
+	if err := appendOpenAISettingsUpdates(updates, settings); err != nil {
+		return err
+	}
+	for key, value := range additionalUpdates {
+		if key == SettingKeyOpenAIResponsesDeveloperPrefixModels {
+			var models []string
+			if err := json.Unmarshal([]byte(value), &models); err != nil || models == nil {
+				return infraerrors.BadRequest("OPENAI_RESPONSES_DEVELOPER_PREFIX_MODELS_INVALID", "models must be a JSON string array")
+			}
+			encoded, err := json.Marshal(NormalizeOpenAIResponsesDeveloperPrefixModels(models))
+			if err != nil {
+				return err
+			}
+			value = string(encoded)
+		}
+		updates[key] = value
+	}
+	previousSettings, err := s.GetAllSettings(ctx)
+	if err != nil {
+		return err
+	}
+	if err := s.settingRepo.SetMultiple(ctx, updates); err != nil {
+		return err
+	}
+	if previousSettings == nil {
+		previousSettings = &SystemSettings{}
+	}
+	refreshedSettings := *previousSettings
+	copyOpenAISettings(&refreshedSettings, settings)
+	// Additional OpenAI fields are not represented in SystemSettings. Reload the
+	// shared batch snapshot instead of publishing a partially reconstructed list.
+	expireGatewayForwardingSettingsCache()
+	gatewayForwardingSF.Forget("gateway_forwarding")
+	return nil
+}
+
+func fmtBool(value bool) string {
+	if value {
+		return "true"
+	}
+	return "false"
+}
+
+func fmtInt(value int) string {
+	return fmt.Sprintf("%d", value)
+}

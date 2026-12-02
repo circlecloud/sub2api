@@ -90,14 +90,22 @@ func NewSettingHandler(settingService *service.SettingService, emailService *ser
 // NewSettingHandlerWithOpenAIChatImageObjectStorage 创建带 OpenAI Chat 图片对象存储依赖的系统设置处理器。
 func NewSettingHandlerWithOpenAIChatImageObjectStorage(settingService *service.SettingService, emailService *service.EmailService, turnstileService *service.TurnstileService, opsService *service.OpsService, paymentConfigService *service.PaymentConfigService, paymentService *service.PaymentService, userAttributeService *service.UserAttributeService, openAIChatImageObjectStorageService *service.OpenAIChatImageObjectStorageService) *SettingHandler {
 	return &SettingHandler{
-		settingService:       settingService,
-		emailService:         emailService,
-		turnstileService:     turnstileService,
-		opsService:           opsService,
-		paymentConfigService: paymentConfigService,
-		paymentService:       paymentService,
-		userAttributeService: userAttributeService,
+		settingService:                      settingService,
+		emailService:                        emailService,
+		turnstileService:                    turnstileService,
+		opsService:                          opsService,
+		paymentConfigService:                paymentConfigService,
+		paymentService:                      paymentService,
+		userAttributeService:                userAttributeService,
+		openAIChatImageObjectStorageService: openAIChatImageObjectStorageService,
 	}
+}
+
+func (h *SettingHandler) SetOpenAIGatewayService(openAIGatewayService OpenAIStreamRectifierAdaptiveStatusProvider) {
+	if h == nil {
+		return
+	}
+	h.openAIGatewayService = openAIGatewayService
 }
 
 // SetNotificationEmailService attaches the notification template service without changing
@@ -154,6 +162,11 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		paymentCfg = &service.PaymentConfig{}
 	}
 	passkeyConfigured, passkeyRPID, passkeyRPOrigins := h.settingService.PasskeyConfiguration()
+	openAIChatImageObjectStorage, err := h.getOpenAIChatImageObjectStorageSettings(c.Request.Context())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 
 	payload := dto.SystemSettings{
 		FrontendAccessVerificationEnabled:                      settings.FrontendAccessVerificationEnabled,
@@ -372,6 +385,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		OpenAIWarmPoolProbeFailureCooldownSeconds:              settings.OpenAIWarmPoolProbeFailureCooldownSeconds,
 		OpenAIWarmPoolStartupGroupIDs:                          ensureInt64SliceForJSON(settings.OpenAIWarmPoolStartupGroupIDs),
 		OpenAIWarmPoolReleaseInactiveStartupGroups:             settings.OpenAIWarmPoolReleaseInactiveStartupGroups,
+		OpenAIChatImageObjectStorage:                           openAIChatImageObjectStorage,
 		WebSearchEmulationEnabled:                              settings.WebSearchEmulationEnabled,
 		PaymentVisibleMethodAlipaySource:                       settings.PaymentVisibleMethodAlipaySource,
 		PaymentVisibleMethodWxpaySource:                        settings.PaymentVisibleMethodWxpaySource,

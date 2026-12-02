@@ -661,6 +661,7 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 		adminSettings.POST("/openai/model-lists/sync", h.Admin.Setting.SyncOpenAIModelList)
 		adminSettings.GET("/openai/stream-rectifier/adaptive-status", h.Admin.Setting.GetOpenAIStreamRectifierAdaptiveStatus)
 		adminSettings.GET("/openai/stream-rectifier/adaptive-model-statuses", h.Admin.Setting.GetOpenAIStreamRectifierAdaptiveModelStatuses)
+		adminSettings.POST("/openai/chat-image-object-storage/test", h.Admin.Setting.TestOpenAIChatImageObjectStorage)
 		adminSettings.POST("/test-smtp", h.Admin.Setting.TestSMTPConnection)
 		adminSettings.POST("/send-test-email", h.Admin.Setting.SendTestEmail)
 		adminSettings.GET("/email-templates", h.Admin.Setting.ListEmailTemplates)

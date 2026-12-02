@@ -39,10 +39,11 @@ const (
 
 	openAIChatGPTStartURL                  = "https://chatgpt.com/"
 	openAIChatGPTFilesURL                  = "https://chatgpt.com/backend-api/files"
-	openAIImageBackendUserAgent            = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	openAIImageMaxDownloadBytes            = 20 << 20 // 20MB per image download
-	openAIImageMaxUploadPartSize           = 50 << 20 // OpenAI's documented per-image limit for GPT image edits
-	openAIImagesResponsesMainModel         = "gpt-5.6-luna"
+	openAIImageBackendUserAgent            = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0"
+	openAIImageMaxDownloadBytes            = 20 << 20 // 20 MiB per image download
+	openAIImageMaxUploadPartSize           = 50 << 20 // Per-image limit for ordinary image providers
+	openAIImageMaxTextPartSize             = 20 << 20 // Text attachments and ordinary multipart text fields
+	openAIImagesResponsesMainModel         = "gpt-6-luna"
 	openAIImagesVerbatimPromptInstructions = "When invoking the image_generation tool, use the user's image prompt verbatim. Do not rewrite, expand, summarize, embellish, translate, normalize punctuation, or add or remove visual details or constraints. Preserve the original language, wording, capitalization, quotes, and punctuation exactly."
 
 	// DefaultOpenAIImageGenerationModel is applied when Images requests omit model.

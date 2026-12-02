@@ -9,8 +9,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 func TestS3BackupStore_UploadFile(t *testing.T) {
@@ -45,4 +48,71 @@ func TestS3BackupStore_UploadFile(t *testing.T) {
 	require.Equal(t, int64(len(content)), size)
 	require.Equal(t, int64(len(content)), receivedLength)
 	require.Equal(t, content, received)
+}
+
+func TestNewS3ObjectStoreFactory_WithProxyURLConfiguresHTTPClient(t *testing.T) {
+	store, err := NewS3ObjectStoreFactory()(context.Background(), &service.S3CompatibleConfig{
+		Region:          "us-east-1",
+		Bucket:          "bucket",
+		AccessKeyID:     "AKID",
+		SecretAccessKey: "secret",
+		ProxyURL:        "http://proxy.local:8080",
+	})
+	require.NoError(t, err)
+
+	s3Store, ok := store.(*S3BackupStore)
+	require.True(t, ok)
+
+	httpClient, ok := s3Store.client.Options().HTTPClient.(*http.Client)
+	require.True(t, ok, "expected factory to install a custom http.Client when proxy_url is set")
+	require.NotNil(t, httpClient.Transport, "expected proxy-aware client to install a custom transport")
+}
+
+func TestNewS3ObjectStoreFactory_WithoutProxyURLKeepsDefaultHTTPClient(t *testing.T) {
+	store, err := NewS3ObjectStoreFactory()(context.Background(), &service.S3CompatibleConfig{
+		Region:          "us-east-1",
+		Bucket:          "bucket",
+		AccessKeyID:     "AKID",
+		SecretAccessKey: "secret",
+	})
+	require.NoError(t, err)
+
+	s3Store, ok := store.(*S3BackupStore)
+	require.True(t, ok)
+
+	_, ok = s3Store.client.Options().HTTPClient.(*http.Client)
+	require.False(t, ok, "expected empty proxy_url to keep the SDK default HTTP client")
+}
+
+func TestS3BackupStore_HeadBucketWithProxyURLUsesProxy(t *testing.T) {
+	seen := make(chan string, 1)
+	proxySrv := newLocalTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.RequestURI
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxySrv.Close()
+
+	store, err := NewS3ObjectStoreFactory()(context.Background(), &service.S3CompatibleConfig{
+		Endpoint:        "http://storage.invalid",
+		Region:          "us-east-1",
+		Bucket:          "bucket",
+		AccessKeyID:     "AKID",
+		SecretAccessKey: "secret",
+		ForcePathStyle:  true,
+		ProxyURL:        proxySrv.URL,
+	})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	require.NoError(t, store.HeadBucket(ctx))
+
+	select {
+	case uri := <-seen:
+		require.Contains(t, uri, "http://storage.invalid")
+		require.Contains(t, uri, "/bucket")
+	default:
+		require.Fail(t, "expected request to be sent through proxy server")
+	}
 }

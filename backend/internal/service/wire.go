@@ -656,6 +656,19 @@ func ProvideSchedulerSnapshotService(
 	return svc
 }
 
+func ProvideOpenAIChatImageObjectStorageService(
+	settingRepo SettingRepository,
+	encryptor SecretEncryptor,
+	storeFactory ObjectStoreFactory,
+	proxyRepo ProxyRepository,
+	proxyResolver *ProxyResolver,
+) *OpenAIChatImageObjectStorageService {
+	svc := NewOpenAIChatImageObjectStorageService(settingRepo, encryptor, storeFactory)
+	svc.SetProxyRepository(proxyRepo)
+	svc.SetProxyResolver(proxyResolver)
+	return svc
+}
+
 func ProvideGatewayService(
 	accountRepo AccountRepository,
 	groupRepo GroupRepository,

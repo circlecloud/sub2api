@@ -410,6 +410,30 @@ export function deriveWeChatConnectStoredMode(
 /**
  * System settings interface
  */
+export type OpenAIChatImageObjectStorageURLStrategy =
+  | "public_url"
+  | "presigned_url";
+
+export interface OpenAIChatImageObjectStorageSettings {
+  enabled: boolean;
+  endpoint: string;
+  region: string;
+  bucket: string;
+  access_key_id: string;
+  secret_access_key?: string;
+  secret_access_key_configured: boolean;
+  prefix: string;
+  force_path_style: boolean;
+  url_strategy: OpenAIChatImageObjectStorageURLStrategy;
+  public_base_url: string;
+  presign_ttl_seconds: number;
+  upload_timeout_seconds: number;
+  max_bytes: number;
+  mirror_remote_url: boolean;
+  fallback_to_data_url: boolean;
+  proxy_id: number | null;
+}
+
 export interface OpenAIImageBackendModelMappingSettings {
   default_model: string;
   model_mapping: Record<string, string>;
@@ -819,6 +843,7 @@ export interface SystemSettings {
   openai_sticky_session_capacity_ratio: number;
   openai_sticky_session_ttl_seconds: number;
   openai_sticky_session_renewal_seconds: number;
+  openai_chat_image_object_storage: OpenAIChatImageObjectStorageSettings;
   openai_web_backend_model_mapping?: OpenAIWebBackendModelMappingSettings;
   openai_web_backend_config?: OpenAIWebBackendConfig;
   openai_image_backend_model_mapping: OpenAIImageBackendModelMappingSettings;
@@ -974,6 +999,7 @@ export interface OpenAISettings {
   openai_sticky_session_capacity_ratio: number;
   openai_sticky_session_ttl_seconds: number;
   openai_sticky_session_renewal_seconds: number;
+  openai_chat_image_object_storage: OpenAIChatImageObjectStorageSettings;
   openai_web_backend_model_mapping?: OpenAIWebBackendModelMappingSettings;
   openai_web_backend_config?: OpenAIWebBackendConfig;
   openai_image_backend_model_mapping: OpenAIImageBackendModelMappingSettings;
@@ -1425,6 +1451,16 @@ export async function syncOpenAIModelList(
   const { data } = await apiClient.post<OpenAISettings>(
     "/admin/settings/openai/model-lists/sync",
     payload,
+  );
+  return data;
+}
+
+export async function testOpenAIChatImageObjectStorage(
+  config: OpenAIChatImageObjectStorageSettings,
+): Promise<{ ok: boolean; message: string }> {
+  const { data } = await apiClient.post<{ ok: boolean; message: string }>(
+    "/admin/settings/openai/chat-image-object-storage/test",
+    config,
   );
   return data;
 }
@@ -1957,6 +1993,7 @@ export const settingsAPI = {
   updateOpenAISettings,
   getOpenAIModelListAccounts,
   syncOpenAIModelList,
+  testOpenAIChatImageObjectStorage,
   testSmtpConnection,
   sendTestEmail,
   getEmailTemplates,

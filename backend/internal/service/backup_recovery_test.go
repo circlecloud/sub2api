@@ -158,6 +158,26 @@ func TestBackupRecovery_SynchronousRestoreProtectsFromPeerDeletion(t *testing.T)
 	require.Empty(t, store.deletedKeys)
 }
 
+func TestBackupRecovery_SynchronousRestoreRequiresDurableProtection(t *testing.T) {
+	ctx := context.Background()
+	repo := newMockSettingRepo()
+	seedS3Config(t, repo)
+	store := newMockObjectStore()
+	dumper := &mockDumper{}
+	svc := newTestBackupService(repo, dumper, store)
+	record := archiveRecord("sync-failed-reservation", time.Now().Format(time.RFC3339))
+	record.S3Key = record.ID
+	store.objects[record.ID] = gzipBackupBytes(t, []byte("must not restore"))
+	require.NoError(t, svc.saveRecord(ctx, record))
+	svc.settingRepo = &backupFailRecordWriteRepo{repo}
+	require.ErrorIs(t, svc.RestoreBackup(ctx, record.ID), context.DeadlineExceeded)
+	require.Empty(t, dumper.restored)
+	saved, err := svc.GetBackupRecord(ctx, record.ID)
+	require.NoError(t, err)
+	require.Empty(t, saved.RestoreStatus)
+	require.Contains(t, store.objects, record.ID)
+}
+
 type backupFailNthRecordWriteRepo struct {
 	*mockSettingRepo
 	writes int

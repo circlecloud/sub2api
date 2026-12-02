@@ -630,6 +630,456 @@
     </div>
     </section>
 
+    <section
+      v-show="activeOpenAISection === 'webCapability'"
+      id="openai-section-panel-web-capability"
+      data-testid="openai-section-web-capability"
+      role="tabpanel"
+      aria-labelledby="openai-section-tab-web-capability"
+      class="space-y-6"
+    >
+      <div
+        class="overflow-x-auto rounded-2xl border border-gray-100 bg-white/80 p-1 shadow-sm backdrop-blur-sm dark:border-dark-700/50 dark:bg-dark-800/80"
+        data-testid="openai-web-capability-tabs"
+      >
+        <nav
+          class="inline-flex min-w-full gap-1 sm:flex"
+          :aria-label="t('admin.settings.openaiWebCapabilityTabs.tabListLabel')"
+          role="tablist"
+        >
+          <button
+            v-for="tab in webCapabilityTabs"
+            :id="tab.tabId"
+            :key="tab.key"
+            :ref="(element) => setWebCapabilityTabRef(tab.key, element)"
+            type="button"
+            role="tab"
+            :aria-controls="tab.panelId"
+            :aria-selected="activeWebCapabilityTab === tab.key"
+            :tabindex="activeWebCapabilityTab === tab.key ? 0 : -1"
+            :data-testid="tab.tabId"
+            :class="[
+              'flex flex-1 items-center justify-center whitespace-nowrap rounded-xl px-3 py-2 text-sm font-medium transition-all duration-200',
+              activeWebCapabilityTab === tab.key
+                ? 'bg-primary-500/10 text-primary-600 shadow-sm dark:bg-primary-400/15 dark:text-primary-400'
+                : 'text-gray-500 hover:bg-black/[0.03] hover:text-gray-700 dark:text-dark-400 dark:hover:bg-white/[0.04] dark:hover:text-gray-300',
+            ]"
+            @click="activateWebCapabilityTab(tab.key)"
+            @keydown="onWebCapabilityTabKeydown($event, tab.key)"
+          >
+            {{ tab.label }}
+          </button>
+        </nav>
+      </div>
+
+      <div
+        v-show="activeWebCapabilityTab === 'webSettings'"
+        id="openai-web-capability-panel-web-settings"
+        data-testid="openai-web-capability-web-settings"
+        role="tabpanel"
+        aria-labelledby="openai-web-capability-tab-web-settings"
+        class="space-y-6"
+      >
+      <div class="card" data-testid="openai-section-login-image-request-cooldown">
+        <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+            {{ t('admin.settings.openaiLoginImageRequestCooldown.title') }}
+          </h2>
+          <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+            {{ t('admin.settings.openaiLoginImageRequestCooldown.description') }}
+          </p>
+        </div>
+        <div class="p-6">
+          <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+            {{ t('admin.settings.openaiLoginImageRequestCooldown.seconds') }}
+          </label>
+          <input
+            v-model.number="form.openai_login_image_request_cooldown_seconds"
+            data-testid="openai-login-image-request-cooldown-seconds"
+            type="number"
+            min="0"
+            max="3600"
+            step="1"
+            class="input w-40"
+          />
+          <p class="mt-1.5 text-xs leading-5 text-gray-500 dark:text-gray-400">
+            {{ t('admin.settings.openaiLoginImageRequestCooldown.hint') }}
+          </p>
+        </div>
+      </div>
+
+      <div class="card" data-testid="openai-section-image-backend-config">
+        <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+            {{ t('admin.settings.openaiImageBackendConfig.title') }}
+          </h2>
+          <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+            {{ t('admin.settings.openaiImageBackendConfig.description') }}
+          </p>
+        </div>
+        <div class="grid gap-6 p-6 md:grid-cols-2">
+          <div class="md:col-span-2">
+            <label for="openai-image-backend-timezone" class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+              {{ t('admin.settings.openaiImageBackendConfig.timezone') }}
+            </label>
+            <input
+              id="openai-image-backend-timezone"
+              v-model="form.openai_image_backend_config.timezone"
+              data-testid="openai-image-backend-timezone"
+              type="text"
+              placeholder="America/New_York"
+              class="input w-full md:w-80"
+            />
+            <p class="mt-1.5 text-xs leading-5 text-gray-500 dark:text-gray-400">
+              {{ t('admin.settings.openaiImageBackendConfig.timezoneHint') }}
+            </p>
+          </div>
+          <div>
+            <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+              {{ t('admin.settings.openaiImageBackendConfig.pollTimeoutSeconds') }}
+            </label>
+            <input
+              v-model.number="form.openai_image_backend_config.poll_timeout_seconds"
+              data-testid="openai-image-backend-poll-timeout-seconds"
+              type="number"
+              min="30"
+              max="600"
+              step="1"
+              class="input w-40"
+            />
+            <p class="mt-1.5 text-xs leading-5 text-gray-500 dark:text-gray-400">
+              {{ t('admin.settings.openaiImageBackendConfig.pollTimeoutHint') }}
+            </p>
+          </div>
+          <div>
+            <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+              {{ t('admin.settings.openaiImageBackendConfig.pollMinIntervalSeconds') }}
+            </label>
+            <input
+              v-model.number="form.openai_image_backend_config.poll_min_interval_seconds"
+              data-testid="openai-image-backend-poll-min-interval-seconds"
+              type="number"
+              min="1"
+              :max="Math.min(60, Math.max(1, form.openai_image_backend_config.poll_timeout_seconds - 1))"
+              step="1"
+              class="input w-40"
+            />
+            <p class="mt-1.5 text-xs leading-5 text-gray-500 dark:text-gray-400">
+              {{ t('admin.settings.openaiImageBackendConfig.pollMinIntervalHint') }}
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" data-testid="openai-section-image-stream-keepalive">
+        <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+            {{ t('admin.settings.openaiImageStreamKeepalive.title') }}
+          </h2>
+          <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+            {{ t('admin.settings.openaiImageStreamKeepalive.description') }}
+          </p>
+        </div>
+        <div class="space-y-5 p-6">
+          <div class="flex items-center justify-between">
+            <div>
+              <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                {{ t('admin.settings.openaiImageStreamKeepalive.enabled') }}
+              </label>
+              <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                {{ t('admin.settings.openaiImageStreamKeepalive.enabledHint') }}
+              </p>
+            </div>
+            <Toggle
+              v-model="form.openai_image_stream_keepalive_enabled"
+              data-testid="openai-image-stream-keepalive-enabled"
+            />
+          </div>
+          <div class="border-t border-gray-100 pt-4 dark:border-dark-700">
+            <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+              {{ t('admin.settings.openaiImageStreamKeepalive.intervalSeconds') }}
+            </label>
+            <input
+              v-model.number="form.openai_image_stream_keepalive_interval_seconds"
+              data-testid="openai-image-stream-keepalive-interval-seconds"
+              type="number"
+              min="5"
+              max="60"
+              step="1"
+              class="input w-40"
+              :disabled="!form.openai_image_stream_keepalive_enabled"
+            />
+            <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.settings.openaiImageStreamKeepalive.intervalHint') }}
+            </p>
+          </div>
+        </div>
+      </div>
+      </div>
+
+      <div
+        v-show="activeWebCapabilityTab === 'imageModelMapping'"
+        id="openai-web-capability-panel-image-model-mapping"
+        data-testid="openai-web-capability-image-model-mapping"
+        role="tabpanel"
+        aria-labelledby="openai-web-capability-tab-image-model-mapping"
+        class="space-y-6"
+      >
+        <div class="card" data-testid="openai-image-backend-model-mapping-card">
+          <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+            <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+              {{ t('admin.settings.openaiImageModelMapping.tabBackend') }}
+            </h2>
+          </div>
+          <div class="space-y-6 p-6">
+        <div class="max-w-md">
+          <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+            {{ t('admin.settings.openaiImageBackendModelMapping.defaultModel') }}
+          </label>
+          <input
+            v-model="form.openai_image_backend_model_mapping.default_model"
+            data-testid="openai-image-backend-default-model"
+            type="text"
+            class="input font-mono text-sm"
+            :placeholder="t('admin.settings.openaiImageBackendModelMapping.defaultModelPlaceholder')"
+          />
+          <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+            {{ t('admin.settings.openaiImageBackendModelMapping.defaultModelHint') }}
+          </p>
+        </div>
+
+        <div class="rounded-xl border border-gray-200 p-4 dark:border-dark-700">
+          <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+            <div>
+              <h3 class="text-sm font-semibold text-gray-900 dark:text-white">
+                {{ t('admin.settings.openaiImageBackendModelMapping.mappingTitle') }}
+              </h3>
+              <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                {{ t('admin.settings.openaiImageBackendModelMapping.mappingHint') }}
+              </p>
+            </div>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              @click="addMappingRow"
+            >
+              {{ t('admin.settings.openaiImageBackendModelMapping.addMapping') }}
+            </button>
+          </div>
+
+          <div
+            v-if="mappingRows.length === 0"
+            class="mt-4 rounded-lg border border-dashed border-gray-300 px-4 py-6 text-center text-sm text-gray-500 dark:border-dark-600 dark:text-gray-400"
+          >
+            {{ t('admin.settings.openaiImageBackendModelMapping.empty') }}
+          </div>
+
+          <div v-else class="mt-4 space-y-3">
+            <div
+              v-for="(row, index) in mappingRows"
+              :key="row.id"
+              class="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto] lg:items-start"
+            >
+              <div>
+                <label class="mb-2 block text-xs font-medium uppercase tracking-wide text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.openaiImageBackendModelMapping.requestModel') }}
+                </label>
+                <input
+                  v-model="row.source"
+                  :data-testid="`openai-image-backend-request-model-${index}`"
+                  type="text"
+                  class="input font-mono text-sm"
+                  :placeholder="t('admin.settings.openaiImageBackendModelMapping.requestModelPlaceholder')"
+                />
+              </div>
+              <div class="hidden items-center justify-center pt-7 text-gray-400 lg:flex">
+                →
+              </div>
+              <div>
+                <label class="mb-2 block text-xs font-medium uppercase tracking-wide text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.openaiImageBackendModelMapping.backendModel') }}
+                </label>
+                <input
+                  v-model="row.target"
+                  :data-testid="`openai-image-backend-target-model-${index}`"
+                  type="text"
+                  class="input font-mono text-sm"
+                  :placeholder="t('admin.settings.openaiImageBackendModelMapping.backendModelPlaceholder')"
+                />
+              </div>
+              <div class="flex items-end lg:pt-7">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm text-red-600 hover:text-red-700 dark:text-red-400"
+                  @click="removeMappingRow(index)"
+                >
+                  {{ t('common.delete') }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900/60 dark:bg-amber-950/20">
+          <h3 class="text-sm font-semibold text-amber-900 dark:text-amber-200">
+            {{ t('admin.settings.openaiImageBackendModelMapping.presetsTitle') }}
+          </h3>
+          <div class="mt-3 flex flex-wrap gap-2">
+            <button
+              type="button"
+              class="rounded-lg border border-amber-200 bg-white px-3 py-1.5 text-xs font-medium text-amber-700 transition-colors hover:border-amber-300 hover:bg-amber-100 dark:border-amber-900/60 dark:bg-amber-950/10 dark:text-amber-200 dark:hover:bg-amber-900/30"
+              @click="applyImageBackendPreset('gpt-image-1.5', 'auto')"
+            >
+              {{ t('admin.settings.openaiImageBackendModelMapping.presetImage15') }}
+            </button>
+            <button
+              type="button"
+              class="rounded-lg border border-amber-200 bg-white px-3 py-1.5 text-xs font-medium text-amber-700 transition-colors hover:border-amber-300 hover:bg-amber-100 dark:border-amber-900/60 dark:bg-amber-950/10 dark:text-amber-200 dark:hover:bg-amber-900/30"
+              @click="applyImageBackendPreset('gpt-image-2', 'gpt-5.4')"
+            >
+              {{ t('admin.settings.openaiImageBackendModelMapping.presetImage2') }}
+            </button>
+            <button
+              type="button"
+              class="rounded-lg border border-amber-200 bg-white px-3 py-1.5 text-xs font-medium text-amber-700 transition-colors hover:border-amber-300 hover:bg-amber-100 dark:border-amber-900/60 dark:bg-amber-950/10 dark:text-amber-200 dark:hover:bg-amber-900/30"
+              @click="applyImageBackendPreset('gpt-image-*', 'auto')"
+            >
+              {{ t('admin.settings.openaiImageBackendModelMapping.presetAllImages') }}
+            </button>
+          </div>
+        </div>
+
+        <p class="text-xs leading-5 text-gray-500 dark:text-gray-400">
+          {{ t('admin.settings.openaiImageBackendModelMapping.note') }}
+        </p>
+          </div>
+        </div>
+
+        <div class="card" data-testid="openai-image-responses-model-mapping-card">
+          <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+            <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+              {{ t('admin.settings.openaiImageModelMapping.tabResponses') }}
+            </h2>
+          </div>
+          <div class="space-y-6 p-6">
+        <div class="max-w-md">
+          <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+            {{ t('admin.settings.openaiImageResponsesModelMapping.defaultModel') }}
+          </label>
+          <input
+            v-model="form.openai_image_responses_model_mapping.default_model"
+            data-testid="openai-image-responses-default-model"
+            type="text"
+            class="input font-mono text-sm"
+            :placeholder="t('admin.settings.openaiImageResponsesModelMapping.defaultModelPlaceholder')"
+          />
+          <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+            {{ t('admin.settings.openaiImageResponsesModelMapping.defaultModelHint') }}
+          </p>
+        </div>
+
+        <div class="rounded-xl border border-gray-200 p-4 dark:border-dark-700">
+          <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+            <div>
+              <h3 class="text-sm font-semibold text-gray-900 dark:text-white">
+                {{ t('admin.settings.openaiImageResponsesModelMapping.mappingTitle') }}
+              </h3>
+              <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                {{ t('admin.settings.openaiImageResponsesModelMapping.mappingHint') }}
+              </p>
+            </div>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              @click="addResponsesMappingRow"
+            >
+              {{ t('admin.settings.openaiImageResponsesModelMapping.addMapping') }}
+            </button>
+          </div>
+
+          <div
+            v-if="responsesMappingRows.length === 0"
+            class="mt-4 rounded-lg border border-dashed border-gray-300 px-4 py-6 text-center text-sm text-gray-500 dark:border-dark-600 dark:text-gray-400"
+          >
+            {{ t('admin.settings.openaiImageResponsesModelMapping.empty') }}
+          </div>
+
+          <div v-else class="mt-4 space-y-3">
+            <div
+              v-for="(row, index) in responsesMappingRows"
+              :key="row.id"
+              class="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto] lg:items-start"
+            >
+              <div>
+                <label class="mb-2 block text-xs font-medium uppercase tracking-wide text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.openaiImageResponsesModelMapping.requestModel') }}
+                </label>
+                <input
+                  v-model="row.source"
+                  :data-testid="`openai-image-responses-request-model-${index}`"
+                  type="text"
+                  class="input font-mono text-sm"
+                  :placeholder="t('admin.settings.openaiImageResponsesModelMapping.requestModelPlaceholder')"
+                />
+              </div>
+              <div class="hidden items-center justify-center pt-7 text-gray-400 lg:flex">
+                →
+              </div>
+              <div>
+                <label class="mb-2 block text-xs font-medium uppercase tracking-wide text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.openaiImageResponsesModelMapping.responsesModel') }}
+                </label>
+                <input
+                  v-model="row.target"
+                  :data-testid="`openai-image-responses-target-model-${index}`"
+                  type="text"
+                  class="input font-mono text-sm"
+                  :placeholder="t('admin.settings.openaiImageResponsesModelMapping.responsesModelPlaceholder')"
+                />
+              </div>
+              <div class="flex items-end lg:pt-7">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm text-red-600 hover:text-red-700 dark:text-red-400"
+                  @click="removeResponsesMappingRow(index)"
+                >
+                  {{ t('common.delete') }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900/60 dark:bg-amber-950/20">
+          <h3 class="text-sm font-semibold text-amber-900 dark:text-amber-200">
+            {{ t('admin.settings.openaiImageResponsesModelMapping.presetsTitle') }}
+          </h3>
+          <div class="mt-3 flex flex-wrap gap-2">
+            <button
+              type="button"
+              class="rounded-lg border border-amber-200 bg-white px-3 py-1.5 text-xs font-medium text-amber-700 transition-colors hover:border-amber-300 hover:bg-amber-100 dark:border-amber-900/60 dark:bg-amber-950/10 dark:text-amber-200 dark:hover:bg-amber-900/30"
+              @click="applyImageResponsesPreset('gpt-image-2', 'gpt-5.5')"
+            >
+              {{ t('admin.settings.openaiImageResponsesModelMapping.presetImage2Gpt55') }}
+            </button>
+            <button
+              type="button"
+              class="rounded-lg border border-amber-200 bg-white px-3 py-1.5 text-xs font-medium text-amber-700 transition-colors hover:border-amber-300 hover:bg-amber-100 dark:border-amber-900/60 dark:bg-amber-950/10 dark:text-amber-200 dark:hover:bg-amber-900/30"
+              @click="applyImageResponsesPreset('gpt-image-*', '')"
+            >
+              {{ t('admin.settings.openaiImageResponsesModelMapping.presetAllDefault') }}
+            </button>
+          </div>
+        </div>
+
+        <p class="text-xs leading-5 text-gray-500 dark:text-gray-400">
+          {{ t('admin.settings.openaiImageResponsesModelMapping.note') }}
+        </p>
+          </div>
+        </div>
+      </div>
+
+    </section>
   </div>
 </template>
 

@@ -465,6 +465,163 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(wrapper.find('[data-testid="create-openai-ws-mode"]').exists()).toBe(true)
   })
 
+  it.each([false, true])('persists text attachment image opt-in %s', async (enabled) => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    const toggle = wrapper.get('[data-testid="openai-images-edits-text-as-image"]')
+    expect(toggle.attributes('role')).toBe('switch')
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    expect(toggle.element.parentElement?.lastElementChild).toBe(toggle.element)
+    expect(toggle.element.previousElementSibling?.textContent).toContain('admin.accounts.openai.imagesEditsTextAsImageDesc')
+    if (enabled) await toggle.trigger('click')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Text images')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('test-key')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(createAccountMock.mock.calls[0]?.[0]?.extra?.openai_images_edits_text_as_image).toBe(enabled)
+  })
+
+  it('hides text image opt-in after switching platform and excludes stale enabled state from saving', async () => {
+    const wrapper = mountModal()
+    const selector = '[data-testid="openai-images-edits-text-as-image"]'
+    expect(wrapper.find(selector).exists()).toBe(false)
+    await selectButtonByText(wrapper, 'OpenAI')
+    expect(wrapper.find(selector).exists()).toBe(false)
+    await selectButtonByText(wrapper, 'API Key')
+    await wrapper.get(selector).trigger('click')
+    await selectButtonByText(wrapper, 'Anthropic')
+    await selectButtonByText(wrapper, 'admin.accounts.claudeConsole')
+    expect(wrapper.find(selector).exists()).toBe(false)
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Claude account')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('test-key')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(createAccountMock).toHaveBeenCalledTimes(1)
+    expect(createAccountMock.mock.calls[0]?.[0]?.extra ?? {}).not.toHaveProperty('openai_images_edits_text_as_image')
+  })
+
+  it('resets text image opt-in to disabled when reopened', async () => {
+    const wrapper = mountModal()
+    const selector = '[data-testid="openai-images-edits-text-as-image"]'
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    await wrapper.get(selector).trigger('click')
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true })
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    expect(wrapper.get(selector).attributes('aria-checked')).toBe('false')
+  })
+
+  it.each([
+    { capabilities: ['images_generations'], mode: 'auto', eligible: false },
+    { capabilities: ['images_edits'], mode: 'auto', eligible: true },
+    { capabilities: ['images_generations', 'images_edits'], mode: 'force_chat_completions', eligible: true },
+    { capabilities: ['chat_completions', 'embeddings'], mode: 'force_chat_completions', eligible: false },
+    { capabilities: ['chat_completions', 'embeddings', 'images_generations', 'images_edits', 'seedance'], mode: 'auto', eligible: true },
+    { capabilities: ['seedance'], mode: 'auto', eligible: false },
+    { capabilities: ['chat_completions'], mode: 'auto', eligible: true },
+    { capabilities: ['chat_completions', 'seedance'], mode: 'force_chat_completions', eligible: false },
+    { capabilities: ['embeddings'], mode: 'auto', eligible: false },
+    { capabilities: ['chat_completions'], mode: 'force_chat_completions', eligible: false },
+    { capabilities: ['chat_completions'], mode: 'force_responses', eligible: true },
+  ])('gates text image switch and final create payload: %j', async ({ capabilities, mode, eligible }) => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    for (const capability of capabilities) {
+      await wrapper.get(`[data-testid="openai-endpoint-capability-${capability}"]`).setValue(true)
+    }
+    for (const capability of ['chat_completions', 'embeddings', 'images_generations', 'images_edits', 'seedance']) {
+      if (!capabilities.includes(capability)) {
+        await wrapper.get(`[data-testid="openai-endpoint-capability-${capability}"]`).setValue(false)
+      }
+    }
+    wrapper.findComponent('[data-testid="openai-responses-mode-select"]').vm.$emit('update:modelValue', mode)
+    await flushPromises()
+    const toggle = wrapper.get('[data-testid="openai-images-edits-text-as-image"]')
+    expect(toggle.attributes('role')).toBe('switch')
+    expect(toggle.attributes('disabled') !== undefined).toBe(!eligible)
+    expect(wrapper.find('[data-testid="text-as-image-unavailable"]').exists()).toBe(!eligible)
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-checked')).toBe(String(eligible))
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Capability matrix')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('test-key')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(createAccountMock.mock.calls[0]?.[0]?.extra?.openai_images_edits_text_as_image).toBe(eligible ? true : undefined)
+    const saved = createAccountMock.mock.calls[0]?.[0]?.credentials?.openai_capabilities
+    expect(saved).toEqual(capabilities.some(value => value !== 'seedance')
+      ? capabilities
+      : { seedance: true, chat_completions: false, embeddings: false, images_generations: false, images_edits: false })
+    expect(resolveOpenAIEndpointCapabilities(saved)).toEqual(capabilities)
+    expect(isOpenAITextAsImageEligible('openai', 'apikey', saved, { openai_responses_mode: mode })).toBe(eligible)
+    wrapper.unmount()
+  })
+
+  it('preserves text conversion while routes are disabled and when restored', async () => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    const toggle = wrapper.get('[data-testid="openai-images-edits-text-as-image"]')
+    await toggle.trigger('click')
+    await wrapper.get('[data-testid="openai-endpoint-capability-seedance"]').setValue(true)
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await wrapper.get('[data-testid="openai-endpoint-capability-chat_completions"]').setValue(false)
+    await wrapper.get('[data-testid="openai-endpoint-capability-images_edits"]').setValue(false)
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    expect(toggle.attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="openai-endpoint-capability-chat_completions"]').setValue(true)
+    expect(toggle.attributes('disabled')).toBeUndefined()
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Retained conversion')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('test-key')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(createAccountMock.mock.calls[0]?.[0]?.extra?.openai_images_edits_text_as_image).toBe(true)
+    wrapper.unmount()
+  })
+
+  it.each(['first open', 'platform switch', 'reopen'] as const)(
+    'defaults to four endpoints with Seedance off on %s',
+    async (scenario) => {
+      const wrapper = mountModal()
+      await selectButtonByText(wrapper, 'OpenAI')
+      await selectButtonByText(wrapper, 'API Key')
+      if (scenario !== 'first open') {
+        await wrapper.get('[data-testid="openai-endpoint-capability-seedance"]').setValue(true)
+        await wrapper.get('[data-testid="openai-endpoint-capability-embeddings"]').setValue(false)
+        if (scenario === 'platform switch') {
+          await selectButtonByText(wrapper, 'Anthropic')
+        } else {
+          await wrapper.setProps({ show: false })
+          await wrapper.setProps({ show: true })
+        }
+        await selectButtonByText(wrapper, 'OpenAI')
+        await selectButtonByText(wrapper, 'API Key')
+      }
+
+      const checked = wrapper.findAll<HTMLInputElement>('[data-testid^="openai-endpoint-capability-"]')
+        .filter(input => input.element.checked)
+        .map(input => input.attributes('data-testid'))
+      expect(checked).toEqual([
+        'openai-endpoint-capability-chat_completions',
+        'openai-endpoint-capability-embeddings',
+        'openai-endpoint-capability-images_generations',
+        'openai-endpoint-capability-images_edits',
+      ])
+      await wrapper.get('form#create-account-form input[type="text"]').setValue('OpenAI defaults')
+      await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key')
+      await wrapper.get('form#create-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(createAccountMock).toHaveBeenCalledOnce()
+      expect(createAccountMock.mock.calls[0]?.[0]?.credentials?.openai_capabilities).toEqual(['chat_completions', 'embeddings', 'images_generations', 'images_edits'])
+      wrapper.unmount()
+    },
+  )
+
+  it('defaults four endpoints on and submits all four explicitly', async () => {
     const wrapper = mountModal()
     await selectButtonByText(wrapper, 'OpenAI')
     await selectButtonByText(wrapper, 'API Key')
@@ -590,6 +747,8 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(createAccountMock).toHaveBeenCalledOnce()
     expect(createAccountMock.mock.calls[0]?.[0]?.credentials?.openai_capabilities).toEqual(['chat_completions'])
     wrapper.unmount()
+  })
+
   it('clears proxy pool config when switching from pool proxy to non-pool proxy', async () => {
     const wrapper = mountModal([], [
       { id: 9, name: 'pool', protocol: 'pool' },
