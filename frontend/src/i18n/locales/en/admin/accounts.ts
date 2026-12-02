@@ -464,6 +464,8 @@ export default {
         remainingHours: 'About {hours} hours',
         remainingHoursMinutes: 'About {hours} hours {minutes} minutes',
         presets: {
+          transportLabel: '0 Transport Error',
+          transportDesc: 'Network or proxy transport failure - pause 10 minutes',
           overloadLabel: '529 Overloaded',
           overloadDesc: 'Overloaded - pause 60 minutes',
           rateLimitLabel: '429 Rate Limit',
@@ -676,6 +678,8 @@ export default {
         wsModeHttpBridge: 'HTTP Bridge (http_bridge)',
         wsModeShared: 'Shared (shared)',
         wsModeDedicated: 'Dedicated (dedicated)',
+        wsModeConcurrencyHint:
+          'Account concurrency limits simultaneous requests; the context pool connection limit is determined by gateway pool configuration.',
         wsModeCtxPoolHint:
           'The gateway gets and reuses upstream WS connections from a pool, with the pool limit determined by gateway configuration.',
         wsModePassthroughHint:
@@ -883,7 +887,7 @@ export default {
         'Only applies in pool mode. Use 0 to disable in-place retry. Default {default}, maximum {max}.',
       poolModeRetryStatusCodes: 'Retry Status Codes',
       poolModeRetryStatusCodesHint:
-        'Comma-separated HTTP status codes (100-599) that trigger same-account retry in pool mode. Leave blank to use defaults ({default}).',
+        'Comma-separated status codes: 0 for DNS/TCP/TLS/proxy transport errors, or HTTP 100-599. Leave blank to use defaults ({default}); defaults do not include 0.',
       explicitCacheUpstream: 'Upstream Supports Explicit Caching',
       explicitCacheUpstreamHint: 'Enable only when the upstream is this system with explicit caching support',
       explicitCacheUpstreamInfo:

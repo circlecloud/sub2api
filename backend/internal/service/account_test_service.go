@@ -277,7 +277,39 @@ func NewAccountTestService(
 		httpUpstream:              httpUpstream,
 		cfg:                       cfg,
 		tlsFPProfileService:       tlsFPProfileService,
+		settingService:            settingService,
 	}
+}
+
+//nolint:unused // 预留给后续测试链路复用，先保持本提交最小差异
+func (s *AccountTestService) handleOpenAITestFailure(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte) {
+	if account == nil {
+		return
+	}
+
+	if s.rateLimitService != nil {
+		s.rateLimitService.HandleUpstreamError(ctx, account, statusCode, headers, responseBody)
+		if statusCode == http.StatusTooManyRequests {
+			if resetAt := s.rateLimitService.calculateOpenAI429ResetTime(headers); resetAt != nil {
+				account.RateLimitResetAt = resetAt
+			}
+		}
+		return
+	}
+
+	if statusCode == http.StatusTooManyRequests && s.accountRepo != nil {
+		if resetAt := (&RateLimitService{}).calculateOpenAI429ResetTime(headers); resetAt != nil {
+			_ = s.accountRepo.SetRateLimited(ctx, account.ID, *resetAt)
+			account.RateLimitResetAt = resetAt
+		}
+	}
+}
+
+func (s *AccountTestService) TouchLastUsed(ctx context.Context, accountID int64) error {
+	if s == nil || s.accountRepo == nil || accountID <= 0 {
+		return nil
+	}
+	return s.accountRepo.UpdateLastUsed(ctx, accountID)
 }
 
 func (s *AccountTestService) validateUpstreamBaseURL(raw string) (string, error) {
@@ -987,12 +1019,48 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		if resp.StatusCode == http.StatusTooManyRequests {
 			s.reconcileOpenAI429State(ctx, account, resp.Header, body)
 		}
-		// 401 Unauthorized: 标记账号为永久错误
-		if resp.StatusCode == http.StatusUnauthorized && s.accountRepo != nil {
-			errMsg := fmt.Sprintf("Authentication failed (401): %s", string(body))
-			_ = s.accountRepo.SetError(ctx, account.ID, errMsg)
+		// Persist only local diagnostics: upstream messages can echo credentials.
+		upstreamCode := strings.TrimSpace(extractUpstreamErrorCode(body))
+		if resp.StatusCode == http.StatusUnauthorized && credentialAccount.Platform == PlatformOpenAI {
+			upstreamCode = extractOpenAIUsageProbeErrorCode(body)
 		}
-		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
+		var upstreamError struct {
+			Detail string `json:"detail"`
+		}
+		_ = json.Unmarshal(body, &upstreamError)
+		if s.accountRepo != nil {
+			switch resp.StatusCode {
+			case http.StatusUnauthorized:
+				switch upstreamCode {
+				case "token_invalidated", "token_revoked":
+					msg := "Token revoked (401): account authentication permanently revoked"
+					_ = s.accountRepo.SetError(ctx, account.ID, msg)
+				case "account_deactivated":
+					msg := "Account deactivated (401): account has been deactivated"
+					_ = s.accountRepo.SetError(ctx, account.ID, msg)
+				default:
+					if upstreamError.Detail == "Unauthorized" {
+						msg := "Unauthorized (401): account authentication failed permanently"
+						_ = s.accountRepo.SetError(ctx, account.ID, msg)
+					} else if isOAuth {
+						msg := "Authentication failed (401): invalid or expired credentials"
+						cooldownMinutes := 10
+						if s.cfg != nil && s.cfg.RateLimit.OAuth401CooldownMinutes > 0 {
+							cooldownMinutes = s.cfg.RateLimit.OAuth401CooldownMinutes
+						}
+						until := time.Now().Add(time.Duration(cooldownMinutes) * time.Minute)
+						_ = s.accountRepo.SetTempUnschedulable(ctx, account.ID, until, msg)
+					} else {
+						msg := "Authentication failed (401): invalid or expired credentials"
+						_ = s.accountRepo.SetError(ctx, account.ID, msg)
+					}
+				}
+			case http.StatusForbidden:
+				msg := "Forbidden (403): account access denied"
+				_ = s.accountRepo.SetError(ctx, account.ID, msg)
+			}
+		}
+		return s.sendErrorAndEnd(c, accountTestHTTPError("API returned", resp.StatusCode, body))
 	}
 
 	// Process SSE stream

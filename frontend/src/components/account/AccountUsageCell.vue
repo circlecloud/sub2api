@@ -907,6 +907,7 @@ const cnBalanceCellVisible = computed(() => cnBalanceCellVisibleFn(props.account
 
 const isBatchManaged = computed(() => typeof props.requestBatchedUsage === 'function')
 
+
 // Vertex 没有本地模拟配额，用量窗口展示今日统计
 const showGeminiTodayStats = computed(() => {
   return isGeminiVertex.value
@@ -959,11 +960,11 @@ const openAISevenDayEstimatedTotalCost = computed(() =>
 const usageRefreshKey = computed(() => buildAccountUsageRefreshKey(props.account))
 
 const shouldAutoLoadUsageOnMount = computed(() => {
-  return shouldFetchUsage.value
+  return shouldAutoFetchUsage.value
 })
 
 const shouldLazyLoadOnMobile = computed(() => {
-  return shouldFetchUsage.value && !isDesktopViewport.value
+  return shouldAutoFetchUsage.value && !isDesktopViewport.value
 })
 
 // Antigravity quota types (用于 API 返回的数据)
@@ -1614,18 +1615,31 @@ const loadUsage = async (options?: { source?: 'passive' | 'active'; bypassCache?
   }
 }
 
-const flushPendingAutoLoad = () => {
-  if (!pendingAutoLoad.value) return
-  const source = pendingAutoLoadSource.value
+const clearPendingAutoLoad = () => {
   pendingAutoLoad.value = false
   pendingAutoLoadSource.value = undefined
-  loadUsage({ source }).catch((e) => {
+  pendingAutoLoadBypassCache.value = false
+}
+
+const flushPendingAutoLoad = () => {
+  if (!shouldAutoFetchUsage.value) {
+    clearPendingAutoLoad()
+    return
+  }
+  if (!pendingAutoLoad.value) return
+  const source = pendingAutoLoadSource.value
+  const bypassCache = pendingAutoLoadBypassCache.value
+  clearPendingAutoLoad()
+  loadUsage({ source, bypassCache }).catch((e) => {
     console.error('Failed to load deferred usage:', e)
   })
 }
 
-const requestAutoLoad = (source?: 'passive' | 'active') => {
-  if (!shouldFetchUsage.value) return
+const requestAutoLoad = (options?: LoadUsageOptions) => {
+  if (!shouldAutoFetchUsage.value) {
+    clearPendingAutoLoad()
+    return
+  }
   if (shouldLazyLoadOnMobile.value && !hasEnteredViewport.value) {
     pendingAutoLoad.value = true
     pendingAutoLoadSource.value = source
@@ -1651,17 +1665,20 @@ const attachVisibilityObserver = () => {
   }
   if (!rootRef.value) return
 
-  visibilityObserver = new IntersectionObserver((entries) => {
+  const observer = new IntersectionObserver((entries) => {
+    if (visibilityObserver !== observer || !shouldLazyLoadOnMobile.value) return
     if (!entries.some((entry) => entry.isIntersecting)) return
     hasEnteredViewport.value = true
-    detachVisibilityObserver()
+    observer.disconnect()
+    visibilityObserver = null
     flushPendingAutoLoad()
   }, {
     root: null,
     rootMargin: '200px 0px',
     threshold: 0.01
   })
-  visibilityObserver.observe(rootRef.value)
+  visibilityObserver = observer
+  observer.observe(rootRef.value)
 }
 
 const loadActiveUsage = async () => {
@@ -1811,8 +1828,7 @@ onMounted(() => {
   }
 
   if (!shouldAutoLoadUsageOnMount.value) return
-  const source = isAnthropicOAuthOrSetupToken.value ? 'passive' : undefined
-  requestAutoLoad(source)
+  requestAutoLoad({ source: getAutoLoadSource() })
 })
 
 watch(
@@ -1871,13 +1887,22 @@ watch(
       return
     }
 
-    const source = isAnthropicOAuthOrSetupToken.value ? 'passive' : undefined
-    _usageCache.delete(props.account.id)
+    const source = getAutoLoadSource()
     loadUsage({ source, bypassCache: true }).catch((e) => {
       console.error('Failed to refresh usage after manual refresh:', e)
     })
   }
 )
+
+watch(shouldAutoFetchUsage, (isEligible, wasEligible) => {
+  if (!isEligible) {
+    clearPendingAutoLoad()
+    return
+  }
+  if (!wasEligible) {
+    requestAutoLoad({ source: getAutoLoadSource(), bypassCache: true })
+  }
+})
 
 watch(
   [rootRef, shouldLazyLoadOnMobile],

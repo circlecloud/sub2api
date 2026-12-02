@@ -1842,6 +1842,27 @@ func (a *Account) GetGrokRefreshToken() string {
 	return a.GetCredential("refresh_token")
 }
 
+func accountRefreshTokenMarkerEnabled(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case string:
+		trimmed := strings.TrimSpace(v)
+		return strings.EqualFold(trimmed, "true") || trimmed == "1" || strings.EqualFold(trimmed, "yes")
+	case json.Number:
+		i, err := v.Int64()
+		return err == nil && i > 0
+	case int:
+		return v > 0
+	case int64:
+		return v > 0
+	case float64:
+		return v > 0
+	default:
+		return false
+	}
+}
+
 func (a *Account) GetOpenAIIDToken() string {
 	if !a.IsOpenAIOAuth() {
 		return ""
