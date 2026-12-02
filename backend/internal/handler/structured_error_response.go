@@ -198,6 +198,19 @@ func (h *GatewayHandler) handleNoAvailableAccounts(c *gin.Context, status int, g
 	h.handleStreamingAwareErrorWithMetadata(c, status, "api_error", message, reason, metadata, streamStarted)
 }
 
+func (h *OpenAIGatewayHandler) redactOpenAIGroupError(c *gin.Context, message string, metadata gin.H, model string) (string, gin.H) {
+	if !h.gatewayService.HideGroupNameInErrors(c.Request.Context()) && !h.settingService.OpenAIHideGroupNameInErrors(c.Request.Context()) {
+		return message, metadata
+	}
+	delete(metadata, "group_name")
+	delete(metadata, "group_id")
+	delete(metadata, "failure_detail")
+	if strings.Contains(message, "不支持") {
+		return fmt.Sprintf("当前分组不支持 %s 模型", strings.TrimSpace(model)), metadata
+	}
+	return "当前分组无可用账号", metadata
+}
+
 func (h *OpenAIGatewayHandler) handleOpenAINoAvailableAccounts(c *gin.Context, status int, groupID *int64, group *service.Group, requestedModel string, decision service.OpenAIAccountScheduleDecision, err error, excludedAccountCount int, streamStarted bool) {
 	if h.handleOpenAIMultiGroupRouteUnavailable(c, streamStarted) {
 		return

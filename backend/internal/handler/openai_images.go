@@ -782,6 +782,14 @@ func openAIImagesRequestPayloadHash(body []byte, parsed *service.OpenAIImagesReq
 	return service.HashUsageRequestPayload(body)
 }
 
+func (h *OpenAIGatewayHandler) imageSelectionClientMessage(c *gin.Context, model string, decision service.OpenAIAccountScheduleDecision, err error) string {
+	message := resolveOpenAIImagesNoAvailableAccountMessage(decision, err)
+	if h.gatewayService.HideGroupNameInErrors(c.Request.Context()) || h.settingService.OpenAIHideGroupNameInErrors(c.Request.Context()) {
+		message, _, _ = buildNoAvailableAccountsStructuredError(nil, nil, model, decision, err, 0, true)
+	}
+	return message
+}
+
 func resolveOpenAIImagesNoAvailableAccountMessage(decision service.OpenAIAccountScheduleDecision, err error) string {
 	if msg := service.ChannelModelRestrictionClientMessage(err); strings.TrimSpace(msg) != "" {
 		return msg

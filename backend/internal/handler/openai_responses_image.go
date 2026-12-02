@@ -885,6 +885,20 @@ func responsesImageTaskIs4K(task *service.OpenAIImageTask) bool {
 	return strings.EqualFold(strings.TrimSpace(task.Size), "4K") || strings.Contains(strings.ToLower(strings.TrimSpace(task.Size)), "4096")
 }
 
+func (h *OpenAIGatewayHandler) responsesImageSelectionClientMessage(c *gin.Context, plan service.OpenAIImageRoutePlan, task *service.OpenAIImageTask, decision service.OpenAIAccountScheduleDecision, err error) string {
+	if h.gatewayService.HideGroupNameInErrors(c.Request.Context()) || h.settingService.OpenAIHideGroupNameInErrors(c.Request.Context()) {
+		model := ""
+		if task != nil {
+			model = task.RequestModel
+			if model == "" {
+				model = task.Model
+			}
+		}
+		message, _, _ := buildNoAvailableAccountsStructuredError(nil, nil, model, decision, err, 0, true)
+		return message
+	}
+	return resolveResponsesImageRouteNoAvailableAccountMessage(plan, task, decision, err)
+}
 
 func resolveResponsesImageRouteNoAvailableAccountMessage(plan service.OpenAIImageRoutePlan, task *service.OpenAIImageTask, decision service.OpenAIAccountScheduleDecision, err error) string {
 	failureReason, _, typed := service.OpenAIAccountSelectionFailure(err)

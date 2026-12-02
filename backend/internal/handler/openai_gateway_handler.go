@@ -7211,6 +7211,85 @@ func openAIFirstOutputFailoverExhausted(failoverErr *service.UpstreamFailoverErr
 	return false
 }
 
+func logOpenAIAccountSelectFailure(c *gin.Context, reqLog *zap.Logger, message string, decision service.OpenAIAccountScheduleDecision, err error, excludedAccountCount int) {
+	service.SetOpsOpenAIAccountSelectFailure(c, decision, err, excludedAccountCount)
+	if reqLog == nil {
+		return
+	}
+	fields := []zap.Field{
+		zap.Int("excluded_account_count", excludedAccountCount),
+		zap.String("layer", decision.Layer),
+		zap.Int("candidate_count", decision.CandidateCount),
+		zap.Int("top_k", decision.TopK),
+		zap.Float64("load_skew", decision.LoadSkew),
+		zap.Bool("warm_pool_tried", decision.WarmPoolTried),
+		zap.Int("warm_pool_candidate_count", decision.WarmPoolCandidateCount),
+	}
+	if err != nil {
+		fields = append(fields, zap.Error(err))
+	}
+	if decision.FailureReason != "" {
+		fields = append(fields, zap.String("failure_reason", decision.FailureReason))
+	} else if err != nil && errors.Is(err, service.ErrNoAvailableAccounts) {
+		fields = append(fields, zap.String("failure_reason", "no_available_accounts"))
+	}
+	if decision.FailureDetail != "" {
+		fields = append(fields, zap.String("failure_detail", decision.FailureDetail))
+	} else if err != nil && errors.Is(err, service.ErrNoAvailableAccounts) {
+		fields = append(fields, zap.String("failure_detail", strings.TrimSpace(err.Error())))
+	}
+	reqLog.Warn(message, fields...)
+}
+
+func (h *OpenAIGatewayHandler) resolveOpenAINoAvailableAccountMessage(
+	ctx context.Context,
+	groupID *int64,
+	requestedModel string,
+	decision service.OpenAIAccountScheduleDecision,
+	err error,
+	exposeScheduling bool,
+) string {
+	if h.gatewayService.HideGroupNameInErrors(ctx) || h.settingService.OpenAIHideGroupNameInErrors(ctx) {
+		if service.ChannelModelRestrictionClientMessage(err) != "" || decision.FailureReason == "channel_model_restricted" || decision.FailureReason == "model_unsupported" {
+			return fmt.Sprintf("当前分组不支持 %s 模型", strings.TrimSpace(requestedModel))
+		}
+		return "当前分组无可用账号"
+	}
+	if msg := service.ChannelModelRestrictionClientMessage(err); strings.TrimSpace(msg) != "" {
+		return msg
+	}
+	if h != nil && h.gatewayService != nil {
+		if msg := h.gatewayService.ResolveNoAvailableAccountClientMessage(ctx, groupID, requestedModel); strings.TrimSpace(msg) != "" {
+			return msg
+		}
+	}
+	message := buildOpenAIAccountSelectClientMessage(decision, err)
+	if strings.TrimSpace(message) != "" {
+		return message
+	}
+	if exposeScheduling {
+		return message
+	}
+	return "Service temporarily unavailable"
+}
+
+func buildOpenAIAccountSelectClientMessage(decision service.OpenAIAccountScheduleDecision, err error) string {
+	detail := strings.TrimSpace(decision.FailureDetail)
+	if detail != "" {
+		return detail
+	}
+	reason := strings.TrimSpace(decision.FailureReason)
+	if reason != "" {
+		return reason
+	}
+	if err != nil {
+		if detail = strings.TrimSpace(err.Error()); detail != "" {
+			return detail
+		}
+	}
+	return "Service temporarily unavailable"
+}
+
 // errorResponse returns OpenAI API format error response
 func (h *OpenAIGatewayHandler) errorResponse(c *gin.Context, status int, errType, message string) {
 	h.errorResponseWithReason(c, status, errType, message, "")
