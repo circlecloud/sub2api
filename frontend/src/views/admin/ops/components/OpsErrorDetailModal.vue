@@ -1,5 +1,5 @@
 <template>
-  <BaseDialog :show="show" :title="title" width="full" :close-on-click-outside="true" @close="close">
+  <BaseDialog :show="show" :title="title" width="full" :z-index="zIndex" :close-on-click-outside="true" @close="close">
     <div v-if="loading" class="flex items-center justify-center py-16">
       <div class="flex flex-col items-center gap-3">
         <div class="h-8 w-8 animate-spin rounded-full border-b-2 border-primary-600"></div>
@@ -29,21 +29,28 @@
         </div>
 
         <div
-          v-if="!isUpstreamError(detail) || (errorType !== 'upstream' && (detail.user_email || detail.user_id != null))"
+          v-if="!isUpstreamError(detail) || detail.user_email || detail.user_id != null"
           class="rounded-xl bg-gray-50 p-4 dark:bg-dark-900"
         >
-          <div class="text-xs font-bold uppercase tracking-wider text-gray-400">
-            {{ t('admin.ops.errorDetail.user') }}
-          </div>
+          <div class="text-xs font-bold uppercase tracking-wider text-gray-400">{{ t('admin.ops.errorDetail.user') }}</div>
           <div class="mt-1 text-sm font-medium text-gray-900 dark:text-white">
             {{ detail.user_email || (detail.user_id != null ? String(detail.user_id) : '—') }}
           </div>
+          <div v-if="detail.user_email && detail.user_id != null" class="mt-1 font-mono text-xs text-gray-400">
+            ID {{ detail.user_id }}
+          </div>
         </div>
 
-        <div v-if="isUpstreamError(detail)" class="rounded-xl bg-gray-50 p-4 dark:bg-dark-900">
+        <div
+          v-if="isUpstreamError(detail) || detail.account_name || detail.account_id != null"
+          class="rounded-xl bg-gray-50 p-4 dark:bg-dark-900"
+        >
           <div class="text-xs font-bold uppercase tracking-wider text-gray-400">{{ t('admin.ops.errorDetail.account') }}</div>
           <div class="mt-1 text-sm font-medium text-gray-900 dark:text-white">
             {{ detail.account_name || (detail.account_id != null ? String(detail.account_id) : '—') }}
+          </div>
+          <div v-if="detail.account_name && detail.account_id != null" class="mt-1 font-mono text-xs text-gray-400">
+            ID {{ detail.account_id }}
           </div>
         </div>
 
@@ -58,6 +65,19 @@
           <div class="text-xs font-bold uppercase tracking-wider text-gray-400">{{ t('admin.ops.errorDetail.group') }}</div>
           <div class="mt-1 text-sm font-medium text-gray-900 dark:text-white">
             {{ detail.group_name || (detail.group_id != null ? String(detail.group_id) : '—') }}
+          </div>
+          <div v-if="detail.group_name && detail.group_id != null" class="mt-1 font-mono text-xs text-gray-400">
+            ID {{ detail.group_id }}
+          </div>
+        </div>
+
+        <div class="rounded-xl bg-gray-50 p-4 dark:bg-dark-900">
+          <div class="text-xs font-bold uppercase tracking-wider text-gray-400">API Key</div>
+          <div class="mt-1 text-sm font-medium text-gray-900 dark:text-white">
+            {{ detail.api_key_name || (detail.api_key_id != null ? String(detail.api_key_id) : '—') }}
+          </div>
+          <div v-if="detail.api_key_name && detail.api_key_id != null" class="mt-1 font-mono text-xs text-gray-400">
+            ID {{ detail.api_key_id }}
           </div>
         </div>
 
@@ -109,7 +129,7 @@
 
         <div class="rounded-xl bg-gray-50 p-4 dark:bg-dark-900">
           <div class="text-xs font-bold uppercase tracking-wider text-gray-400">{{ t('admin.ops.errorDetail.requestType') }}</div>
-          <div class="mt-1 text-sm font-medium text-gray-900 dark:text-white">
+          <div data-testid="request-type-label" class="mt-1 text-sm font-medium text-gray-900 dark:text-white">
             {{ formatRequestTypeLabel(detail.request_type) }}
           </div>
         </div>
@@ -178,6 +198,21 @@
         </div>
       </div>
 
+      <div v-if="timingItems.length" class="rounded-xl bg-gray-50 p-6 dark:bg-dark-900">
+        <h3 class="text-sm font-black uppercase tracking-wider text-gray-900 dark:text-white">{{ t('admin.ops.errorDetail.timings') }}</h3>
+        <div class="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          <div
+            v-for="item in timingItems"
+            :key="item.key"
+            class="rounded-xl border border-gray-200 bg-white p-4 dark:border-dark-700 dark:bg-dark-800"
+          >
+            <div class="text-xs font-bold uppercase tracking-wider text-gray-400">{{ timingLabel(item.key) }}</div>
+            <div class="mt-1 text-sm font-medium text-gray-900 dark:text-white">{{ formatLatency(item.value) }}</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Response content (client request -> error_body; upstream -> upstream_error_detail/message) -->
       <div class="rounded-xl bg-gray-50 p-6 dark:bg-dark-900">
         <h3 class="text-sm font-black uppercase tracking-wider text-gray-900 dark:text-white">{{ t('admin.ops.errorDetail.diagnosticPayloads') }}</h3>
         <div v-if="!diagnosticPayloadSections.length" class="mt-4 text-sm text-gray-500 dark:text-gray-400">{{ t('common.noData') }}</div>
@@ -281,6 +316,8 @@ import { useAppStore } from '@/stores'
 import { opsAPI, type OpsErrorDetail } from '@/api/admin/ops'
 import { formatDateTime } from '@/utils/format'
 import { useClipboard } from '@/composables/useClipboard'
+import { opsRequestTypeLabelKey } from '../utils/opsFormatters'
+import { extractErrorDetailTimings, type OpsErrorTimingKey } from '../utils/errorDetailTimings'
 import { extractReportedHeaderGroups, resolveUpstreamPayload } from '../utils/errorDetailResponse'
 
 interface Props {
@@ -288,6 +325,7 @@ interface Props {
   errorId: number | null
   errorType?: 'request' | 'upstream'
   backToList?: boolean
+  zIndex?: number
 }
 
 interface Emits {
@@ -295,7 +333,9 @@ interface Emits {
   (e: 'back'): void
 }
 
-const props = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), {
+  zIndex: 60
+})
 const emit = defineEmits<Emits>()
 
 const { t } = useI18n()
@@ -358,6 +398,7 @@ const title = computed(() => {
 })
 
 const emptyText = computed(() => t('admin.ops.errorDetail.noErrorSelected'))
+const timingItems = computed(() => extractErrorDetailTimings(detail.value))
 
 function isUpstreamError(d: OpsErrorDetail | null): boolean {
   if (!d) return false
@@ -367,12 +408,8 @@ function isUpstreamError(d: OpsErrorDetail | null): boolean {
 }
 
 function formatRequestTypeLabel(type: number | null | undefined): string {
-  switch (type) {
-    case 1: return t('admin.ops.errorDetail.requestTypeSync')
-    case 2: return t('admin.ops.errorDetail.requestTypeStream')
-    case 3: return t('admin.ops.errorDetail.requestTypeWs')
-    default: return t('admin.ops.errorDetail.requestTypeUnknown')
-  }
+  const key = opsRequestTypeLabelKey(type)
+  return t(`admin.ops.errorDetail.${key || 'requestTypeUnknown'}`)
 }
 
 function hasModelMapping(d: OpsErrorDetail | null): boolean {
@@ -389,6 +426,31 @@ function displayModel(d: OpsErrorDetail | null): string {
   const requested = String(d.requested_model || '').trim()
   if (requested) return requested
   return String(d.model || '').trim()
+}
+
+function timingLabel(key: OpsErrorTimingKey): string {
+  switch (key) {
+    case 'auth':
+      return t('admin.ops.errorDetail.auth')
+    case 'routing':
+      return t('admin.ops.errorDetail.routing')
+    case 'prepare':
+      return t('admin.ops.requestDetails.breakdown.prepare')
+    case 'upstream':
+      return t('admin.ops.errorDetail.upstream')
+    case 'response':
+      return t('admin.ops.errorDetail.response')
+    case 'ttft':
+      return 'TTFT'
+    case 'firstEvent':
+      return t('admin.ops.requestDetails.breakdown.firstEvent')
+    default:
+      return key
+  }
+}
+
+function formatLatency(value: number): string {
+  return `${value} ms`
 }
 
 const correlatedUpstream = ref<OpsErrorDetail[]>([])

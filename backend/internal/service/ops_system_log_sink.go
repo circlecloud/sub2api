@@ -182,6 +182,9 @@ func (s *OpsSystemLogSink) shouldIndex(event *logger.LogEvent) bool {
 	if strings.Contains(component, "audit") {
 		return true
 	}
+	if strings.Contains(component, "openai_warm_pool") {
+		return true
+	}
 	return false
 }
 
@@ -294,9 +297,16 @@ func (s *OpsSystemLogSink) flushBatch(baseCtx context.Context, batch []*logger.L
 		apiKeyID := asInt64Ptr(fields["api_key_id"])
 		accountID := asInt64Ptr(fields["account_id"])
 
-		// 统一脱敏后写入索引。
+		// 统一脱敏后写入索引。仅对事件显式标记的字段恢复原值，避免关闭全局脱敏。
 		message := logredact.RedactText(strings.TrimSpace(event.Message))
+		rawFields := rawSystemLogFields(fields[logger.OpsSystemLogRawFieldsField])
 		redactedExtra := logredact.RedactMap(fields)
+		delete(redactedExtra, logger.OpsSystemLogRawFieldsField)
+		for key := range rawFields {
+			if value, ok := fields[key]; ok {
+				redactedExtra[key] = value
+			}
+		}
 		extraJSONBytes, _ := json.Marshal(redactedExtra)
 		extraJSON := string(extraJSONBytes)
 		if strings.TrimSpace(extraJSON) == "" {
@@ -356,6 +366,39 @@ func (s *OpsSystemLogSink) Health() OpsSystemLogSinkHealth {
 		AvgWriteDelayMs: avgDelay,
 		LastError:       strings.TrimSpace(lastErr),
 	}
+}
+
+func rawSystemLogFields(value any) map[string]struct{} {
+	fields := make(map[string]struct{})
+	isApproved := func(key string) bool {
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "error", "error_cause", "error_response_body":
+			return true
+		default:
+			return false
+		}
+	}
+	add := func(key string) {
+		key = strings.ToLower(strings.TrimSpace(key))
+		if isApproved(key) {
+			fields[key] = struct{}{}
+		}
+	}
+	switch values := value.(type) {
+	case []string:
+		for _, key := range values {
+			add(key)
+		}
+	case []any:
+		for _, value := range values {
+			add(asString(value))
+		}
+	case string:
+		for _, key := range strings.Split(values, ",") {
+			add(key)
+		}
+	}
+	return fields
 }
 
 func copyMap(in map[string]any) map[string]any {

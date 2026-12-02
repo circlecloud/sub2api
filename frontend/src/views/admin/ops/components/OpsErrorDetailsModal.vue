@@ -37,7 +37,7 @@ const q = ref('')
 const statusCode = ref<number | 'other' | null>(null)
 const phase = ref<string>('')
 const errorOwner = ref<string>('')
-const viewMode = ref<'errors' | 'excluded' | 'all'>('errors')
+const viewMode = ref<'errors' | 'excluded' | 'all'>(props.errorType === 'upstream' ? 'all' : 'errors')
 
 
 const modalTitle = computed(() => {
@@ -156,23 +156,26 @@ async function fetchErrorLogs() {
   function resetFilters() {
     q.value = ''
     statusCode.value = null
-    phase.value = props.errorType === 'upstream' ? 'upstream' : ''
+    phase.value = ''
     errorOwner.value = ''
-    viewMode.value = 'errors'
+    viewMode.value = props.errorType === 'upstream' ? 'all' : 'errors'
     page.value = 1
     fetchErrorLogs()
   }
 
 
+let activeErrorType = props.errorType
 watch(
-  () => props.show,
-  (open) => {
+  () => [props.show, props.errorType] as const,
+  ([open, errorType]) => {
     if (!open) return
-    if (props.resumeState) return
+    if (props.resumeState && errorType === activeErrorType) return
+    activeErrorType = errorType
     page.value = 1
     pageSize.value = 10
     resetFilters()
-  }
+  },
+  { immediate: true }
 )
 
 watch(

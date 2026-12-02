@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -63,7 +64,7 @@ func TestAPIContracts(t *testing.T) {
 					"balance_notify_enabled": false,
 					"balance_notify_threshold_type": "",
 					"balance_notify_threshold": null,
-					"balance_notify_extra_emails": null,
+					"balance_notify_extra_emails": [],
 					"total_recharged": 0,
 					"linuxdo_bound": false,
 					"oidc_bound": false,
@@ -453,10 +454,12 @@ func TestAPIContracts(t *testing.T) {
 					UserID:    1,
 					Key:       "sk_custom_1234567890",
 					Name:      "Key One",
+					GroupID:   ptr(int64(10)),
 					Status:    service.StatusActive,
 					CreatedAt: deps.now,
 					UpdatedAt: deps.now,
 				})
+				require.NoError(t, deps.apiKeyRepo.EnableByAPIKeyID(context.Background(), 100, []int64{10, 11}))
 			},
 			method:     http.MethodGet,
 			path:       "/api/v1/keys?page=1&page_size=10",
@@ -792,7 +795,7 @@ func TestAPIContracts(t *testing.T) {
 			name: "GET /api/v1/redeem/history",
 			setup: func(t *testing.T, deps *contractDeps) {
 				t.Helper()
-				// 普通用户兑换历史不应包含 notes 等内部字段。
+				// 普通 balance 历史不应包含 notes；quota_reset 需要向用户展示扣减说明。
 				deps.redeemRepo.SetByUser(1, []service.RedeemCode{
 					{
 						ID:        900,
@@ -804,6 +807,19 @@ func TestAPIContracts(t *testing.T) {
 						UsedAt:    ptr(deps.now),
 						Notes:     "internal-note",
 						CreatedAt: deps.now,
+					},
+					{
+						ID:           901,
+						Code:         "RESET-123",
+						Type:         service.RedeemTypeQuotaReset,
+						Value:        -1,
+						Status:       service.StatusUsed,
+						UsedBy:       ptr(int64(1)),
+						UsedAt:       ptr(deps.now),
+						Notes:        "通过套餐[day pass]重置额度，消耗1天时长",
+						CreatedAt:    deps.now,
+						GroupID:      ptr(int64(10)),
+						ValidityDays: 1,
 					},
 				})
 			},
@@ -825,6 +841,19 @@ func TestAPIContracts(t *testing.T) {
 						"created_at": "2025-01-02T03:04:05Z",
 						"group_id": null,
 						"validity_days": 0
+					},
+					{
+						"id": 901,
+						"code": "RESET-123",
+						"type": "quota_reset",
+						"value": -1,
+						"status": "used",
+						"used_by": 1,
+						"used_at": "2025-01-02T03:04:05Z",
+						"created_at": "2025-01-02T03:04:05Z",
+						"group_id": 10,
+						"validity_days": 1,
+						"notes": "通过套餐[day pass]重置额度，消耗1天时长"
 					}
 				]
 			}`,
@@ -934,8 +963,13 @@ func TestAPIContracts(t *testing.T) {
 								"subscription_id": null,
 							"input_tokens": 10,
 							"output_tokens": 20,
+							"thinking_tokens": 0,
 							"cache_creation_tokens": 1,
 							"cache_read_tokens": 2,
+							"text_input_tokens": 0,
+							"image_input_tokens": 0,
+							"text_output_tokens": 0,
+							"image_output_tokens": 0,
 							"cache_creation_5m_tokens": 0,
 							"cache_creation_1h_tokens": 0,
 							"cache_creation_30m_tokens": 0,
@@ -963,6 +997,8 @@ func TestAPIContracts(t *testing.T) {
 							"upstream_usage_usd_per_unit": null,
 							"upstream_usage_source": null,
 							"image_count": 0,
+							"image_input_count": 0,
+							"file_input_count": 0,
 							"image_size": null,
 							"image_input_size": null,
 							"image_output_size": null,
@@ -982,6 +1018,134 @@ func TestAPIContracts(t *testing.T) {
 					"page": 1,
 					"page_size": 10,
 					"pages": 1
+				}
+			}`,
+		},
+		{
+			name:   "POST /api/v1/admin/proxies creates proxy pool",
+			method: http.MethodPost,
+			path:   "/api/v1/admin/proxies",
+			body: `{
+				"name": "Primary Pool",
+				"protocol": "pool",
+				"pool_links": "http://user:pass@proxy-one.example.com:8080\nsocks5://proxy-two.example.com:1080",
+				"pool_strategy": "round_robin",
+				"pool_engine": "native",
+				"pool_switch_on_status": true,
+				"pool_auto_disable_on_failure": true,
+				"pool_switch_status_codes": [500, 429, 500]
+			}`,
+			headers: map[string]string{
+				"Content-Type": "application/json",
+			},
+			wantStatus: http.StatusOK,
+			wantJSON: `{
+				"code": 0,
+				"message": "success",
+				"data": {
+					"id": 700,
+					"name": "Primary Pool",
+					"protocol": "pool",
+					"host": "pool",
+					"port": 0,
+					"username": "",
+					"status": "active",
+					"created_at": "2025-01-02T03:04:05Z",
+					"updated_at": "2025-01-02T03:04:05Z",
+					"expires_at": null,
+					"fallback_mode": "none",
+					"backup_proxy_id": null,
+					"expiry_warn_days": 0,
+					"pool_strategy": "round_robin",
+					"pool_engine": "native",
+					"pool_fail_threshold": 3,
+					"pool_recovery_seconds": 60,
+					"pool_switch_on_status": true,
+					"pool_switch_on_429": true,
+					"pool_auto_disable_on_failure": true,
+					"pool_switch_status_codes": [429, 500],
+					"pool_candidate_enabled": true,
+					"pool_candidate_size": 256,
+					"pool_candidate_refill_below": 64,
+					"pool_candidate_entry_ttl_seconds": 300,
+					"pool_candidate_probe_interval_seconds": 30,
+					"pool_candidate_probe_timeout_seconds": 10,
+					"pool_candidate_probe_concurrency": 16,
+					"pool_candidate_failure_cooldown_seconds": 120,
+					"pool_candidate_scan_batch_size": 512,
+					"pool_config": {"account_ip_binding": {"allow_shared_accounts": true}},
+					"pool_links": "http://user:pass@proxy-one.example.com:8080\nsocks5://proxy-two.example.com:1080"
+				}
+			}`,
+		},
+		{
+			name: "GET /api/v1/admin/proxies/:id returns full proxy pool contract",
+			setup: func(t *testing.T, deps *contractDeps) {
+				t.Helper()
+				deps.proxyRepo.SeedPool(service.Proxy{
+					ID:                       701,
+					Name:                     "Stored Pool",
+					Protocol:                 service.ProxyProtocolPool,
+					Host:                     service.ProxyPoolHost,
+					Status:                   service.StatusActive,
+					CreatedAt:                deps.now,
+					UpdatedAt:                deps.now,
+					FallbackMode:             service.FallbackModeNone,
+					PoolStrategy:             service.PoolStrategyStickyAccount,
+					PoolEngine:               service.PoolEngineNative,
+					PoolHealthCheckURL:       "https://health.example.com/ping",
+					PoolCheckIntervalSeconds: 30,
+					PoolFailThreshold:        4,
+					PoolRecoverySeconds:      90,
+					PoolSwitchOnStatus:       true,
+					PoolAutoDisableOnFailure: true,
+					PoolSwitchStatusCodes:    []int{429, 503},
+				}, []service.ProxyPoolMember{
+					{RawURL: "https://proxy-a.example.com:8443"},
+					{RawURL: "socks5h://user:pass@proxy-b.example.com:1080"},
+				})
+			},
+			method:     http.MethodGet,
+			path:       "/api/v1/admin/proxies/701",
+			wantStatus: http.StatusOK,
+			wantJSON: `{
+				"code": 0,
+				"message": "success",
+				"data": {
+					"id": 701,
+					"name": "Stored Pool",
+					"protocol": "pool",
+					"host": "pool",
+					"port": 0,
+					"username": "",
+					"status": "active",
+					"created_at": "2025-01-02T03:04:05Z",
+					"updated_at": "2025-01-02T03:04:05Z",
+					"expires_at": null,
+					"fallback_mode": "none",
+					"backup_proxy_id": null,
+					"expiry_warn_days": 0,
+					"pool_strategy": "sticky_account",
+					"pool_engine": "native",
+					"pool_health_check_url": "https://health.example.com/ping",
+					"pool_check_interval_seconds": 30,
+					"pool_fail_threshold": 4,
+					"pool_recovery_seconds": 90,
+					"pool_switch_on_status": true,
+					"pool_switch_on_429": true,
+					"pool_auto_disable_on_failure": true,
+					"pool_switch_status_codes": [429, 503],
+					"pool_candidate_enabled": true,
+					"pool_candidate_size": 256,
+					"pool_candidate_refill_below": 64,
+					"pool_candidate_entry_ttl_seconds": 300,
+					"pool_candidate_probe_interval_seconds": 30,
+					"pool_candidate_probe_timeout_seconds": 10,
+					"pool_candidate_probe_concurrency": 16,
+					"pool_candidate_failure_cooldown_seconds": 120,
+					"pool_candidate_scan_batch_size": 512,
+					"pool_config": {"account_ip_binding": {"allow_shared_accounts": true}},
+					"pool_links": "https://proxy-a.example.com:8443\nsocks5h://user:pass@proxy-b.example.com:1080"
 				}
 			}`,
 		},
@@ -1235,6 +1399,8 @@ func TestAPIContracts(t *testing.T) {
 					"default_user_rpm_limit": 0,
 					"default_subscriptions": [],
 					"enable_model_fallback": false,
+					"enable_openai_stream_first_token_rectifier": false,
+					"enable_openai_stream_response_header_rectifier": false,
 					"fallback_model_anthropic": "claude-3-5-sonnet-20241022",
 					"fallback_model_antigravity": "gemini-2.5-pro",
 					"fallback_model_gemini": "gemini-2.5-pro",
@@ -1675,6 +1841,8 @@ func TestAPIContracts(t *testing.T) {
 					"default_user_rpm_limit": 0,
 					"default_subscriptions": [],
 					"enable_model_fallback": false,
+					"enable_openai_stream_first_token_rectifier": false,
+					"enable_openai_stream_response_header_rectifier": false,
 					"fallback_model_anthropic": "claude-3-5-sonnet-20241022",
 					"fallback_model_openai": "gpt-4o",
 					"fallback_model_gemini": "gemini-2.5-pro",
@@ -1837,6 +2005,23 @@ func TestAPIContracts(t *testing.T) {
 					"openai_fast_policy_settings": {
 						"rules": []
 					},
+					"openai_chat_image_object_storage": {
+						"enabled": false,
+						"endpoint": "",
+						"region": "us-east-1",
+						"bucket": "",
+						"access_key_id": "",
+						"secret_access_key_configured": false,
+						"prefix": "openai-images",
+						"force_path_style": true,
+						"url_strategy": "presigned_url",
+						"public_base_url": "",
+						"presign_ttl_seconds": 86400,
+						"upload_timeout_seconds": 30,
+						"max_bytes": 20971520,
+						"mirror_remote_url": true,
+						"fallback_to_data_url": false
+					},
 					"payment_enabled": false,
 					"payment_min_amount": 0,
 					"payment_max_amount": 0,
@@ -1968,6 +2153,82 @@ func TestAPIContracts(t *testing.T) {
 				}
 			}`,
 		},
+		{
+			name:   "POST /api/v1/admin/accounts/bulk-update/preview",
+			method: http.MethodPost,
+			path:   "/api/v1/admin/accounts/bulk-update/preview",
+			body: `{
+				"filters": {
+					"platform": "openai",
+					"type": "oauth",
+					"status": "active",
+					"group": "10,20",
+					"group_exclude": "30",
+					"group_match": "exact",
+					"search": "bulk-target",
+					"privacy_mode": "blocked",
+					"last_used_filter": "range",
+					"last_used_start_date": "2026-04-01",
+					"last_used_end_date": "2026-04-30",
+					"timezone": "UTC"
+				}
+			}`,
+			headers: map[string]string{
+				"Content-Type": "application/json",
+			},
+			wantStatus: http.StatusOK,
+			wantJSON: `{
+				"count": 2,
+				"platforms": ["openai"],
+				"types": ["oauth"]
+			}`,
+		},
+		{
+			name:   "POST /api/v1/admin/accounts/bulk-update/resolve",
+			method: http.MethodPost,
+			path:   "/api/v1/admin/accounts/bulk-update/resolve",
+			body: `{
+				"filters": {
+					"platform": "openai",
+					"type": "oauth",
+					"status": "active",
+					"group": "10,20",
+					"group_exclude": "30",
+					"group_match": "exact",
+					"last_used_filter": "unused"
+				}
+			}`,
+			headers: map[string]string{
+				"Content-Type": "application/json",
+			},
+			wantStatus: http.StatusOK,
+			wantJSON: `{
+				"items": [
+					{"id": 101, "platform": "openai", "type": "oauth", "parent_account_id": null, "quota_dimension": "", "upstream_protocol": ""},
+					{"id": 102, "platform": "openai", "type": "oauth", "parent_account_id": null, "quota_dimension": "", "upstream_protocol": ""}
+				],
+				"total": 2
+			}`,
+		},
+	}
+
+	// Clearing the optional reference rate is distinct from an absent setting.
+	// Reuse the explicit settings snapshot, changing only the cleared field.
+	for _, tt := range tests {
+		if tt.name != "GET /api/v1/admin/settings falls back to config oauth defaults" {
+			continue
+		}
+		cleared := tt
+		cleared.name = "GET /api/v1/admin/settings preserves cleared oauth reference rate"
+		cleared.setup = func(t *testing.T, deps *contractDeps) {
+			tt.setup(t, deps)
+			require.NoError(t, deps.settingRepo.Set(context.Background(), service.SettingKeyOpenAIOAuthSchedulingRateMultiplier, ""))
+		}
+		const defaultRate = `"openai_oauth_scheduling_rate_multiplier": 1,`
+		require.Equal(t, 1, strings.Count(tt.wantJSON, defaultRate))
+		cleared.wantJSON = strings.Replace(tt.wantJSON, defaultRate, `"openai_oauth_scheduling_rate_multiplier": null,`, 1)
+		tests = append(tests, cleared)
+		break
 	}
 
 	for _, tt := range tests {
@@ -1994,6 +2255,7 @@ type contractDeps struct {
 	usageRepo   *stubUsageLogRepo
 	settingRepo *stubSettingRepo
 	redeemRepo  *stubRedeemCodeRepo
+	proxyRepo   *stubProxyRepo
 }
 
 func newContractDeps(t *testing.T) *contractDeps {
@@ -2023,8 +2285,13 @@ func newContractDeps(t *testing.T) *contractDeps {
 	apiKeyCache := stubApiKeyCache{}
 	groupRepo := &stubGroupRepo{}
 	userSubRepo := &stubUserSubscriptionRepo{}
-	accountRepo := stubAccountRepo{}
-	proxyRepo := stubProxyRepo{}
+	accountRepo := stubAccountRepo{
+		bulkTargets: []service.BulkAccountTargetRef{
+			{ID: 101, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth},
+			{ID: 102, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth},
+		},
+	}
+	proxyRepo := newStubProxyRepo(now)
 	redeemRepo := &stubRedeemCodeRepo{}
 
 	cfg := &config.Config{
@@ -2061,12 +2328,42 @@ func newContractDeps(t *testing.T) *contractDeps {
 	settingRepo := newStubSettingRepo()
 	settingService := service.NewSettingService(settingRepo, cfg)
 
-	adminService := service.NewAdminService(nil, userRepo, groupRepo, &accountRepo, proxyRepo, apiKeyRepo, redeemRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	adminService := service.NewAdminService(
+		nil,
+		userRepo,
+		groupRepo,
+		&accountRepo,
+		proxyRepo,
+		proxyRepo,
+		apiKeyRepo,
+		redeemRepo,
+		nil,
+		apiKeyRepo,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		userSubRepo,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+	)
 	authHandler := handler.NewAuthHandler(cfg, nil, userService, settingService, nil, redeemService, nil, nil)
 	apiKeyHandler := handler.NewAPIKeyHandler(apiKeyService)
 	usageHandler := handler.NewUsageHandler(usageService, nil, apiKeyService, nil, nil, nil, nil)
 	adminSettingHandler := adminhandler.NewSettingHandler(settingService, nil, nil, nil, nil, nil, nil)
 	adminAccountHandler := adminhandler.NewAccountHandler(adminService, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	adminAPIKeyHandler := adminhandler.NewAdminAPIKeyHandler(adminService)
+	adminProxyHandler := adminhandler.NewProxyHandler(adminService)
 
 	jwtAuth := func(c *gin.Context) {
 		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{
@@ -2115,6 +2412,11 @@ func newContractDeps(t *testing.T) *contractDeps {
 	v1Admin := v1.Group("/admin")
 	v1Admin.Use(adminAuth)
 	v1Admin.GET("/settings", adminSettingHandler.GetSettings)
+	v1Admin.PUT("/api-keys/:id", adminAPIKeyHandler.UpdateGroup)
+	v1Admin.POST("/proxies", adminProxyHandler.Create)
+	v1Admin.GET("/proxies/:id", adminProxyHandler.GetByID)
+	v1Admin.POST("/accounts/bulk-update/preview", adminAccountHandler.PreviewBulkUpdateTargets)
+	v1Admin.POST("/accounts/bulk-update/resolve", adminAccountHandler.ResolveBulkUpdateTargets)
 	v1Admin.POST("/accounts/bulk-update", adminAccountHandler.BulkUpdate)
 
 	return &contractDeps{
@@ -2127,6 +2429,7 @@ func newContractDeps(t *testing.T) *contractDeps {
 		usageRepo:   usageRepo,
 		settingRepo: settingRepo,
 		redeemRepo:  redeemRepo,
+		proxyRepo:   proxyRepo,
 	}
 }
 
@@ -2441,6 +2744,7 @@ func (stubGroupRepo) CreateFromSource(ctx context.Context, group *service.Group,
 
 type stubAccountRepo struct {
 	bulkUpdateIDs []int64
+	bulkTargets   []service.BulkAccountTargetRef
 }
 
 func (s *stubAccountRepo) Create(ctx context.Context, account *service.Account) error {
@@ -2644,6 +2948,46 @@ func (s *stubAccountRepo) BulkUpdate(ctx context.Context, ids []int64, updates s
 	return int64(len(ids)), nil
 }
 
+func (s *stubAccountRepo) PreviewBulkUpdateTargets(ctx context.Context, filter service.AccountBulkFilter) (*service.BulkAccountTargetPreview, error) {
+	targets := s.bulkTargetRefs()
+	platformSet := make(map[string]struct{}, len(targets))
+	typeSet := make(map[string]struct{}, len(targets))
+	for _, target := range targets {
+		if target.Platform != "" {
+			platformSet[target.Platform] = struct{}{}
+		}
+		if target.Type != "" {
+			typeSet[target.Type] = struct{}{}
+		}
+	}
+
+	platforms := make([]string, 0, len(platformSet))
+	for platform := range platformSet {
+		platforms = append(platforms, platform)
+	}
+	types := make([]string, 0, len(typeSet))
+	for typ := range typeSet {
+		types = append(types, typ)
+	}
+	sort.Strings(platforms)
+	sort.Strings(types)
+
+	return &service.BulkAccountTargetPreview{
+		Count:     int64(len(targets)),
+		Platforms: platforms,
+		Types:     types,
+	}, nil
+}
+
+func (s *stubAccountRepo) ResolveBulkUpdateTargets(ctx context.Context, filter service.AccountBulkFilter) ([]service.BulkAccountTargetRef, error) {
+	targets := s.bulkTargetRefs()
+	sort.Slice(targets, func(i, j int) bool { return targets[i].ID < targets[j].ID })
+	return targets, nil
+}
+
+func (s *stubAccountRepo) bulkTargetRefs() []service.BulkAccountTargetRef {
+	return append([]service.BulkAccountTargetRef(nil), s.bulkTargets...)
+}
 
 func (s *stubAccountRepo) ListCRSAccountIDs(ctx context.Context) (map[string]int64, error) {
 	return nil, errors.New("not implemented")
@@ -2653,74 +2997,135 @@ func (s *stubAccountRepo) RevertProxyFallback(ctx context.Context, accountID int
 	return nil
 }
 
-type stubProxyRepo struct{}
-
-func (stubProxyRepo) Create(ctx context.Context, proxy *service.Proxy) error {
-	return errors.New("not implemented")
+type stubProxyRepo struct {
+	now     time.Time
+	nextID  int64
+	proxies map[int64]service.Proxy
+	members map[int64][]service.ProxyPoolMember
 }
 
-func (stubProxyRepo) GetByID(ctx context.Context, id int64) (*service.Proxy, error) {
-	return nil, service.ErrProxyNotFound
+func newStubProxyRepo(now time.Time) *stubProxyRepo {
+	return &stubProxyRepo{
+		now:     now,
+		nextID:  700,
+		proxies: make(map[int64]service.Proxy),
+		members: make(map[int64][]service.ProxyPoolMember),
+	}
 }
 
-func (stubProxyRepo) ListByIDs(ctx context.Context, ids []int64) ([]service.Proxy, error) {
+func (r *stubProxyRepo) SeedPool(proxy service.Proxy, members []service.ProxyPoolMember) {
+	service.ApplyProxyPoolDefaults(&proxy)
+	r.proxies[proxy.ID] = proxy
+	r.members[proxy.ID] = append([]service.ProxyPoolMember(nil), members...)
+}
+
+func (r *stubProxyRepo) Create(ctx context.Context, proxy *service.Proxy) error {
+	return r.create(proxy, nil)
+}
+
+func (r *stubProxyRepo) CreateWithPoolMembers(ctx context.Context, proxy *service.Proxy, members []service.ProxyPoolMember) error {
+	return r.create(proxy, members)
+}
+
+func (r *stubProxyRepo) create(proxy *service.Proxy, members []service.ProxyPoolMember) error {
+	if proxy == nil {
+		return errors.New("proxy is required")
+	}
+	proxy.ID = r.nextID
+	r.nextID++
+	proxy.CreatedAt = r.now
+	proxy.UpdatedAt = r.now
+	r.proxies[proxy.ID] = *proxy
+	for i := range members {
+		members[i].ProxyID = proxy.ID
+	}
+	r.members[proxy.ID] = append([]service.ProxyPoolMember(nil), members...)
+	return nil
+}
+
+func (r *stubProxyRepo) GetByID(ctx context.Context, id int64) (*service.Proxy, error) {
+	proxy, ok := r.proxies[id]
+	if !ok {
+		return nil, service.ErrProxyNotFound
+	}
+	return &proxy, nil
+}
+
+func (r *stubProxyRepo) ListByIDs(ctx context.Context, ids []int64) ([]service.Proxy, error) {
 	return nil, errors.New("not implemented")
 }
 
-func (stubProxyRepo) Update(ctx context.Context, proxy *service.Proxy) error {
+func (r *stubProxyRepo) Update(ctx context.Context, proxy *service.Proxy) error {
 	return errors.New("not implemented")
 }
 
-func (stubProxyRepo) Delete(ctx context.Context, id int64) error {
+func (r *stubProxyRepo) UpdateWithPoolMembers(ctx context.Context, proxy *service.Proxy, members []service.ProxyPoolMember) error {
 	return errors.New("not implemented")
 }
 
-func (stubProxyRepo) List(ctx context.Context, params pagination.PaginationParams) ([]service.Proxy, *pagination.PaginationResult, error) {
+func (r *stubProxyRepo) Delete(ctx context.Context, id int64) error {
+	return errors.New("not implemented")
+}
+
+func (r *stubProxyRepo) List(ctx context.Context, params pagination.PaginationParams) ([]service.Proxy, *pagination.PaginationResult, error) {
 	return nil, nil, errors.New("not implemented")
 }
 
-func (stubProxyRepo) ListWithFilters(ctx context.Context, params pagination.PaginationParams, protocol, status, search string) ([]service.Proxy, *pagination.PaginationResult, error) {
+func (r *stubProxyRepo) ListWithFilters(ctx context.Context, params pagination.PaginationParams, protocol, status, search string) ([]service.Proxy, *pagination.PaginationResult, error) {
 	return nil, nil, errors.New("not implemented")
 }
 
-func (stubProxyRepo) ListWithFiltersAndAccountCount(ctx context.Context, params pagination.PaginationParams, protocol, status, search string) ([]service.ProxyWithAccountCount, *pagination.PaginationResult, error) {
+func (r *stubProxyRepo) ListWithFiltersAndAccountCount(ctx context.Context, params pagination.PaginationParams, protocol, status, search string) ([]service.ProxyWithAccountCount, *pagination.PaginationResult, error) {
 	return nil, nil, errors.New("not implemented")
 }
 
-func (stubProxyRepo) ListActive(ctx context.Context) ([]service.Proxy, error) {
+func (r *stubProxyRepo) ListActive(ctx context.Context) ([]service.Proxy, error) {
 	return nil, errors.New("not implemented")
 }
 
-func (stubProxyRepo) ListActiveWithAccountCount(ctx context.Context) ([]service.ProxyWithAccountCount, error) {
+func (r *stubProxyRepo) ListActiveWithAccountCount(ctx context.Context) ([]service.ProxyWithAccountCount, error) {
 	return nil, errors.New("not implemented")
 }
 
-func (stubProxyRepo) ExistsByHostPortAuth(ctx context.Context, host string, port int, username, password string) (bool, error) {
+func (r *stubProxyRepo) ExistsByHostPortAuth(ctx context.Context, host string, port int, username, password string) (bool, error) {
 	return false, errors.New("not implemented")
 }
 
-func (stubProxyRepo) CountAccountsByProxyID(ctx context.Context, proxyID int64) (int64, error) {
+func (r *stubProxyRepo) CountAccountsByProxyID(ctx context.Context, proxyID int64) (int64, error) {
 	return 0, errors.New("not implemented")
 }
 
-func (stubProxyRepo) ListAccountSummariesByProxyID(ctx context.Context, proxyID int64) ([]service.ProxyAccountSummary, error) {
+func (r *stubProxyRepo) ListAccountSummariesByProxyID(ctx context.Context, proxyID int64) ([]service.ProxyAccountSummary, error) {
 	return nil, errors.New("not implemented")
 }
 
-func (stubProxyRepo) SweepExpiredProxies(ctx context.Context, now time.Time) (int64, error) {
+func (r *stubProxyRepo) SweepExpiredProxies(ctx context.Context, now time.Time) (int64, error) {
 	return 0, nil
 }
 
-func (stubProxyRepo) ListAllForFallback(ctx context.Context) ([]service.Proxy, error) {
+func (r *stubProxyRepo) ListAllForFallback(ctx context.Context) ([]service.Proxy, error) {
 	return nil, nil
 }
 
-func (stubProxyRepo) CountExpired(ctx context.Context) (int64, error) {
+func (r *stubProxyRepo) CountExpired(ctx context.Context) (int64, error) {
 	return 0, nil
 }
 
-func (stubProxyRepo) CountExpiringSoon(ctx context.Context, now time.Time) (int64, error) {
+func (r *stubProxyRepo) CountExpiringSoon(ctx context.Context, now time.Time) (int64, error) {
 	return 0, nil
+}
+
+func (r *stubProxyRepo) ReplaceMembers(ctx context.Context, poolID int64, members []service.ProxyPoolMember) error {
+	r.members[poolID] = append([]service.ProxyPoolMember(nil), members...)
+	return nil
+}
+
+func (r *stubProxyRepo) ListAvailableMembers(ctx context.Context, poolID int64, now time.Time) ([]service.ProxyPoolMember, error) {
+	return append([]service.ProxyPoolMember(nil), r.members[poolID]...), nil
+}
+
+func (r *stubProxyRepo) ListMembersByProxyID(ctx context.Context, poolID int64) ([]service.ProxyPoolMember, error) {
+	return append([]service.ProxyPoolMember(nil), r.members[poolID]...), nil
 }
 
 type stubRedeemCodeRepo struct {
@@ -2891,6 +3296,15 @@ func (stubUserSubscriptionRepo) ResetMonthlyUsage(ctx context.Context, id int64,
 	return errors.New("not implemented")
 }
 func (stubUserSubscriptionRepo) ActivatePendingWindows(ctx context.Context, id int64, start time.Time, daily, weekly, monthly bool) error {
+	return nil
+}
+func (stubUserSubscriptionRepo) ResetDailyUsagePending(ctx context.Context, id int64) error {
+	return nil
+}
+func (stubUserSubscriptionRepo) ResetWeeklyUsagePending(ctx context.Context, id int64) error {
+	return nil
+}
+func (stubUserSubscriptionRepo) ResetMonthlyUsagePending(ctx context.Context, id int64) error {
 	return nil
 }
 func (stubUserSubscriptionRepo) SetUsage(ctx context.Context, id int64, dailyUsageUSD, weeklyUsageUSD, monthlyUsageUSD float64) error {
@@ -3386,6 +3800,16 @@ func (r *stubApiKeyRepo) DisableByAPIKeyID(ctx context.Context, apiKeyID int64, 
 	return nil
 }
 
+func (r *stubApiKeyRepo) UnbindByAPIKeyID(ctx context.Context, apiKeyID int64) error {
+	key, ok := r.byID[apiKeyID]
+	if !ok {
+		return service.ErrAPIKeyNotFound
+	}
+	key.GroupID = nil
+	delete(r.routes, apiKeyID)
+	return nil
+}
+
 func (r *stubApiKeyRepo) GetByAPIKeyID(ctx context.Context, apiKeyID int64) (*service.APIKeyGroupRoute, error) {
 	return cloneAPIKeyGroupRoute(r.routes[apiKeyID]), nil
 }
@@ -3516,6 +3940,10 @@ func (r *stubUsageLogRepo) GetUserUsageTrend(ctx context.Context, startTime, end
 
 func (r *stubUsageLogRepo) GetUserSpendingRanking(ctx context.Context, startTime, endTime time.Time, limit int) (*usagestats.UserSpendingRankingResponse, error) {
 	return nil, errors.New("not implemented")
+}
+
+func (r *stubUsageLogRepo) GetUserActualCostSummary(ctx context.Context, userID int64, dayStart, weekStart, monthStart, endTime time.Time) (*usagestats.UserActualCostSummary, error) {
+	return &usagestats.UserActualCostSummary{}, nil
 }
 
 func (r *stubUsageLogRepo) GetUserStatsAggregated(ctx context.Context, userID int64, startTime, endTime time.Time) (*usagestats.UsageStats, error) {

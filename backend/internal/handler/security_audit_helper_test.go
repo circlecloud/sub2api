@@ -36,7 +36,7 @@ func TestRunSecurityAuditDoesNotSkipSubsequentWebSocketTurns(t *testing.T) {
 
 	subject := middleware2.AuthSubject{UserID: 7, Concurrency: 1}
 	first := runSecurityAudit(c, nil, coordinator, nil, nil, subject, "openai_responses", "gpt-test",
-		[]byte(`{"type":"response.create","response":{"input":"benign"}}`), "first_turn")
+		[]byte(`{"type":"response.create","response":{"input":"benign"}}`), nil, "first_turn")
 	require.NotNil(t, first)
 	require.True(t, first.AllowNextStage)
 	require.Equal(t, int64(1), engine.enqueues.Load())
@@ -48,7 +48,7 @@ func TestRunSecurityAuditDoesNotSkipSubsequentWebSocketTurns(t *testing.T) {
 	c.Set(securityAuditCompletedContextKey, true)
 
 	second := runSecurityAudit(c, nil, coordinator, nil, nil, subject, "openai_responses", "gpt-test",
-		[]byte(`{"type":"response.create","response":{"input":"malicious follow-up"}}`), "subsequent_turn")
+		[]byte(`{"type":"response.create","response":{"input":"malicious follow-up"}}`), nil, "subsequent_turn")
 	require.NotNil(t, second)
 	require.Equal(t, int64(2), engine.enqueues.Load(), "subsequent WebSocket turns must be audited again")
 }
@@ -149,8 +149,9 @@ func TestRunSecurityAuditLogsWebSocketChecksAndCacheHits(t *testing.T) {
 	runSecurityAudit(c, reqLog, coordinator, nil, nil, middleware2.AuthSubject{UserID: 7}, "openai_responses", "gpt-test", payload, "subsequent_turn")
 
 	startLogs := logs.FilterMessage("security_audit.gateway_check_start").All()
-	require.Len(t, startLogs, 1)
+	require.Len(t, startLogs, 2)
 	require.Equal(t, false, startLogs[0].ContextMap()["cached"])
+	require.Equal(t, true, startLogs[1].ContextMap()["cached"])
 
 	doneLogs := logs.FilterMessage("security_audit.gateway_check_done").All()
 	require.Len(t, doneLogs, 2)

@@ -84,6 +84,11 @@ func (r *opsRepository) ListRequestDetails(ctx context.Context, filter *service.
 		where = "WHERE " + strings.Join(conditions, " AND ")
 	}
 
+	errorSLACondition := ""
+	if filter != nil && strings.TrimSpace(strings.ToLower(filter.Kind)) == string(service.OpsRequestKindError) {
+		errorSLACondition = "\n    AND COALESCE(o.is_business_limited, false) = false\n    AND " + opsErrorEffectiveStatusExpr("o") + " NOT IN (429, 529)"
+	}
+
 	cte := `
 WITH combined AS (
   SELECT
@@ -106,13 +111,19 @@ WITH combined AS (
     NULL::TEXT AS severity,
     NULL::TEXT AS message,
     ul.user_id AS user_id,
+    COALESCE(u.email, '') AS user_email,
     ul.api_key_id AS api_key_id,
+    COALESCE(k.name, '') AS api_key_name,
     ul.account_id AS account_id,
+    COALESCE(a.name, '') AS account_name,
     ul.group_id AS group_id,
+    COALESCE(g.name, '') AS group_name,
     ul.stream AS stream
   FROM usage_logs ul
   LEFT JOIN groups g ON g.id = ul.group_id
   LEFT JOIN accounts a ON a.id = ul.account_id
+  LEFT JOIN users u ON u.id = ul.user_id
+  LEFT JOIN api_keys k ON k.id = ul.api_key_id
   WHERE ul.created_at >= $1 AND ul.created_at < $2
 
   UNION ALL
@@ -137,15 +148,23 @@ WITH combined AS (
     o.severity AS severity,
     o.error_message AS message,
     o.user_id AS user_id,
+    COALESCE(u.email, '') AS user_email,
     o.api_key_id AS api_key_id,
+    COALESCE(k.name, '') AS api_key_name,
     o.account_id AS account_id,
+    COALESCE(a.name, '') AS account_name,
     o.group_id AS group_id,
+    COALESCE(g.name, '') AS group_name,
     o.stream AS stream
   FROM ops_error_logs o
   LEFT JOIN groups g ON g.id = o.group_id
   LEFT JOIN accounts a ON a.id = o.account_id
+  LEFT JOIN users u ON u.id = o.user_id
+  LEFT JOIN api_keys k ON k.id = o.api_key_id
   WHERE o.created_at >= $1 AND o.created_at < $2
     AND COALESCE(o.status_code, 0) >= 400
+    AND COALESCE(o.is_count_tokens, false) = false
+    AND COALESCE(o.rectifier_retry_count, 0) = 0` + errorSLACondition + `
 )
 `
 
@@ -195,9 +214,13 @@ SELECT
   severity,
   message,
   user_id,
+  user_email,
   api_key_id,
+  api_key_name,
   account_id,
+  account_name,
   group_id,
+  group_name,
   stream
 FROM combined
 %s
@@ -236,19 +259,29 @@ LIMIT $%d OFFSET $%d
 			platform  sql.NullString
 			model     sql.NullString
 
-			durationMs   sql.NullInt64
-			firstTokenMs sql.NullInt64
-			statusCode   sql.NullInt64
-			errorID      sql.NullInt64
+			durationMs            sql.NullInt64
+			firstTokenMs          sql.NullInt64
+			firstByteMs           sql.NullInt64
+			authLatencyMs         sql.NullInt64
+			routingLatencyMs      sql.NullInt64
+			gatewayPrepareLatency sql.NullInt64
+			upstreamLatencyMs     sql.NullInt64
+			streamFirstEventMs    sql.NullInt64
+			statusCode            sql.NullInt64
+			errorID               sql.NullInt64
 
 			phase    sql.NullString
 			severity sql.NullString
 			message  sql.NullString
 
-			userID    sql.NullInt64
-			apiKeyID  sql.NullInt64
-			accountID sql.NullInt64
-			groupID   sql.NullInt64
+			userID      sql.NullInt64
+			userEmail   sql.NullString
+			apiKeyID    sql.NullInt64
+			apiKeyName  sql.NullString
+			accountID   sql.NullInt64
+			accountName sql.NullString
+			groupID     sql.NullInt64
+			groupName   sql.NullString
 
 			stream bool
 		)
@@ -273,9 +306,13 @@ LIMIT $%d OFFSET $%d
 			&severity,
 			&message,
 			&userID,
+			&userEmail,
 			&apiKeyID,
+			&apiKeyName,
 			&accountID,
+			&accountName,
 			&groupID,
+			&groupName,
 			&stream,
 		); err != nil {
 			return nil, 0, err

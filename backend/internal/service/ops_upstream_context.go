@@ -155,6 +155,25 @@ func GetOpsLatencyMs(c *gin.Context, key string) int64 {
 	return 0
 }
 
+func SetOpsRequestError(c *gin.Context, statusCode int, errorType, message, detail string) {
+	if c == nil {
+		return
+	}
+	if statusCode <= 0 {
+		statusCode = 499
+	}
+	c.Set(OpsRequestErrorStatusCodeKey, statusCode)
+	if errorType = strings.TrimSpace(errorType); errorType != "" {
+		c.Set(OpsRequestErrorTypeKey, errorType)
+	}
+	if message = strings.TrimSpace(message); message != "" {
+		c.Set(OpsRequestErrorMessageKey, message)
+	}
+	if detail = strings.TrimSpace(detail); detail != "" {
+		c.Set(OpsRequestErrorDetailKey, detail)
+	}
+}
+
 func MarkOpsClientBusinessLimited(c *gin.Context, reason string) {
 	if c == nil {
 		return
@@ -455,6 +474,44 @@ func GetOpsStreamErrors(c *gin.Context) []OpsStreamError {
 	return nil
 }
 
+//nolint:unused // 预留给后续上下文指标序列化
+func getContextLatencyIntPtr(c *gin.Context, key string) *int {
+	if c == nil || strings.TrimSpace(key) == "" {
+		return nil
+	}
+	v, ok := c.Get(key)
+	if !ok {
+		return nil
+	}
+	var ms int64
+	switch t := v.(type) {
+	case int:
+		ms = int64(t)
+	case int32:
+		ms = int64(t)
+	case int64:
+		ms = t
+	case float64:
+		ms = int64(t)
+	default:
+		return nil
+	}
+	if ms < 0 {
+		return nil
+	}
+	value := int(ms)
+	return &value
+}
+
+//nolint:unused // 预留给后续上下文指标序列化
+func int64ToIntPtr(value int64) *int {
+	if value < 0 {
+		return nil
+	}
+	v := int(value)
+	return &v
+}
+
 // SetOpsUpstreamError is the exported wrapper for setOpsUpstreamError, used by
 // handler-layer code (e.g. failover-exhausted paths) that needs to record the
 // original upstream status code before mapping it to a client-facing code.
@@ -536,6 +593,55 @@ func setOpsUpstreamError(c *gin.Context, upstreamStatusCode int, upstreamMessage
 	if detail := strings.TrimSpace(upstreamDetail); detail != "" {
 		c.Set(OpsUpstreamErrorDetailKey, detail)
 	}
+}
+
+
+func SetOpsOpenAIAccountSelectFailure(c *gin.Context, decision OpenAIAccountScheduleDecision, err error, excludedAccountCount int) {
+	if c == nil {
+		return
+	}
+	failure := OpsOpenAIAccountSelectFailure{
+		Layer:                  strings.TrimSpace(decision.Layer),
+		FailureReason:          strings.TrimSpace(decision.FailureReason),
+		FailureDetail:          strings.TrimSpace(decision.FailureDetail),
+		CandidateCount:         decision.CandidateCount,
+		TopK:                   decision.TopK,
+		LoadSkew:               decision.LoadSkew,
+		WarmPoolTried:          decision.WarmPoolTried,
+		WarmPoolCandidateCount: decision.WarmPoolCandidateCount,
+		ExcludedAccountCount:   excludedAccountCount,
+	}
+	if err != nil {
+		failure.Error = strings.TrimSpace(err.Error())
+	}
+	if failure.FailureReason == "" && failure.FailureDetail == "" && failure.Error == "" {
+		return
+	}
+	c.Set(OpsOpenAIAccountSelectFailureKey, failure)
+}
+
+func GetOpsOpenAIAccountSelectFailure(c *gin.Context) *OpsOpenAIAccountSelectFailure {
+	if c == nil {
+		return nil
+	}
+	v, ok := c.Get(OpsOpenAIAccountSelectFailureKey)
+	if !ok {
+		if c.Request != nil {
+			if diagnostic := OpenAIImageSchedulingDiagnosticSnapshot(c.Request.Context()); diagnostic != nil {
+				return &OpsOpenAIAccountSelectFailure{ImageScheduling: diagnostic}
+			}
+		}
+		return nil
+	}
+	failure, ok := v.(OpsOpenAIAccountSelectFailure)
+	if !ok {
+		return nil
+	}
+	copied := failure
+	if c.Request != nil {
+		copied.ImageScheduling = OpenAIImageSchedulingDiagnosticSnapshot(c.Request.Context())
+	}
+	return &copied
 }
 
 // OpsUpstreamErrorEvent describes one upstream error attempt during a single gateway request.

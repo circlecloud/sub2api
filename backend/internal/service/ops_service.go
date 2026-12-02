@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"math/rand/v2"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,6 +63,7 @@ type OpsService struct {
 	openAIGatewayService        *OpenAIGatewayService
 	geminiCompatService         *GeminiMessagesCompatService
 	antigravityGatewayService   *AntigravityGatewayService
+	opsRealtimeCache            OpsRealtimeCache
 	systemLogSink               *OpsSystemLogSink
 	ingressRejectAggregator     *OpsIngressRejectAggregator
 	authCacheInvalidationWorker *AuthCacheInvalidationWorker
@@ -86,6 +90,20 @@ type OpsService struct {
 	runtimeRefreshSuccess        atomic.Uint64
 	runtimeRefreshFailure        atomic.Uint64
 	runtimeRefreshLastFailureLog atomic.Int64
+
+	realtimeSnapshotOnce                  sync.Once
+	realtimeAccountsCache                 opsSnapshotMapCache[string, []Account]
+	realtimeUsersCache                    opsSnapshotValueCache[[]User]
+	realtimeUserConcurrencyCache          opsSnapshotValueCache[opsRealtimeUserConcurrencyCacheEntry]
+	realtimeConcurrencyCache              opsSnapshotMapCache[string, opsRealtimeConcurrencyCacheEntry]
+	realtimeAccountAvailabilityCache      opsSnapshotMapCache[string, opsRealtimeAvailabilityCacheEntry]
+	realtimeWarmPoolCache                 opsSnapshotMapCache[string, *OpsOpenAIWarmPoolStats]
+	realtimeWarmPoolCacheReaderReady      bool
+	realtimeWarmPoolCacheBootstrapping    bool
+	realtimeWarmPoolCacheStateInitialized bool
+	realtimeCacheMissLogAt                map[string]time.Time
+	realtimeSnapshotMu                    sync.RWMutex
+	realtimeSnapshotFlight                singleflight.Group
 }
 
 // CleanupReloader 由 OpsCleanupService 实现。
@@ -150,6 +168,54 @@ func (s *OpsService) RequireMonitoringEnabled(ctx context.Context) error {
 		return nil
 	}
 	return ErrOpsDisabled
+}
+
+func (s *OpsService) logRealtimeCacheMiss(scope string, err error) {
+	if s == nil || err == nil || strings.TrimSpace(scope) == "" {
+		return
+	}
+	s.initRealtimeSnapshotCache()
+	now := time.Now()
+	s.realtimeSnapshotMu.Lock()
+	last := s.realtimeCacheMissLogAt[scope]
+	if !last.IsZero() && now.Sub(last) < time.Minute {
+		s.realtimeSnapshotMu.Unlock()
+		return
+	}
+	s.realtimeCacheMissLogAt[scope] = now
+	s.realtimeSnapshotMu.Unlock()
+
+	newOpsTrace("realtime_cache_lookup").
+		WithBranch("fallback_on_error").
+		WithScope(scope).
+		WithCacheHit(false).
+		WithErr(err).
+		Warn("ops_realtime_cache_fallback")
+}
+
+func (s *OpsService) logRealtimeSharedSnapshot(scope string, _ string, sharedHit bool, source string, accountCount int, duration time.Duration) {
+	if s == nil || strings.TrimSpace(scope) == "" {
+		return
+	}
+	newOpsTrace("shared_realtime_snapshot").
+		WithScope(scope).
+		WithBranch(strings.TrimSpace(source)).
+		WithCacheHit(sharedHit).
+		WithLoadedAccountCount(accountCount).
+		WithDuration(duration).
+		Info("ops_realtime_shared_snapshot")
+}
+
+func (s *OpsService) logRealtimeResultCache(scope string, _ string, hit bool, duration time.Duration) {
+	if s == nil || strings.TrimSpace(scope) == "" {
+		return
+	}
+	newOpsTrace("result_cache_lookup").
+		WithScope(scope).
+		WithBranch("result_cache").
+		WithCacheHit(hit).
+		WithDuration(duration).
+		Info("ops_realtime_result_cache")
 }
 
 func (s *OpsService) IsMonitoringEnabled(ctx context.Context) bool {
@@ -403,6 +469,12 @@ func SanitizeOpsErrorBodyForQueue(raw string) (string, bool) {
 	return sanitizeErrorBodyForStorage(raw, OpsErrorLogQueueBodyMaxBytes)
 }
 
+// SanitizeOpsErrorTextForQueue removes credentials and bounds short text fields
+// before they can consume capacity in the asynchronous queue.
+func SanitizeOpsErrorTextForQueue(raw string, maxBytes int) string {
+	return truncateString(strings.TrimSpace(redactOpsSensitiveText(raw)), maxBytes)
+}
+
 // SanitizeOpsUpstreamErrorsForQueue bounds and serializes attempt-level data
 // before the entry can consume asynchronous queue capacity.
 func SanitizeOpsUpstreamErrorsForQueue(entry *OpsInsertErrorLogInput) error {
@@ -513,9 +585,19 @@ func (s *OpsService) prepareErrorLogInput(ctx context.Context, entry *OpsInsertE
 		break
 	}
 
+	// Extract structured rectifier retry count before sanitizing/truncating error_body.
+	if entry.RectifierRetryCount == 0 {
+		if count, ok := extractOpsRectifierRetryCount(entry.ErrorBody); ok && count > 0 {
+			entry.RectifierRetryCount = count
+		}
+	}
+
 	// Sanitize + truncate error_body to avoid storing sensitive data.
 	if strings.TrimSpace(entry.ErrorBody) != "" {
 		sanitized, _ := sanitizeErrorBodyForStorage(entry.ErrorBody, opsMaxStoredErrorBodyBytes)
+		if entry.RectifierRetryCount > 0 {
+			sanitized = ensureOpsRectifierRetryCountInErrorBody(sanitized, entry.RectifierRetryCount, opsMaxStoredErrorBodyBytes)
+		}
 		entry.ErrorBody = sanitized
 	}
 
@@ -524,9 +606,7 @@ func (s *OpsService) prepareErrorLogInput(ctx context.Context, entry *OpsInsertE
 		entry.UpstreamStatusCode = nil
 	}
 	if entry.UpstreamErrorMessage != nil {
-		msg := strings.TrimSpace(*entry.UpstreamErrorMessage)
-		msg = sanitizeUpstreamErrorMessage(msg)
-		msg = truncateString(msg, 2048)
+		msg := SanitizeOpsErrorTextForQueue(*entry.UpstreamErrorMessage, 2048)
 		if strings.TrimSpace(msg) == "" {
 			entry.UpstreamErrorMessage = nil
 		} else {
@@ -554,30 +634,125 @@ func (s *OpsService) prepareErrorLogInput(ctx context.Context, entry *OpsInsertE
 	return entry, true, nil
 }
 
-const (
-	// opsUpstreamErrorsBodyWindow is how many of the newest attempts keep their
-	// larger detail / upstream_response_body payloads while queued.
-	opsUpstreamErrorsBodyWindow = 16
-	// Attempts older than the body window keep scalar metadata only, with URL
-	// and message trimmed harder than the newest attempts (2048).
-	opsUpstreamErrorsOlderURLMaxLen     = 512
-	opsUpstreamErrorsOlderMessageMaxLen = 512
-	// Hard bounds for the upstream_errors array of one queued entry. Newest
-	// attempts win; the oldest retained attempt records the dropped count.
-	opsUpstreamErrorsMaxEvents     = 256
-	opsUpstreamErrorsQueueMaxBytes = 512 * 1024
-)
-
-func sanitizeOpsUpstreamErrors(entry *OpsInsertErrorLogInput) error {
-	if entry == nil || len(entry.UpstreamErrors) == 0 {
-		return nil
+func extractOpsRectifierRetryCount(raw string) (int64, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, false
 	}
 
-	events := make([]*OpsUpstreamErrorEvent, 0, len(entry.UpstreamErrors))
-	for _, ev := range entry.UpstreamErrors {
-		if ev != nil {
-			events = append(events, ev)
+	var root map[string]any
+	if err := json.Unmarshal([]byte(raw), &root); err == nil && root != nil {
+		if count, ok := opsRectifierRetryCountValue(root["rectifier_retry_count"]); ok {
+			return count, true
 		}
+	}
+
+	matches := opsRectifierRetryCountTextPattern.FindStringSubmatch(raw)
+	if len(matches) == 2 {
+		count, err := strconv.ParseInt(matches[1], 10, 64)
+		if err == nil {
+			return count, true
+		}
+	}
+	return 0, false
+}
+
+var (
+	opsRectifierRetryCountTextPattern = regexp.MustCompile(`(?i)\brectifier_retry_count\s*=\s*([0-9]+)\b`)
+	opsBearerTokenPattern             = regexp.MustCompile(`(?i)\bBearer\s+[^\s,;"']+`)
+)
+
+var opsSensitiveTextKeys = []string{
+	"authorization",
+	"proxy-authorization",
+	"x-api-key",
+	"api_key",
+	"api-key",
+	"apikey",
+	"access_token",
+	"refresh_token",
+	"id_token",
+	"session_token",
+	"token",
+	"password",
+	"passwd",
+	"passphrase",
+	"secret",
+	"client_secret",
+	"private_key",
+	"jwt",
+	"signature",
+	"cookie",
+	"credential",
+}
+
+func redactOpsSensitiveText(raw string) string {
+	raw = opsBearerTokenPattern.ReplaceAllString(raw, "Bearer [REDACTED]")
+	// Preserve diagnostic codes in Ops logs, regardless of their JSON path.
+	return logredact.RedactTextExcludingKeys(raw, []string{"code"}, opsSensitiveTextKeys...)
+}
+
+func ensureOpsRectifierRetryCountInErrorBody(raw string, count int64, maxBytes int) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || count <= 0 {
+		return raw
+	}
+	if strings.Contains(raw, `"rectifier_retry_count"`) || opsRectifierRetryCountTextPattern.MatchString(raw) {
+		return raw
+	}
+	marker := fmt.Sprintf("\n\nrectifier_retry_count=%d", count)
+	if maxBytes <= 0 || len(raw)+len(marker) <= maxBytes {
+		return raw + marker
+	}
+	keepBytes := maxBytes - len(marker)
+	if keepBytes <= 0 {
+		return strings.TrimSpace(marker)
+	}
+	return truncateString(raw, keepBytes) + marker
+}
+
+func opsRectifierRetryCountValue(value any) (int64, bool) {
+	switch v := value.(type) {
+	case int:
+		return int64(v), true
+	case int8:
+		return int64(v), true
+	case int16:
+		return int64(v), true
+	case int32:
+		return int64(v), true
+	case int64:
+		return v, true
+	case uint:
+		if uint64(v) > uint64(^uint64(0)>>1) {
+			return 0, false
+		}
+		return int64(v), true
+	case uint8:
+		return int64(v), true
+	case uint16:
+		return int64(v), true
+	case uint32:
+		return int64(v), true
+	case uint64:
+		if v > uint64(^uint64(0)>>1) {
+			return 0, false
+		}
+		return int64(v), true
+	case float64:
+		count := int64(v)
+		return count, v == float64(count)
+	case float32:
+		count := int64(v)
+		return count, v == float32(count)
+	case json.Number:
+		count, err := v.Int64()
+		return count, err == nil
+	case string:
+		count, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		return count, err == nil
+	default:
+		return 0, false
 	}
 }
 
@@ -754,9 +929,11 @@ func (s *OpsService) GetErrorLogByID(ctx context.Context, id int64) (*OpsErrorLo
 		return nil, infraerrors.InternalServer("OPS_ERROR_LOAD_FAILED", "Failed to load ops error log").WithCause(err)
 	}
 	if detail != nil && strings.TrimSpace(detail.UpstreamErrors) != "" {
-		if normalized, normalizeErr := normalizeOpsUpstreamErrorsJSON(detail.UpstreamErrors); normalizeErr == nil {
-			detail.UpstreamErrors = normalized
+		normalized, normalizeErr := normalizeOpsUpstreamErrorsJSON(detail.UpstreamErrors)
+		if normalizeErr != nil {
+			return nil, infraerrors.InternalServer("OPS_ERROR_LOAD_FAILED", "Failed to load ops error log").WithCause(normalizeErr)
 		}
+		detail.UpstreamErrors = normalized
 	}
 	return detail, nil
 }
@@ -1078,6 +1255,7 @@ func shrinkToEssentials(root map[string]any) map[string]any {
 		"max_input_tokens",
 		"max_completion_tokens",
 		"thinking",
+		"rectifier_retry_count",
 		"temperature",
 		"top_p",
 		"top_k",

@@ -1,6 +1,11 @@
 package handler
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
@@ -30,6 +35,33 @@ func (s stubOpenAIStreamRectifierAdaptiveStatusProvider) ListOpenAIStreamRectifi
 
 type wireOpenAIModelListAdminStub struct {
 	accounts []service.Account
+}
+
+func (s *wireOpenAIModelListAdminStub) ListAccounts(ctx context.Context, page, pageSize int, filters service.AccountListFilters, sortBy, sortOrder string) ([]service.Account, int64, error) {
+	out := make([]service.Account, 0, len(s.accounts))
+	for _, account := range s.accounts {
+		if filters.Platform != "" && account.Platform != filters.Platform {
+			continue
+		}
+		if filters.AccountType != "" && account.Type != filters.AccountType {
+			continue
+		}
+		if filters.Status != "" && account.Status != filters.Status {
+			continue
+		}
+		out = append(out, account)
+	}
+	return out, int64(len(out)), nil
+}
+
+func (s *wireOpenAIModelListAdminStub) GetAccount(ctx context.Context, id int64) (*service.Account, error) {
+	for i := range s.accounts {
+		if s.accounts[i].ID == id {
+			account := s.accounts[i]
+			return &account, nil
+		}
+	}
+	return nil, nil
 }
 
 func TestProvideAdminSettingHandlerInjectsOpenAIModelListService(t *testing.T) {

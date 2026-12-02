@@ -22,9 +22,16 @@ type OpsRequestDetail struct {
 	Platform string `json:"platform,omitempty"`
 	Model    string `json:"model,omitempty"`
 
-	DurationMs   *int `json:"duration_ms,omitempty"`
-	FirstTokenMs *int `json:"first_token_ms,omitempty"`
-	StatusCode   *int `json:"status_code,omitempty"`
+	DurationMs              *int `json:"duration_ms,omitempty"`
+	FirstTokenMs            *int `json:"first_token_ms,omitempty"`
+	TTFTMs                  *int `json:"ttft_ms,omitempty"`
+	FirstByteMs             *int `json:"first_byte_ms,omitempty"`
+	AuthLatencyMs           *int `json:"auth_latency_ms,omitempty"`
+	RoutingLatencyMs        *int `json:"routing_latency_ms,omitempty"`
+	GatewayPrepareLatencyMs *int `json:"gateway_prepare_latency_ms,omitempty"`
+	UpstreamLatencyMs       *int `json:"upstream_latency_ms,omitempty"`
+	StreamFirstEventMs      *int `json:"stream_first_event_ms,omitempty"`
+	StatusCode              *int `json:"status_code,omitempty"`
 
 	// When Kind == "error", ErrorID links to /admin/ops/errors/:id.
 	ErrorID *int64 `json:"error_id,omitempty"`
@@ -33,10 +40,14 @@ type OpsRequestDetail struct {
 	Severity string `json:"severity,omitempty"`
 	Message  string `json:"message,omitempty"`
 
-	UserID    *int64 `json:"user_id,omitempty"`
-	APIKeyID  *int64 `json:"api_key_id,omitempty"`
-	AccountID *int64 `json:"account_id,omitempty"`
-	GroupID   *int64 `json:"group_id,omitempty"`
+	UserID      *int64 `json:"user_id,omitempty"`
+	UserEmail   string `json:"user_email,omitempty"`
+	APIKeyID    *int64 `json:"api_key_id,omitempty"`
+	APIKeyName  string `json:"api_key_name,omitempty"`
+	AccountID   *int64 `json:"account_id,omitempty"`
+	AccountName string `json:"account_name,omitempty"`
+	GroupID     *int64 `json:"group_id,omitempty"`
+	GroupName   string `json:"group_name,omitempty"`
 
 	Stream bool `json:"stream"`
 }

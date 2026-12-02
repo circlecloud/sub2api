@@ -22,6 +22,14 @@ func (r *cyberAllowlistSettingsRepo) GetValue(_ context.Context, key string) (st
 	return value, nil
 }
 
+func (r *cyberAllowlistSettingsRepo) GetAll(_ context.Context) (map[string]string, error) {
+	values := make(map[string]string, len(r.values))
+	for key, value := range r.values {
+		values[key] = value
+	}
+	return values, nil
+}
+
 func TestUpdateSettingsCyberAllowlistRoundTripAndImmediateRefresh(t *testing.T) {
 	ctx := context.Background()
 	repo := &cyberAllowlistSettingsRepo{authSourceDefaultsRepoStub{values: map[string]string{}}}

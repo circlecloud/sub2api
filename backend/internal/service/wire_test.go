@@ -3,6 +3,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ func TestProvideTimingWheelService_Success(t *testing.T) {
 	}
 	svc.Stop()
 }
+
 func TestProvideGroupCapacityService_WiresProviders(t *testing.T) {
 	t.Parallel()
 
@@ -85,6 +87,30 @@ func TestProvideSchedulerSnapshotService_WiresSnapshotObservers(t *testing.T) {
 	}
 }
 
+func TestProvideAPIKeyService_WiresGroupRouteRepository(t *testing.T) {
+	t.Parallel()
+
+	groupRouteRepo := &groupRouteRepoStub{}
+	svc := ProvideAPIKeyService(
+		&apiKeyRepoStubForGroupRoute{},
+		&userRepoStubForGroupRoute{},
+		&groupRepoStubForGroupRoute{},
+		nil,
+		nil,
+		groupRouteRepo,
+		nil,
+		&config.Config{},
+		nil,
+		nil,
+	)
+	if svc == nil {
+		t.Fatalf("期望 svc 非空，但得到 nil")
+	}
+	if svc.groupRouteRepo != groupRouteRepo {
+		t.Fatalf("期望注入 API key group route repository")
+	}
+}
+
 func TestProvideSubscriptionService_WiresConcurrencyDependencies(t *testing.T) {
 	t.Parallel()
 
@@ -111,3 +137,26 @@ func TestProvideSubscriptionService_WiresConcurrencyDependencies(t *testing.T) {
 	}
 }
 
+func TestProvideConcurrencyService_DoesNotWireGroupRuntimeCounter(t *testing.T) {
+	t.Parallel()
+
+	cache := &stubConcurrencyCacheForTest{acquireResult: true}
+	accountRepo := &groupCapacityRuntimeAccountRepoStub{}
+
+	svc := ProvideConcurrencyService(cache, accountRepo, nil)
+	if svc == nil {
+		t.Fatalf("期望 svc 非空，但得到 nil")
+	}
+
+	result, err := svc.AcquireAccountSlot(context.Background(), 42, 1)
+	if err != nil {
+		t.Fatalf("期望 err 为 nil，但得到: %v", err)
+	}
+	if !result.Acquired {
+		t.Fatalf("期望成功获取 slot")
+	}
+	if got := accountRepo.getByIDCalls.Load(); got != 0 {
+		t.Fatalf("期望生产 wiring 不再查询 group runtime counter，实际调用 %d 次", got)
+	}
+	result.ReleaseFunc()
+}

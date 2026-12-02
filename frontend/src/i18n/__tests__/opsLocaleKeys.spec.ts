@@ -28,6 +28,9 @@ describe('ops locale key completeness', () => {
     'admin.ops.errorDetail.payloads.upstream_message',
     'admin.ops.errorDetail.payloads.upstream_detail',
     'admin.ops.errorDetail.payloads.upstream_events',
+    'admin.ops.errorLog.typeSecurityPolicy',
+    'admin.ops.errorLog.requestTypeCyberBlocked',
+    'admin.ops.errorDetail.requestTypeCyberBlocked',
   ]
 
   for (const key of requiredKeys) {

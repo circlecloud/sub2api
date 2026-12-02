@@ -19,8 +19,13 @@ import (
 
 type openAISnapshotCacheStub struct {
 	SchedulerCache
-	snapshotAccounts []*Account
-	accountsByID     map[int64]*Account
+	snapshotAccounts             []*Account
+	snapshotAccountsByCapability map[AccountInterfaceCapability][]*Account
+	accountsByID                 map[int64]*Account
+	snapshotHit                  bool
+	snapshotHitsByCapability     map[AccountInterfaceCapability]bool
+	seenBuckets                  []SchedulerBucket
+	setBuckets                   []SchedulerBucket
 }
 
 type schedulerTestOpenAIAccountRepo struct {
@@ -683,7 +688,29 @@ func newOpenAIAdvancedSchedulerRateLimitService(enabled string, values ...string
 }
 
 func (s *openAISnapshotCacheStub) GetSnapshot(ctx context.Context, bucket SchedulerBucket) ([]*Account, bool, error) {
+	s.seenBuckets = append(s.seenBuckets, bucket)
+	if s.snapshotAccountsByCapability != nil {
+		accounts, exists := s.snapshotAccountsByCapability[bucket.Capability]
+		if !exists {
+			if s.snapshotHitsByCapability != nil && s.snapshotHitsByCapability[bucket.Capability] {
+				return []*Account{}, true, nil
+			}
+			return nil, false, nil
+		}
+		out := make([]*Account, 0, len(accounts))
+		for _, account := range accounts {
+			if account == nil {
+				continue
+			}
+			cloned := *account
+			out = append(out, &cloned)
+		}
+		return out, true, nil
+	}
 	if len(s.snapshotAccounts) == 0 {
+		if s.snapshotHit {
+			return []*Account{}, true, nil
+		}
 		return nil, false, nil
 	}
 	out := make([]*Account, 0, len(s.snapshotAccounts))
@@ -697,6 +724,15 @@ func (s *openAISnapshotCacheStub) GetSnapshot(ctx context.Context, bucket Schedu
 	return out, true, nil
 }
 
+func (s *openAISnapshotCacheStub) CaptureBucketWriteToken(_ context.Context, bucket SchedulerBucket) (SchedulerBucketWriteToken, error) {
+	return SchedulerBucketWriteToken{Bucket: bucket, Epoch: 1}, nil
+}
+
+func (s *openAISnapshotCacheStub) SetSnapshot(ctx context.Context, bucket SchedulerBucket, _ SchedulerBucketWriteToken, accounts []Account) error {
+	s.setBuckets = append(s.setBuckets, bucket)
+	return nil
+}
+
 func (s *openAISnapshotCacheStub) GetAccount(ctx context.Context, accountID int64) (*Account, error) {
 	if s.accountsByID == nil {
 		return nil, nil
@@ -707,6 +743,18 @@ func (s *openAISnapshotCacheStub) GetAccount(ctx context.Context, accountID int6
 	}
 	cloned := *account
 	return &cloned, nil
+}
+
+func (s *openAISnapshotCacheStub) SetAccount(ctx context.Context, account *Account) error {
+	if account == nil {
+		return nil
+	}
+	if s.accountsByID == nil {
+		s.accountsByID = make(map[int64]*Account)
+	}
+	cloned := *account
+	s.accountsByID[account.ID] = &cloned
+	return nil
 }
 
 func TestOpenAIGatewayService_OpenAIAdvancedSchedulerRuntimeSettings_DBOverridesConfig(t *testing.T) {

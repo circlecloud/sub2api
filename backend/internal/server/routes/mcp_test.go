@@ -185,6 +185,14 @@ func (r *mcpRouteSettingsRepo) SetMultiple(_ context.Context, values map[string]
 	return nil
 }
 
+func (r *mcpRouteSettingsRepo) GetAll(context.Context) (map[string]string, error) {
+	values := make(map[string]string, len(r.values))
+	for key, value := range r.values {
+		values[key] = value
+	}
+	return values, nil
+}
+
 func TestMCPDispatchRetainsBackendModeAndAdminCompliance(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	settings := service.NewSettingService(&mcpRouteSettingsRepo{values: map[string]string{}}, &config.Config{})

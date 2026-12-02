@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -213,6 +214,53 @@ type opsIgnoreSettingRepoStub struct {
 	value string
 }
 
+func (s *opsIgnoreSettingRepoStub) Get(ctx context.Context, key string) (*service.Setting, error) {
+	return nil, nil
+}
+
+func (s *opsIgnoreSettingRepoStub) GetValue(ctx context.Context, key string) (string, error) {
+	if key == service.SettingKeyOpsAdvancedSettings {
+		return s.value, nil
+	}
+	return "", nil
+}
+
+func (s *opsIgnoreSettingRepoStub) Set(ctx context.Context, key, value string) error {
+	if key == service.SettingKeyOpsAdvancedSettings {
+		s.value = value
+	}
+	return nil
+}
+
+func (s *opsIgnoreSettingRepoStub) GetMultiple(ctx context.Context, keys []string) (map[string]string, error) {
+	result := make(map[string]string, len(keys))
+	for _, key := range keys {
+		value, _ := s.GetValue(ctx, key)
+		result[key] = value
+	}
+	return result, nil
+}
+
+func (s *opsIgnoreSettingRepoStub) SetMultiple(ctx context.Context, settings map[string]string) error {
+	for key, value := range settings {
+		if err := s.Set(ctx, key, value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *opsIgnoreSettingRepoStub) GetAll(ctx context.Context) (map[string]string, error) {
+	return map[string]string{service.SettingKeyOpsAdvancedSettings: s.value}, nil
+}
+
+func (s *opsIgnoreSettingRepoStub) Delete(ctx context.Context, key string) error {
+	if key == service.SettingKeyOpsAdvancedSettings {
+		s.value = ""
+	}
+	return nil
+}
+
 func resetOpsErrorLoggerStateForTest(t *testing.T) {
 	t.Helper()
 
@@ -234,6 +282,7 @@ func resetOpsErrorLoggerStateForTest(t *testing.T) {
 	opsErrorLogStopping = false
 
 	opsErrorLogQueueLen.Store(0)
+	opsErrorLogQueueBytes.Store(0)
 	opsErrorLogEnqueued.Store(0)
 	opsErrorLogDropped.Store(0)
 	opsErrorLogProcessed.Store(0)
@@ -243,6 +292,33 @@ func resetOpsErrorLoggerStateForTest(t *testing.T) {
 	opsErrorLogShutdownCh = make(chan struct{})
 	opsErrorLogShutdownOnce = sync.Once{}
 	opsErrorLogDrained.Store(false)
+}
+
+func TestAttachOpsOpenAIAccountSelectFailure_MergesStructuredDetailsIntoErrorBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+
+	service.SetOpsOpenAIAccountSelectFailure(c, service.OpenAIAccountScheduleDecision{
+		Layer:                  "load_balance",
+		FailureReason:          "warm_pool_empty",
+		FailureDetail:          "schedulable_accounts=0",
+		CandidateCount:         0,
+		WarmPoolTried:          true,
+		WarmPoolCandidateCount: 0,
+	}, service.ErrNoAvailableAccounts, 2)
+
+	entry := &service.OpsInsertErrorLogInput{ErrorBody: `{"error":{"message":"Service temporarily unavailable"}}`}
+	attachOpsOpenAIAccountSelectFailure(c, entry)
+
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal([]byte(entry.ErrorBody), &payload))
+	selection, ok := payload["openai_account_select_failure"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "warm_pool_empty", selection["failure_reason"])
+	require.Equal(t, "schedulable_accounts=0", selection["failure_detail"])
+	require.EqualValues(t, 2, selection["excluded_account_count"])
 }
 
 func TestEnqueueOpsErrorLog_QueueFullDrop(t *testing.T) {
@@ -366,6 +442,279 @@ func TestEnqueueOpsErrorLog_SanitizesAndBoundsBodyBeforeQueue(t *testing.T) {
 	require.NotContains(t, *job.entry.UpstreamErrorsJSON, secret)
 	require.Contains(t, *job.entry.UpstreamErrorsJSON, "***")
 	require.Equal(t, int64(1), OpsErrorLogSanitizedTotal())
+}
+
+func TestOpsErrorLoggerMiddleware_AttachesRectifierRetryCountToErrorBody(t *testing.T) {
+	resetOpsErrorLoggerStateForTest(t)
+	gin.SetMode(gin.TestMode)
+
+	opsErrorLogOnce.Do(func() {})
+	opsErrorLogMu.Lock()
+	opsErrorLogQueue = make(chan opsErrorLogJob, 1)
+	opsErrorLogMu.Unlock()
+
+	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	r := gin.New()
+	r.Use(OpsErrorLoggerMiddleware(ops))
+	r.GET("/v1/responses", func(c *gin.Context) {
+		service.SetOpsRectifierRetryCount(c, 2)
+		c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"message": "Gateway timeout while waiting for upstream response"}})
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	r.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	select {
+	case job := <-opsErrorLogQueue:
+		require.NotNil(t, job.entry)
+		require.EqualValues(t, 2, job.entry.RectifierRetryCount)
+		var body map[string]any
+		require.NoError(t, json.Unmarshal([]byte(job.entry.ErrorBody), &body))
+		require.EqualValues(t, 2, body["rectifier_retry_count"])
+	default:
+		t.Fatal("expected error log to be enqueued")
+	}
+}
+
+func TestOpsErrorLoggerMiddleware_LogsExplicitRequestError499WhenResponseAlreadyStarted(t *testing.T) {
+	resetOpsErrorLoggerStateForTest(t)
+	gin.SetMode(gin.TestMode)
+
+	opsErrorLogOnce.Do(func() {})
+	opsErrorLogMu.Lock()
+	opsErrorLogQueue = make(chan opsErrorLogJob, 1)
+	opsErrorLogMu.Unlock()
+
+	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	r := gin.New()
+	r.Use(OpsErrorLoggerMiddleware(ops))
+	r.GET("/v1/responses", func(c *gin.Context) {
+		setOpsRequestContext(c, "gpt-image-2", true)
+		service.SetOpsRequestError(c, 499, "client_closed", "client disconnected before image stream completed", "stream_end_reason=client_disconnected image_count=0")
+		c.Status(http.StatusOK)
+		_, _ = c.Writer.Write([]byte("event: response.created\n\n"))
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	r.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	select {
+	case job := <-opsErrorLogQueue:
+		require.NotNil(t, job.entry)
+		require.Equal(t, 499, job.entry.StatusCode)
+		require.Equal(t, "request", job.entry.ErrorPhase)
+		require.Equal(t, "client_closed", job.entry.ErrorType)
+		require.Equal(t, "client disconnected before image stream completed", job.entry.ErrorMessage)
+		require.Equal(t, "stream_end_reason=client_disconnected image_count=0", job.entry.ErrorBody)
+		require.Equal(t, "downstream_client", job.entry.ErrorSource)
+		require.Equal(t, "client", job.entry.ErrorOwner)
+		require.True(t, job.entry.IsBusinessLimited)
+		require.Equal(t, "gpt-image-2", job.entry.Model)
+		require.True(t, job.entry.Stream)
+	default:
+		t.Fatal("expected explicit 499 request error log to be enqueued")
+	}
+}
+
+func TestOpsErrorLoggerMiddleware_ImageRouteUpstream400ClientErrorCountsAsProviderError(t *testing.T) {
+	resetOpsErrorLoggerStateForTest(t)
+	gin.SetMode(gin.TestMode)
+
+	opsErrorLogOnce.Do(func() {})
+	opsErrorLogMu.Lock()
+	opsErrorLogQueue = make(chan opsErrorLogJob, 1)
+	opsErrorLogMu.Unlock()
+
+	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	r := gin.New()
+	r.Use(OpsErrorLoggerMiddleware(ops))
+	r.POST("/v1/responses", func(c *gin.Context) {
+		service.SetOpsUpstreamError(c, http.StatusBadRequest, "Error while downloading file", "")
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": "Error while downloading file"}})
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	r.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	select {
+	case job := <-opsErrorLogQueue:
+		require.NotNil(t, job.entry)
+		require.Equal(t, "upstream", job.entry.ErrorPhase)
+		require.Equal(t, "invalid_request_error", job.entry.ErrorType)
+		require.Equal(t, "provider", job.entry.ErrorOwner)
+		require.Equal(t, "upstream_http", job.entry.ErrorSource)
+		require.False(t, job.entry.IsBusinessLimited)
+		require.NotNil(t, job.entry.UpstreamStatusCode)
+		require.Equal(t, http.StatusBadRequest, *job.entry.UpstreamStatusCode)
+	default:
+		t.Fatal("expected upstream image route error log to be enqueued")
+	}
+}
+
+func TestOpsErrorLoggerMiddleware_RecoveredUpstreamErrorEnqueuesRecoveredLog(t *testing.T) {
+	resetOpsErrorLoggerStateForTest(t)
+	gin.SetMode(gin.TestMode)
+
+	opsErrorLogOnce.Do(func() {})
+	opsErrorLogMu.Lock()
+	opsErrorLogQueue = make(chan opsErrorLogJob, 1)
+	opsErrorLogMu.Unlock()
+
+	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+	r := gin.New()
+	r.Use(OpsErrorLoggerMiddleware(ops))
+	r.GET("/v1/responses", func(c *gin.Context) {
+		c.Set(service.OpsUpstreamErrorsKey, []*service.OpsUpstreamErrorEvent{{
+			Platform:           service.PlatformOpenAI,
+			AccountID:          42,
+			AccountName:        "sticky-openai",
+			UpstreamStatusCode: http.StatusBadGateway,
+			Kind:               "request_error:rectifier_timeout",
+			Message:            "OpenAI response header timeout after 8s on header attempt 2",
+			Detail:             "phase=response_header timeout_ms=8000 attempt=2 header_attempt=2 first_token_attempt=1 authorization=Bearer upstream-secret",
+		}})
+		c.Status(http.StatusOK)
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	r.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	select {
+	case job := <-opsErrorLogQueue:
+		require.NotNil(t, job.entry)
+		require.Equal(t, http.StatusOK, job.entry.StatusCode)
+		require.Equal(t, "Recovered upstream error 502: OpenAI response header timeout after 8s on header attempt 2", job.entry.ErrorMessage)
+		require.Nil(t, job.entry.UpstreamErrors)
+		require.NotNil(t, job.entry.UpstreamErrorsJSON)
+		require.NotContains(t, *job.entry.UpstreamErrorsJSON, "upstream-secret")
+		require.Contains(t, *job.entry.UpstreamErrorsJSON, "***")
+		var events []service.OpsUpstreamErrorEvent
+		require.NoError(t, json.Unmarshal([]byte(*job.entry.UpstreamErrorsJSON), &events))
+		require.Len(t, events, 1)
+		require.Equal(t, "request_error:rectifier_timeout", events[0].Kind)
+	default:
+		t.Fatal("expected recovered upstream error log to be enqueued")
+	}
+}
+
+func TestOpsErrorLoggerMiddleware_RecoveredUpstreamErrorHonorsIgnoreSettings(t *testing.T) {
+	resetOpsErrorLoggerStateForTest(t)
+	gin.SetMode(gin.TestMode)
+
+	opsErrorLogOnce.Do(func() {})
+	opsErrorLogMu.Lock()
+	opsErrorLogQueue = make(chan opsErrorLogJob, 1)
+	opsErrorLogMu.Unlock()
+
+	repo := &opsIgnoreSettingRepoStub{value: `{"ignore_no_available_accounts":true}`}
+	ops := service.NewOpsService(nil, repo, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+	r := gin.New()
+	r.Use(OpsErrorLoggerMiddleware(ops))
+	r.GET("/v1/responses", func(c *gin.Context) {
+		service.SetOpsUpstreamError(c, http.StatusServiceUnavailable, "No available accounts", "")
+		c.Status(http.StatusOK)
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	r.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	select {
+	case job := <-opsErrorLogQueue:
+		t.Fatalf("expected recovered upstream error to be skipped, got %#v", job.entry)
+	default:
+	}
+}
+
+func TestOpsErrorLoggerMiddleware_BackfillsBusinessErrorIDsFromStructuredMetadata(t *testing.T) {
+	resetOpsErrorLoggerStateForTest(t)
+	gin.SetMode(gin.TestMode)
+
+	opsErrorLogOnce.Do(func() {})
+	opsErrorLogMu.Lock()
+	opsErrorLogQueue = make(chan opsErrorLogJob, 1)
+	opsErrorLogMu.Unlock()
+
+	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	r := gin.New()
+	r.Use(OpsErrorLoggerMiddleware(ops))
+	r.GET("/v1/messages", func(c *gin.Context) {
+		middleware2.AbortWithStructuredError(c, http.StatusForbidden, "SUBSCRIPTION_NOT_FOUND", "未找到有效订阅", "SUBSCRIPTION_NOT_FOUND", map[string]string{
+			"api_key_id": "17",
+			"user_id":    "23",
+			"group_id":   "42",
+		})
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/messages", nil)
+	r.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusForbidden, rec.Code)
+	select {
+	case job := <-opsErrorLogQueue:
+		require.NotNil(t, job.entry)
+		require.Equal(t, int64(17), *job.entry.APIKeyID)
+		require.Equal(t, int64(23), *job.entry.UserID)
+		require.Equal(t, int64(42), *job.entry.GroupID)
+		require.Equal(t, "request", job.entry.ErrorPhase)
+		require.Equal(t, "subscription_error", job.entry.ErrorType)
+		require.True(t, job.entry.IsBusinessLimited)
+	default:
+		t.Fatal("expected structured business error log to be enqueued")
+	}
+}
+
+func TestOpsErrorLoggerMiddleware_ChannelModelRestrictionCountsAsBusinessLimited(t *testing.T) {
+	resetOpsErrorLoggerStateForTest(t)
+	gin.SetMode(gin.TestMode)
+
+	opsErrorLogOnce.Do(func() {})
+	opsErrorLogMu.Lock()
+	opsErrorLogQueue = make(chan opsErrorLogJob, 1)
+	opsErrorLogMu.Unlock()
+
+	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	r := gin.New()
+	r.Use(OpsErrorLoggerMiddleware(ops))
+	r.GET("/openai/v1/responses", func(c *gin.Context) {
+		service.SetOpsOpenAIAccountSelectFailure(c, service.OpenAIAccountScheduleDecision{
+			FailureReason: "channel_model_restricted",
+			FailureDetail: "当前分组 NarraFork(5) 不支持 gpt-image-2 模型",
+		}, nil, 0)
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error": gin.H{
+				"type":    "api_error",
+				"message": "当前分组 NarraFork(5) 不支持 gpt-image-2 模型",
+			},
+		})
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/openai/v1/responses", nil)
+	r.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	select {
+	case job := <-opsErrorLogQueue:
+		require.NotNil(t, job.entry)
+		require.Equal(t, "routing", job.entry.ErrorPhase)
+		require.True(t, job.entry.IsBusinessLimited)
+		require.Contains(t, job.entry.ErrorBody, "channel_model_restricted")
+	default:
+		t.Fatal("expected channel model restriction log to be enqueued")
+	}
 }
 
 func TestOpsErrorLoggerMiddleware_DoesNotBreakOuterMiddlewares(t *testing.T) {
@@ -1535,6 +1884,33 @@ func TestClassifyOpsClientBusinessLimitedMarkerExcludesCustomPolicyDenialFromSLA
 	require.Equal(t, "client_request", errorSource)
 }
 
+func TestClassifyOpsRequestCanceledExcludedFromSLA(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	service.SetOpsUpstreamError(c, http.StatusInternalServerError, "upstream was still running", "")
+
+	phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, "api_error", "context canceled", "", "", 499)
+
+	require.Equal(t, "request", phase)
+	require.True(t, isBusinessLimited)
+	require.Equal(t, "client", errorOwner)
+	require.Equal(t, "client_request", errorSource)
+}
+
+func TestClassifyOpsLocalImageInvalidRequestExcludedFromSLA(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+
+	phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, "invalid_request_error", "Unsupported image parameter: background", "", "", http.StatusBadRequest)
+
+	require.Equal(t, "request", phase)
+	require.True(t, isBusinessLimited)
+	require.Equal(t, "client", errorOwner)
+	require.Equal(t, "client_request", errorSource)
+}
+
 func TestClassifyOpsOtherErrorsStillCountForSLA(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
@@ -2015,6 +2391,96 @@ func BenchmarkOpsCaptureWriterSuccessfulSSEFrames(b *testing.B) {
 	}
 }
 
+func TestParseOpsErrorResponse_OpenAIReasonMetadata(t *testing.T) {
+	body := []byte(`{"error":{"type":"api_error","message":"分组 A 无可用账号","reason":"no_available_accounts","metadata":{"group_id":123}}}`)
+
+	parsed := parseOpsErrorResponse(body)
+
+	require.Equal(t, "api_error", parsed.ErrorType)
+	require.Equal(t, "分组 A 无可用账号", parsed.Message)
+	require.Equal(t, "no_available_accounts", parsed.Reason)
+	require.NotNil(t, parsed.Metadata)
+	require.EqualValues(t, 123, parsed.Metadata["group_id"])
+}
+
+func TestParseOpsErrorResponse_TopLevelStructuredErrorMetadata(t *testing.T) {
+	body := []byte(`{"code":"SUBSCRIPTION_NOT_FOUND","message":"未找到有效订阅","reason":"SUBSCRIPTION_NOT_FOUND","metadata":{"api_key_id":"17","user_id":"23","group_id":"42"}}`)
+
+	parsed := parseOpsErrorResponse(body)
+
+	require.Equal(t, "api_error", parsed.ErrorType)
+	require.Equal(t, "未找到有效订阅", parsed.Message)
+	require.Equal(t, "SUBSCRIPTION_NOT_FOUND", parsed.Code)
+	require.Equal(t, "SUBSCRIPTION_NOT_FOUND", parsed.Reason)
+	require.Equal(t, "17", parsed.Metadata["api_key_id"])
+	require.Equal(t, "23", parsed.Metadata["user_id"])
+	require.Equal(t, "42", parsed.Metadata["group_id"])
+}
+
+func TestClassifyOpsPhase_NoAvailableAccountsReasonChineseMessage(t *testing.T) {
+	require.Equal(t, "routing", classifyOpsPhase("api_error", "分组 A 无可用账号", "", "no_available_accounts"))
+}
+
+func TestClassifyOpsPhase_InvalidAPIKeyKeepsAuthSemantics(t *testing.T) {
+	phase := classifyOpsPhase(normalizeOpsErrorType("", "INVALID_API_KEY"), "Invalid API key", "INVALID_API_KEY", "")
+
+	require.Equal(t, "auth", phase)
+	require.Equal(t, "client", classifyOpsErrorOwner(phase, "Invalid API key"))
+	require.Equal(t, "client_request", classifyOpsErrorSource(phase, "Invalid API key"))
+}
+
+func TestClassifyOpsIsBusinessLimited(t *testing.T) {
+	require.True(t, classifyOpsIsBusinessLimited("api_error", "internal", "API_KEY_QUOTA_EXHAUSTED", "", 429, "quota exhausted"))
+	require.True(t, classifyOpsIsBusinessLimited("subscription_error", "request", "USAGE_LIMIT_EXCEEDED", "", 429, "usage limit exceeded"))
+	require.True(t, classifyOpsIsBusinessLimited("authentication_error", "auth", "INVALID_API_KEY", "", 401, "invalid api key"))
+	require.True(t, classifyOpsIsBusinessLimited("authentication_error", "auth", "API_KEY_REQUIRED", "", 401, "api key required"))
+	require.True(t, classifyOpsIsBusinessLimited("api_error", "request", "", "SUBSCRIPTION_NOT_FOUND", 403, "未找到有效订阅"))
+	require.True(t, classifyOpsIsBusinessLimited("subscription_error", "request", "SUBSCRIPTION_EXPIRED", "", 403, "订阅已过期"))
+	require.False(t, classifyOpsIsBusinessLimited("api_error", "request", "", "", 429, "分组「Pro」今日用量已达上限"))
+	require.False(t, classifyOpsIsBusinessLimited("api_error", "routing", "", "", 503, "No available accounts"))
+	require.False(t, classifyOpsIsBusinessLimited("rate_limit_error", "upstream", "", "", 429, "upstream rate limit"))
+}
+
+func TestShouldSkipOpsErrorLog_IgnoresNoAvailableAccountsWhenEnabled(t *testing.T) {
+	repo := &opsIgnoreSettingRepoStub{value: `{"ignore_no_available_accounts":true}`}
+	ops := service.NewOpsService(nil, repo, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+	require.True(t, shouldSkipOpsErrorLog(nil, ops, "No available accounts", "", "/v1/chat/completions"))
+	require.True(t, shouldSkipOpsErrorLog(nil, ops, "", `{"error":"No available accounts"}`, "/v1/chat/completions"))
+	require.True(t, shouldSkipOpsErrorLog(nil, ops, "分组 default 无可用账号", `{"error":{"message":"分组 default 无可用账号","reason":"no_available_accounts"}}`, "/v1/responses"))
+}
+
+func TestShouldSkipOpsErrorLog_IgnoresInvalidAPIKeyWhenEnabled(t *testing.T) {
+	repo := &opsIgnoreSettingRepoStub{value: `{"ignore_invalid_api_key_errors":true}`}
+	ops := service.NewOpsService(nil, repo, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+	require.True(t, shouldSkipOpsErrorLog(nil, ops, "", `{"code":"INVALID_API_KEY","message":"invalid api key"}`, "/v1/chat/completions"))
+	require.True(t, shouldSkipOpsErrorLog(nil, ops, "", `{"code":"api_key_required","message":"api key required"}`, "/v1/chat/completions"))
+	require.True(t, shouldSkipOpsErrorLog(nil, ops, "Recovered upstream error 401: INVALID_API_KEY", "", "/v1/chat/completions"))
+	require.True(t, shouldSkipOpsErrorLog(nil, ops, "Recovered upstream error 401: API key required", "", "/v1/chat/completions"))
+}
+
+func TestUsageLimitExceededNestedErrorCodeExcludedFromSLA(t *testing.T) {
+	body := []byte(`{"error":{"code":"USAGE_LIMIT_EXCEEDED","message":"error: code=429 reason=\"DAILY_LIMIT_EXCEEDED\" message=\"daily usage limit exceeded\" metadata=map[]"}}`)
+
+	parsed := parseOpsErrorResponse(body)
+	normalizedType := normalizeOpsErrorType(parsed.ErrorType, parsed.Code)
+	phase := classifyOpsPhase(normalizedType, parsed.Message, parsed.Code, parsed.Reason)
+
+	require.Equal(t, "DAILY_LIMIT_EXCEEDED", parsed.Reason)
+	require.True(t, classifyOpsIsBusinessLimited(normalizedType, phase, parsed.Code, parsed.Reason, 429, parsed.Message))
+}
+
+func TestUsageLimitExceededNestedErrorTypeExcludedFromSLA(t *testing.T) {
+	body := []byte(`{"error":{"type":"USAGE_LIMIT_EXCEEDED","reason":"DAILY_LIMIT_EXCEEDED","message":"daily usage limit exceeded"}}`)
+
+	parsed := parseOpsErrorResponse(body)
+	normalizedType := normalizeOpsErrorType(parsed.ErrorType, parsed.Code)
+	phase := classifyOpsPhase(normalizedType, parsed.Message, parsed.Code, parsed.Reason)
+
+	require.True(t, classifyOpsIsBusinessLimited(normalizedType, phase, parsed.Code, parsed.Reason, 429, parsed.Message))
+}
+
 func TestSetOpsEndpointContext_SetsContextKeys(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
@@ -2116,6 +2582,7 @@ func TestClassifyOpsIngressModelNotAllowedKeepsRequestPhase(t *testing.T) {
 		"not_found_error",
 		`Model "gpt-4.1" is not available for this group`,
 		"model_not_found",
+		"",
 		http.StatusNotFound,
 	)
 

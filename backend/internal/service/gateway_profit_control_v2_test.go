@@ -306,6 +306,10 @@ func (c *gatewayProfitSnapshotCache) GetAccount(context.Context, int64) (*Accoun
 	return c.account, c.err
 }
 
+func (c *gatewayProfitSnapshotCache) SetAccount(context.Context, *Account) error {
+	return nil
+}
+
 type gatewayProfitAccountRepo struct {
 	AccountRepository
 	account *Account

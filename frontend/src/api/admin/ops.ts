@@ -43,6 +43,7 @@ export interface OpsDashboardOverview {
   success_count: number
   error_count_total: number
   business_limited_count: number
+  rectifier_retry_count: number
   error_count_sla: number
   request_count_total: number
   request_count_sla: number
@@ -130,6 +131,13 @@ export interface OpsRequestDetail {
   model?: string
   duration_ms?: number | null
   first_token_ms?: number | null
+  ttft_ms?: number | null
+  first_byte_ms?: number | null
+  auth_latency_ms?: number | null
+  routing_latency_ms?: number | null
+  gateway_prepare_latency_ms?: number | null
+  upstream_latency_ms?: number | null
+  stream_first_event_ms?: number | null
   status_code?: number | null
 
   error_id?: number | null
@@ -138,9 +146,13 @@ export interface OpsRequestDetail {
   message?: string
 
   user_id?: number | null
+  user_email?: string
   api_key_id?: number | null
+  api_key_name?: string
   account_id?: number | null
+  account_name?: string
   group_id?: number | null
+  group_name?: string
 
   stream?: boolean
 }
@@ -351,13 +363,30 @@ export interface OpsUserConcurrencyStatsResponse {
   timestamp?: string
 }
 
-export async function getConcurrencyStats(platform?: string, groupId?: number | null): Promise<OpsConcurrencyStatsResponse> {
+export type OpsRealtimeScope = 'platform' | 'group' | 'account'
+
+interface OpsRealtimeStatsOptions {
+  includeAccount?: boolean
+  scope?: OpsRealtimeScope
+}
+
+export async function getConcurrencyStats(
+  platform?: string,
+  groupId?: number | null,
+  options: OpsRealtimeStatsOptions = {}
+): Promise<OpsConcurrencyStatsResponse> {
   const params: Record<string, any> = {}
   if (platform) {
     params.platform = platform
   }
   if (typeof groupId === 'number' && groupId > 0) {
     params.group_id = groupId
+  }
+  if (options.includeAccount === false) {
+    params.include_account = false
+  }
+  if (options.scope) {
+    params.scope = options.scope
   }
 
   const { data } = await apiClient.get<OpsConcurrencyStatsResponse>('/admin/ops/concurrency', { params })
@@ -513,6 +542,12 @@ export async function getAccountAvailabilityStats(
   if (typeof groupId === 'number' && groupId > 0) {
     params.group_id = groupId
   }
+  if (options.includeAccount === false) {
+    params.include_account = false
+  }
+  if (options.scope) {
+    params.scope = options.scope
+  }
   const { data } = await apiClient.get<OpsAccountAvailabilityStatsResponse>('/admin/ops/account-availability', { params })
   return data
 }
@@ -529,6 +564,9 @@ export interface OpsRealtimeTrafficSummary {
   end_time: string
   platform: string
   group_id?: number | null
+  recent_request_count: number
+  recent_error_count: number
+  request_count_total: number
   qps: OpsRateSummary
   tps: OpsRateSummary
 }
@@ -553,6 +591,46 @@ export async function getRealtimeTrafficSummary(
   }
 
   const { data } = await apiClient.get<OpsRealtimeTrafficSummaryResponse>('/admin/ops/realtime-traffic', { params })
+  return data
+}
+
+export interface GetOpenAIWarmPoolStatsOptions {
+  includeAccount?: boolean
+  accountState?: 'ready' | 'probing' | 'cooling' | 'network_error' | 'idle' | string
+  accountsOnly?: boolean
+  page?: number
+  page_size?: number
+}
+
+export async function getOpenAIWarmPoolStats(
+  groupId?: number | null,
+  options: GetOpenAIWarmPoolStatsOptions = {}
+): Promise<OpsOpenAIWarmPoolStatsResponse> {
+  const params: Record<string, any> = {}
+  if (typeof groupId === 'number' && groupId > 0) {
+    params.group_id = groupId
+  }
+  if (typeof options.includeAccount === 'boolean') {
+    params.include_account = options.includeAccount
+  }
+  if (typeof options.accountsOnly === 'boolean') {
+    params.accounts_only = options.accountsOnly
+  }
+  if (options.accountState?.trim()) {
+    params.account_state = options.accountState.trim()
+  }
+  if (typeof options.page === 'number' && options.page > 0) {
+    params.page = options.page
+  }
+  if (typeof options.page_size === 'number' && options.page_size > 0) {
+    params.page_size = options.page_size
+  }
+  const { data } = await apiClient.get<OpsOpenAIWarmPoolStatsResponse>('/admin/ops/openai-warm-pool', { params })
+  return data
+}
+
+export async function triggerOpenAIWarmPoolGlobalRefill(): Promise<{ ok: boolean }> {
+  const { data } = await apiClient.post<{ ok: boolean }>('/admin/ops/openai-warm-pool/refill-global', {})
   return data
 }
 
@@ -899,6 +977,7 @@ export interface OpsAdvancedSettings {
   ignore_no_available_accounts: boolean
   ignore_invalid_api_key_errors: boolean
   ignore_insufficient_balance_errors: boolean
+  ignore_openai_stream_rectifier_timeouts: boolean
   display_openai_token_stats: boolean
   display_alert_events: boolean
   auto_refresh_enabled: boolean
@@ -1019,6 +1098,8 @@ export interface OpsErrorLog {
   request_id: string
   message: string
 
+  rectifier_retry_count?: number | null
+
   user_id?: number | null
   user_email: string
   api_key_id?: number | null
@@ -1056,9 +1137,11 @@ export interface OpsErrorDetail extends OpsErrorLog {
 
   auth_latency_ms?: number | null
   routing_latency_ms?: number | null
+  gateway_prepare_latency_ms?: number | null
   upstream_latency_ms?: number | null
   response_latency_ms?: number | null
   time_to_first_token_ms?: number | null
+  stream_first_event_latency_ms?: number | null
 
   is_business_limited: boolean
 

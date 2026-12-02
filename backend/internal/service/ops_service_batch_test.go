@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -56,17 +58,70 @@ func TestOpsServiceRecordErrorBatch_SanitizesAndBatches(t *testing.T) {
 	require.NotContains(t, *first.UpstreamErrorMessage, "secret-value")
 	require.Contains(t, *first.UpstreamErrorMessage, "access_token=***")
 	require.NotNil(t, first.UpstreamErrorDetail)
-	require.NotContains(t, *first.UpstreamErrorDetail, "secret-token")
-	require.NotContains(t, first.ErrorBody, "secret")
+	require.JSONEq(t, `{"authorization":"[REDACTED]"}`, *first.UpstreamErrorDetail)
+	require.JSONEq(t, `{"error":"bad","access_token":"[REDACTED]"}`, first.ErrorBody)
 	require.Nil(t, first.UpstreamErrors)
 	require.NotNil(t, first.UpstreamErrorsJSON)
-	require.NotContains(t, *first.UpstreamErrorsJSON, "secret")
-	require.Contains(t, *first.UpstreamErrorsJSON, "[REDACTED]")
+	upstreamEvents, err := ParseOpsUpstreamErrors(*first.UpstreamErrorsJSON)
+	require.NoError(t, err)
+	require.Len(t, upstreamEvents, 1)
+	require.JSONEq(t, `{"refresh_token":"[REDACTED]"}`, upstreamEvents[0].Detail)
 
 	second := captured[1]
 	require.Equal(t, "upstream", second.ErrorPhase)
 	require.Equal(t, "upstream_error", second.ErrorType)
 	require.False(t, second.CreatedAt.IsZero())
+}
+
+func TestOpsServiceRecordErrorBatch_PreservesRectifierRetryCountFromLargeJSONBody(t *testing.T) {
+	t.Parallel()
+
+	var captured *OpsInsertErrorLogInput
+	repo := &opsRepoMock{
+		InsertErrorLogFn: func(ctx context.Context, input *OpsInsertErrorLogInput) (int64, error) {
+			captured = input
+			return 1, nil
+		},
+	}
+	svc := NewOpsService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+	payload := map[string]any{
+		"rectifier_retry_count": 3,
+		"messages": []map[string]string{
+			{"role": "user", "content": strings.Repeat("x", 21*1024)},
+		},
+	}
+	body, err := json.Marshal(payload)
+	require.NoError(t, err)
+	require.Greater(t, len(body), opsMaxStoredErrorBodyBytes)
+
+	require.NoError(t, svc.RecordErrorBatch(context.Background(), []*OpsInsertErrorLogInput{{ErrorBody: string(body)}}))
+	require.NotNil(t, captured)
+	require.EqualValues(t, 3, captured.RectifierRetryCount)
+
+	var cleaned map[string]any
+	if json.Unmarshal([]byte(captured.ErrorBody), &cleaned) == nil {
+		require.EqualValues(t, 3, cleaned["rectifier_retry_count"])
+	}
+}
+
+func TestOpsServiceRecordErrorBatch_PreservesRectifierRetryCountFromLargeTextBody(t *testing.T) {
+	t.Parallel()
+
+	var captured *OpsInsertErrorLogInput
+	repo := &opsRepoMock{
+		InsertErrorLogFn: func(ctx context.Context, input *OpsInsertErrorLogInput) (int64, error) {
+			captured = input
+			return 1, nil
+		},
+	}
+	svc := NewOpsService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+	body := strings.Repeat("x", opsMaxStoredErrorBodyBytes+1024) + "\n\nrectifier_retry_count=5"
+	require.NoError(t, svc.RecordErrorBatch(context.Background(), []*OpsInsertErrorLogInput{{ErrorBody: body}}))
+	require.NotNil(t, captured)
+	require.EqualValues(t, 5, captured.RectifierRetryCount)
+	require.Contains(t, captured.ErrorBody, "rectifier_retry_count=5")
 }
 
 func TestOpsServiceRecordErrorBatch_DoesNotFallbackToSingleInsertsWhenBatchFails(t *testing.T) {

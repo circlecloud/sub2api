@@ -52,9 +52,12 @@ type OpsErrorLog struct {
 	RequestID       string `json:"request_id"`
 	Message         string `json:"message"`
 
+	RectifierRetryCount int64 `json:"rectifier_retry_count"`
+
 	UserID      *int64 `json:"user_id"`
 	UserEmail   string `json:"user_email"`
 	APIKeyID    *int64 `json:"api_key_id"`
+	APIKeyName  string `json:"api_key_name"`
 	AccountID   *int64 `json:"account_id"`
 	AccountName string `json:"account_name"`
 	GroupID     *int64 `json:"group_id"`
@@ -71,9 +74,8 @@ type OpsErrorLog struct {
 	RequestType      *int16 `json:"request_type"`
 	UserAgent        string `json:"user_agent"`
 
-	// 关联 api_key 名称（LEFT JOIN api_keys 取得；软删只覆盖 key 列，name 保留，故已删 key 仍有原名）。
-	APIKeyName    string `json:"api_key_name,omitempty"`
-	APIKeyDeleted bool   `json:"api_key_deleted,omitempty"`
+	// 关联 api_key 删除状态（LEFT JOIN api_keys 取得；软删只覆盖 key 列，name 保留）。
+	APIKeyDeleted bool `json:"api_key_deleted,omitempty"`
 }
 
 type OpsErrorLogDetail struct {
@@ -88,11 +90,14 @@ type OpsErrorLogDetail struct {
 	UpstreamErrors       string `json:"upstream_errors,omitempty"` // JSON array (string) for display/parsing
 
 	// Timings (optional)
-	AuthLatencyMs      *int64 `json:"auth_latency_ms"`
-	RoutingLatencyMs   *int64 `json:"routing_latency_ms"`
-	UpstreamLatencyMs  *int64 `json:"upstream_latency_ms"`
-	ResponseLatencyMs  *int64 `json:"response_latency_ms"`
-	TimeToFirstTokenMs *int64 `json:"time_to_first_token_ms"`
+	AuthLatencyMs             *int64 `json:"auth_latency_ms"`
+	RoutingLatencyMs          *int64 `json:"routing_latency_ms"`
+	GatewayPrepareLatencyMs   *int64 `json:"gateway_prepare_latency_ms"`
+	UpstreamLatencyMs         *int64 `json:"upstream_latency_ms"`
+	ResponseLatencyMs         *int64 `json:"response_latency_ms"`
+	TimeToFirstTokenMs        *int64 `json:"time_to_first_token_ms"`
+	FirstByteLatencyMs        *int64 `json:"first_byte_latency_ms"`
+	StreamFirstEventLatencyMs *int64 `json:"stream_first_event_latency_ms"`
 
 	// vNext metric semantics
 	IsBusinessLimited bool `json:"is_business_limited"`
@@ -151,9 +156,9 @@ type OpsErrorLogFilter struct {
 	ErrorTypesAny  []string
 
 	// View controls error categorization for list endpoints.
-	// - errors: show actionable errors (exclude business-limited / 429 / 529)
-	// - excluded: only show excluded errors
-	// - all: show everything
+	// - errors: show actionable errors (exclude business-limited, rectifier retry, and effective 429/529 rows)
+	// - excluded: only show rows excluded from dashboard error/SLA metrics
+	// - all: show everything except count_tokens probes
 	View string
 
 	Page     int

@@ -12,6 +12,7 @@ import type { OpsRequestDetailsPreset } from './OpsRequestDetailsModal.vue'
 import { useAdminSettingsStore } from '@/stores'
 import { formatDateTimeLocalInput, formatNumber } from '@/utils/format'
 import { formatMemorySizeMB } from '../utils/opsFormatters'
+import { formatRealtimeTrafficAverage, formatRealtimeTrafficPrimary, isRealtimeTrafficIdle } from './opsDashboardTrafficDisplay'
 
 type RealtimeWindow = '1min' | '5min' | '30min' | '1h'
 
@@ -275,8 +276,20 @@ function getThresholdColorClass(level: ThresholdLevel): string {
 
 const totalRequestsLabel = computed(() => formatNumber(overview.value?.request_count_total ?? 0))
 const totalTokensLabel = computed(() => formatNumber(overview.value?.token_consumed ?? 0))
+const overviewRequestCount = computed(() => overview.value?.request_count_total ?? 0)
+
+function getWindowMinutes(startTime?: string | null, endTime?: string | null): number | null {
+  if (!startTime || !endTime) return null
+  const start = new Date(startTime)
+  const end = new Date(endTime)
+  const diffMinutes = (end.getTime() - start.getTime()) / 60000
+  return Number.isFinite(diffMinutes) && diffMinutes > 0 ? diffMinutes : null
+}
+
+const overviewWindowMinutes = computed(() => getWindowMinutes(overview.value?.start_time, overview.value?.end_time))
 
 const realtimeTrafficSummary = ref<OpsRealtimeTrafficSummary | null>(null)
+const realtimeWindowMinutes = computed(() => getWindowMinutes(realtimeTrafficSummary.value?.start_time, realtimeTrafficSummary.value?.end_time))
 const realtimeTrafficLoading = ref(false)
 
 function makeZeroRealtimeTrafficSummary(): OpsRealtimeTrafficSummary {
@@ -287,8 +300,11 @@ function makeZeroRealtimeTrafficSummary(): OpsRealtimeTrafficSummary {
     end_time: now,
     platform: props.platform,
     group_id: props.groupId,
+    recent_request_count: 0,
+    recent_error_count: 0,
+    request_count_total: 0,
     qps: { current: 0, peak: 0, avg: 0 },
-    tps: { current: 0, peak: 0, avg: 0 }
+    tps: { current: 0, peak: 0, avg: 0 },
   }
 }
 
@@ -301,10 +317,12 @@ async function loadRealtimeTrafficSummary() {
   realtimeTrafficLoading.value = true
   try {
     const res = await opsAPI.getRealtimeTrafficSummary(realtimeWindow.value, props.platform, props.groupId)
-    if (res && res.enabled === false) {
+    if (res?.enabled === false) {
       adminSettingsStore.setOpsRealtimeMonitoringEnabledLocal(false)
+      realtimeTrafficSummary.value = makeZeroRealtimeTrafficSummary()
+      return
     }
-    realtimeTrafficSummary.value = res?.summary ?? null
+    realtimeTrafficSummary.value = res?.summary ?? makeZeroRealtimeTrafficSummary()
   } catch (err) {
     console.error('[OpsDashboardHeader] Failed to load realtime traffic summary', err)
     realtimeTrafficSummary.value = null
@@ -325,13 +343,12 @@ watch(
   () => adminSettingsStore.opsRealtimeMonitoringEnabled,
   (enabled) => {
     if (!enabled) {
-      // Keep UI stable when realtime monitoring is turned off.
       realtimeTrafficSummary.value = makeZeroRealtimeTrafficSummary()
     } else {
       loadRealtimeTrafficSummary()
     }
   },
-  { immediate: true }
+  { immediate: true },
 )
 
 // Realtime traffic refresh follows the parent (OpsDashboard) refresh cadence.
@@ -349,10 +366,10 @@ watch(
 
 // no-op: parent controls refresh cadence
 
-const displayRealTimeQps = computed(() => {
-  const v = realtimeTrafficSummary.value?.qps?.current
-  return typeof v === 'number' && Number.isFinite(v) ? v : 0
-})
+const realtimePrimaryDisplay = computed(() => formatRealtimeTrafficPrimary({
+  qpsCurrent: realtimeTrafficSummary.value?.qps?.current,
+  recentRequestCount: realtimeTrafficSummary.value?.recent_request_count,
+}))
 
 const displayRealTimeTps = computed(() => {
   const v = realtimeTrafficSummary.value?.tps?.current
@@ -367,20 +384,19 @@ const realtimeTpsPeakLabel = computed(() => {
   const v = realtimeTrafficSummary.value?.tps?.peak
   return typeof v === 'number' && Number.isFinite(v) ? v.toFixed(1) : '-'
 })
-const realtimeQpsAvgLabel = computed(() => {
-  const v = realtimeTrafficSummary.value?.qps?.avg
-  return typeof v === 'number' && Number.isFinite(v) ? v.toFixed(1) : '-'
-})
+const realtimeQpsAvgDisplay = computed(() => formatRealtimeTrafficAverage({
+  avgRequestCount: realtimeTrafficSummary.value?.request_count_total,
+  avgWindowMinutes: realtimeWindowMinutes.value,
+}))
 const realtimeTpsAvgLabel = computed(() => {
   const v = realtimeTrafficSummary.value?.tps?.avg
   return typeof v === 'number' && Number.isFinite(v) ? v.toFixed(1) : '-'
 })
 
-const qpsAvgLabel = computed(() => {
-  const v = overview.value?.qps?.avg
-  if (typeof v !== 'number') return '-'
-  return v.toFixed(1)
-})
+const overviewQpsAvgDisplay = computed(() => formatRealtimeTrafficAverage({
+  avgRequestCount: overviewRequestCount.value,
+  avgWindowMinutes: overviewWindowMinutes.value,
+}))
 
 const tpsAvgLabel = computed(() => {
   const v = overview.value?.tps?.avg
@@ -424,11 +440,8 @@ const ttftMaxMs = computed(() => overview.value?.ttft?.max_ms ?? null)
 // --- Health Score & Diagnosis (primary) ---
 
 const isSystemIdle = computed(() => {
-  const ov = overview.value
-  if (!ov) return true
-  const qps = ov.qps?.current
-  const errorRate = ov.error_rate ?? 0
-  return (qps ?? 0) === 0 && errorRate === 0
+  const errorRate = overview.value?.error_rate ?? 0
+  return isRealtimeTrafficIdle(overviewRequestCount.value, errorRate)
 })
 
 const healthScoreValue = computed<number | null>(() => {
@@ -861,7 +874,7 @@ function handleToolbarRefresh() {
 <template>
   <div :class="['flex flex-col gap-4 rounded-3xl bg-white shadow-sm ring-1 ring-gray-900/5 dark:bg-dark-800 dark:ring-dark-700', props.fullscreen ? 'p-8' : 'p-6']">
     <!-- Top Toolbar -->
-    <div class="flex flex-wrap items-center justify-between gap-4 border-b border-gray-100 pb-4 dark:border-dark-700">
+    <div class="flex flex-col gap-4 border-b border-gray-100 pb-4 dark:border-dark-700 xl:flex-row xl:items-center xl:justify-between">
       <div>
         <h1 class="flex items-center gap-2 text-xl font-black text-gray-900 dark:text-white">
           <svg class="h-6 w-6 text-blue-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -875,7 +888,7 @@ function handleToolbarRefresh() {
           {{ t('admin.ops.title') }}
         </h1>
 
-        <div v-if="!props.fullscreen" class="mt-1 flex items-center gap-3 text-xs text-gray-500 dark:text-gray-400">
+        <div v-if="!props.fullscreen" class="mt-1 flex flex-wrap items-center gap-3 text-xs text-gray-500 dark:text-gray-400">
           <span class="flex items-center gap-1.5" :title="props.loading ? t('admin.ops.loadingText') : t('admin.ops.ready')">
             <span class="relative flex h-2 w-2">
               <span class="relative inline-flex h-2 w-2 rounded-full" :class="props.loading ? 'bg-gray-400' : 'bg-green-500'"></span>
@@ -893,28 +906,28 @@ function handleToolbarRefresh() {
         </div>
       </div>
 
-      <div class="flex flex-wrap items-center gap-3">
+      <div class="flex w-full flex-wrap items-center gap-3 xl:w-auto xl:justify-end">
         <template v-if="!props.fullscreen">
           <Select
             :model-value="platform"
             :options="platformOptions"
-            class="w-full sm:w-[140px]"
+            class="w-full lg:w-[140px]"
             @update:model-value="handlePlatformChange"
           />
 
           <Select
             :model-value="groupId"
             :options="groupOptions"
-            class="w-full sm:w-[160px]"
+            class="w-full lg:w-[160px]"
             @update:model-value="handleGroupChange"
           />
 
-          <div class="mx-1 hidden h-4 w-[1px] bg-gray-200 dark:bg-dark-700 sm:block"></div>
+          <div class="mx-1 hidden h-4 w-[1px] bg-gray-200 dark:bg-dark-700 xl:block"></div>
 
           <Select
             :model-value="timeRange"
             :options="timeRangeOptions"
-            class="relative w-full sm:w-[150px]"
+            class="relative w-full lg:w-[150px]"
             @update:model-value="handleTimeRangeChange"
           />
         </template>
@@ -945,7 +958,7 @@ function handleToolbarRefresh() {
           </svg>
         </button>
 
-        <div v-if="!props.fullscreen" class="mx-1 hidden h-4 w-[1px] bg-gray-200 dark:bg-dark-700 sm:block"></div>
+        <div v-if="!props.fullscreen" class="mx-1 hidden h-4 w-[1px] bg-gray-200 dark:bg-dark-700 xl:block"></div>
 
         <!-- Alert Rules Button (hidden in fullscreen) -->
         <button
@@ -991,17 +1004,17 @@ function handleToolbarRefresh() {
       </div>
     </div>
 
-    <div v-if="overview" class="grid grid-cols-1 gap-6 lg:grid-cols-12">
+    <div v-if="overview" class="grid grid-cols-1 gap-6 xl:grid-cols-12">
       <!-- Left: Health + Realtime -->
-      <div :class="['rounded-2xl bg-gray-50 dark:bg-dark-900 lg:col-span-5', props.fullscreen ? 'p-6' : 'p-4']">
-        <div class="grid h-full grid-cols-1 gap-6 md:grid-cols-[200px_1fr] md:items-center">
+      <div :class="['rounded-2xl bg-gray-50 dark:bg-dark-900 xl:col-span-5', props.fullscreen ? 'p-6' : 'p-4']">
+        <div class="grid h-full grid-cols-1 gap-6 xl:grid-cols-[200px_1fr] xl:items-center">
           <!-- 1) Health Score -->
           <div
-            class="group relative flex cursor-pointer flex-col items-center justify-center rounded-xl py-2 transition-all hover:bg-white/60 dark:hover:bg-dark-800/60 md:border-r md:border-gray-200 md:pr-6 dark:md:border-dark-700"
+            class="group relative flex cursor-pointer flex-col items-center justify-center rounded-xl py-2 transition-all hover:bg-white/60 dark:hover:bg-dark-800/60 xl:border-r xl:border-gray-200 xl:pr-6 dark:xl:border-dark-700"
           >
             <!-- Diagnosis Popover (hover) -->
             <div
-              class="pointer-events-none absolute left-1/2 top-full z-50 mt-2 w-72 -translate-x-1/2 opacity-0 transition-opacity duration-200 group-hover:pointer-events-auto group-hover:opacity-100 md:left-full md:top-0 md:ml-2 md:mt-0 md:translate-x-0"
+              class="pointer-events-none absolute left-1/2 top-full z-50 mt-2 w-72 -translate-x-1/2 opacity-0 transition-opacity duration-200 group-hover:pointer-events-auto group-hover:opacity-100 xl:left-full xl:top-0 xl:ml-2 xl:mt-0 xl:translate-x-0"
             >
               <div class="rounded-xl bg-white p-4 shadow-xl ring-1 ring-black/5 dark:bg-dark-800 dark:ring-white/10">
                 <h4 class="mb-3 border-b border-gray-100 pb-2 text-sm font-bold text-gray-900 dark:border-dark-700 dark:text-white flex items-center gap-2">
@@ -1136,8 +1149,8 @@ function handleToolbarRefresh() {
                 <div :class="[props.fullscreen ? 'text-xs' : 'text-[10px]', 'font-bold uppercase text-gray-400']">{{ t('admin.ops.current') }}</div>
                 <div class="mt-1 flex flex-wrap items-baseline gap-x-4 gap-y-2">
                   <div class="flex items-baseline gap-1.5">
-                    <span :class="[props.fullscreen ? 'text-4xl' : 'text-xl sm:text-2xl', 'font-black text-gray-900 dark:text-white']">{{ displayRealTimeQps.toFixed(1) }}</span>
-                    <span :class="[props.fullscreen ? 'text-sm' : 'text-xs', 'font-bold text-gray-500']">QPS</span>
+                    <span :class="[props.fullscreen ? 'text-4xl' : 'text-xl sm:text-2xl', 'font-black text-gray-900 dark:text-white']">{{ realtimePrimaryDisplay.value }}</span>
+                    <span :class="[props.fullscreen ? 'text-sm' : 'text-xs', 'font-bold text-gray-500']">{{ realtimePrimaryDisplay.unit }}</span>
                   </div>
                   <div class="flex items-baseline gap-1.5">
                     <span :class="[props.fullscreen ? 'text-4xl' : 'text-xl sm:text-2xl', 'font-black text-gray-900 dark:text-white']">{{ displayRealTimeTps.toFixed(1) }}</span>
@@ -1168,8 +1181,8 @@ function handleToolbarRefresh() {
                   <div :class="[props.fullscreen ? 'text-xs' : 'text-[10px]', 'font-bold uppercase text-gray-400']">{{ t('admin.ops.average') }}</div>
                   <div :class="[props.fullscreen ? 'text-base' : 'text-sm', 'mt-1 space-y-0.5 font-medium text-gray-600 dark:text-gray-400']">
                     <div class="flex items-baseline gap-1.5">
-                      <span class="font-black text-gray-900 dark:text-white">{{ realtimeQpsAvgLabel }}</span>
-                      <span class="text-xs">QPS</span>
+                      <span class="font-black text-gray-900 dark:text-white">{{ realtimeQpsAvgDisplay.value }}</span>
+                      <span class="text-xs">{{ realtimeQpsAvgDisplay.unit }}</span>
                     </div>
                     <div class="flex items-baseline gap-1.5">
                       <span class="font-black text-gray-900 dark:text-white">{{ realtimeTpsAvgLabel }}</span>
@@ -1207,7 +1220,7 @@ function handleToolbarRefresh() {
       </div>
 
       <!-- Right: 6 cards (3 cols x 2 rows) -->
-      <div class="grid h-full grid-cols-1 content-center gap-4 sm:grid-cols-2 lg:col-span-7 lg:grid-cols-3">
+      <div class="grid h-full grid-cols-1 content-center gap-4 md:grid-cols-2 xl:col-span-7 xl:grid-cols-3">
         <!-- Card 1: Requests -->
         <div class="rounded-2xl bg-gray-50 p-4 dark:bg-dark-900" style="order: 1;">
           <div class="flex items-center justify-between">
@@ -1235,11 +1248,11 @@ function handleToolbarRefresh() {
             </div>
             <div class="flex justify-between">
               <span class="text-gray-500">{{ t('admin.ops.avgQps') }}:</span>
-              <span class="font-bold text-gray-900 dark:text-white">{{ qpsAvgLabel }}</span>
+              <span class="font-bold text-gray-900 dark:text-white">{{ overviewQpsAvgDisplay.value }} {{ overviewQpsAvgDisplay.unit }}</span>
             </div>
             <div class="flex justify-between">
               <span class="text-gray-500">{{ t('admin.ops.avgTps') }}:</span>
-              <span class="font-bold text-gray-900 dark:text-white">{{ tpsAvgLabel }}</span>
+              <span class="font-bold text-gray-900 dark:text-white">{{ tpsAvgLabel }} {{ t('admin.ops.tps') }}</span>
             </div>
           </div>
         </div>
@@ -1337,7 +1350,7 @@ function handleToolbarRefresh() {
               v-if="!props.fullscreen"
               class="text-[10px] font-bold text-blue-500 hover:underline"
               type="button"
-              @click="openDetails({ title: t('admin.ops.ttftLabel'), kind: 'success', sort: 'ttft_desc' })"
+              @click="openDetails({ title: t('admin.ops.ttftLabel'), kind: 'success', sort: 'ttft_desc', metric: 'ttft' })"
             >
               {{ t('admin.ops.requestDetails.details') }}
             </button>
@@ -1347,6 +1360,9 @@ function handleToolbarRefresh() {
               {{ ttftP99Ms ?? '-' }}
             </div>
             <span class="text-xs font-bold text-gray-400">ms (P99)</span>
+          </div>
+          <div class="mt-2 text-[11px] text-gray-400 dark:text-gray-500">
+            {{ t('admin.ops.requestDetails.table.diagnosisHint') }}
           </div>
           <div class="mt-3 grid grid-cols-1 gap-x-3 gap-y-1 text-xs 2xl:grid-cols-2">
             <div class="flex items-baseline gap-1 whitespace-nowrap">
@@ -1426,6 +1442,10 @@ function handleToolbarRefresh() {
               <span class="text-gray-500">429/529:</span>
               <span class="font-bold text-gray-900 dark:text-white">{{ formatNumber((overview.upstream_429_count ?? 0) + (overview.upstream_529_count ?? 0)) }}</span>
             </div>
+            <div class="flex justify-between">
+              <span class="text-gray-500">{{ t('admin.ops.rectifierRetries') }}:</span>
+              <span class="font-bold text-gray-900 dark:text-white">{{ formatNumber(overview.rectifier_retry_count ?? 0) }}</span>
+            </div>
           </div>
         </div>
 
@@ -1455,7 +1475,7 @@ function handleToolbarRefresh() {
 
     <!-- Integrated: System health (cards) -->
     <div v-if="overview" class="mt-2 border-t border-gray-100 pt-4 dark:border-dark-700">
-      <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+      <div class="grid grid-cols-2 gap-3 md:grid-cols-3 2xl:grid-cols-6">
         <!-- CPU -->
         <div class="rounded-xl bg-gray-50 p-3 dark:bg-dark-900">
           <div class="flex items-center gap-1">

@@ -55,6 +55,7 @@ func TestBuildOpsErrorLogsWhere_ModelRouterCategory(t *testing.T) {
 		t.Fatalf("model_router must retain the request-error status guard: %s", where)
 	}
 }
+
 func TestBuildOpsErrorLogsWhere_ModelFuzzy(t *testing.T) {
 	// 默认（ModelFuzzy=false）保持精确匹配
 	exact := &service.OpsErrorLogFilter{Model: "claude"}
@@ -112,18 +113,19 @@ func TestBuildOpsErrorLogsWhere_CyberPolicyStatusExemption(t *testing.T) {
 		t.Fatalf("upstream phase filter must emit the error_phase condition\nfull: %s", whereUpstream)
 	}
 
-	// phase=upstream WITH IncludeRecoveredUpstream (ops 上游列表) skips the guard,
-	// exposing recovered (<400) upstream rows.
+	// phase=upstream WITH IncludeRecoveredUpstream (ops 上游列表) skips only the
+	// client-visible status>=400 guard, exposing recovered (<400) upstream rows.
+	// It may still use effective status for diagnostics view buckets (e.g. 429/529).
 	whereRecovered, _ := buildOpsErrorLogsWhere(&service.OpsErrorLogFilter{Phase: "upstream", IncludeRecoveredUpstream: true})
-	if strings.Contains(whereRecovered, "status_code") {
-		t.Fatalf("upstream phase with IncludeRecoveredUpstream must not add any status_code clause\nfull: %s", whereRecovered)
+	if strings.Contains(whereRecovered, "COALESCE(e.status_code, 0) >= 400") {
+		t.Fatalf("upstream phase with IncludeRecoveredUpstream must not add the status >= 400 guard\nfull: %s", whereRecovered)
 	}
 
 	// account_auth uses the same explicit provider-health opt-in but remains a
 	// distinct phase from inference upstream errors.
 	whereAccountAuth, _ := buildOpsErrorLogsWhere(&service.OpsErrorLogFilter{Phase: "account_auth", IncludeRecoveredUpstream: true})
-	if strings.Contains(whereAccountAuth, "status_code") {
-		t.Fatalf("account_auth phase with IncludeRecoveredUpstream must expose recovered rows\nfull: %s", whereAccountAuth)
+	if strings.Contains(whereAccountAuth, "COALESCE(e.status_code, 0) >= 400") {
+		t.Fatalf("account_auth phase with IncludeRecoveredUpstream must not add the status >= 400 guard\nfull: %s", whereAccountAuth)
 	}
 	if !strings.Contains(whereAccountAuth, "e.error_phase = $") {
 		t.Fatalf("account_auth recovered filter must retain its explicit phase\nfull: %s", whereAccountAuth)
@@ -133,8 +135,8 @@ func TestBuildOpsErrorLogsWhere_CyberPolicyStatusExemption(t *testing.T) {
 		ErrorPhasesAny:           []string{"upstream", "account_auth"},
 		IncludeRecoveredUpstream: true,
 	})
-	if strings.Contains(whereProviderHealth, "status_code") {
-		t.Fatalf("provider-health ANY filter must expose recovered inference and credential rows\nfull: %s", whereProviderHealth)
+	if strings.Contains(whereProviderHealth, "COALESCE(e.status_code, 0) >= 400") {
+		t.Fatalf("provider-health ANY filter must not add the status >= 400 guard\nfull: %s", whereProviderHealth)
 	}
 	if !strings.Contains(whereProviderHealth, "e.error_phase = ANY($") {
 		t.Fatalf("provider-health filter must preserve distinct phase values\nfull: %s", whereProviderHealth)

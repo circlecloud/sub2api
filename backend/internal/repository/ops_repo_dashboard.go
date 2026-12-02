@@ -186,6 +186,7 @@ func (r *opsRepository) getDashboardOverviewRaw(ctx context.Context, filter *ser
 		RequestCountTotal:    requestCountTotal,
 		RequestCountSLA:      requestCountSLA,
 		TokenConsumed:        tokenConsumed,
+		RectifierRetryCount:  rectifierRetryCount,
 
 		SLA:                          roundTo4DP(sla),
 		ErrorRate:                    roundTo4DP(errorRate),
@@ -277,17 +278,19 @@ func (r *opsRepository) getDashboardOverviewPreaggregated(ctx context.Context, f
 		tail = *part
 	}
 
-	// Merge counts.
+	// Merge success/token counts from pre-aggregation, but re-read error metrics from raw logs
+	// so rectifier retry rows are excluded immediately without waiting for hourly pre-agg refresh.
 	successCount := preagg.successCount + head.successCount + tail.successCount
-	errorTotal := preagg.errorCountTotal + head.errorCountTotal + tail.errorCountTotal
-	businessLimited := preagg.businessLimitedCount + head.businessLimitedCount + tail.businessLimitedCount
-	errorCountSLA := preagg.errorCountSLA + head.errorCountSLA + tail.errorCountSLA
-
-	upstreamExcl := preagg.upstreamErrorCountExcl429529 + head.upstreamErrorCountExcl429529 + tail.upstreamErrorCountExcl429529
-	upstream429 := preagg.upstream429Count + head.upstream429Count + tail.upstream429Count
-	upstream529 := preagg.upstream529Count + head.upstream529Count + tail.upstream529Count
+	errorTotal, businessLimited, errorCountSLA, upstreamExcl, upstream429, upstream529, err := r.queryErrorCounts(ctx, filter, start, end)
+	if err != nil {
+		return nil, err
+	}
 
 	tokenConsumed := preagg.tokenConsumed + head.tokenConsumed + tail.tokenConsumed
+	rectifierRetryCount, err := r.queryRectifierRetryCount(ctx, filter, start, end)
+	if err != nil {
+		return nil, err
+	}
 
 	// Approximate percentiles across segments:
 	// - p50/p90/avg: weighted average by success_count
@@ -369,6 +372,7 @@ func (r *opsRepository) getDashboardOverviewPreaggregated(ctx context.Context, f
 		RequestCountTotal:    requestCountTotal,
 		RequestCountSLA:      requestCountSLA,
 		TokenConsumed:        tokenConsumed,
+		RectifierRetryCount:  rectifierRetryCount,
 
 		SLA:                          roundTo4DP(sla),
 		ErrorRate:                    roundTo4DP(errorRate),
@@ -926,16 +930,17 @@ func (r *opsRepository) queryErrorCounts(ctx context.Context, filter *service.Op
 	err error,
 ) {
 	where, args, _ := buildErrorWhere(filter, start, end, 1)
+	effectiveStatusExpr := opsErrorEffectiveStatusExpr("e")
 
 	q := `
 SELECT
   COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400), 0) AS error_total,
   COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND is_business_limited), 0) AS business_limited,
   COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND NOT is_business_limited), 0) AS error_sla,
-  COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) NOT IN (429, 529)), 0) AS upstream_excl,
-  COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) = 429), 0) AS upstream_429,
-  COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) = 529), 0) AS upstream_529
-FROM ops_error_logs
+  COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND ` + effectiveStatusExpr + ` NOT IN (429, 529)), 0) AS upstream_excl,
+  COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND ` + effectiveStatusExpr + ` = 429), 0) AS upstream_429,
+  COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND ` + effectiveStatusExpr + ` = 529), 0) AS upstream_529
+FROM ops_error_logs e
 ` + where
 
 	if err := r.db.QueryRowContext(ctx, q, args...).Scan(
@@ -951,21 +956,57 @@ FROM ops_error_logs
 	return errorTotal, businessLimited, errorCountSLA, upstreamExcl429529, upstream429, upstream529, nil
 }
 
-func (r *opsRepository) queryCurrentRates(ctx context.Context, filter *service.OpsDashboardFilter, end time.Time) (qpsCurrent float64, tpsCurrent float64, err error) {
+func (r *opsRepository) queryRectifierRetryCount(ctx context.Context, filter *service.OpsDashboardFilter, start, end time.Time) (int64, error) {
+	where, args, _ := buildErrorWhereWithOptions(filter, start, end, 1, true)
+	q := `
+SELECT COALESCE(SUM(COALESCE(rectifier_retry_count, 0)), 0)
+FROM ops_error_logs
+` + where
+	var count sql.NullInt64
+	if err := r.db.QueryRowContext(ctx, q, args...).Scan(&count); err != nil {
+		return 0, err
+	}
+	if count.Valid {
+		return count.Int64, nil
+	}
+	return 0, nil
+}
+
+type opsCurrentRateSnapshot struct {
+	qpsCurrent     float64
+	tpsCurrent     float64
+	successCount1m int64
+	errorCount1m   int64
+	token1m        int64
+}
+
+func (r *opsRepository) queryCurrentRateSnapshot(ctx context.Context, filter *service.OpsDashboardFilter, end time.Time) (*opsCurrentRateSnapshot, error) {
 	windowStart := end.Add(-1 * time.Minute)
 
 	successCount1m, token1m, err := r.queryUsageCounts(ctx, filter, windowStart, end)
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
 	errorCount1m, _, _, _, _, _, err := r.queryErrorCounts(ctx, filter, windowStart, end)
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
 
-	qpsCurrent = roundTo1DP(float64(successCount1m+errorCount1m) / 60.0)
-	tpsCurrent = roundTo1DP(float64(token1m) / 60.0)
-	return qpsCurrent, tpsCurrent, nil
+	return &opsCurrentRateSnapshot{
+		qpsCurrent:     roundTo1DP(float64(successCount1m+errorCount1m) / 60.0),
+		tpsCurrent:     roundTo1DP(float64(token1m) / 60.0),
+		successCount1m: successCount1m,
+		errorCount1m:   errorCount1m,
+		token1m:        token1m,
+	}, nil
+}
+
+func (r *opsRepository) queryCurrentRates(ctx context.Context, filter *service.OpsDashboardFilter, end time.Time) (qpsCurrent float64, tpsCurrent float64, err error) {
+	snapshot, err := r.queryCurrentRateSnapshot(ctx, filter, end)
+	if err != nil {
+		return 0, 0, err
+	}
+	return snapshot.qpsCurrent, snapshot.tpsCurrent, nil
 }
 
 func (r *opsRepository) queryPeakRates(ctx context.Context, filter *service.OpsDashboardFilter, start, end time.Time) (qpsPeak float64, tpsPeak float64, err error) {
@@ -1059,6 +1100,10 @@ func buildUsageWhere(filter *service.OpsDashboardFilter, start, end time.Time, s
 }
 
 func buildErrorWhere(filter *service.OpsDashboardFilter, start, end time.Time, startIndex int) (where string, args []any, nextIndex int) {
+	return buildErrorWhereWithOptions(filter, start, end, startIndex, false)
+}
+
+func buildErrorWhereWithOptions(filter *service.OpsDashboardFilter, start, end time.Time, startIndex int, includeRectifierRetries bool) (where string, args []any, nextIndex int) {
 	platform := ""
 	groupID := (*int64)(nil)
 	if filter != nil {
@@ -1067,7 +1112,7 @@ func buildErrorWhere(filter *service.OpsDashboardFilter, start, end time.Time, s
 	}
 
 	idx := startIndex
-	clauses := make([]string, 0, 5)
+	clauses := make([]string, 0, 6)
 	args = make([]any, 0, 5)
 
 	args = append(args, start)
@@ -1078,6 +1123,9 @@ func buildErrorWhere(filter *service.OpsDashboardFilter, start, end time.Time, s
 	idx++
 
 	clauses = append(clauses, "is_count_tokens = FALSE")
+	if !includeRectifierRetries {
+		clauses = append(clauses, "COALESCE(rectifier_retry_count, 0) = 0")
+	}
 
 	if groupID != nil && *groupID > 0 {
 		args = append(args, *groupID)

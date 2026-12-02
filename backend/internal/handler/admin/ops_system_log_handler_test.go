@@ -328,3 +328,48 @@ func TestOpsSystemLogHandler_HealthUnavailableAndMonitoringDisabled(t *testing.T
 		t.Fatalf("status=%d, want 404", w.Code)
 	}
 }
+
+func TestParseOpsStatusCodeFilter_OtherBucket(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/errors?status_codes_other=1", nil)
+
+	codes, other, err := parseOpsStatusCodeFilter(c)
+	if err != nil {
+		t.Fatalf("parseOpsStatusCodeFilter returned error: %v", err)
+	}
+	if len(codes) != 0 {
+		t.Fatalf("codes=%v, want empty", codes)
+	}
+	if !other {
+		t.Fatalf("other=false, want true")
+	}
+}
+
+func TestParseOpsStatusCodeFilter_StatusCodesTakePrecedence(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/errors?status_codes=500,529&status_codes_other=1", nil)
+
+	codes, other, err := parseOpsStatusCodeFilter(c)
+	if err != nil {
+		t.Fatalf("parseOpsStatusCodeFilter returned error: %v", err)
+	}
+	if other {
+		t.Fatalf("other=true, want false")
+	}
+	if len(codes) != 2 || codes[0] != 500 || codes[1] != 529 {
+		t.Fatalf("codes=%v, want [500 529]", codes)
+	}
+}
+
+func TestParseOpsStatusCodeFilter_InvalidOtherBucket(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/errors?status_codes_other=maybe", nil)
+
+	_, _, err := parseOpsStatusCodeFilter(c)
+	if err == nil {
+		t.Fatalf("expected invalid status_codes_other error")
+	}
+}
