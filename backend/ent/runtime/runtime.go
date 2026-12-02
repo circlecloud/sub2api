@@ -1747,6 +1747,10 @@ func init() {
 	proxyDescExpiryWarnDays := proxyFields[10].Descriptor()
 	// proxy.DefaultExpiryWarnDays holds the default value on creation for the expiry_warn_days field.
 	proxy.DefaultExpiryWarnDays = proxyDescExpiryWarnDays.Default.(int)
+	// proxyDescPoolConfig is the schema descriptor for pool_config field.
+	proxyDescPoolConfig := proxyFields[11].Descriptor()
+	// proxy.DefaultPoolConfig holds the default value on creation for the pool_config field.
+	proxy.DefaultPoolConfig = proxyDescPoolConfig.Default.(func() map[string]interface{})
 	redeemcodeFields := schema.RedeemCode{}.Fields()
 	_ = redeemcodeFields
 	// redeemcodeDescCode is the schema descriptor for code field.

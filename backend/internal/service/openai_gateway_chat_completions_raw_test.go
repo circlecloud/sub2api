@@ -461,6 +461,92 @@ func TestForwardAsRawChatCompletions_NormalizesGLMReasoningEffortForUpstream(t *
 	require.Equal(t, 3.0, reasoningEffortBillingMultiplier(*result.ReasoningEffort, map[string]float64{"xhigh": 2, "max": 3}))
 }
 
+func TestForwardAsRawChatCompletions_NoProxyPoolModeConfigured502SetsSameAccountRetry(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	body := []byte(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"retry me"}],"stream":false}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusBadGateway,
+		Header:     http.Header{"Content-Type": []string{"application/json"}, "x-request-id": []string{"rid_pool_mode_502"}},
+		Body:       io.NopCloser(strings.NewReader(`{"error":{"type":"server_error","message":"temporary retryable failure"}}`)),
+	}}
+	svc := &OpenAIGatewayService{
+		cfg:          rawChatCompletionsTestConfig(),
+		httpUpstream: upstream,
+	}
+	account := rawChatCompletionsTestAccount()
+	account.Credentials["pool_mode"] = true
+	account.Credentials["pool_mode_retry_status_codes"] = []any{float64(http.StatusBadGateway)}
+
+	result, err := svc.forwardAsRawChatCompletions(context.Background(), c, account, body, "")
+
+	require.Nil(t, result)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
+	require.Nil(t, account.Proxy)
+	require.True(t, ShouldRetryFailoverOnSameAccount(account, http.StatusBadGateway))
+	require.True(t, failoverErr.RetryableOnSameAccount)
+	require.False(t, c.Writer.Written())
+}
+
+func TestForwardAsRawChatCompletions_ProxyPoolConfigured429SetsSameAccountRetry(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	respBody := []byte(`{"error":{"type":"rate_limit_exceeded","message":"proxy member rate limited"}}`)
+	resp := &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Header:     http.Header{"Content-Type": []string{"application/json"}, "x-request-id": []string{"rid_proxy_pool_429"}},
+	}
+	repo := &errorPolicyRepoStub{}
+	cfg := rawChatCompletionsTestConfig()
+	rateLimitService := NewRateLimitService(repo, nil, cfg, nil, nil)
+	svc := &OpenAIGatewayService{
+		cfg:              cfg,
+		rateLimitService: rateLimitService,
+	}
+	rateLimitService.SetAccountRuntimeBlocker(svc)
+	account := rawChatCompletionsTestAccount()
+	account.Status = StatusActive
+	account.Schedulable = true
+	account.Proxy = &Proxy{
+		Protocol:              ProxyProtocolPool,
+		PoolSwitchOnStatus:    true,
+		PoolSwitchStatusCodes: []int{http.StatusTooManyRequests},
+	}
+	account.Credentials["temp_unschedulable_enabled"] = true
+	account.Credentials["temp_unschedulable_rules"] = []any{
+		map[string]any{
+			"error_code":       float64(http.StatusTooManyRequests),
+			"keywords":         []any{"proxy member rate limited"},
+			"duration_minutes": float64(30),
+		},
+	}
+
+	failoverErr := svc.failoverOpenAIUpstreamHTTPError(
+		context.Background(), c, account, resp, respBody, "proxy member rate limited", "gpt-4o-mini",
+	)
+
+	require.NotNil(t, failoverErr)
+	require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
+	require.False(t, ShouldRetryAccountPoolModeFailover(account, http.StatusTooManyRequests))
+	require.True(t, ShouldRetryProxyPoolSwitchFailover(account, http.StatusTooManyRequests))
+	require.True(t, failoverErr.RetryableOnSameAccount)
+	require.Zero(t, repo.tempCalls, "代理池配置状态不应触发账号 temp rule")
+	require.Zero(t, repo.setErrCalls, "代理池配置状态不应禁用账号")
+	require.Empty(t, repo.modelRateLimitCalls, "代理池配置状态应优先归属失败成员，而不是账号 temp rule")
+	require.Equal(t, StatusActive, account.Status)
+	require.True(t, account.Schedulable)
+	require.False(t, c.Writer.Written())
+}
+
 func TestForwardAsRawChatCompletions_SilentRefusalTriggersFailover(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -1222,7 +1308,24 @@ func rawChatCompletionsTestConfig() *config.Config {
 				AllowInsecureHTTP: true,
 			},
 		},
+		Body: io.NopCloser(bytes.NewReader(upstreamBody)),
 	}
+
+	result, err := svc.streamRawChatCompletions(
+		context.Background(),
+		c,
+		resp,
+		account,
+		"gpt-5.4",
+		"gpt-5.4",
+		"gpt-5.4",
+		nil,
+		nil,
+		time.Now(),
+		1,
+		imageIntent,
+	)
+	return result, err, rec
 }
 
 func rawChatCompletionsTestAccount() *Account {

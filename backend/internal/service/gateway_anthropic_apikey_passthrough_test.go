@@ -22,10 +22,44 @@ import (
 )
 
 type anthropicHTTPUpstreamRecorder struct {
-	lastReq  *http.Request
-	lastBody []byte
-	resp     *http.Response
-	err      error
+	lastReq      *http.Request
+	lastBody     []byte
+	lastProxyURL string
+	resp         *http.Response
+	err          error
+}
+
+type anthropicPassthroughRateLimitRepo struct {
+	AccountRepository
+	rateLimitedIDs      []int64
+	rateLimitResets     []time.Time
+	sessionWindowWrites int
+}
+
+func (r *anthropicPassthroughRateLimitRepo) SetRateLimited(_ context.Context, id int64, resetAt time.Time) error {
+	r.rateLimitedIDs = append(r.rateLimitedIDs, id)
+	r.rateLimitResets = append(r.rateLimitResets, resetAt)
+	return nil
+}
+
+func (r *anthropicPassthroughRateLimitRepo) UpdateSessionWindow(_ context.Context, _ int64, _, _ *time.Time, _ string) error {
+	r.sessionWindowWrites++
+	return nil
+}
+
+type anthropicPassthroughProxyMemberRepo struct {
+	ProxyPoolMemberRepository
+	members []ProxyPoolMember
+}
+
+func (r *anthropicPassthroughProxyMemberRepo) ListAvailableMembers(_ context.Context, poolID int64, _ time.Time) ([]ProxyPoolMember, error) {
+	members := make([]ProxyPoolMember, 0, len(r.members))
+	for _, member := range r.members {
+		if member.ProxyID == poolID {
+			members = append(members, member)
+		}
+	}
+	return members, nil
 }
 
 func newAnthropicAPIKeyAccountForTest() *Account {
@@ -49,6 +83,7 @@ func newAnthropicAPIKeyAccountForTest() *Account {
 
 func (u *anthropicHTTPUpstreamRecorder) Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
 	u.lastReq = req
+	u.lastProxyURL = proxyURL
 	if req != nil && req.Body != nil {
 		b, _ := io.ReadAll(req.Body)
 		u.lastBody = b
@@ -1188,6 +1223,110 @@ func TestGatewayService_AnthropicAPIKeyPassthrough_ForwardDirect_NonStreamingSuc
 	require.Equal(t, 5, result.Usage.CacheCreationInputTokens)
 	require.Equal(t, 4, result.Usage.CacheReadInputTokens)
 	require.Equal(t, upstreamJSON, rec.Body.String())
+}
+
+func TestGatewayService_AnthropicAPIKeyPassthrough_ProxyPool429SkipsAccountRateLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const (
+		model           = "claude-3-5-sonnet-latest"
+		poolID    int64 = 907
+		memberURL       = "http://anthropic-pool.example:8080"
+		resetUnix       = int64(1893456000)
+	)
+	requestBody := []byte(`{"model":"claude-3-5-sonnet-latest","messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}`)
+	errorBody := `{"type":"error","error":{"type":"rate_limit_error","message":"rate limit exceeded"}}`
+
+	tests := []struct {
+		name              string
+		withProxyPool     bool
+		wantRetrySame     bool
+		wantRateLimitIDs  []int64
+		wantSessionWrites int
+		wantProxyURL      string
+	}{
+		{
+			name:              "proxy pool member 429 stays member scoped",
+			withProxyPool:     true,
+			wantRetrySame:     true,
+			wantRateLimitIDs:  nil,
+			wantSessionWrites: 0,
+			wantProxyURL:      memberURL,
+		},
+		{
+			name:              "ordinary account 429 remains account scoped",
+			withProxyPool:     false,
+			wantRetrySame:     false,
+			wantRateLimitIDs:  []int64{202},
+			wantSessionWrites: 1,
+			wantProxyURL:      "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &anthropicPassthroughRateLimitRepo{}
+			headers := make(http.Header)
+			headers.Set("Content-Type", "application/json")
+			headers.Set("anthropic-ratelimit-unified-reset", "1893456000")
+			upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     headers,
+				Body:       io.NopCloser(strings.NewReader(errorBody)),
+			}}
+			cfg := &config.Config{}
+			svc := &GatewayService{
+				cfg:              cfg,
+				httpUpstream:     upstream,
+				rateLimitService: NewRateLimitService(repo, nil, cfg, nil, nil),
+			}
+			account := newAnthropicAPIKeyAccountForTest()
+			account.ID = 202
+
+			if tt.withProxyPool {
+				proxyRepo := &anthropicPassthroughProxyMemberRepo{members: []ProxyPoolMember{{
+					ID:            1,
+					ProxyID:       poolID,
+					NormalizedURL: memberURL,
+					Scheme:        ProxyProtocolHTTP,
+					Status:        ProxyPoolMemberStatusActive,
+					Enabled:       true,
+				}}}
+				svc.proxyResolver = NewProxyResolver(proxyRepo)
+				account.Proxy = &Proxy{
+					ID:                    poolID,
+					Protocol:              ProxyProtocolPool,
+					PoolStrategy:          PoolStrategyRoundRobin,
+					PoolSwitchOnStatus:    true,
+					PoolSwitchStatusCodes: []int{http.StatusTooManyRequests},
+				}
+				account.ProxyID = &account.Proxy.ID
+			}
+
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(requestBody))
+			c.Request.Header.Set("Content-Type", "application/json")
+			parsed := &ParsedRequest{
+				Body:  NewRequestBodyRef(requestBody),
+				Model: model,
+			}
+
+			result, err := svc.Forward(context.Background(), c, account, parsed)
+
+			require.Nil(t, result)
+			var failoverErr *UpstreamFailoverError
+			require.ErrorAs(t, err, &failoverErr)
+			require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
+			require.Equal(t, tt.wantRetrySame, failoverErr.RetryableOnSameAccount)
+			require.Equal(t, tt.wantProxyURL, upstream.lastProxyURL)
+			require.Equal(t, tt.wantRateLimitIDs, repo.rateLimitedIDs)
+			require.Equal(t, tt.wantSessionWrites, repo.sessionWindowWrites)
+			if len(repo.rateLimitResets) > 0 {
+				require.Equal(t, time.Unix(resetUnix, 0), repo.rateLimitResets[0])
+			}
+		})
+	}
 }
 
 func TestGatewayService_AnthropicAPIKeyPassthrough_ForwardDirect_InvalidTokenType(t *testing.T) {

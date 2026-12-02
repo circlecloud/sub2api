@@ -1693,6 +1693,52 @@ func TestGPT6RawChatRejectsReasoningToolCalls(t *testing.T) {
 	}
 }
 
+func TestGPT6RawChatReasoningToolGuardUsesFinalModel(t *testing.T) {
+	for _, model := range []string{"gpt-6-sol", "gpt-6-luna", "gpt-5.4", "gpt-6-astra", "gpt-6-solitude"} {
+		for _, tool := range []struct {
+			name    string
+			fields  string
+			present bool
+		}{
+			{"tools", `,"tools":[{"type":"function","function":{"name":"lookup"}}]`, true},
+			{"functions", `,"functions":[{"name":"lookup"}]`, true},
+			{"empty", `,"tools":[],"functions":[]`, false},
+		} {
+			for _, effort := range []struct {
+				name   string
+				fields string
+				none   bool
+			}{
+				{"default", "", false},
+				{"max", `,"reasoning_effort":"max"`, false},
+				{"minimal", `,"reasoning_effort":"minimal"`, false},
+				{"none", `,"reasoning_effort":" NoNe "`, true},
+				{"nested_none", `,"reasoning":{"effort":"none"},"reasoning_effort":"high"`, true},
+			} {
+				t.Run(model+"/"+tool.name+"/"+effort.name, func(t *testing.T) {
+					rec := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(rec)
+					c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+					// The public spelling itself is GPT-6; only the mapped model decides.
+					account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"model_mapping": map[string]any{"gpt-6-sol": model}}}
+					body := []byte(`{"model":"gpt-6-sol","messages":[{"role":"user","content":"hello"}]` + tool.fields + effort.fields + `}`)
+					original := string(body)
+					svc := &OpenAIGatewayService{}
+					_, err := svc.forwardAsRawChatCompletions(context.Background(), c, account, body, "")
+					if (model == "gpt-6-sol" || model == "gpt-6-luna") && tool.present && !effort.none {
+						require.ErrorContains(t, err, "requires Responses")
+						require.Equal(t, http.StatusBadRequest, rec.Code)
+					} else {
+						require.ErrorContains(t, err, "api_key not found in credentials")
+						require.False(t, c.Writer.Written())
+					}
+					require.Equal(t, original, string(body))
+				})
+			}
+		}
+	}
+}
+
 func TestGPT6ReasoningModeAndSamplingCompatibility(t *testing.T) {
 	for _, model := range []string{"gpt-6-sol", "gpt-6-luna"} {
 		body := []byte(`{"model":"` + model + `","reasoning":{"mode":"pro","effort":"max"},"temperature":0.7,"top_p":0.9,"top_logprobs":2,"include":["reasoning.encrypted_content","message.output_text.logprobs"],"prompt_cache_options":{"ttl":"30m"}}`)

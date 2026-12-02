@@ -127,13 +127,8 @@ func (s *GatewayService) ForwardAsResponses(
 		return nil, fmt.Errorf("get access token: %w", err)
 	}
 
-	// 9. Get proxy URL
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
-
-	// 10. Build and send the request, recovering a concurrent token rotation once.
+	startTime = time.Now()
+	// 9. Build and send the request, recovering a concurrent token rotation once.
 	var upstreamReq *http.Request
 	var forwardedBody []byte
 	var resp *http.Response
@@ -144,15 +139,38 @@ func (s *GatewayService) ForwardAsResponses(
 		if err != nil {
 			return nil, fmt.Errorf("build upstream request: %w", err)
 		}
+		proxyURL, resolveErr := s.ResolveAccountProxyURL(ctx, account, upstreamReq.URL.String())
+		if resolveErr != nil {
+			return nil, fmt.Errorf("resolve proxy: %w", resolveErr)
+		}
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
 			}
+			if s.HandleProxyPoolTransportFailure(ctx, account, upstreamReq.URL.String(), err) {
+				safeErr := sanitizeUpstreamErrorMessage(err.Error())
+				setOpsUpstreamError(c, 0, safeErr, "")
+				appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+					Platform:           account.Platform,
+					AccountID:          account.ID,
+					AccountName:        account.Name,
+					UpstreamStatusCode: 0,
+					UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
+					Kind:               "request_error",
+					Message:            safeErr,
+				})
+				return nil, &UpstreamFailoverError{
+					StatusCode:             http.StatusBadGateway,
+					ResponseBody:           gatewayTransportFailoverBody,
+					RetryableOnSameAccount: true,
+				}
+			}
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
 				UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
 			})
 		}
+		s.ReportProxyPoolUpstreamStatus(ctx, account, resp.StatusCode)
 		if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken {
 			if rotatedToken := s.rotatedClaudeAccessToken(ctx, account, token); rotatedToken != "" {
 				_ = resp.Body.Close()
@@ -181,7 +199,9 @@ func (s *GatewayService) ForwardAsResponses(
 
 		// Apply account policies even for statuses outside the default failover list.
 		shouldDisable := false
-		if s.rateLimitService != nil {
+		proxyPoolRetry := ShouldRetryProxyPoolSwitchFailover(account, resp.StatusCode)
+		retryableOnSameAccount := ShouldRetryFailoverOnSameAccount(account, resp.StatusCode)
+		if s.rateLimitService != nil && !proxyPoolRetry {
 			shouldDisable = s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, mappedModel)
 		}
 		if shouldDisable || s.shouldFailoverUpstreamError(resp.StatusCode) {
@@ -199,7 +219,7 @@ func (s *GatewayService) ForwardAsResponses(
 			return nil, &UpstreamFailoverError{
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
-				RetryableOnSameAccount: !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+				RetryableOnSameAccount: !shouldDisable && retryableOnSameAccount,
 			}
 		}
 

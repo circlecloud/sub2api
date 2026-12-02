@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -358,4 +359,119 @@ func TestNewOpenAIOAuthClient_DefaultTokenURL(t *testing.T) {
 
 func TestOpenAIOAuthServiceSuite(t *testing.T) {
 	suite.Run(t, new(OpenAIOAuthServiceSuite))
+}
+
+func TestOpenAIOAuthThroughShadowsocks(t *testing.T) {
+	for _, operation := range []string{"exchange", "refresh"} {
+		for _, scenario := range []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{name: "success", status: http.StatusOK, body: `{"access_token":"fixture-at","refresh_token":"fixture-rt","token_type":"bearer","expires_in":3600}`},
+			{name: "upstream_error", status: http.StatusBadRequest, body: `{"error":"fixture_invalid_grant"}`},
+			{name: "invalid_json", status: http.StatusOK, body: `{"access_token":`},
+		} {
+			t.Run(operation+"/"+scenario.name, func(t *testing.T) {
+				type capturedRequest struct {
+					method string
+					header http.Header
+					form   url.Values
+				}
+				requests := make(chan capturedRequest, 1)
+				upstream := newLocalTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if err := r.ParseForm(); err != nil {
+						http.Error(w, "invalid fixture form", http.StatusBadRequest)
+						return
+					}
+					requests <- capturedRequest{method: r.Method, header: r.Header.Clone(), form: r.PostForm}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(scenario.status)
+					_, _ = io.WriteString(w, scenario.body)
+				}))
+				defer upstream.Close()
+				proxy := newTestShadowsocksProxy(t, upstream.Listener.Addr().String())
+				client, err := createOpenAIReqClient(proxy.URL)
+				require.NoError(t, err)
+				t.Cleanup(client.CloseIdleConnections)
+				require.Equal(t, 120*time.Second, client.GetClient().Timeout)
+				svc := &openaiOAuthService{tokenURL: upstream.URL + "/oauth/token"}
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				var response *openai.TokenResponse
+				if operation == "exchange" {
+					response, err = svc.ExchangeCode(ctx, "fixture-code", "fixture-verifier", "", proxy.URL, "")
+				} else {
+					response, err = svc.RefreshToken(ctx, "fixture-refresh", proxy.URL)
+				}
+				switch scenario.name {
+				case "success":
+					require.NoError(t, err)
+					require.Equal(t, "fixture-at", response.AccessToken)
+					require.Equal(t, "fixture-rt", response.RefreshToken)
+					require.Equal(t, int64(3600), response.ExpiresIn)
+				case "upstream_error":
+					require.Nil(t, response)
+					reason := "OPENAI_OAUTH_TOKEN_EXCHANGE_FAILED"
+					if operation == "refresh" {
+						reason = "OPENAI_OAUTH_TOKEN_REFRESH_FAILED"
+					}
+					require.Equal(t, reason, infraerrors.Reason(err))
+					require.ErrorContains(t, err, "status 400")
+					require.ErrorContains(t, err, "fixture_invalid_grant")
+				case "invalid_json":
+					require.Nil(t, response)
+					require.Equal(t, "OPENAI_OAUTH_REQUEST_FAILED", infraerrors.Reason(err))
+				}
+				requireTestShadowsocksTarget(t, proxy, upstream.Listener.Addr().String())
+				select {
+				case request := <-requests:
+					require.Equal(t, http.MethodPost, request.method)
+					require.Empty(t, request.header.Get("Proxy-Authorization"))
+					require.Contains(t, request.header.Get("Content-Type"), "application/x-www-form-urlencoded")
+					wantUA, wantOriginator := service.CodexCanonicalAuthIdentity()
+					require.Equal(t, wantUA, request.header.Get("User-Agent"))
+					require.Equal(t, wantOriginator, request.header.Get("originator"))
+					if operation == "exchange" {
+						require.Equal(t, url.Values{"grant_type": {"authorization_code"}, "client_id": {openai.ClientID}, "code": {"fixture-code"}, "code_verifier": {"fixture-verifier"}, "redirect_uri": {openai.DefaultRedirectURI}}, request.form)
+					} else {
+						require.Equal(t, url.Values{"grant_type": {"refresh_token"}, "client_id": {openai.ClientID}, "refresh_token": {"fixture-refresh"}, "scope": {openai.RefreshScopes}}, request.form)
+					}
+				case <-ctx.Done():
+					t.Fatal("local token endpoint did not receive the SS request")
+				}
+			})
+		}
+	}
+}
+
+func TestOpenAIOAuthInvalidShadowsocksFailsBeforeRequest(t *testing.T) {
+	for _, operation := range []string{"exchange", "refresh"} {
+		t.Run(operation, func(t *testing.T) {
+			requests := make(chan struct{}, 1)
+			upstream := newLocalTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests <- struct{}{}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer upstream.Close()
+			svc := &openaiOAuthService{tokenURL: upstream.URL}
+			const invalidProxy = "ss://unsupported-cipher:public-fixture@127.0.0.1:1"
+			var response *openai.TokenResponse
+			var err error
+			if operation == "exchange" {
+				response, err = svc.ExchangeCode(context.Background(), "fixture-code", "fixture-verifier", "", invalidProxy, "")
+			} else {
+				response, err = svc.RefreshToken(context.Background(), "fixture-refresh", invalidProxy)
+			}
+			require.Nil(t, response)
+			require.Equal(t, "OPENAI_OAUTH_CLIENT_INIT_FAILED", infraerrors.Reason(err))
+			_, cached := sharedReqClients.Load(buildReqClientKey(reqClientOptions{ProxyURL: invalidProxy, Timeout: 120 * time.Second}))
+			require.False(t, cached)
+			select {
+			case <-requests:
+				t.Fatal("invalid SS configuration reached the upstream without a proxy")
+			default:
+			}
+		})
+	}
 }

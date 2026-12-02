@@ -116,11 +116,10 @@ func (p *GeminiTokenProvider) GetAccessToken(ctx context.Context, account *Accou
 			return accessToken, nil
 		}
 
-		var proxyURL string
-		if account.ProxyID != nil && p.geminiOAuthService.proxyRepo != nil {
-			if proxy, err := p.geminiOAuthService.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && proxy != nil {
-				proxyURL = proxy.URL()
-			}
+		proxyURL, err := ResolveAccountProxyURL(ctx, p.geminiOAuthService.proxyResolver, account, "")
+		if err != nil {
+			log.Printf("[GeminiTokenProvider] Resolve project_id proxy failed: %v, fallback to AI Studio API mode", err)
+			return accessToken, nil
 		}
 
 		detected, tierID, err := p.geminiOAuthService.fetchProjectID(ctx, accessToken, proxyURL)
@@ -172,7 +171,11 @@ func (p *GeminiTokenProvider) GetAccessToken(ctx context.Context, account *Accou
 }
 
 func (p *GeminiTokenProvider) getServiceAccountAccessToken(ctx context.Context, account *Account) (string, error) {
-	return getVertexServiceAccountAccessToken(ctx, p.tokenCache, account)
+	var resolver *ProxyResolver
+	if p != nil && p.geminiOAuthService != nil {
+		resolver = p.geminiOAuthService.proxyResolver
+	}
+	return getVertexServiceAccountAccessToken(ctx, p.tokenCache, account, resolver)
 }
 
 func GeminiTokenCacheKey(account *Account) string {

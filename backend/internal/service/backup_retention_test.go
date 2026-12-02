@@ -316,6 +316,58 @@ func TestBackupRetention_CrossInstanceRecordUpdates(t *testing.T) {
 	require.Len(t, records, 24)
 }
 
+func TestBackupRetention_ScheduledLockConnectionBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		limit   int
+		redis   bool
+		allowed bool
+	}{
+		{"db-single", 1, false, false},
+		{"db-double", 2, false, false},
+		{"db-three", 3, false, true},
+		{"db-unlimited", 0, false, true},
+		{"redis-single", 1, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+			require.NoError(t, err)
+			defer db.Close()
+			db.SetMaxOpenConns(tc.limit)
+			repo := newMockSettingRepo()
+			seedS3Config(t, repo)
+			store := newMockObjectStore()
+			svc := newTestBackupService(repo, &mockDumper{dumpData: []byte("backup")}, store)
+			if tc.redis {
+				svc.SetLeaderLock(&fakeLeaderLockCache{}, db)
+			} else {
+				svc.SetLeaderLock(nil, db)
+			}
+			if tc.allowed && !tc.redis {
+				mock.ExpectQuery("SELECT pg_try_advisory_lock($1)").WithArgs(hashAdvisoryLockID(backupScheduledLeaderLockKey)).WillReturnRows(sqlmock.NewRows([]string{"locked"}).AddRow(true))
+				// Initial record, completed record, and retention cleanup each take
+				// the writer lock while the scheduled leader connection stays held.
+				for range 3 {
+					mock.ExpectQuery("SELECT pg_try_advisory_lock($1)").WithArgs(hashAdvisoryLockID("backup:records:writer")).WillReturnRows(sqlmock.NewRows([]string{"locked"}).AddRow(true))
+					mock.ExpectExec("SELECT pg_advisory_unlock($1)").WithArgs(hashAdvisoryLockID("backup:records:writer")).WillReturnResult(sqlmock.NewResult(0, 1))
+				}
+				mock.ExpectExec("SELECT pg_advisory_unlock($1)").WithArgs(hashAdvisoryLockID(backupScheduledLeaderLockKey)).WillReturnResult(sqlmock.NewResult(0, 1))
+			}
+			svc.runScheduledBackup()
+			if tc.allowed {
+				records, err := svc.ListBackups(context.Background())
+				require.NoError(t, err)
+				require.Len(t, records, 1)
+				require.Equal(t, "completed", records[0].Status)
+			} else {
+				require.Zero(t, repo.getValueCalls, "reject before locking, dumping, or reading settings")
+				require.Empty(t, store.objects)
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
 func TestBackupRetention_RecordLockWithSingleConnectionPool(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)

@@ -1090,12 +1090,15 @@ func (s *GeminiCachedContentService) doUpstream(ctx context.Context, account *Ac
 	default:
 		return nil, geminiCachedContentNotSent(fmt.Errorf("account type %s does not support explicit context caching", account.Type))
 	}
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := ResolveAccountProxyURL(ctx, s.compat.proxyResolver, account, req.URL.String())
+	if err != nil {
+		return nil, geminiCachedContentNotSent(fmt.Errorf("resolve proxy: %w", err))
 	}
 	resp, err := s.compat.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
+		if s.compat.proxyResolver != nil && account.Proxy != nil && account.Proxy.IsPool() {
+			s.compat.proxyResolver.ReportTransportFailureForContext(ctx, account, req.URL.String(), err)
+		}
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()

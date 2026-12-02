@@ -361,6 +361,58 @@ func (l *openAIWSPassthroughTurnLifecycle) finishTerminalWrite(succeeded bool, o
 	l.mu.Unlock()
 }
 
+type openAIWSPassthroughTurnOutputState struct {
+	mu              sync.Mutex
+	active          bool
+	wroteDownstream bool
+}
+
+func newOpenAIWSPassthroughTurnOutputState(active bool) *openAIWSPassthroughTurnOutputState {
+	return &openAIWSPassthroughTurnOutputState{active: active}
+}
+
+func (s *openAIWSPassthroughTurnOutputState) beginTurn() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.active = true
+	s.wroteDownstream = false
+	s.mu.Unlock()
+}
+
+func (s *openAIWSPassthroughTurnOutputState) markWroteDownstream() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.active {
+		s.wroteDownstream = true
+	}
+	s.mu.Unlock()
+}
+
+func (s *openAIWSPassthroughTurnOutputState) finishTurn() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.active = false
+	s.mu.Unlock()
+}
+
+func (s *openAIWSPassthroughTurnOutputState) wroteForFailure(relayWroteDownstream bool) bool {
+	if s == nil {
+		return relayWroteDownstream
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active {
+		return s.wroteDownstream
+	}
+	return relayWroteDownstream
+}
+
 type openAIWSPassthroughFirstOutputFrameConn struct {
 	inner             openaiwsv2.FrameConn
 	resolveDeadline   func(payload []byte) openAIWSPassthroughFirstOutputDeadline
@@ -800,7 +852,18 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		}
 		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, blocked.Message, blocked)
 	}
-	firstClientMessage = updatedFirst
+	firstClientMessage, policyErr = s.settingService.migrateOpenAIResponsesInstructions(ctx, account, updatedFirst, capturedSessionModel)
+	if policyErr != nil {
+		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", policyErr)
+	}
+	firstInstructionsMigrated := !bytes.Equal(updatedFirst, firstClientMessage)
+	initialImageIntent := IsImageGenerationIntentForPlatform(openAIResponsesEndpoint, requestModel, firstClientMessage, account.Platform) ||
+		IsImageGenerationIntentForPlatform(openAIResponsesEndpoint, capturedSessionModel, firstClientMessage, account.Platform)
+	if hintedImageIntent, known := getOpenAIImageIntentHint(c); known {
+		initialImageIntent = hintedImageIntent
+	}
+	var currentImageIntent atomic.Bool
+	currentImageIntent.Store(initialImageIntent)
 
 	// 在 policy filter 之后再提取 service_tier / reasoning_effort 用于
 	// usage 上报：filter 命中时 service_tier 已经从 firstClientMessage 中删除，
@@ -866,9 +929,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if buildHdrErr != nil {
 		return fmt.Errorf("build ws headers: %w", buildHdrErr)
 	}
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := s.ResolveAccountProxyURL(ctx, account, wsURL)
+	if err != nil {
+		return fmt.Errorf("resolve websocket proxy: %w", err)
 	}
 
 	dialer := s.getOpenAIWSPassthroughDialer()
@@ -910,10 +973,41 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			statusCode,
 			truncateOpenAIWSLogValue(err.Error(), openAIWSLogValueMaxLen),
 		)
-		s.handleOpenAIWSDialTransientFailure(ctx, account, capturedSessionModel, dialErr)
-		if statusCode == http.StatusTooManyRequests {
-			s.persistOpenAIWSRateLimitSignal(ctx, account, handshakeHeaders, nil, "rate_limit_exceeded", "rate_limit_error", strings.TrimSpace(err.Error()), capturedSessionModel)
-			return s.newOpenAIWSRateLimitFailoverError(account, handshakeHeaders, nil, err.Error())
+		upstreamErrorEffect := s.handleOpenAIWSDialTransientFailure(conditionCtx, account, capturedSessionModel, dialErr, currentImageIntent.Load())
+		if errors.Is(err, context.Canceled) {
+			return err
+		}
+		if statusCode == 0 {
+			failoverErr := s.newOpenAITransportFailoverError(ctx, account, err, wsURL)
+			failoverErr.Phase = classifyOpenAIWSAcquireError(dialErr)
+			return failoverErr
+		}
+		proxyPoolRetry := ShouldRetryProxyPoolSwitchFailover(account, statusCode)
+		accountStateChanged := upstreamErrorEffect.AccountStateChanged
+		if !proxyPoolRetry {
+			if statusCode == http.StatusTooManyRequests {
+				upstreamErrorEffect = s.persistOpenAIWSRateLimitSignal(upstreamErrorEffect, conditionCtx, account, handshakeHeaders, responseBody, "rate_limit_exceeded", "rate_limit_error", strings.TrimSpace(err.Error()), capturedSessionModel, currentImageIntent.Load())
+				accountStateChanged = upstreamErrorEffect.AccountStateChanged
+			} else if s.shouldFailoverUpstreamError(statusCode) {
+				upstreamErrorEffect = s.handleOpenAIWSAccountUpstreamErrorOnce(upstreamErrorEffect, conditionCtx, account, statusCode, handshakeHeaders, responseBody, capturedSessionModel)
+				accountStateChanged = upstreamErrorEffect.AccountStateChanged
+			}
+		}
+		if s.shouldFailoverUpstreamError(statusCode) {
+			if proxyPoolRetry && s.proxyResolver != nil {
+				s.proxyResolver.ReportUpstreamStatusForContext(ctx, account, wsURL, statusCode)
+			}
+			retryableOnSameAccount := ShouldRetryFailoverOnSameAccount(account, statusCode) &&
+				!accountStateChanged && !s.isOpenAIAccountRequestRuntimeBlocked(account, capturedSessionModel)
+			return upstreamErrorEffect.attachTo(&UpstreamFailoverError{
+				Origin:                 gatewayFailureOriginFromError(err, GatewayFailureOriginUpstream),
+				StatusCode:             statusCode,
+				ResponseBody:           append([]byte(nil), responseBody...),
+				ResponseHeaders:        cloneHeader(handshakeHeaders),
+				Phase:                  classifyOpenAIWSAcquireError(dialErr),
+				Cause:                  err,
+				RetryableOnSameAccount: retryableOnSameAccount,
+			})
 		}
 		return s.mapOpenAIWSPassthroughDialError(err, statusCode, handshakeHeaders)
 	}
@@ -963,6 +1057,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	completedTurns := atomic.Int32{}
 	turnLifecycle := newOpenAIWSPassthroughTurnLifecycle(true)
 	var acceptedTurnStartedAt atomic.Pointer[time.Time]
+	turnOutputState := newOpenAIWSPassthroughTurnOutputState(true)
 	clientFrameConn := &openAIWSClientFrameConn{
 		conn:                 clientConn,
 		controlCtx:           ctx,
@@ -1009,6 +1104,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					err := errors.New("overlapping response.create is not supported")
 					return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, err.Error(), err)
 				}
+				turnOutputState.beginTurn()
 				defer func() {
 					if !acceptedTurn {
 						turnLifecycle.cancelResponseCreate()
@@ -1135,6 +1231,14 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				SetOpsUpstreamModel(c, actualModel)
 				responseCreateAtCopy := responseCreateAt
 				acceptedTurnStartedAt.Store(&responseCreateAtCopy)
+				intentModel := requestModelForThisFrame
+				if intentModel == "" {
+					intentModel = model
+				}
+				currentImageIntent.Store(
+					IsImageGenerationIntentForPlatform(openAIResponsesEndpoint, intentModel, out, account.Platform) ||
+						IsImageGenerationIntentForPlatform(openAIResponsesEndpoint, model, out, account.Platform),
+				)
 				acceptedTurn = true
 			}
 			return out, blocked, policyErr
@@ -1272,11 +1376,20 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}
 			},
 			AfterClientWrite: func(msgType coderws.MessageType, payload []byte, writeErr error) {
+				if writeErr != nil && isOpenAIWSClientDisconnectError(writeErr) {
+					relayClientDisconnected.Store(true)
+				}
+				if writeErr == nil {
+					turnOutputState.markWroteDownstream()
+				}
 				if msgType == coderws.MessageText && writeErr == nil {
 					eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
 					markOpenAIWSClientVisibleFailure(c, eventType, payload)
 				}
 				if msgType == coderws.MessageText && openAIWSPassthroughIsTerminalOutput(payload) {
+					if writeErr == nil {
+						turnOutputState.finishTurn()
+					}
 					turnLifecycle.finishTerminalWrite(writeErr == nil, clientFrameConn.markTurnCompleted)
 				}
 			},
@@ -1306,33 +1419,80 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if (eventType == "error" || eventType == "response.failed") && markOpenAIWSV2PassthroughCyberPolicy(c, payload) {
 					return nil
 				}
+				currentTurnWroteDownstream := turnOutputState.wroteForFailure(wroteDownstream)
+				accountImageIntent := currentImageIntent.Load()
+				if ShouldRetryProxyPoolSwitchFailover(account, http.StatusTooManyRequests) && (currentTurnWroteDownstream || relayClientDisconnected.Load()) {
+					accountImageIntent = false
+				}
+				upstreamErrorEffect := openAIWSAccountUpstreamErrorEffect{}
+				if eventType == "error" {
+					upstreamErrorEffect = s.handleOpenAIWSErrorEventTransientFailure(conditionCtx, account, capturedSessionModel, handshakeHeaders, payload, accountImageIntent)
+					failureAccountSideEffectsApplied = upstreamErrorEffect.Handled
+				}
+				if isOpenAIWSTerminalEvent(eventType) && (eventType != "response.failed" || !failureAccountSideEffectsApplied) {
+					s.handleOpenAIWSTerminalTransientFailure(conditionCtx, account, capturedSessionModel, handshakeHeaders, payload)
+				}
+				if currentTurnWroteDownstream || relayClientDisconnected.Load() || eventType != "error" {
+					return nil
+				}
 				errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(payload)
-				isPreOutputRateLimit := eventType == "error" && !wroteDownstream && isOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw)
-				if (eventType == "error" || eventType == "response.failed") && !failureAccountSideEffectsApplied && !isPreOutputRateLimit {
-					failureAccountSideEffectsApplied = s.handleOpenAIWSFailureAccountSideEffects(ctx, account, capturedSessionModel, handshakeHeaders, payload)
+				upstreamErrorEffect = s.persistOpenAIWSRateLimitSignal(upstreamErrorEffect, conditionCtx, account, handshakeHeaders, payload, errCodeRaw, errTypeRaw, errMsgRaw, capturedSessionModel, accountImageIntent)
+				fallbackReason, canFallback := classifyOpenAIWSErrorEventFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
+				if fallbackReason == "upstream_rate_limited" {
+					canFallback = true
 				}
-				if eventType != "error" {
+				if !canFallback || (fallbackReason != "upstream_rate_limited" && fallbackReason != "auth_failed" && fallbackReason != "billing_limited") {
 					return nil
 				}
-				if wroteDownstream || !isOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw) {
-					return nil
+				statusCode := openAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
+				if fallbackReason == "upstream_rate_limited" {
+					statusCode = http.StatusTooManyRequests
 				}
-				s.persistOpenAIWSRateLimitSignal(ctx, account, handshakeHeaders, payload, errCodeRaw, errTypeRaw, errMsgRaw, capturedSessionModel)
+				if statusCode <= 0 {
+					statusCode = http.StatusBadGateway
+				}
+				proxyPoolRetry := ShouldRetryProxyPoolSwitchFailover(account, statusCode)
+				accountStateChanged := upstreamErrorEffect.AccountStateChanged
+				if !proxyPoolRetry && (fallbackReason == "auth_failed" || fallbackReason == "billing_limited") {
+					upstreamErrorEffect = s.handleOpenAIWSAccountUpstreamErrorOnce(upstreamErrorEffect, conditionCtx, account, statusCode, handshakeHeaders, payload, capturedSessionModel)
+					accountStateChanged = upstreamErrorEffect.AccountStateChanged
+				}
+				if proxyPoolRetry && s.proxyResolver != nil {
+					s.proxyResolver.ReportUpstreamStatusForContext(ctx, account, wsURL, statusCode)
+				}
 				logOpenAIWSV2Passthrough(
-					"relay_rate_limit_failover account_id=%d err_code=%s err_type=%s err_message=%s",
+					"relay_upstream_failover account_id=%d reason=%s status_code=%d err_code=%s err_type=%s err_message=%s",
 					account.ID,
+					fallbackReason,
+					statusCode,
 					truncateOpenAIWSLogValue(errCodeRaw, openAIWSLogValueMaxLen),
 					truncateOpenAIWSLogValue(errTypeRaw, openAIWSLogValueMaxLen),
 					truncateOpenAIWSLogValue(errMsgRaw, openAIWSLogValueMaxLen),
 				)
 				if completedTurns.Load() > 0 {
+					if fallbackReason == "upstream_rate_limited" {
+						return NewOpenAIWSClientCloseError(
+							coderws.StatusTryAgainLater,
+							"upstream rate limit exceeded; please reconnect",
+							errors.New("later passthrough turn was rate limited before output"),
+						)
+					}
 					return NewOpenAIWSClientCloseError(
 						coderws.StatusTryAgainLater,
-						"upstream rate limit exceeded; please reconnect",
-						errors.New("later passthrough turn was rate limited before output"),
+						"upstream request failed; please reconnect",
+						fmt.Errorf("later passthrough turn failed before output: %s", fallbackReason),
 					)
 				}
-				return s.newOpenAIWSRateLimitFailoverError(account, handshakeHeaders, payload, errMsgRaw)
+				retryableOnSameAccount := ShouldRetryFailoverOnSameAccount(account, statusCode) &&
+					!accountStateChanged && !s.isOpenAIAccountRequestRuntimeBlocked(account, capturedSessionModel)
+				return upstreamErrorEffect.attachTo(&UpstreamFailoverError{
+					Origin:                 GatewayFailureOriginUpstream,
+					StatusCode:             statusCode,
+					ResponseBody:           append([]byte(nil), payload...),
+					ResponseHeaders:        cloneHeader(handshakeHeaders),
+					Phase:                  fallbackReason,
+					RetryableOnSameAccount: retryableOnSameAccount,
+				})
 			},
 			OnTrace: func(event openaiwsv2.RelayTraceEvent) {
 				logOpenAIWSV2Passthrough(
@@ -1477,7 +1637,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	turnErr := wrapOpenAIWSIngressTurnError(
 		relayExit.Stage,
 		relayErr,
-		relayExit.WroteDownstream,
+		turnOutputState.wroteForFailure(relayExit.WroteDownstream),
 	)
 	if hooks != nil && hooks.AfterTurn != nil {
 		if hooks.TurnStarted != nil {

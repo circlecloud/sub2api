@@ -595,7 +595,11 @@ func (s *AccountTestService) fetchModelsDevRegistry(ctx context.Context, account
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := s.doUpstreamModelsRequest(req, upstreamModelsProxyURL(account), account)
+	proxyURL, err := ResolveAccountProxyURL(ctx, s.proxyResolver, account, req.URL.String())
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.doUpstreamModelsRequest(req, proxyURL, account)
 	if err != nil {
 		return nil, err
 	}
@@ -1372,7 +1376,15 @@ func (s *AccountTestService) fetchAntigravityOAuthUpstreamModels(ctx context.Con
 		return nil, nil, newUpstreamModelSyncConfigError("No Antigravity access token is available", nil)
 	}
 
-	client, err := antigravity.NewClient(upstreamModelsProxyURL(account))
+	targetURL := ""
+	if len(antigravity.BaseURLs) > 0 {
+		targetURL = antigravity.BaseURLs[0]
+	}
+	proxyURL, err := ResolveAccountProxyURL(ctx, s.proxyResolver, account, targetURL)
+	if err != nil {
+		return nil, nil, newUpstreamModelSyncUpstreamError("Failed to resolve Antigravity model proxy", err)
+	}
+	client, err := antigravity.NewClient(proxyURL)
 	if err != nil {
 		return nil, nil, newUpstreamModelSyncConfigError("Failed to configure Antigravity client", err)
 	}
@@ -1406,13 +1418,6 @@ func (s *AccountTestService) doUpstreamModelsRequest(req *http.Request, proxyURL
 		return s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, nil)
 	}
 	return s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
-}
-
-func upstreamModelsProxyURL(account *Account) string {
-	if account != nil && account.ProxyID != nil && account.Proxy != nil {
-		return account.Proxy.URL()
-	}
-	return ""
 }
 
 func buildV1ModelsURL(base string) string {

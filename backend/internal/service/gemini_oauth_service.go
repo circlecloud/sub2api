@@ -50,12 +50,13 @@ const (
 )
 
 type GeminiOAuthService struct {
-	sessionStore *geminicli.SessionStore
-	proxyRepo    ProxyRepository
-	oauthClient  GeminiOAuthClient
-	codeAssist   GeminiCliCodeAssistClient
-	driveClient  geminicli.DriveClient
-	cfg          *config.Config
+	sessionStore  *geminicli.SessionStore
+	proxyRepo     ProxyRepository
+	proxyResolver *ProxyResolver
+	oauthClient   GeminiOAuthClient
+	codeAssist    GeminiCliCodeAssistClient
+	driveClient   geminicli.DriveClient
+	cfg           *config.Config
 }
 
 type GeminiOAuthCapabilities struct {
@@ -69,8 +70,9 @@ func NewGeminiOAuthService(
 	codeAssist GeminiCliCodeAssistClient,
 	driveClient geminicli.DriveClient,
 	cfg *config.Config,
+	args ...any,
 ) *GeminiOAuthService {
-	return &GeminiOAuthService{
+	service := &GeminiOAuthService{
 		sessionStore: geminicli.NewSessionStore(),
 		proxyRepo:    proxyRepo,
 		oauthClient:  oauthClient,
@@ -78,6 +80,23 @@ func NewGeminiOAuthService(
 		driveClient:  driveClient,
 		cfg:          cfg,
 	}
+	for _, arg := range args {
+		if resolver, ok := arg.(*ProxyResolver); ok {
+			service.proxyResolver = resolver
+		}
+	}
+	return service
+}
+
+func (s *GeminiOAuthService) resolveProxyIDURL(ctx context.Context, proxyID *int64, targetURL string) (string, error) {
+	if proxyID == nil || s == nil || s.proxyRepo == nil {
+		return "", nil
+	}
+	proxy, err := s.proxyRepo.GetByID(ctx, *proxyID)
+	if err != nil || proxy == nil {
+		return "", err
+	}
+	return ResolveAccountProxyURL(ctx, s.proxyResolver, &Account{ProxyID: proxyID, Proxy: proxy}, targetURL)
 }
 
 func (s *GeminiOAuthService) GetOAuthConfig() *GeminiOAuthCapabilities {
@@ -113,12 +132,9 @@ func (s *GeminiOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64
 		return nil, fmt.Errorf("failed to generate session ID: %w", err)
 	}
 
-	var proxyURL string
-	if proxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *proxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyURL, err := s.resolveProxyIDURL(ctx, proxyID, "https://oauth2.googleapis.com/token")
+	if err != nil {
+		return nil, fmt.Errorf("resolve Gemini OAuth proxy: %w", err)
 	}
 
 	// OAuth client selection:
@@ -410,9 +426,9 @@ func (s *GeminiOAuthService) RefreshAccountGoogleOneTier(
 	}
 
 	// 获取 proxy URL
-	var proxyURL string
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := ResolveAccountProxyURL(ctx, s.proxyResolver, account, "https://www.googleapis.com/drive/v3/about?fields=storageQuota")
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("resolve Google Drive proxy: %w", err)
 	}
 
 	// 调用 Drive API
@@ -458,10 +474,11 @@ func (s *GeminiOAuthService) ExchangeCode(ctx context.Context, input *GeminiExch
 
 	proxyURL := session.ProxyURL
 	if input.ProxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *input.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
+		resolvedProxyURL, err := s.resolveProxyIDURL(ctx, input.ProxyID, "https://oauth2.googleapis.com/token")
+		if err != nil {
+			return nil, fmt.Errorf("resolve Gemini OAuth callback proxy: %w", err)
 		}
+		proxyURL = resolvedProxyURL
 	}
 	logger.LegacyPrintf("service.gemini_oauth", "[GeminiOAuth] ProxyURL: %s", proxyURL)
 
@@ -746,12 +763,9 @@ func (s *GeminiOAuthService) RefreshAccountToken(ctx context.Context, account *A
 		oauthType = "code_assist"
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *account.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyURL, err := ResolveAccountProxyURL(ctx, s.proxyResolver, account, "")
+	if err != nil {
+		return nil, fmt.Errorf("resolve Gemini token refresh proxy: %w", err)
 	}
 
 	tokenInfo, err := s.RefreshToken(ctx, oauthType, refreshToken, proxyURL)

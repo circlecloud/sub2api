@@ -2,18 +2,74 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
 	"net/http"
 	"testing"
 	"time"
+
+	httppool "github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/kiro"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
+	"github.com/imroc/req/v3"
+	"github.com/stretchr/testify/require"
 )
 
 type accountUsageCodexProbeRepo struct {
 	stubOpenAIAccountRepo
-	updateExtraCh chan map[string]any
-	rateLimitCh   chan time.Time
+	updateExtraCh         chan map[string]any
+	updateExtraErr        error
+	updateExtraCalls      int
+	rateLimitCh           chan time.Time
+	sessionWindowEndCh    chan time.Time
+	sessionWindowEndID    int64
+	sessionWindowEndCalls int
+	clearRateLimitID      int64
+	clearRateLimitCalls   int
+	bulkUpdatedIDs        []int64
+	bulkUpdatedPayload    AccountBulkUpdate
+	errorID               int64
+	errorMessage          string
+	clearErrorID          int64
+	clearErrorCalls       int
 }
 
-func (r *accountUsageCodexProbeRepo) UpdateExtra(_ context.Context, _ int64, updates map[string]any) error {
+type openAIUsageProbeMethodReaderStub struct {
+	method string
+}
+
+type kiroUsageFetcherStub struct {
+	token  string
+	opts   kiro.RequestOptions
+	limits *kiro.UsageLimitsResponse
+	err    error
+}
+
+func (s *kiroUsageFetcherStub) FetchUsageLimits(_ context.Context, token string, opts kiro.RequestOptions) (*kiro.UsageLimitsResponse, error) {
+	s.token = token
+	s.opts = opts
+	return s.limits, s.err
+}
+
+func (s openAIUsageProbeMethodReaderStub) GetOpenAIUsageProbeMethod(_ context.Context) string {
+	return s.method
+}
+
+func (r *accountUsageCodexProbeRepo) UpdateExtra(_ context.Context, id int64, updates map[string]any) error {
+	r.updateExtraCalls++
+	if r.updateExtraErr != nil {
+		return r.updateExtraErr
+	}
+	for i := range r.accounts {
+		if r.accounts[i].ID != id {
+			continue
+		}
+		mergeAccountExtra(&r.accounts[i], updates)
+		break
+	}
 	if r.updateExtraCh != nil {
 		copied := make(map[string]any, len(updates))
 		for k, v := range updates {
@@ -24,9 +80,69 @@ func (r *accountUsageCodexProbeRepo) UpdateExtra(_ context.Context, _ int64, upd
 	return nil
 }
 
-func (r *accountUsageCodexProbeRepo) SetRateLimited(_ context.Context, _ int64, resetAt time.Time) error {
+func (r *accountUsageCodexProbeRepo) SetRateLimited(_ context.Context, id int64, resetAt time.Time) error {
 	if r.rateLimitCh != nil {
 		r.rateLimitCh <- resetAt
+	}
+	for i := range r.accounts {
+		if r.accounts[i].ID == id {
+			r.accounts[i].RateLimitResetAt = &resetAt
+			break
+		}
+	}
+	return nil
+}
+
+func (r *accountUsageCodexProbeRepo) ClearRateLimit(_ context.Context, id int64) error {
+	r.clearRateLimitID = id
+	r.clearRateLimitCalls++
+	for i := range r.accounts {
+		if r.accounts[i].ID == id {
+			r.accounts[i].RateLimitedAt = nil
+			r.accounts[i].RateLimitResetAt = nil
+			r.accounts[i].OverloadUntil = nil
+			break
+		}
+	}
+	return nil
+}
+
+func (r *accountUsageCodexProbeRepo) UpdateSessionWindowEnd(_ context.Context, id int64, end time.Time) error {
+	r.sessionWindowEndID = id
+	r.sessionWindowEndCalls++
+	if r.sessionWindowEndCh != nil {
+		r.sessionWindowEndCh <- end
+	}
+	for i := range r.accounts {
+		if r.accounts[i].ID == id {
+			r.accounts[i].SessionWindowEnd = &end
+			break
+		}
+	}
+	return nil
+}
+
+func (r *accountUsageCodexProbeRepo) BulkUpdate(_ context.Context, ids []int64, updates AccountBulkUpdate) (int64, error) {
+	r.bulkUpdatedIDs = append([]int64(nil), ids...)
+	r.bulkUpdatedPayload = updates
+	return int64(len(ids)), nil
+}
+
+func (r *accountUsageCodexProbeRepo) SetError(_ context.Context, id int64, errorMsg string) error {
+	r.errorID = id
+	r.errorMessage = errorMsg
+	return nil
+}
+
+func (r *accountUsageCodexProbeRepo) ClearError(_ context.Context, id int64) error {
+	r.clearErrorID = id
+	r.clearErrorCalls++
+	for i := range r.accounts {
+		if r.accounts[i].ID == id {
+			r.accounts[i].Status = StatusActive
+			r.accounts[i].ErrorMessage = ""
+			break
+		}
 	}
 	return nil
 }
@@ -141,9 +257,65 @@ func TestExtractOpenAICodexProbeUpdatesAccepts429WithCodexHeaders(t *testing.T) 
 	}
 }
 
-func TestAccountUsageService_PersistOpenAICodexProbeSnapshotOnlyUpdatesExtra(t *testing.T) {
+func TestExtractOpenAICodexProbeSnapshotAccepts429WithResetAt(t *testing.T) {
 	t.Parallel()
 
+	headers := make(http.Header)
+	headers.Set("x-codex-primary-used-percent", "100")
+	headers.Set("x-codex-primary-reset-after-seconds", "604800")
+	headers.Set("x-codex-primary-window-minutes", "10080")
+	headers.Set("x-codex-secondary-used-percent", "100")
+	headers.Set("x-codex-secondary-reset-after-seconds", "18000")
+	headers.Set("x-codex-secondary-window-minutes", "300")
+
+	updates, resetAt, err := extractOpenAICodexProbeSnapshot(&http.Response{StatusCode: http.StatusTooManyRequests, Header: headers})
+	if err != nil {
+		t.Fatalf("extractOpenAICodexProbeSnapshot() error = %v", err)
+	}
+	if len(updates) == 0 {
+		t.Fatal("expected codex probe updates from 429 headers")
+	}
+	if resetAt == nil {
+		t.Fatal("expected resetAt from exhausted codex headers")
+	}
+}
+
+func TestExtractOpenAICodexProbeSnapshotIncludesBadRequestBody(t *testing.T) {
+	t.Parallel()
+
+	updates, resetAt, err := extractOpenAICodexProbeSnapshot(&http.Response{
+		StatusCode: http.StatusBadRequest,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"probe payload rejected"}}`)),
+	})
+	require.Error(t, err)
+	require.Nil(t, updates)
+	require.Nil(t, resetAt)
+	require.Contains(t, err.Error(), "status 400")
+	require.Contains(t, err.Error(), "probe payload rejected")
+}
+
+func TestNormalizeOpenAIUsageProbeMethod(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, string(OpenAIUsageProbeMethodWham), normalizeOpenAIUsageProbeMethod(""))
+	require.Equal(t, string(OpenAIUsageProbeMethodWham), normalizeOpenAIUsageProbeMethod("invalid"))
+	require.Equal(t, string(OpenAIUsageProbeMethodWham), normalizeOpenAIUsageProbeMethod("WHAM"))
+}
+
+func mockOpenAIWhamUsageProbe(t *testing.T, body string) {
+	t.Helper()
+	client, err := httppool.GetClient(httppool.Options{Timeout: 15 * time.Second, ResponseHeaderTimeout: 10 * time.Second})
+	require.NoError(t, err)
+	original := client.Transport
+	t.Cleanup(func() { client.Transport = original })
+	client.Transport = usagePredictionRoundTripper(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+	})
+}
+
+func TestAccountUsageService_ProbeOpenAICodexSnapshotSetsRateLimit(t *testing.T) {
+	resetAt := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
 	repo := &accountUsageCodexProbeRepo{
 		updateExtraCh: make(chan map[string]any, 1),
 		rateLimitCh:   make(chan time.Time, 1),
@@ -165,9 +337,23 @@ func TestAccountUsageService_PersistOpenAICodexProbeSnapshotOnlyUpdatesExtra(t *
 
 	select {
 	case got := <-repo.rateLimitCh:
-		t.Fatalf("不应将探测快照写入运行时限流状态: %v", got)
-	case <-time.After(200 * time.Millisecond):
+		if !got.Equal(resetAt) {
+			t.Fatalf("SetRateLimited() = %v, want %v", got, resetAt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待 codex 探测快照写入限流状态超时")
 	}
+
+	select {
+	case got := <-repo.sessionWindowEndCh:
+		if !got.Equal(resetAt) {
+			t.Fatalf("UpdateSessionWindowEnd() = %v, want %v", got, resetAt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待 codex 探测快照写入 session window end 超时")
+	}
+	require.Equal(t, int64(321), repo.sessionWindowEndID)
+	require.Equal(t, 1, repo.sessionWindowEndCalls)
 }
 
 func TestAccountUsageService_GetOpenAIUsage_DoesNotPromoteCodexExtraToRateLimit(t *testing.T) {
@@ -179,6 +365,7 @@ func TestAccountUsageService_GetOpenAIUsage_DoesNotPromoteCodexExtraToRateLimit(
 	}
 	svc := &AccountUsageService{accountRepo: repo}
 	account := &Account{
+		ID:       123,
 		Platform: PlatformOpenAI,
 		Type:     AccountTypeOAuth,
 		Extra: map[string]any{
@@ -294,6 +481,243 @@ func TestAccountUsageService_GetOpenAIUsage_RefreshFailureWithoutSnapshot(t *tes
 			t.Errorf("%s should keep local stats while marking quota unknown: %#v", name, window)
 		}
 	}
+}
+
+func TestAccountUsageService_GetOpenAIUsage_ReturnsActualUpdateMethod(t *testing.T) {
+	t.Parallel()
+
+	baseReset := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second).Format(time.RFC3339)
+	sevenDayReset := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second).Format(time.RFC3339)
+
+	makeAccount := func(extra map[string]any, credentials map[string]any) *Account {
+		return &Account{
+			ID:          321,
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeOAuth,
+			Credentials: credentials,
+			Extra:       extra,
+		}
+	}
+
+	makeExtra := func() map[string]any {
+		return map[string]any{
+			"codex_usage_updated_at": time.Now().UTC().Format(time.RFC3339),
+			"codex_5h_used_percent":  10.0,
+			"codex_5h_reset_at":      baseReset,
+			"codex_7d_used_percent":  20.0,
+			"codex_7d_reset_at":      sevenDayReset,
+		}
+	}
+
+	t.Run("wham with chatgpt account id reports usage", func(t *testing.T) {
+		svc := &AccountUsageService{
+			openAIProbeMethodReader: openAIUsageProbeMethodReaderStub{method: string(OpenAIUsageProbeMethodWham)},
+		}
+		usage, err := svc.getOpenAIUsage(context.Background(), makeAccount(makeExtra(), map[string]any{
+			"access_token":       "token",
+			"chatgpt_account_id": "acc_123",
+		}), false)
+		require.NoError(t, err)
+		require.Equal(t, "usage", usage.UpdateMethod)
+	})
+
+	t.Run("wham without workspace still reports usage", func(t *testing.T) {
+		svc := &AccountUsageService{
+			openAIProbeMethodReader: openAIUsageProbeMethodReaderStub{method: string(OpenAIUsageProbeMethodWham)},
+		}
+		usage, err := svc.getOpenAIUsage(context.Background(), makeAccount(makeExtra(), map[string]any{
+			"access_token": "token",
+		}), false)
+		require.NoError(t, err)
+		require.Equal(t, "usage", usage.UpdateMethod)
+	})
+
+	t.Run("global quota reads report usage regardless of legacy probe setting", func(t *testing.T) {
+		svc := &AccountUsageService{
+			openAIProbeMethodReader: openAIUsageProbeMethodReaderStub{method: string(OpenAIUsageProbeMethodResponses)},
+		}
+		usage, err := svc.getOpenAIUsage(context.Background(), makeAccount(makeExtra(), map[string]any{
+			"access_token":       "token",
+			"chatgpt_account_id": "acc_123",
+		}), false)
+		require.NoError(t, err)
+		require.Equal(t, "usage", usage.UpdateMethod)
+	})
+}
+
+func TestAccountUsageService_HandleOpenAIUsageProbeUnauthorizedMarksError(t *testing.T) {
+	t.Parallel()
+
+	repo := &accountUsageCodexProbeRepo{}
+	svc := &AccountUsageService{accountRepo: repo}
+	account := &Account{ID: 901, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive}
+	body := []byte(`{"error":{"code":"token_revoked","message":"revoked by upstream"}}`)
+
+	svc.handleOpenAIUsageProbeUnauthorized(context.Background(), account, body, nil)
+
+	require.Equal(t, int64(901), repo.errorID)
+	require.Equal(t, StatusError, account.Status)
+	require.Contains(t, repo.errorMessage, "revoked by upstream")
+	require.Equal(t, repo.errorMessage, account.ErrorMessage)
+}
+
+func TestBuildOpenAIUsageProbeUnauthorizedErrorIncludesUpstreamMessage(t *testing.T) {
+	t.Parallel()
+
+	err := buildOpenAIUsageProbeUnauthorizedError([]byte(`{"error":{"message":"session expired"}}`))
+	require.Error(t, err)
+	require.True(t, isOpenAIUsageProbeAuthError(err))
+	require.Contains(t, err.Error(), "session expired")
+}
+
+func TestBuildOpenAIUsageProbeForbiddenErrorIncludesUpstreamMessage(t *testing.T) {
+	t.Parallel()
+
+	err := buildOpenAIUsageProbeForbiddenError([]byte(`{"error":{"message":"workspace forbidden"}}`))
+	require.Error(t, err)
+	require.True(t, isOpenAIUsageProbeAuthError(err))
+	require.Contains(t, err.Error(), "workspace forbidden")
+}
+
+func TestBuildOpenAIUsageProbePaymentRequiredErrorIncludesUpstreamCode(t *testing.T) {
+	t.Parallel()
+
+	err := buildOpenAIUsageProbePaymentRequiredError([]byte(`{"code":"deactivated_workspace"}`))
+	require.Error(t, err)
+	require.True(t, errors.Is(err, errOpenAIUsageProbePaymentRequired))
+	require.True(t, isOpenAIUsageProbePaymentRequiredError(err))
+	require.Contains(t, err.Error(), "deactivated_workspace")
+}
+
+func TestAccountUsageService_HandleOpenAIUsageProbePaymentRequiredMarksError(t *testing.T) {
+	t.Parallel()
+
+	repo := &accountUsageCodexProbeRepo{}
+	svc := &AccountUsageService{accountRepo: repo}
+	account := &Account{ID: 903, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive}
+	body := []byte(`{"code":"deactivated_workspace"}`)
+
+	svc.handleOpenAIUsageProbePaymentRequired(context.Background(), account, body, nil)
+
+	require.Equal(t, int64(903), repo.errorID)
+	require.Equal(t, StatusError, account.Status)
+	require.Contains(t, repo.errorMessage, "Workspace deactivated (402)")
+	require.Equal(t, repo.errorMessage, account.ErrorMessage)
+}
+
+func TestAccountUsageService_HandleOpenAIUsageProbeUnauthorizedFallbackPreservesAuthMarker(t *testing.T) {
+	t.Parallel()
+
+	repo := &accountUsageCodexProbeRepo{}
+	svc := &AccountUsageService{accountRepo: repo}
+	account := &Account{ID: 902, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive}
+
+	svc.handleOpenAIUsageProbeUnauthorized(context.Background(), account, nil, fmt.Errorf("openai codex probe returned status 401"))
+
+	require.Equal(t, int64(902), repo.errorID)
+	require.Contains(t, repo.errorMessage, "Unauthorized (401)")
+}
+
+func TestAccountUsageService_GetUsage_ErrorAccountWithoutCacheReturnsEmptyUsage(t *testing.T) {
+	t.Parallel()
+
+	repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+		ID:           902,
+		Platform:     PlatformOpenAI,
+		Type:         AccountTypeOAuth,
+		Status:       StatusError,
+		ErrorMessage: "unauthenticated",
+	}}}}
+	svc := &AccountUsageService{accountRepo: repo}
+
+	usage, err := svc.GetUsage(context.Background(), 902, true)
+	require.NoError(t, err)
+	require.NotNil(t, usage)
+	require.Empty(t, usage.ErrorCode)
+	require.Empty(t, usage.Error)
+	require.Equal(t, "passive", usage.Source)
+	require.Nil(t, usage.UpdatedAt)
+	require.Nil(t, usage.FiveHour)
+	require.Nil(t, usage.SevenDay)
+	require.Zero(t, repo.errorID, "强制刷新异常账号也不应探测上游或写入错误")
+	require.Zero(t, repo.clearErrorCalls, "无缓存时返回默认用量，不应清理账号错误状态")
+	require.Equal(t, StatusError, repo.accounts[0].Status)
+	require.Equal(t, "unauthenticated", repo.accounts[0].ErrorMessage)
+}
+
+func TestAccountUsageService_GetUsage_ErrorAccountReturnsSnapshotWithoutClearingError(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+		ID:           903,
+		Platform:     PlatformOpenAI,
+		Type:         AccountTypeOAuth,
+		Status:       StatusError,
+		ErrorMessage: "unauthenticated",
+		Extra: map[string]any{
+			"openai_oauth_responses_websockets_v2_enabled": true,
+			"codex_usage_updated_at":                       now.Format(time.RFC3339),
+			"codex_5h_used_percent":                        12.0,
+			"codex_5h_reset_at":                            now.Add(2 * time.Hour).Format(time.RFC3339),
+			"codex_7d_used_percent":                        34.0,
+			"codex_7d_reset_at":                            now.Add(24 * time.Hour).Format(time.RFC3339),
+		},
+	}}}}
+	svc := &AccountUsageService{accountRepo: repo}
+
+	usage, err := svc.GetUsage(context.Background(), 903, false)
+	require.NoError(t, err)
+	require.NotNil(t, usage)
+	require.Empty(t, usage.ErrorCode)
+	require.Empty(t, usage.Error)
+	require.NotNil(t, usage.FiveHour)
+	require.NotNil(t, usage.SevenDay)
+	require.Equal(t, 12.0, usage.FiveHour.Utilization)
+	require.Equal(t, 34.0, usage.SevenDay.Utilization)
+	require.Zero(t, repo.clearErrorCalls)
+	require.Zero(t, repo.errorID)
+	require.Equal(t, StatusError, repo.accounts[0].Status)
+	require.Equal(t, "unauthenticated", repo.accounts[0].ErrorMessage)
+}
+
+func TestAccountUsageService_GetUsage_OpenAIForbiddenStatusReturnsSnapshot(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+		ID:           904,
+		Platform:     PlatformOpenAI,
+		Type:         AccountTypeOAuth,
+		Status:       StatusError,
+		ErrorMessage: "Access forbidden (403): workspace forbidden",
+		Extra: map[string]any{
+			"openai_oauth_responses_websockets_v2_enabled": true,
+			"codex_usage_updated_at":                       now.Format(time.RFC3339),
+			"codex_5h_used_percent":                        12.0,
+			"codex_5h_reset_at":                            now.Add(2 * time.Hour).Format(time.RFC3339),
+			"codex_7d_used_percent":                        34.0,
+			"codex_7d_reset_at":                            now.Add(24 * time.Hour).Format(time.RFC3339),
+		},
+	}}}}
+	svc := &AccountUsageService{accountRepo: repo}
+
+	usage, err := svc.GetUsage(context.Background(), 904, false)
+	require.NoError(t, err)
+	require.NotNil(t, usage)
+	require.False(t, usage.IsForbidden)
+	require.Empty(t, usage.ErrorCode)
+	require.Empty(t, usage.Error)
+	require.False(t, usage.NeedsReauth)
+	require.Empty(t, usage.ForbiddenReason)
+	require.NotNil(t, usage.FiveHour)
+	require.NotNil(t, usage.SevenDay)
+	require.Equal(t, 12.0, usage.FiveHour.Utilization)
+	require.Equal(t, 34.0, usage.SevenDay.Utilization)
+	require.Zero(t, repo.clearErrorCalls)
+	require.Zero(t, repo.errorID)
+	require.Equal(t, StatusError, repo.accounts[0].Status)
+	require.Equal(t, "Access forbidden (403): workspace forbidden", repo.accounts[0].ErrorMessage)
 }
 
 func TestAccountUsageService_GetUsage_OpenAIPaymentRequiredStatusReturnsSnapshot(t *testing.T) {

@@ -158,11 +158,12 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	// 先记录首发 wire body；如果后面进入 400 retry，retry 会基于未签名的逻辑 body 重新构建。
 	acceptedWireBody := wireBody
 
-	// 获取代理URL（自定义 base URL 模式下，proxy 通过 buildCustomRelayURL 作为查询参数传递）
+	// 自定义 base URL 模式下，proxy 通过 buildCustomRelayURL 作为查询参数传递。
 	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		if !account.IsCustomBaseURLEnabled() || account.GetCustomBaseURL() == "" {
-			proxyURL = account.Proxy.URL()
+	if !account.IsCustomBaseURLEnabled() || account.GetCustomBaseURL() == "" {
+		proxyURL, err = s.ResolveAccountProxyURL(ctx, account, upstreamReq.URL.String())
+		if err != nil {
+			return fmt.Errorf("resolve proxy: %w", err)
 		}
 	}
 
@@ -288,9 +289,9 @@ func (s *GatewayService) forwardCountTokensAnthropicAPIKeyPassthrough(ctx contex
 		return err
 	}
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := s.ResolveAccountProxyURL(ctx, account, upstreamReq.URL.String())
+	if err != nil {
+		return fmt.Errorf("resolve proxy: %w", err)
 	}
 
 	resp, err := s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
@@ -486,7 +487,10 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 		if err != nil {
 			return nil, nil, err
 		}
-		targetURL = s.buildCustomRelayURL(validatedURL, "/v1/messages/count_tokens", account)
+		targetURL, err = s.buildCustomRelayURL(ctx, validatedURL, "/v1/messages/count_tokens", account)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	clientHeaders := http.Header{}

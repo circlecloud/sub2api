@@ -540,14 +540,34 @@ func NewOpenAIGatewayService(
 	grokTokenProvider *GrokTokenProvider,
 	resolver *ModelPricingResolver,
 	channelService *ChannelService,
-	balanceNotifyService *BalanceNotifyService,
-	settingService *SettingService,
-	userPlatformQuotaRepo UserPlatformQuotaRepository,
+	optionalDeps ...any,
 ) *OpenAIGatewayService {
 	// enforceCodexIdentityHeaders 是 HTTP / 透传 / WS / 探针 等出站路径共用的纯函数收口点，
 	// 拿不到配置，故在此发布进程级开关快照。配置取反义，零值即「强制统一出口开启」。
 	if cfg != nil {
 		SetCodexIdentityEnforcementEnabled(!cfg.Gateway.DisableCodexIdentityEnforcement)
+	}
+	var proxyRepo ProxyRepository
+	var proxyProber ProxyExitInfoProber
+	var balanceNotifyService *BalanceNotifyService
+	var settingService *SettingService
+	var userPlatformQuotaRepo UserPlatformQuotaRepository
+	var proxyResolver *ProxyResolver
+	for _, dep := range optionalDeps {
+		switch v := dep.(type) {
+		case ProxyRepository:
+			proxyRepo = v
+		case ProxyExitInfoProber:
+			proxyProber = v
+		case *BalanceNotifyService:
+			balanceNotifyService = v
+		case *SettingService:
+			settingService = v
+		case UserPlatformQuotaRepository:
+			userPlatformQuotaRepo = v
+		case *ProxyResolver:
+			proxyResolver = v
+		}
 	}
 	svc := &OpenAIGatewayService{
 		accountRepo:         accountRepo,
@@ -555,6 +575,9 @@ func NewOpenAIGatewayService(
 		usageBillingRepo:    usageBillingRepo,
 		userRepo:            userRepo,
 		userSubRepo:         userSubRepo,
+		proxyRepo:           proxyRepo,
+		proxyProber:         proxyProber,
+		proxyResolver:       proxyResolver,
 		cache:               cache,
 		cfg:                 cfg,
 		codexDetector:       NewOpenAICodexClientRestrictionDetector(cfg),
@@ -595,6 +618,22 @@ func NewOpenAIGatewayService(
 	}
 	svc.logOpenAIWSModeBootstrap()
 	return svc
+}
+
+func (s *OpenAIGatewayService) ReportProxyPoolUpstreamStatus(ctx context.Context, account *Account, statusCode int) {
+	if s != nil && s.proxyResolver != nil {
+		s.proxyResolver.ReportUpstreamStatusForContext(ctx, account, "", statusCode)
+	}
+}
+
+func (s *OpenAIGatewayService) ResolveAccountProxyURL(ctx context.Context, account *Account, targetURL string) (string, error) {
+	if s != nil && account != nil && account.IsOpenAISiwc() {
+		return resolveSIWCProxyURL(ctx, s.proxyResolver, account, targetURL)
+	}
+	if s == nil {
+		return ResolveAccountProxyURL(ctx, nil, account, targetURL)
+	}
+	return ResolveAccountProxyURL(ctx, s.proxyResolver, account, targetURL)
 }
 
 // ResolveChannelMapping 解析渠道级模型映射（代理到 ChannelService）

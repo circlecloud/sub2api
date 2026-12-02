@@ -45,8 +45,13 @@ func TestOpenAI429FastPath_KeepsOAuthAccountSchedulableDuringRetryWindow(t *test
 	setupTokenAccount := &Account{ID: 44, Platform: PlatformOpenAI, Type: AccountTypeSetupToken}
 	grokOAuthAccount := &Account{ID: 45, Platform: PlatformGrok, Type: AccountTypeOAuth}
 
-	shouldDisable := svc.handleOpenAIAccountUpstreamError(context.Background(), account, http.StatusTooManyRequests, http.Header{}, nil)
-	apiKeyShouldDisable := svc.handleOpenAIAccountUpstreamError(context.Background(), apiKeyAccount, http.StatusTooManyRequests, http.Header{}, nil)
+	shouldDisable := svc.handleOpenAIAccountUpstreamError(
+		context.Background(),
+		account,
+		http.StatusTooManyRequests,
+		http.Header{},
+		[]byte(`{"error":{"type":"rate_limit_error","message":"slow down"}}`),
+	)
 
 	require.False(t, shouldDisable)
 	require.False(t, apiKeyShouldDisable)
@@ -59,6 +64,55 @@ func TestOpenAI429FastPath_KeepsOAuthAccountSchedulableDuringRetryWindow(t *test
 	require.False(t, svc.shouldRetryOpenAIOAuth429OnSameAccount(grokOAuthAccount, http.StatusTooManyRequests, false))
 	require.WithinDuration(t, time.Now().Add(openAIOAuth429RetryWindow), svc.openAIOAuth429RetryDeadline(account), time.Second)
 	require.WithinDuration(t, time.Now().Add(openAIOAuth429RetryWindow), svc.openAIOAuth429RetryDeadline(setupTokenAccount), time.Second)
+}
+
+func TestOpenAI429FastPath_ProxyPoolSwitchSkipsAccountRateLimitSideEffects(t *testing.T) {
+	tests := []struct {
+		name        string
+		accountType string
+		credentials map[string]any
+	}{
+		{name: "api_key", accountType: AccountTypeAPIKey, credentials: map[string]any{"api_key": "sk-proxy-pool"}},
+		{name: "personal_access_token", accountType: AccountTypeOAuth, credentials: map[string]any{
+			"access_token":       "at-proxy-pool",
+			"auth_mode":          OpenAIAuthModePersonalAccessToken,
+			"chatgpt_account_id": "chatgpt-proxy-pool",
+		}},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &rateLimit429AccountRepoStub{}
+			rateLimitService := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+			svc := &OpenAIGatewayService{rateLimitService: rateLimitService}
+			rateLimitService.SetAccountRuntimeBlocker(svc)
+			account := &Account{
+				ID:       int64(50 + i),
+				Platform: PlatformOpenAI,
+				Type:     tt.accountType,
+				Proxy: &Proxy{
+					ID:                    int64(70 + i),
+					Protocol:              ProxyProtocolPool,
+					PoolSwitchOnStatus:    true,
+					PoolSwitchStatusCodes: []int{http.StatusTooManyRequests},
+				},
+				Credentials: tt.credentials,
+			}
+			require.True(t, ShouldRetryProxyPoolSwitchFailover(account, http.StatusTooManyRequests))
+
+			shouldDisable := svc.handleOpenAIAccountUpstreamError(
+				context.Background(),
+				account,
+				http.StatusTooManyRequests,
+				http.Header{},
+				[]byte(`{"error":{"type":"rate_limit_error","message":"proxy member rate limited"}}`),
+			)
+
+			require.False(t, shouldDisable)
+			require.Zero(t, repo.rateLimitCalls)
+			require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+		})
+	}
 }
 
 func TestOpenAI429FastPath_BlocksOAuthOnlyAfterRetryWindow(t *testing.T) {

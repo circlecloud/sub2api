@@ -12,10 +12,13 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
 
+const openAIOAuthTokenEndpoint = "https://auth.openai.com/oauth/token"
+
 // OpenAIOAuthService handles OpenAI OAuth authentication flows
 type OpenAIOAuthService struct {
 	sessionStore         *openai.SessionStore
 	proxyRepo            ProxyRepository
+	proxyResolver        *ProxyResolver
 	oauthClient          OpenAIOAuthClient
 	privacyClientFactory PrivacyClientFactory // 用于调用 chatgpt.com/backend-api（ImpersonateChrome）
 }
@@ -33,6 +36,21 @@ func NewOpenAIOAuthService(proxyRepo ProxyRepository, oauthClient OpenAIOAuthCli
 // 用于调用 chatgpt.com/backend-api 获取账号信息（plan_type 等）。
 func (s *OpenAIOAuthService) SetPrivacyClientFactory(factory PrivacyClientFactory) {
 	s.privacyClientFactory = factory
+}
+
+func (s *OpenAIOAuthService) SetProxyResolver(resolver *ProxyResolver) {
+	s.proxyResolver = resolver
+}
+
+func (s *OpenAIOAuthService) ResolveProxyIDURL(ctx context.Context, proxyID *int64, targetURL string) (string, error) {
+	if proxyID == nil || s == nil || s.proxyRepo == nil {
+		return "", nil
+	}
+	proxy, err := s.proxyRepo.GetByID(ctx, *proxyID)
+	if err != nil || proxy == nil {
+		return "", err
+	}
+	return ResolveAccountProxyURL(ctx, s.proxyResolver, &Account{ProxyID: proxyID, Proxy: proxy}, targetURL)
 }
 
 // OpenAIAuthURLResult contains the authorization URL and session info
@@ -344,12 +362,21 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_ACCOUNT_TYPE", "account is not an OAuth account")
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil && s.proxyRepo != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *account.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
+	proxyAccount := account
+	if account.ProxyID != nil && account.Proxy == nil && s.proxyRepo != nil {
+		proxy, proxyErr := s.proxyRepo.GetByID(ctx, *account.ProxyID)
+		if proxyErr != nil {
+			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_OAUTH_PROXY_NOT_AVAILABLE", "load proxy: %v", proxyErr)
 		}
+		if proxy != nil {
+			accountCopy := *account
+			accountCopy.Proxy = proxy
+			proxyAccount = &accountCopy
+		}
+	}
+	proxyURL, proxyErr := ResolveAccountProxyURL(ctx, s.proxyResolver, proxyAccount, openAIOAuthTokenEndpoint)
+	if proxyErr != nil {
+		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_OAUTH_PROXY_NOT_AVAILABLE", "resolve proxy: %v", proxyErr)
 	}
 
 	accessToken := account.GetCredential("access_token")

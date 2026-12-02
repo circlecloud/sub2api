@@ -119,10 +119,9 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 		return nil, err
 	}
 
-	// 代理 URL
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := s.ResolveAccountProxyURL(ctx, account, resolveAntigravityForwardBaseURL(account))
+	if err != nil {
+		return nil, fmt.Errorf("resolve proxy: %w", err)
 	}
 
 	// Antigravity 上游要求必须包含身份提示词，注入到请求中

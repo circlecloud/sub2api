@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"io"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -99,6 +100,175 @@ func TestBackupRecovery_RestoreRejectsRemovedArchive(t *testing.T) {
 	require.Nil(t, saved)
 	require.ErrorIs(t, err, ErrBackupNotFound, "restore must not start against a deleted archive")
 	require.ErrorIs(t, getErr, ErrBackupNotFound, "cleanup-deleted archive must not be resurrected")
+}
+
+type backupBlockingRestoreDumper struct {
+	mockDumper
+	entered chan struct{}
+	resume  chan struct{}
+}
+
+func (d *backupBlockingRestoreDumper) Restore(ctx context.Context, data io.Reader) error {
+	close(d.entered)
+	select {
+	case <-d.resume:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return d.mockDumper.Restore(ctx, data)
+}
+
+func TestBackupRecovery_SynchronousRestoreProtectsFromPeerDeletion(t *testing.T) {
+	ctx := context.Background()
+	repo := newMockSettingRepo()
+	seedS3Config(t, repo)
+	store := newMockObjectStore()
+	dumper := &backupBlockingRestoreDumper{entered: make(chan struct{}), resume: make(chan struct{})}
+	svc := newTestBackupService(repo, dumper, store)
+	peer := newTestBackupService(repo, &mockDumper{}, store)
+	cache := &fakeLeaderLockCache{}
+	svc.SetLeaderLock(cache, nil)
+	peer.SetLeaderLock(cache, nil)
+	record := archiveRecord("sync-restore", time.Now().AddDate(-1, 0, 0).Format(time.RFC3339))
+	record.S3Key = record.ID
+	store.objects[record.ID] = gzipBackupBytes(t, []byte("restore payload"))
+	require.NoError(t, svc.saveRecord(ctx, record))
+	done := make(chan error, 1)
+	go func() { done <- svc.RestoreBackup(ctx, record.ID) }()
+	select {
+	case <-dumper.entered:
+	case <-time.After(5 * time.Second):
+		close(dumper.resume)
+		t.Fatal("restore did not enter dumper")
+	}
+	deleteErr := peer.DeleteBackup(ctx, record.ID)
+	cleanupErr := peer.cleanupOldBackups(ctx, archiveSchedule(1))
+	_, reserveErr := peer.beginBackupRestore(ctx, record.ID)
+	close(dumper.resume)
+	require.NoError(t, <-done)
+	require.ErrorIs(t, deleteErr, ErrRestoreInProgress)
+	require.NoError(t, cleanupErr)
+	require.ErrorIs(t, reserveErr, ErrRestoreInProgress)
+	saved, err := peer.GetBackupRecord(ctx, record.ID)
+	require.NoError(t, err)
+	require.Equal(t, "completed", saved.RestoreStatus)
+	require.NotEmpty(t, saved.RestoredAt)
+	require.Equal(t, []byte("restore payload"), dumper.restored)
+	require.Contains(t, store.objects, record.ID)
+	require.Empty(t, store.deletedKeys)
+}
+
+type backupFailNthRecordWriteRepo struct {
+	*mockSettingRepo
+	writes int
+	failAt int
+}
+
+func (r *backupFailNthRecordWriteRepo) Set(ctx context.Context, key, value string) error {
+	if key == settingKeyBackupRecords {
+		r.writes++
+		if r.writes == r.failAt {
+			return context.DeadlineExceeded
+		}
+	}
+	return r.mockSettingRepo.Set(ctx, key, value)
+}
+
+func TestBackupRecovery_DeletionWritesFailClosedAndRemainRetryable(t *testing.T) {
+	for _, mode := range []struct {
+		name    string
+		archive bool
+		cleanup bool
+	}{
+		{"manual", false, false},
+		{"manual-archive", true, false},
+		{"cleanup", false, true},
+		{"cleanup-archive", true, true},
+	} {
+		for _, failure := range []struct {
+			name string
+			at   int
+		}{{"intent", 1}, {"final", 2}} {
+			t.Run(mode.name+"/"+failure.name, func(t *testing.T) {
+				ctx := context.Background()
+				repo := newMockSettingRepo()
+				seedS3Config(t, repo)
+				store := newMockObjectStore()
+				svc := newTestBackupService(repo, &mockDumper{}, store)
+				record := archiveRecord("old", time.Now().AddDate(-1, 0, 0).Format(time.RFC3339))
+				record.S3Key = "old-object"
+				record.Parts = []BackupPart{{Index: 1, S3Key: "old-part", SizeBytes: 3}}
+				if mode.archive {
+					record.MonthlyArchive = &BackupMonthlyArchive{RetainCount: 1}
+				}
+				for _, key := range backupObjectKeys(record) {
+					store.objects[key] = []byte("old")
+				}
+				require.NoError(t, svc.saveRecord(ctx, record))
+				newest := archiveRecord("new", time.Now().Format(time.RFC3339))
+				if mode.archive {
+					newest.MonthlyArchive = &BackupMonthlyArchive{RetainCount: 1}
+				}
+				require.NoError(t, svc.saveRecord(ctx, newest))
+				permanent := archiveRecord("permanent", record.StartedAt)
+				permanent.MonthlyArchive = &BackupMonthlyArchive{}
+				permanent.S3Key = "permanent-object"
+				store.objects[permanent.S3Key] = []byte("permanent")
+				require.NoError(t, svc.saveRecord(ctx, permanent))
+				before := repo.data[settingKeyBackupRecords]
+				failing := &backupFailNthRecordWriteRepo{mockSettingRepo: repo, failAt: failure.at}
+				svc.settingRepo = failing
+				operation := func(service *BackupService) error {
+					if mode.cleanup {
+						return service.cleanupOldBackups(ctx, &BackupScheduleConfig{RetainCount: 1})
+					}
+					if mode.archive {
+						return service.DeleteArchivedBackup(ctx, record.ID)
+					}
+					return service.DeleteBackup(ctx, record.ID)
+				}
+				require.ErrorIs(t, operation(svc), context.DeadlineExceeded)
+				saved, err := svc.GetBackupRecord(ctx, record.ID)
+				require.NoError(t, err)
+				require.Equal(t, record.S3Key, saved.S3Key)
+				require.Equal(t, record.Parts, saved.Parts)
+				require.Equal(t, record.MonthlyArchive, saved.MonthlyArchive)
+				if failure.at == 1 {
+					require.Equal(t, before, repo.data[settingKeyBackupRecords])
+					require.Empty(t, store.deletedKeys)
+					for _, key := range backupObjectKeys(record) {
+						require.Contains(t, store.objects, key)
+					}
+				} else {
+					require.Equal(t, "failed", saved.Status)
+					require.Equal(t, backupDeletionPendingProgress, saved.Progress)
+					for _, key := range backupObjectKeys(record) {
+						require.NotContains(t, store.objects, key)
+					}
+					_, err = svc.beginBackupRestore(ctx, record.ID)
+					require.Error(t, err)
+					_, err = svc.GetBackupDownloadURL(ctx, record.ID)
+					require.Error(t, err)
+					require.Error(t, svc.saveRecordWithArchive(ctx, record, archiveSchedule(1)))
+					staleRestore := *record
+					staleRestore.RestoreStatus = "completed"
+					require.Error(t, svc.saveRestoreRecord(ctx, &staleRestore))
+				}
+				// Retry from a fresh instance; a committed intent survives policy changes.
+				restarted := newTestBackupService(repo, &mockDumper{}, store)
+				if failure.at == 2 && mode.cleanup {
+					require.NoError(t, restarted.cleanupOldBackups(ctx, &BackupScheduleConfig{}))
+				} else {
+					require.NoError(t, operation(restarted))
+				}
+				_, err = restarted.GetBackupRecord(ctx, record.ID)
+				require.ErrorIs(t, err, ErrBackupNotFound)
+				_, err = restarted.GetBackupRecord(ctx, permanent.ID)
+				require.NoError(t, err)
+				require.Contains(t, store.objects, permanent.S3Key)
+			})
+		}
+	}
 }
 
 type backupFailRecordWriteRepo struct{ *mockSettingRepo }

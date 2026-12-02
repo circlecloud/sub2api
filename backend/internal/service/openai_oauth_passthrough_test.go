@@ -1212,8 +1212,10 @@ func TestOpenAIGatewayService_OAuthPassthrough_ResponseHeadersAllowXCodex(t *tes
 	upstream := &httpUpstreamRecorder{resp: resp}
 
 	svc := &OpenAIGatewayService{
-		cfg:          &config.Config{Gateway: config.GatewayConfig{ForceCodexCLI: false}},
-		httpUpstream: upstream,
+		accountRepo:           repo,
+		cfg:                   &config.Config{Gateway: config.GatewayConfig{ForceCodexCLI: false}},
+		httpUpstream:          upstream,
+		codexSnapshotThrottle: newAccountWriteThrottle(0),
 	}
 
 	account := &Account{
@@ -1229,11 +1231,22 @@ func TestOpenAIGatewayService_OAuthPassthrough_ResponseHeadersAllowXCodex(t *tes
 		RateMultiplier: f64p(1),
 	}
 
-	_, err := svc.Forward(context.Background(), c, account, originalBody)
+	result, err := svc.Forward(context.Background(), c, account, originalBody)
 	require.NoError(t, err)
+	require.NotNil(t, result)
 
 	require.Equal(t, "12", rec.Header().Get("x-codex-primary-used-percent"))
 	require.Equal(t, "34", rec.Header().Get("x-codex-secondary-used-percent"))
+	require.Equal(t, "12", result.ResponseHeaders.Get("x-codex-primary-used-percent"))
+	require.Equal(t, "34", result.ResponseHeaders.Get("x-codex-secondary-used-percent"))
+
+	select {
+	case updates := <-repo.updateExtraCalls:
+		require.Equal(t, 12.0, updates["codex_5h_used_percent"])
+		require.Equal(t, 34.0, updates["codex_7d_used_percent"])
+	case <-time.After(2 * time.Second):
+		t.Fatal("SSE passthrough should persist codex usage snapshot")
+	}
 }
 
 func TestOpenAIGatewayService_OAuthPassthrough_UpstreamErrorIncludesPassthroughFlag(t *testing.T) {
@@ -2400,8 +2413,10 @@ func TestOpenAIGatewayService_CodexCLIOnly_AllowOfficialClientFamilies(t *testin
 				Body:       io.NopCloser(strings.NewReader("data: [DONE]\n\n")),
 			}
 			upstream := &httpUpstreamRecorder{resp: resp}
+			repo := &snapshotUpdateAccountRepo{updateExtraCalls: make(chan map[string]any, 1)}
 
 			svc := &OpenAIGatewayService{
+				accountRepo:  repo,
 				cfg:          &config.Config{Gateway: config.GatewayConfig{ForceCodexCLI: false}},
 				httpUpstream: upstream,
 			}

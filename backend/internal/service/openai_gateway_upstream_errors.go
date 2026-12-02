@@ -737,8 +737,9 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		reqModel = canonicalOpenAIAccountSchedulingModel(account, reqModel)
 	}
 	shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, reqModel)
+	retryableOnSameAccount := !shouldDisable && ShouldRetryFailoverOnSameAccount(account, resp.StatusCode)
 	kind := "http_error"
-	if shouldDisable {
+	if shouldDisable || retryableOnSameAccount {
 		kind = "failover"
 	}
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -753,12 +754,12 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		Message:            upstreamMsg,
 		Detail:             upstreamDetail,
 	})
-	if shouldDisable {
+	if shouldDisable || retryableOnSameAccount {
 		return nil, &UpstreamFailoverError{
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           body,
 			ResponseHeaders:        resp.Header.Clone(),
-			RetryableOnSameAccount: false,
+			RetryableOnSameAccount: retryableOnSameAccount,
 		}
 	}
 
@@ -941,8 +942,9 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	shouldDisable := s.handleOpenAIAccountUpstreamError(
 		c.Request.Context(), account, resp.StatusCode, resp.Header, body, modelForCooldown,
 	)
+	retryableOnSameAccount := !shouldDisable && ShouldRetryFailoverOnSameAccount(account, resp.StatusCode)
 	kind := "http_error"
-	if shouldDisable {
+	if shouldDisable || retryableOnSameAccount {
 		kind = "failover"
 	}
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -957,12 +959,12 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		Message:            upstreamMsg,
 		Detail:             upstreamDetail,
 	})
-	if shouldDisable {
+	if shouldDisable || retryableOnSameAccount {
 		return nil, &UpstreamFailoverError{
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           body,
 			ResponseHeaders:        resp.Header.Clone(),
-			RetryableOnSameAccount: false,
+			RetryableOnSameAccount: retryableOnSameAccount,
 		}
 	}
 

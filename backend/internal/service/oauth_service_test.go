@@ -562,6 +562,14 @@ func TestOAuthService_RefreshAccountToken_WithProxy(t *testing.T) {
 		Platform: PlatformAnthropic,
 		Type:     AccountTypeOAuth,
 		ProxyID:  &proxyID,
+		Proxy: &Proxy{
+			ID:       proxyID,
+			Protocol: "socks5",
+			Host:     "socks.example.com",
+			Port:     1080,
+			Username: "user",
+			Password: "pass",
+		},
 		Credentials: map[string]any{
 			"refresh_token": "rt-with-proxy",
 		},

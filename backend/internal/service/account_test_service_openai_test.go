@@ -69,8 +69,11 @@ type openAIAccountTestRepo struct {
 	rateLimitedID      int64
 	rateLimitedAt      *time.Time
 	clearedErrorID     int64
-	setErrorID         int64
-	setErrorMsg        string
+	errorID            int64
+	errorMessage       string
+	tempUnschedID      int64
+	tempUnschedUntil   *time.Time
+	tempUnschedReason  string
 }
 
 func (r *openAIAccountTestRepo) UpdateExtra(_ context.Context, _ int64, updates map[string]any) error {
@@ -96,9 +99,77 @@ func (r *openAIAccountTestRepo) ClearError(_ context.Context, id int64) error {
 }
 
 func (r *openAIAccountTestRepo) SetError(_ context.Context, id int64, errorMsg string) error {
-	r.setErrorID = id
-	r.setErrorMsg = errorMsg
+	r.errorID = id
+	r.errorMessage = errorMsg
 	return nil
+}
+
+func (r *openAIAccountTestRepo) SetTempUnschedulable(_ context.Context, id int64, until time.Time, reason string) error {
+	r.tempUnschedID = id
+	r.tempUnschedUntil = &until
+	r.tempUnschedReason = reason
+	return nil
+}
+
+func TestProbeOpenAIAPIKeyResponsesSupport_ForceResponsesSkipsRequestAndPreservesMarker(t *testing.T) {
+	account := &Account{
+		ID:       901,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":  "sk-test",
+			"base_url": "https://api.openai.com",
+		},
+		Extra: map[string]any{
+			openai_compat.ExtraKeyResponsesMode:      string(openai_compat.ResponsesSupportModeForceResponses),
+			openai_compat.ExtraKeyResponsesSupported: false,
+		},
+	}
+	repo := &openAIAccountTestRepo{mockAccountRepoForGemini: mockAccountRepoForGemini{
+		accountsByID: map[int64]*Account{account.ID: account},
+	}}
+	upstream := &queuedHTTPUpstream{}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream}
+
+	svc.ProbeOpenAIAPIKeyResponsesSupport(context.Background(), account.ID)
+
+	require.Empty(t, upstream.requests, "force_responses must not send probe_ping upstream")
+	require.Nil(t, repo.updatedExtra, "force_responses must not rewrite the persisted probe marker")
+	require.Equal(t, false, account.Extra[openai_compat.ExtraKeyResponsesSupported])
+}
+
+func TestProbeOpenAIAPIKeyResponsesSupport_AutoStillProbesAndPersistsMarker(t *testing.T) {
+	account := &Account{
+		ID:       902,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":  "sk-test",
+			"base_url": "https://api.openai.com",
+		},
+		Extra: map[string]any{
+			openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeAuto),
+		},
+	}
+	repo := &openAIAccountTestRepo{mockAccountRepoForGemini: mockAccountRepoForGemini{
+		accountsByID: map[int64]*Account{account.ID: account},
+	}}
+	upstream := &queuedHTTPUpstream{responses: []*http.Response{
+		newJSONResponse(http.StatusOK, `{"output":[{"type":"function_call","name":"probe_ping"}]}`),
+	}}
+	svc := &AccountTestService{
+		accountRepo:  repo,
+		httpUpstream: upstream,
+		cfg: &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{
+			Enabled: false,
+		}}},
+	}
+
+	svc.ProbeOpenAIAPIKeyResponsesSupport(context.Background(), account.ID)
+
+	require.Len(t, upstream.requests, 1)
+	require.Contains(t, string(upstream.requestBodies[0]), `"name":"probe_ping"`)
+	require.Equal(t, map[string]any{openai_compat.ExtraKeyResponsesSupported: true}, repo.updatedExtra)
 }
 
 func TestAccountTestService_OpenAISuccessPersistsSnapshotFromHeaders(t *testing.T) {
@@ -383,12 +454,17 @@ func TestAccountTestService_OpenAI429PersistsSnapshotAndRateLimitState(t *testin
 	require.Error(t, err)
 	require.NotEmpty(t, repo.updatedExtra)
 	require.Equal(t, 100.0, repo.updatedExtra["codex_5h_used_percent"])
-	require.Equal(t, account.ID, repo.rateLimitedID)
+	require.Equal(t, int64(88), repo.rateLimitedID)
 	require.NotNil(t, repo.rateLimitedAt)
-	require.Equal(t, account.ID, repo.clearedErrorID)
+	require.Equal(t, int64(88), repo.clearedErrorID)
+	require.NotNil(t, account.RateLimitResetAt)
 	require.Equal(t, StatusActive, account.Status)
 	require.Empty(t, account.ErrorMessage)
-	require.NotNil(t, account.RateLimitResetAt)
+	require.Zero(t, repo.errorID)
+	require.Zero(t, repo.tempUnschedID)
+	if account.RateLimitResetAt != nil && repo.rateLimitedAt != nil {
+		require.WithinDuration(t, *repo.rateLimitedAt, *account.RateLimitResetAt, time.Second)
+	}
 }
 
 func TestAccountTestService_OpenAI429BodyOnlyPersistsRateLimitAndClearsStaleError(t *testing.T) {
@@ -504,31 +580,192 @@ func TestAccountTestService_OpenAI429WithoutResetSignalDoesNotMutateRuntimeState
 	require.Nil(t, account.RateLimitResetAt)
 }
 
-func TestAccountTestService_OpenAI401SetsPermanentErrorOnly(t *testing.T) {
+func TestAccountTestService_OpenAI401TokenRevokedMarksError(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx, _ := newTestContext()
 
-	resp := newJSONResponse(http.StatusUnauthorized, `{"error":"bad token"}`)
+	resp := newJSONResponse(http.StatusUnauthorized, `{"error":{"code":"token_revoked","message":"revoked by upstream"}}`)
 
 	repo := &openAIAccountTestRepo{}
 	upstream := &queuedHTTPUpstream{responses: []*http.Response{resp}}
 	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream}
 	account := &Account{
-		ID:          80,
+		ID:          77,
 		Platform:    PlatformOpenAI,
 		Type:        AccountTypeOAuth,
-		Status:      StatusActive,
 		Concurrency: 1,
 		Credentials: map[string]any{"access_token": "test-token"},
 	}
 
 	err := svc.testOpenAIAccountConnection(ctx, account, "gpt-5.4", "", "")
 	require.Error(t, err)
-	require.Equal(t, account.ID, repo.setErrorID)
-	require.Contains(t, repo.setErrorMsg, "Authentication failed (401)")
+	require.Equal(t, int64(77), repo.errorID)
+	require.Equal(t, "Token revoked (401): account authentication permanently revoked", repo.errorMessage)
+	require.Zero(t, repo.tempUnschedID)
 	require.Zero(t, repo.rateLimitedID)
-	require.Zero(t, repo.clearedErrorID)
-	require.Nil(t, account.RateLimitResetAt)
+}
+
+func TestAccountTestService_OpenAI401CodeFormats(t *testing.T) {
+	const revoked = "Token revoked (401): account authentication permanently revoked"
+	const deactivated = "Account deactivated (401): account has been deactivated"
+	for _, tc := range []struct {
+		name, platform, body, wantError string
+	}{
+		{"flat revoked", PlatformOpenAI, `{"code":"token_revoked"}`, revoked},
+		{"flat invalidated", PlatformOpenAI, `{"code":"token_invalidated"}`, revoked},
+		{"flat deactivated", PlatformOpenAI, `{"code":"account_deactivated"}`, deactivated},
+		{"nested wins", PlatformOpenAI, `{"error":{"code":"account_deactivated"},"code":"token_revoked"}`, deactivated},
+		{"detail wins", PlatformOpenAI, `{"detail":{"code":"account_deactivated"},"code":"token_revoked"}`, deactivated},
+		{"embedded wins", PlatformOpenAI, `{"error":{"message":"{\"error\":{\"code\":\"account_deactivated\"}}"},"code":"token_revoked"}`, deactivated},
+		{"nested generic wins", PlatformOpenAI, `{"error":{"code":"invalid_request_error"},"code":"token_revoked"}`, ""},
+		{"object ignored", PlatformOpenAI, `{"code":{"private":"token_revoked"}}`, ""},
+		{"array ignored", PlatformOpenAI, `{"code":["token_revoked"]}`, ""},
+		{"boolean ignored", PlatformOpenAI, `{"code":true}`, ""},
+		{"numeric ordinary code", PlatformOpenAI, `{"code":401}`, ""},
+		{"DeepSeek flat stays generic", PlatformDeepseek, `{"code":"token_revoked"}`, "Authentication failed (401): invalid or expired credentials"},
+		{"DeepSeek nested stays structured", PlatformDeepseek, `{"error":{"code":"token_revoked"}}`, revoked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, recorder := newTestContext()
+			repo := &openAIAccountTestRepo{}
+			upstream := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(http.StatusUnauthorized, tc.body)}}
+			svc := &AccountTestService{
+				accountRepo:  repo,
+				httpUpstream: upstream,
+				cfg:          &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}}},
+			}
+			account := &Account{
+				ID: 77, Platform: tc.platform, Type: AccountTypeOAuth, Concurrency: 1,
+				Credentials: map[string]any{"access_token": "test-token"},
+			}
+			if tc.platform == PlatformDeepseek {
+				account.Type = AccountTypeAPIKey
+				account.Credentials = map[string]any{
+					"api_key": "test-token", "base_url": "https://relay.example.com/v1", "api_protocol": APIProtocolResponses,
+				}
+				account.Extra = map[string]any{openai_compat.ExtraKeyResponsesSupported: true}
+			}
+
+			err := svc.testOpenAIAccountConnection(ctx, account, "gpt-5.4", "", "")
+			require.Error(t, err)
+			require.Len(t, upstream.requests, 1, "must exercise the HTTP 401 connection-test path")
+			require.Contains(t, recorder.Body.String(), "401")
+			require.Equal(t, tc.wantError, repo.errorMessage)
+			if tc.wantError != "" {
+				require.Equal(t, account.ID, repo.errorID)
+				require.Zero(t, repo.tempUnschedID)
+			} else {
+				require.Zero(t, repo.errorID)
+				require.Equal(t, account.ID, repo.tempUnschedID)
+				require.Equal(t, "Authentication failed (401): invalid or expired credentials", repo.tempUnschedReason)
+			}
+			require.Zero(t, repo.rateLimitedID)
+		})
+	}
+}
+
+func TestAccountTestService_OpenAI401OAuthMarksTempUnschedulable(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := newTestContext()
+
+	resp := newJSONResponse(http.StatusUnauthorized, `{"error":{"message":"session expired"}}`)
+
+	repo := &openAIAccountTestRepo{}
+	upstream := &queuedHTTPUpstream{responses: []*http.Response{resp}}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream}
+	account := &Account{
+		ID:          66,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Concurrency: 1,
+		Credentials: map[string]any{"access_token": "test-token"},
+	}
+
+	err := svc.testOpenAIAccountConnection(ctx, account, "gpt-5.4", "", "")
+	require.Error(t, err)
+	require.Zero(t, repo.errorID)
+	require.Equal(t, int64(66), repo.tempUnschedID)
+	require.NotNil(t, repo.tempUnschedUntil)
+	require.Equal(t, "Authentication failed (401): invalid or expired credentials", repo.tempUnschedReason)
+	require.Zero(t, repo.rateLimitedID)
+}
+
+func TestAccountTestService_OpenAI401UnauthorizedDetailMarksError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := newTestContext()
+
+	resp := newJSONResponse(http.StatusUnauthorized, `{"detail":"Unauthorized"}`)
+
+	repo := &openAIAccountTestRepo{}
+	upstream := &queuedHTTPUpstream{responses: []*http.Response{resp}}
+	rateLimitService := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+	svc := &AccountTestService{accountRepo: repo, rateLimitService: rateLimitService, httpUpstream: upstream}
+	account := &Account{
+		ID:          65,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Concurrency: 1,
+		Credentials: map[string]any{"access_token": "test-token"},
+	}
+
+	err := svc.testOpenAIAccountConnection(ctx, account, "gpt-5.4", "", "")
+	require.Error(t, err)
+	require.Equal(t, int64(65), repo.errorID)
+	require.Equal(t, "Unauthorized (401): account authentication failed permanently", repo.errorMessage)
+	require.Zero(t, repo.tempUnschedID)
+	require.Zero(t, repo.rateLimitedID)
+}
+
+func TestAccountTestService_OpenAI401AccountDeactivatedMarksError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := newTestContext()
+
+	resp := newJSONResponse(http.StatusUnauthorized, `{"error":{"code":"account_deactivated","message":"account disabled by upstream"}}`)
+
+	repo := &openAIAccountTestRepo{}
+	upstream := &queuedHTTPUpstream{responses: []*http.Response{resp}}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream}
+	account := &Account{
+		ID:          56,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Concurrency: 1,
+		Credentials: map[string]any{"access_token": "test-token"},
+	}
+
+	err := svc.testOpenAIAccountConnection(ctx, account, "gpt-5.4", "", "")
+	require.Error(t, err)
+	require.Equal(t, int64(56), repo.errorID)
+	require.Equal(t, "Account deactivated (401): account has been deactivated", repo.errorMessage)
+	require.Zero(t, repo.tempUnschedID)
+	require.Zero(t, repo.rateLimitedID)
+}
+
+func TestAccountTestService_OpenAI403MarksError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := newTestContext()
+
+	resp := newJSONResponse(http.StatusForbidden, `{"error":{"message":"workspace forbidden"}}`)
+
+	repo := &openAIAccountTestRepo{}
+	upstream := &queuedHTTPUpstream{responses: []*http.Response{resp}}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream}
+	account := &Account{
+		ID:          55,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Concurrency: 1,
+		Credentials: map[string]any{"access_token": "test-token"},
+	}
+
+	err := svc.testOpenAIAccountConnection(ctx, account, "gpt-5.4", "", "")
+	require.Error(t, err)
+	require.Equal(t, int64(55), repo.errorID)
+	require.Equal(t, "Forbidden (403): account access denied", repo.errorMessage)
+	require.Contains(t, err.Error(), "API returned 403")
+	require.Contains(t, err.Error(), "workspace forbidden")
+	require.Zero(t, repo.tempUnschedID)
+	require.Zero(t, repo.rateLimitedID)
 }
 
 func TestAccountTestService_OpenAIAPIKeyResponsesUsesCodexProbeHeaders(t *testing.T) {

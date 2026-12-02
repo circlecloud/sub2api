@@ -58,13 +58,30 @@ func (s *GatewayService) ForwardSystemOne(ctx context.Context, c *gin.Context, a
 		return nil, err
 	}
 	upstreamURL := req.URL.Scheme + "://" + req.URL.Host + req.URL.Path
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, releaseProxy, err := s.proxyResolver.ResolveURLWithLease(ctx, account, req.URL.String())
+	if err != nil {
+		return nil, fmt.Errorf("resolve proxy: %w", err)
 	}
 	SetOpsUpstreamModel(c, upstreamModel)
 	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
+		if s.HandleProxyPoolTransportFailure(ctx, account, req.URL.String(), err) {
+			safeErr := sanitizeUpstreamErrorMessage(err.Error())
+			setOpsUpstreamError(c, 0, safeErr, "")
+			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+				Passthrough: true,
+				ProxyID:     opsUpstreamProxyID(account),
+				ProxyName:   opsUpstreamProxyName(account),
+				Platform:    account.Platform,
+				AccountID:   account.ID,
+				AccountName: account.Name,
+				UpstreamURL: upstreamURL,
+				Kind:        "request_error",
+				Message:     safeErr,
+			})
+			return nil, &UpstreamFailoverError{
+			}
+		}
 		return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
 			Passthrough: true,
 			UpstreamURL: upstreamURL,

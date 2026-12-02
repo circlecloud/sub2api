@@ -11,6 +11,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/google/wire"
@@ -113,6 +114,10 @@ func ProvideBatchImageCleanupService(repo BatchImageRepository, accountRepo Acco
 	return svc
 }
 
+func ProvideProxyResolver(memberRepo ProxyPoolMemberRepository, proxyRepo ProxyRepository, assignmentCache ProxyPoolAssignmentCache, selectionStore ProxyPoolSelectionStore, observabilityCache ProxyPoolMemberObservabilityCache) *ProxyResolver {
+	return NewProxyResolverWithStoresAndObservabilityCache(memberRepo, proxyRepo, assignmentCache, selectionStore, observabilityCache)
+}
+
 // ProvideOpenAIOAuthService creates OpenAIOAuthService with privacy/account enrichment support.
 func ProvideOpenAIOAuthService(
 	proxyRepo ProxyRepository,
@@ -121,7 +126,30 @@ func ProvideOpenAIOAuthService(
 ) *OpenAIOAuthService {
 	svc := NewOpenAIOAuthService(proxyRepo, oauthClient)
 	svc.SetPrivacyClientFactory(privacyClientFactory)
+	svc.SetProxyResolver(proxyResolver)
 	return svc
+}
+
+// ProvideOAuthService creates OAuthService with unified proxy resolution.
+func ProvideOAuthService(proxyRepo ProxyRepository, oauthClient ClaudeOAuthClient, proxyResolver *ProxyResolver) *OAuthService {
+	return NewOAuthService(proxyRepo, oauthClient, proxyResolver)
+}
+
+// ProvideGeminiOAuthService creates GeminiOAuthService with unified proxy resolution.
+func ProvideGeminiOAuthService(
+	proxyRepo ProxyRepository,
+	oauthClient GeminiOAuthClient,
+	codeAssist GeminiCliCodeAssistClient,
+	driveClient geminicli.DriveClient,
+	cfg *config.Config,
+	proxyResolver *ProxyResolver,
+) *GeminiOAuthService {
+	return NewGeminiOAuthService(proxyRepo, oauthClient, codeAssist, driveClient, cfg, proxyResolver)
+}
+
+// ProvideAntigravityOAuthService creates AntigravityOAuthService with unified proxy resolution.
+func ProvideAntigravityOAuthService(proxyRepo ProxyRepository, proxyResolver *ProxyResolver) *AntigravityOAuthService {
+	return NewAntigravityOAuthService(proxyRepo, proxyResolver)
 }
 
 // ProvideTokenRefreshService creates and starts TokenRefreshService
@@ -131,17 +159,19 @@ func ProvideTokenRefreshService(
 	openaiOAuthService *OpenAIOAuthService,
 	geminiOAuthService *GeminiOAuthService,
 	antigravityOAuthService *AntigravityOAuthService,
-	grokOAuthService *GrokOAuthService,
+	kiroOAuthService *KiroOAuthService,
 	cacheInvalidator TokenCacheInvalidator,
 	schedulerCache SchedulerCache,
 	cfg *config.Config,
 	tempUnschedCache TempUnschedCache,
+	grokOAuthService *GrokOAuthService,
+	proxyResolver *ProxyResolver,
 	privacyClientFactory PrivacyClientFactory,
 	proxyRepo ProxyRepository,
 	refreshAPI *OAuthRefreshAPI,
 	runtimeBlocker AccountRuntimeBlocker,
 ) *TokenRefreshService {
-	svc := NewTokenRefreshService(accountRepo, oauthService, openaiOAuthService, geminiOAuthService, antigravityOAuthService, cacheInvalidator, schedulerCache, cfg, tempUnschedCache, grokOAuthService)
+	svc := NewTokenRefreshService(accountRepo, oauthService, openaiOAuthService, geminiOAuthService, antigravityOAuthService, kiroOAuthService, cacheInvalidator, schedulerCache, cfg, tempUnschedCache, grokOAuthService, proxyResolver, ideOAuthService)
 	// 注入 OpenAI privacy opt-out 依赖
 	svc.SetPrivacyDeps(privacyClientFactory, proxyRepo)
 	// 注入统一 OAuth 刷新 API（消除 TokenRefreshService 与 TokenProvider 之间的竞争条件）
@@ -159,8 +189,9 @@ func ProvideClaudeTokenProvider(
 	tokenCache GeminiTokenCache,
 	oauthService *OAuthService,
 	refreshAPI *OAuthRefreshAPI,
+	proxyResolver *ProxyResolver,
 ) *ClaudeTokenProvider {
-	p := NewClaudeTokenProvider(accountRepo, tokenCache, oauthService)
+	p := NewClaudeTokenProvider(accountRepo, tokenCache, oauthService, proxyResolver)
 	executor := NewClaudeTokenRefresher(oauthService)
 	p.SetRefreshAPI(refreshAPI, executor)
 	p.SetRefreshPolicy(ClaudeProviderRefreshPolicy())
@@ -173,18 +204,20 @@ func ProvideOpenAITokenProvider(
 	tokenCache GeminiTokenCache,
 	openaiOAuthService *OpenAIOAuthService,
 	refreshAPI *OAuthRefreshAPI,
+	proxyResolver *ProxyResolver,
 ) *OpenAITokenProvider {
 	p := NewOpenAITokenProvider(accountRepo, tokenCache, openaiOAuthService)
-	executor := NewOpenAITokenRefresher(openaiOAuthService, accountRepo)
+	executor := NewOpenAITokenRefresher(openaiOAuthService, accountRepo, proxyResolver)
 	p.SetRefreshAPI(refreshAPI, executor)
 	p.SetRefreshPolicy(OpenAIProviderRefreshPolicy())
 	return p
 }
 
 // ProvidePluginManager preserves account-directory wiring when regenerating Wire.
-func ProvidePluginManager(repo PluginRepository, encryptor SecretEncryptor, cfg *config.Config, hostInfo PluginHostInfo, kvStore PluginKVStore, gateway *OpenAIGatewayService) *PluginManager {
+func ProvidePluginManager(repo PluginRepository, encryptor SecretEncryptor, cfg *config.Config, hostInfo PluginHostInfo, kvStore PluginKVStore, gateway *OpenAIGatewayService, tests *AccountTestService) *PluginManager {
 	manager := NewPluginManager(repo, encryptor, cfg, hostInfo, kvStore)
 	manager.SetAccountDirectory(gateway)
+	tests.SetPluginManager(manager)
 	return manager
 }
 
@@ -197,11 +230,10 @@ func ProvideOpenAIQuotaService(
 	tokenProvider *OpenAITokenProvider,
 	privacyClientFactory PrivacyClientFactory,
 	referralClient OpenAIReferralClient,
-	openAIGatewayService *OpenAIGatewayService,
+	proxyResolver *ProxyResolver,
+	prediction *QuotaPredictionService,
 ) *OpenAIQuotaService {
-	service := NewOpenAIQuotaService(accountRepo, proxyRepo, tokenProvider, privacyClientFactory, referralClient)
-	service.agentIdentityWS = openAIGatewayService
-	return service
+	return NewOpenAIQuotaService(accountRepo, proxyRepo, tokenProvider, privacyClientFactory, proxyResolver, prediction, referralClient)
 }
 
 // ProvideOpenAIQuotaAutoResetService 启动账号级自动用卡队列与补偿扫描。
@@ -224,71 +256,6 @@ func ProvideOpenAIQuotaAutoResetService(
 		leaderLock,
 	)
 	service.Start()
-	return service
-}
-
-func ProvideAccountUsageService(
-	accountRepo AccountRepository,
-	usageLogRepo UsageLogRepository,
-	usageFetcher ClaudeUsageFetcher,
-	geminiQuotaService *GeminiQuotaService,
-	antigravityQuotaFetcher *AntigravityQuotaFetcher,
-	grokQuotaFetcher *GrokQuotaFetcher,
-	grokQuotaService *GrokQuotaService,
-	openAIQuotaService *OpenAIQuotaService,
-	cache *UsageCache,
-	identityCache IdentityCache,
-	tlsFPProfileService *TLSFingerprintProfileService,
-	openAIGatewayService *OpenAIGatewayService,
-	opsService *OpsService,
-) *AccountUsageService {
-	service := NewAccountUsageService(
-		accountRepo,
-		usageLogRepo,
-		usageFetcher,
-		geminiQuotaService,
-		antigravityQuotaFetcher,
-		grokQuotaFetcher,
-		grokQuotaService,
-		openAIQuotaService,
-		cache,
-		identityCache,
-		tlsFPProfileService,
-	)
-	service.agentIdentityWS = openAIGatewayService
-	if opsService != nil {
-		service.opsMonitoring = opsService
-	}
-	return service
-}
-
-func ProvideAccountTestService(
-	accountRepo AccountRepository,
-	geminiTokenProvider *GeminiTokenProvider,
-	claudeTokenProvider *ClaudeTokenProvider,
-	grokTokenProvider *GrokTokenProvider,
-	antigravityGatewayService *AntigravityGatewayService,
-	httpUpstream HTTPUpstream,
-	cfg *config.Config,
-	tlsFPProfileService *TLSFingerprintProfileService,
-	openAIGatewayService *OpenAIGatewayService,
-	settingService *SettingService,
-	pluginManager *PluginManager,
-) *AccountTestService {
-	service := NewAccountTestService(
-		accountRepo,
-		geminiTokenProvider,
-		claudeTokenProvider,
-		grokTokenProvider,
-		antigravityGatewayService,
-		httpUpstream,
-		cfg,
-		tlsFPProfileService,
-	)
-	service.agentIdentityWS = openAIGatewayService
-	service.SetOpenAIGatewayService(openAIGatewayService)
-	service.SetSettingService(settingService)
-	service.SetPluginManager(pluginManager)
 	return service
 }
 
@@ -343,6 +310,94 @@ func ProvideCNProviderBalanceCheckService(
 	return svc
 }
 
+// ProvideAccountTestServiceForWire exposes the current constructor dependencies without its variadic tail.
+func ProvideAccountTestServiceForWire(
+	accountRepo AccountRepository,
+	geminiTokenProvider *GeminiTokenProvider,
+	claudeTokenProvider *ClaudeTokenProvider,
+	grokTokenProvider *GrokTokenProvider,
+	antigravityGatewayService *AntigravityGatewayService,
+	kiroGatewayService *KiroGatewayService,
+	rateLimitService *RateLimitService,
+	httpUpstream HTTPUpstream,
+	openAITokenProvider *OpenAITokenProvider,
+	cfg *config.Config,
+	tlsFPProfileService *TLSFingerprintProfileService,
+	settingService *SettingService,
+	proxyResolver *ProxyResolver,
+	fireFlyAdobeAuth *FireFlyAdobeAuthService,
+	fireFlyAdobeCredits *FireFlyAdobeCreditsService,
+	ideGateway *AntigravityIDEGatewayService,
+	ideTokens *AntigravityIDETokenProvider,
+	ideManagement *AntigravityIDEManagement,
+) *AccountTestService {
+	svc := NewAccountTestService(
+		accountRepo,
+		geminiTokenProvider,
+		claudeTokenProvider,
+		grokTokenProvider,
+		antigravityGatewayService,
+		kiroGatewayService,
+		rateLimitService,
+		httpUpstream,
+		openAITokenProvider,
+		cfg,
+		tlsFPProfileService,
+		settingService,
+		proxyResolver,
+	)
+	svc.fireFlyAdobeAuth = fireFlyAdobeAuth
+	svc.fireFlyAdobeCredits = fireFlyAdobeCredits
+	svc.antigravityIDEGatewayService = ideGateway
+	svc.antigravityIDETokenProvider = ideTokens
+	svc.antigravityIDEManagement = ideManagement
+	return svc
+}
+
+// ProvideAccountUsageService wires account usage without depending on the
+// OpenAI gateway. The gateway injects the gateway-dependent agent identity
+// invalidator after both services have been constructed.
+func ProvideAccountUsageService(
+	accountRepo AccountRepository,
+	usageLogRepo UsageLogRepository,
+	usageFetcher ClaudeUsageFetcher,
+	geminiQuotaService *GeminiQuotaService,
+	antigravityQuotaFetcher *AntigravityQuotaFetcher,
+	grokQuotaFetcher *GrokQuotaFetcher,
+	grokQuotaService *GrokQuotaService,
+	openAIQuotaService *OpenAIQuotaService,
+	kiroUsageFetcher KiroUsageFetcher,
+	kiroTokenProvider *KiroTokenProvider,
+	cache *UsageCache,
+	identityCache IdentityCache,
+	tlsFPProfileService *TLSFingerprintProfileService,
+	openAIProbeMethodReader openAIUsageProbeMethodReader,
+	proxyResolver *ProxyResolver,
+	prediction *QuotaPredictionService,
+	fireFlyAdobeCredits *FireFlyAdobeCreditsService,
+) *AccountUsageService {
+	svc := NewAccountUsageService(
+		accountRepo,
+		usageLogRepo,
+		usageFetcher,
+		geminiQuotaService,
+		antigravityQuotaFetcher,
+		grokQuotaFetcher,
+		grokQuotaService,
+		openAIQuotaService,
+		kiroUsageFetcher,
+		kiroTokenProvider,
+		cache,
+		identityCache,
+		tlsFPProfileService,
+		openAIProbeMethodReader,
+		proxyResolver,
+		prediction,
+	)
+	svc.fireFlyAdobeCredits = fireFlyAdobeCredits
+	return svc
+}
+
 // ProvideGeminiTokenProvider creates GeminiTokenProvider with OAuthRefreshAPI injection
 func ProvideGeminiTokenProvider(
 	accountRepo AccountRepository,
@@ -387,6 +442,20 @@ func ProvideGrokTokenProvider(
 	p.SetRefreshPolicy(GrokProviderRefreshPolicy())
 	p.SetTempUnschedCache(tempUnschedCache)
 	return p
+}
+
+func ProvideAntigravityGatewayService(
+	accountRepo AccountRepository,
+	cache GatewayCache,
+	schedulerSnapshot *SchedulerSnapshotService,
+	tokenProvider *AntigravityTokenProvider,
+	rateLimitService *RateLimitService,
+	httpUpstream HTTPUpstream,
+	settingService *SettingService,
+	internal500Cache Internal500CounterCache,
+	proxyResolver *ProxyResolver,
+) *AntigravityGatewayService {
+	return NewAntigravityGatewayService(accountRepo, cache, schedulerSnapshot, tokenProvider, rateLimitService, httpUpstream, settingService, internal500Cache, proxyResolver)
 }
 
 // ProvideDashboardAggregationService 创建并启动仪表盘聚合服务
@@ -502,6 +571,161 @@ func ProvideSchedulerSnapshotService(
 ) *SchedulerSnapshotService {
 	svc := NewSchedulerSnapshotService(cache, outboxRepo, accountRepo, groupRepo, cfg)
 	svc.Start()
+	return svc
+}
+
+func ProvideGatewayService(
+	accountRepo AccountRepository,
+	groupRepo GroupRepository,
+	usageLogRepo UsageLogRepository,
+	usageBillingRepo UsageBillingRepository,
+	userRepo UserRepository,
+	userSubRepo UserSubscriptionRepository,
+	userGroupRateRepo UserGroupRateRepository,
+	cache GatewayCache,
+	cfg *config.Config,
+	schedulerSnapshot *SchedulerSnapshotService,
+	concurrencyService *ConcurrencyService,
+	billingService *BillingService,
+	rateLimitService *RateLimitService,
+	billingCacheService *BillingCacheService,
+	identityService *IdentityService,
+	httpUpstream HTTPUpstream,
+	deferredService *DeferredService,
+	claudeTokenProvider *ClaudeTokenProvider,
+	sessionLimitCache SessionLimitCache,
+	rpmCache RPMCache,
+	digestStore *DigestSessionStore,
+	settingService *SettingService,
+	tlsFPProfileService *TLSFingerprintProfileService,
+	channelService *ChannelService,
+	resolver *ModelPricingResolver,
+	compositeResolver *CompositeRouteResolver,
+	balanceNotifyService *BalanceNotifyService,
+	userPlatformQuotaRepo UserPlatformQuotaRepository,
+	proxyResolver *ProxyResolver,
+	kiroAccountFlowLimiter *KiroAccountFlowLimiter,
+) *GatewayService {
+	return NewGatewayService(
+		accountRepo,
+		groupRepo,
+		usageLogRepo,
+		usageBillingRepo,
+		userRepo,
+		userSubRepo,
+		userGroupRateRepo,
+		cache,
+		cfg,
+		schedulerSnapshot,
+		concurrencyService,
+		billingService,
+		rateLimitService,
+		billingCacheService,
+		identityService,
+		httpUpstream,
+		deferredService,
+		claudeTokenProvider,
+		sessionLimitCache,
+		rpmCache,
+		digestStore,
+		settingService,
+		tlsFPProfileService,
+		channelService,
+		resolver,
+		compositeResolver,
+		balanceNotifyService,
+		userPlatformQuotaRepo,
+		proxyResolver,
+		kiroAccountFlowLimiter,
+	)
+}
+
+func ProvideOpenAIGatewayService(
+	accountRepo AccountRepository,
+	usageLogRepo UsageLogRepository,
+	usageBillingRepo UsageBillingRepository,
+	userRepo UserRepository,
+	userSubRepo UserSubscriptionRepository,
+	userGroupRateRepo UserGroupRateRepository,
+	cache GatewayCache,
+	cfg *config.Config,
+	schedulerSnapshot *SchedulerSnapshotService,
+	concurrencyService *ConcurrencyService,
+	billingService *BillingService,
+	rateLimitService *RateLimitService,
+	billingCacheService *BillingCacheService,
+	httpUpstream HTTPUpstream,
+	deferredService *DeferredService,
+	openAITokenProvider *OpenAITokenProvider,
+	grokTokenProvider *GrokTokenProvider,
+	resolver *ModelPricingResolver,
+	channelService *ChannelService,
+	proxyRepo ProxyRepository,
+	proxyProber ProxyExitInfoProber,
+	balanceNotifyService *BalanceNotifyService,
+	settingService *SettingService,
+	kiroAccountFlowLimiter *KiroAccountFlowLimiter,
+	openAIChatImageObjectStorageService *OpenAIChatImageObjectStorageService,
+	userPlatformQuotaRepo UserPlatformQuotaRepository,
+	opsRealtimeCache OpsRealtimeCache,
+	proxyResolver *ProxyResolver,
+	accountUsageService *AccountUsageService,
+	openAIQuotaService *OpenAIQuotaService,
+	accountTestService *AccountTestService,
+	openAIOAuthRecoveryQueue *OpenAIOAuthRecoveryQueue,
+	fireFlyAdobeAuth *FireFlyAdobeAuthService,
+	fireFlyAdobeCredits *FireFlyAdobeCreditsService,
+	intelligenceStore *IntelligenceStore,
+	imageUpscaleService *ImageUpscaleService,
+) *OpenAIGatewayService {
+	svc := NewOpenAIGatewayService(
+		accountRepo,
+		usageLogRepo,
+		usageBillingRepo,
+		userRepo,
+		userSubRepo,
+		userGroupRateRepo,
+		cache,
+		cfg,
+		schedulerSnapshot,
+		concurrencyService,
+		billingService,
+		rateLimitService,
+		billingCacheService,
+		httpUpstream,
+		deferredService,
+		openAITokenProvider,
+		grokTokenProvider,
+		resolver,
+		channelService,
+		proxyRepo,
+		proxyProber,
+		balanceNotifyService,
+		settingService,
+		userPlatformQuotaRepo,
+		opsRealtimeCache,
+		openAIChatImageObjectStorageService,
+		kiroAccountFlowLimiter,
+		proxyResolver,
+	)
+	svc.SetIntelligenceStore(intelligenceStore)
+	svc.SetImageUpscaleService(imageUpscaleService)
+	svc.fireFlyAdobeAuth = fireFlyAdobeAuth
+	svc.fireFlyAdobeCredits = fireFlyAdobeCredits
+	accountUsageService.agentIdentityWS = svc
+	if rateLimitService != nil {
+		rateLimitService.openAICodexBalanceRefresh = accountUsageService.refreshOpenAICodexCreditsBalance
+	}
+	openAIQuotaService.agentIdentityWS = svc
+	accountTestService.agentIdentityWS = svc
+	accountTestService.SetOpenAIGatewayService(svc)
+	if openAITokenProvider != nil && openAITokenProvider.refreshAPI != nil {
+		openAITokenProvider.refreshAPI.SetSIWCModelCatalogRefresher(svc.RefreshSIWCModelCatalogAfterCredentialUpdate)
+	}
+	svc.SetOpenAIWarmPoolUsageReader(newOpenAIWarmPoolAccountUsageReader(accountUsageService))
+	if openAIOAuthRecoveryQueue != nil {
+		openAIOAuthRecoveryQueue.SetAccountRuntimeBlocker(svc)
+	}
 	return svc
 }
 
@@ -734,17 +958,44 @@ func ProvideBackupService(
 	dumper DBDumper,
 	lockCache LeaderLockCache,
 	db *sql.DB,
+	proxyRepo ProxyRepository,
+	proxyResolver *ProxyResolver,
 ) *BackupService {
 	svc := NewBackupService(settingRepo, cfg, encryptor, storeFactory, dumper)
 	svc.SetLeaderLock(lockCache, db)
+	svc.SetProxyRepository(proxyRepo)
+	svc.SetProxyResolver(proxyResolver)
 	svc.Start()
 	return svc
 }
 
-// ProvideOpsService constructs OpsService and wires the SettingService-backed quota
-// auto-pause cache sink. Mirrors the SetCleanupReloader pattern: OpsService doesn't
-// hold a *SettingService reference, but wire injects a tiny callback so writes to
-// ops_advanced_settings immediately propagate into the scheduler hot-path cache.
+// ProvideGeminiMessagesCompatService creates the Gemini Messages compatibility service.
+func ProvideGeminiMessagesCompatService(
+	accountRepo AccountRepository,
+	groupRepo GroupRepository,
+	cache GatewayCache,
+	schedulerSnapshot *SchedulerSnapshotService,
+	tokenProvider *GeminiTokenProvider,
+	rateLimitService *RateLimitService,
+	httpUpstream HTTPUpstream,
+	antigravityGatewayService *AntigravityGatewayService,
+	cfg *config.Config,
+	proxyResolver *ProxyResolver,
+) *GeminiMessagesCompatService {
+	return NewGeminiMessagesCompatService(
+		accountRepo,
+		groupRepo,
+		cache,
+		schedulerSnapshot,
+		tokenProvider,
+		rateLimitService,
+		httpUpstream,
+		antigravityGatewayService,
+		cfg,
+		proxyResolver,
+	)
+}
+
 func ProvideOpsService(
 	opsRepo OpsRepository,
 	settingRepo SettingRepository,
@@ -760,6 +1011,7 @@ func ProvideOpsService(
 	settingService *SettingService,
 	authCacheInvalidationWorker *AuthCacheInvalidationWorker,
 	apiKeyService *APIKeyService,
+	accountUsageService *AccountUsageService,
 ) *OpsService {
 	svc := NewOpsService(
 		opsRepo,
@@ -877,6 +1129,8 @@ var ProviderSet = wire.NewSet(
 	NewCompositeRouteResolver,
 	NewAccountService,
 	NewProxyService,
+	ProvideProxyResolver,
+	ProvideProxyPoolObservabilityService,
 	NewRedeemService,
 	NewPromoService,
 	NewUsageService,
@@ -885,9 +1139,16 @@ var ProviderSet = wire.NewSet(
 	NewBillingService,
 	ProvideBillingCacheService,
 	NewAnnouncementService,
-	NewAdminService,
-	NewGatewayService,
-	NewOpenAIGatewayService,
+	NewFireFlyAdobeAuthService,
+	NewFireFlyAdobeCreditsService,
+	ProvideAdminService,
+	ProvideGatewayService,
+	ProvideOpenAIChatImageObjectStorageService,
+	ProvideOpenAIGatewayService,
+	ProvideOpenAIModelListService,
+	ProvideGoogleModelListService,
+	ProvideGoogleQuotaBucketService,
+	ProvideOpenAIExcelModelListService,
 	ProvideImageStorageSettingService,
 	ProvideImageTaskService,
 	ProvideBatchImageModelPricingResolver,
@@ -896,12 +1157,12 @@ var ProviderSet = wire.NewSet(
 	ProvideBatchImageCleanupService,
 	ProvideBatchImageWorkerRuntime,
 	wire.Bind(new(AccountRuntimeBlocker), new(*OpenAIGatewayService)),
-	NewOAuthService,
+	ProvideOAuthService,
 	ProvideClaudeResetCreditService,
 	ProvideOpenAIOAuthService,
 	ProvideGrokOAuthService,
 	wire.Bind(new(GrokOAuthTokenService), new(*GrokOAuthService)),
-	NewGeminiOAuthService,
+	ProvideGeminiOAuthService,
 	ProvideGeminiCachedContentService,
 	NewGeminiQuotaService,
 	NewCompositeTokenCacheInvalidator,
@@ -909,7 +1170,7 @@ var ProviderSet = wire.NewSet(
 	NewAntigravityOAuthService,
 	ProvideOAuthRefreshAPI,
 	ProvideGeminiTokenProvider,
-	NewGeminiMessagesCompatService,
+	ProvideGeminiMessagesCompatService,
 	ProvideAntigravityTokenProvider,
 	ProvideGrokTokenProvider,
 	ProvideOpenAITokenProvider,
@@ -920,10 +1181,13 @@ var ProviderSet = wire.NewSet(
 	ProvideCNProviderBalanceService,
 	ProvideCNProviderBalanceCheckService,
 	ProvideClaudeTokenProvider,
-	NewAntigravityGatewayService,
+	ProvideAntigravityGatewayService,
+	ProvideKiroGatewayService,
 	ProvideRateLimitService,
 	ProvideAccountUsageService,
-	ProvideAccountTestService,
+	NewQuotaPredictionService,
+	wire.Bind(new(openAIUsageProbeMethodReader), new(*SettingService)),
+	ProvideAccountTestServiceForWire,
 	ProvideUpstreamBillingProbeService,
 	ProvideOllamaCloudUsageService,
 	ProvideOpenCodeGoUsageService,

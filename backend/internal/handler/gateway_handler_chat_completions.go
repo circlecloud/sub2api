@@ -197,6 +197,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 	if groupPlatform == service.PlatformGemini {
 		fs = NewFailoverState(h.maxAccountSwitchesGemini, false)
 	}
+	defer func() { fs.discardPendingOpenAIImageCooldown() }()
 
 	for {
 		if failoverClientGone(c) {
@@ -247,6 +248,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		accountReleaseFunc := selection.ReleaseFunc
 		if !selection.Acquired {
 			if selection.WaitPlan == nil {
+				fs.finalizePendingOpenAIImageCooldownBeforeUpstreamAttempt(c.Request.Context())
 				markOpsRoutingCapacityLimited(c)
 				h.chatCompletionsErrorResponse(c, http.StatusServiceUnavailable, "api_error", "No available accounts")
 				return
@@ -260,6 +262,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 				&streamStarted,
 			)
 			if err != nil {
+				fs.finalizePendingOpenAIImageCooldownBeforeUpstreamAttempt(c.Request.Context())
 				reqLog.Warn("gateway.cc.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				h.handleConcurrencyError(c, err, "account", streamStarted)
 				return
@@ -290,6 +293,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		accountReleaseFunc = wrapReleaseOnDone(c.Request.Context(), accountReleaseFunc)
 
 		if groupPlatform == service.PlatformGemini && account.Platform != service.PlatformGemini {
+			fs.finalizePendingOpenAIImageCooldownBeforeUpstreamAttempt(c.Request.Context())
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
 			}
@@ -371,11 +375,29 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 			})
 		}
 
+		if err != nil && ((result != nil && result.ClientDisconnect) || failoverClientGone(c)) {
+			fs.discardOpenAIImageCooldownAttempt(err)
+			if result != nil {
+				submitForwardUsage(result)
+			}
+			return
+		}
+		var failoverErr *service.UpstreamFailoverError
+		_ = errors.As(err, &failoverErr)
+		irreversibleAttempt := err != nil && (result != nil ||
+			c.Writer.Size() != writerSizeBeforeForward || gatewayForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err))
+		if irreversibleAttempt {
+			failoverErr = fs.observeIrreversibleOpenAIImageCooldownAttempt(c.Request.Context(), account.ID, err)
+		} else {
+			failoverErr = fs.observeOpenAIImageCooldownAttempt(c.Request.Context(), account.ID, err)
+		}
 		if err != nil {
-			var failoverErr *service.UpstreamFailoverError
-			if errors.As(err, &failoverErr) {
-				if c.Writer.Size() != writerSizeBeforeForward {
-					h.handleCCFailoverExhausted(c, failoverErr, true)
+			if failoverErr != nil {
+				if result != nil || c.Writer.Size() != writerSizeBeforeForward {
+					if result != nil {
+						submitForwardUsage(result)
+					}
+					h.handleCCFailoverExhausted(c, failoverErr, streamStarted || c.Writer.Size() != writerSizeBeforeForward)
 					return
 				}
 				action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)

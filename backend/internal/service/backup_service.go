@@ -30,7 +30,8 @@ const (
 	settingKeyBackupSchedule = "backup_schedule"
 	settingKeyBackupRecords  = "backup_records"
 
-	backupObjectCleanupTimeout = 2 * time.Minute
+	backupObjectCleanupTimeout    = 2 * time.Minute
+	backupDeletionPendingProgress = "deleting"
 
 	// backupScheduledLeaderLockKey gates the scheduled full-database backup so
 	// that only one instance in a clustered deployment performs the
@@ -155,9 +156,11 @@ type BackupDownloadResponse struct {
 
 // BackupService 数据库备份恢复服务
 type BackupService struct {
-	settingRepo SettingRepository
-	dbCfg       *config.DatabaseConfig
-	encryptor   SecretEncryptor
+	settingRepo   SettingRepository
+	proxyRepo     ProxyRepository
+	proxyResolver *ProxyResolver
+	dbCfg         *config.DatabaseConfig
+	encryptor     SecretEncryptor
 	// encryptionKeyConfigured mirrors cfg.Totp.EncryptionKeyConfigured: false
 	// means the secret encryption key was auto-generated and does not survive a
 	// restart. Durable-secret writers must refuse to persist new secrets in that
@@ -228,6 +231,16 @@ func (s *BackupService) SetLeaderLock(lockCache LeaderLockCache, db *sql.DB) {
 	s.db = db
 }
 
+// SetProxyRepository injects a proxy repo for resolving backup S3 proxy URLs.
+func (s *BackupService) SetProxyRepository(repo ProxyRepository) {
+	s.proxyRepo = repo
+}
+
+// SetProxyResolver injects proxy-pool resolution support.
+func (s *BackupService) SetProxyResolver(proxyResolver *ProxyResolver) {
+	s.proxyResolver = proxyResolver
+}
+
 // Start 启动定时备份调度器并清理孤立记录
 func (s *BackupService) Start() {
 	s.cronSched = cron.New()
@@ -254,8 +267,7 @@ func (s *BackupService) Start() {
 	}
 }
 
-// recoverStaleRecords expires interrupted operations only after their maximum
-// runtime. Re-read, status persistence and object deletion share the writer lock.
+// recoverStaleRecords expires interrupted operations after their maximum runtime.
 func (s *BackupService) recoverStaleRecords() {
 	ctx, cancel := context.WithTimeout(s.bgCtx, 5*time.Minute)
 	defer cancel()
@@ -388,29 +400,36 @@ func (s *BackupService) GetS3Config(ctx context.Context) (*BackupS3Config, error
 	}
 	// 脱敏返回
 	cfg.SecretAccessKey = ""
+	cfg.ProxyURL = ""
 	return cfg, nil
 }
 
 func (s *BackupService) UpdateS3Config(ctx context.Context, cfg BackupS3Config) (*BackupS3Config, error) {
-	// 如果没提供 secret，保留原有值。loadS3Config 会解密，所以这里拿到的是明文，
-	// 和调用方新填的 secret 一样，都必须走下面的加密再落库。
+	cfg.ProxyURL = ""
+	old, err := s.loadStoredS3Config(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.ProxyID == nil {
+		if old != nil {
+			cfg.ProxyID = old.ProxyID
+		}
+	} else {
+		cfg.ProxyID = normalizeBackupProxyID(cfg.ProxyID)
+	}
+
+	// 如果没提供 secret，保留原有值
 	if cfg.SecretAccessKey == "" {
-		old, _ := s.loadS3Config(ctx)
 		if old != nil {
 			cfg.SecretAccessKey = old.SecretAccessKey
 		}
-	}
-
-	// 加密 SecretAccessKey。这一步不能只在“调用方填了新 secret”时做：表单保存成功
-	// 后本函数会清空返回值里的 secret，所以第二次保存（改端点、存定时配置）送上来的
-	// secret 是空的，会走上面的分支继承旧值。若那条路径跳过加密，明文就会覆盖掉库里
-	// 的密文，而读取侧“兼容未加密旧数据”的回退会把这件事永久掩盖成一条日志。
-	if cfg.SecretAccessKey != "" {
+	} else {
 		// 拒绝用自动生成的临时密钥加密：该密钥每次重启都会变化，落库的密文在
 		// 重启/升级后无法解密（#4524）。与支付、TOTP 的处理保持一致。
 		if !s.encryptionKeyConfigured {
 			return nil, ErrSecretEncryptionKeyNotConfigured
 		}
+		// 加密 SecretAccessKey
 		encrypted, err := s.encryptor.Encrypt(cfg.SecretAccessKey)
 		if err != nil {
 			return nil, fmt.Errorf("encrypt secret: %w", err)
@@ -437,19 +456,36 @@ func (s *BackupService) UpdateS3Config(ctx context.Context, cfg BackupS3Config) 
 }
 
 func (s *BackupService) TestS3Connection(ctx context.Context, cfg BackupS3Config) error {
+	cfg.ProxyURL = ""
+	old, err := s.loadS3Config(ctx)
+	if err != nil {
+		return err
+	}
+
 	// 如果没提供 secret，用已保存的
 	if cfg.SecretAccessKey == "" {
-		old, _ := s.loadS3Config(ctx)
 		if old != nil {
 			cfg.SecretAccessKey = old.SecretAccessKey
 		}
+	}
+	if cfg.ProxyID == nil {
+		if old != nil {
+			cfg.ProxyID = old.ProxyID
+		}
+	} else {
+		cfg.ProxyID = normalizeBackupProxyID(cfg.ProxyID)
 	}
 
 	if cfg.Bucket == "" || cfg.AccessKeyID == "" || cfg.SecretAccessKey == "" {
 		return fmt.Errorf("incomplete S3 config: bucket, access_key_id, secret_access_key are required")
 	}
 
-	store, err := s.storeFactory(ctx, &cfg)
+	resolvedCfg, err := s.resolveS3ConfigProxy(ctx, &cfg)
+	if err != nil {
+		return err
+	}
+
+	store, err := s.newBackupObjectStore(ctx, resolvedCfg)
 	if err != nil {
 		return err
 	}
@@ -549,6 +585,16 @@ func (s *BackupService) runScheduledBackup() {
 
 	ctx, cancel := context.WithTimeout(s.bgCtx, 30*time.Minute)
 	defer cancel()
+
+	// The DB-only path holds separate leader and writer connections while the
+	// repository needs a third. Fail before acquiring either lock rather than
+	// starving the pool for the entire scheduled job timeout.
+	if s.lockCache == nil && s.db != nil {
+		if maxOpen := s.db.Stats().MaxOpenConnections; maxOpen > 0 && maxOpen < 3 {
+			logger.LegacyPrintf("service.backup", "[Backup] 定时备份跳过: database-backed scheduled backup locking requires at least three database connections or Redis")
+			return
+		}
+	}
 
 	// 多实例保护: 集群部署时只让 leader 执行定时备份, 避免每个实例各自对同一个
 	// 数据库跑一次全量 dump、上传时峰值内存翻倍、以及多份同名对象互相覆盖。
@@ -918,7 +964,9 @@ func (s *BackupService) buildBackupPartKey(root string, index int) string {
 }
 
 // RestoreBackup 从 S3 下载备份并流式恢复到数据库
-func (s *BackupService) RestoreBackup(ctx context.Context, backupID string) error {
+func (s *BackupService) RestoreBackup(ctx context.Context, backupID string) (resultErr error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	defer cancel()
 	s.opMu.Lock()
 	if s.restoring {
 		s.opMu.Unlock()
@@ -948,6 +996,32 @@ func (s *BackupService) RestoreBackup(ctx context.Context, backupID string) erro
 	if err != nil {
 		return fmt.Errorf("init object store: %w", err)
 	}
+
+	record, err = s.beginBackupRestore(ctx, backupID)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		panicked := recover()
+		if panicked != nil {
+			record.RestoreStatus = "failed"
+			record.RestoreError = fmt.Sprintf("internal panic: %v", panicked)
+		} else if resultErr != nil {
+			record.RestoreStatus = "failed"
+			record.RestoreError = resultErr.Error()
+		} else {
+			record.RestoreStatus = "completed"
+			record.RestoredAt = time.Now().Format(time.RFC3339)
+		}
+		saveCtx, done := context.WithTimeout(context.Background(), 10*time.Second)
+		defer done()
+		if err := s.saveRestoreRecord(saveCtx, record); err != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("save restore result: %w", err))
+		}
+		if panicked != nil {
+			panic(panicked)
+		}
+	}()
 
 	if len(record.Parts) > 0 {
 		archivePath, err := s.downloadBackupParts(ctx, objectStore, record.Parts)
@@ -1257,7 +1331,12 @@ func (s *BackupService) deleteBackup(ctx context.Context, backupID string, delet
 		return ErrRestoreInProgress
 	}
 
-	// 从对象存储删除所有单文件或分卷对象。删除不完整时保留记录，便于重试。
+	// Persist deletion intent before touching objects. A partial object deletion
+	// or failed final write must remain discoverable but cannot be restored.
+	markBackupDeletionPending(found)
+	if err := s.saveRecordsLocked(ctx, records); err != nil {
+		return fmt.Errorf("save backup deletion intent: %w", err)
+	}
 	if err := s.deleteBackupObjects(ctx, found); err != nil {
 		return err
 	}
@@ -1317,14 +1396,27 @@ func (s *BackupService) GetBackupDownloadURL(ctx context.Context, backupID strin
 
 // ─── 内部方法 ───
 
-func (s *BackupService) loadS3Config(ctx context.Context) (*BackupS3Config, error) {
+func (s *BackupService) loadStoredS3Config(ctx context.Context) (*BackupS3Config, error) {
 	raw, err := s.settingRepo.GetValue(ctx, settingKeyBackupS3Config)
-	if err != nil || raw == "" {
+	if err != nil && !errors.Is(err, ErrSettingNotFound) {
+		return nil, fmt.Errorf("load backup S3 config: %w", err)
+	}
+	if raw == "" {
 		return nil, nil //nolint:nilnil // no config is a valid state
 	}
 	var cfg BackupS3Config
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return nil, ErrBackupS3ConfigCorrupt
+	}
+	cfg.ProxyID = normalizeBackupProxyID(cfg.ProxyID)
+	cfg.ProxyURL = ""
+	return &cfg, nil
+}
+
+func (s *BackupService) loadS3Config(ctx context.Context) (*BackupS3Config, error) {
+	cfg, err := s.loadStoredS3Config(ctx)
+	if err != nil || cfg == nil {
+		return cfg, err
 	}
 	// 解密 SecretAccessKey
 	if cfg.SecretAccessKey != "" {
@@ -1336,27 +1428,89 @@ func (s *BackupService) loadS3Config(ctx context.Context) (*BackupS3Config, erro
 			cfg.SecretAccessKey = decrypted
 		}
 	}
-	return &cfg, nil
+	return cfg, nil
+}
+
+func normalizeBackupProxyID(proxyID *int64) *int64 {
+	if proxyID == nil || *proxyID <= 0 {
+		return nil
+	}
+	return proxyID
+}
+
+func backupS3ConfigsEqual(a, b *BackupS3Config) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+
+	var aProxyID, bProxyID int64
+	if a.ProxyID != nil {
+		aProxyID = *a.ProxyID
+	}
+	if b.ProxyID != nil {
+		bProxyID = *b.ProxyID
+	}
+
+	return a.Endpoint == b.Endpoint &&
+		a.Region == b.Region &&
+		a.Bucket == b.Bucket &&
+		a.AccessKeyID == b.AccessKeyID &&
+		a.SecretAccessKey == b.SecretAccessKey &&
+		a.Prefix == b.Prefix &&
+		a.ProxyURL == b.ProxyURL &&
+		aProxyID == bProxyID &&
+		a.ForcePathStyle == b.ForcePathStyle
+}
+
+func (s *BackupService) resolveS3ConfigProxy(ctx context.Context, cfg *BackupS3Config) (*BackupS3Config, error) {
+	if cfg == nil {
+		return nil, nil //nolint:nilnil // nil config is a valid state for callers
+	}
+	resolved := *cfg
+	resolved.ProxyURL = ""
+	resolved.ProxyID = normalizeBackupProxyID(resolved.ProxyID)
+	if resolved.ProxyID == nil || s.proxyRepo == nil {
+		return &resolved, nil
+	}
+
+	proxy, err := s.proxyRepo.GetByID(ctx, *resolved.ProxyID)
+	if err != nil {
+		return nil, fmt.Errorf("resolve backup proxy %d: %w", *resolved.ProxyID, err)
+	}
+	if proxy == nil {
+		return &resolved, nil
+	}
+	proxyAccount := &Account{ProxyID: resolved.ProxyID, Proxy: proxy}
+	resolved.ProxyURL, err = ResolveAccountProxyURL(ctx, s.proxyResolver, proxyAccount, resolved.Endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("resolve backup proxy %d: %w", *resolved.ProxyID, err)
+	}
+	return &resolved, nil
 }
 
 func (s *BackupService) getOrCreateStore(ctx context.Context, cfg *BackupS3Config) (BackupObjectStore, error) {
-	s.storeMu.Lock()
-	defer s.storeMu.Unlock()
-
-	if s.store != nil && s.s3Cfg != nil {
-		return s.store, nil
-	}
-
 	if cfg == nil {
 		return nil, ErrBackupS3NotConfigured
 	}
 
-	store, err := s.storeFactory(ctx, cfg)
+	resolvedCfg, err := s.resolveS3ConfigProxy(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	s.storeMu.Lock()
+	defer s.storeMu.Unlock()
+
+	if s.store != nil && backupS3ConfigsEqual(s.s3Cfg, resolvedCfg) {
+		return s.store, nil
+	}
+
+	store, err := s.newBackupObjectStore(ctx, resolvedCfg)
 	if err != nil {
 		return nil, err
 	}
 	s.store = store
-	s.s3Cfg = cfg
+	s.s3Cfg = resolvedCfg
 	return store, nil
 }
 
@@ -1393,6 +1547,23 @@ func (s *BackupService) loadRecordsLocked(ctx context.Context) ([]BackupRecord, 
 
 // saveRecordsLocked 在已持有 recordsMu 锁的情况下保存记录
 func (s *BackupService) saveRecordsLocked(ctx context.Context, records []BackupRecord) error {
+	// Restore completion may hold a stale snapshot. It must not revive a
+	// backup whose deletion intent has already committed.
+	current, err := s.loadRecordsLocked(ctx)
+	if err != nil {
+		return err
+	}
+	deleting := make(map[string]bool)
+	for _, record := range current {
+		if record.Progress == backupDeletionPendingProgress {
+			deleting[record.ID] = true
+		}
+	}
+	for _, record := range records {
+		if deleting[record.ID] && record.Progress != backupDeletionPendingProgress {
+			return infraerrors.Conflict("BACKUP_DELETION_PENDING", "backup deletion is pending")
+		}
+	}
 	data, err := json.Marshal(records)
 	if err != nil {
 		return err
@@ -1411,16 +1582,17 @@ func (s *BackupService) saveRecordWithArchive(ctx context.Context, record *Backu
 		return err
 	}
 	defer release()
-
 	records, err := s.loadRecordsLocked(ctx)
 	if err != nil {
 		return err
 	}
+	// Work on a snapshot: a failed commit must leave the caller retryable.
 	snapshot := *record
 	for _, existing := range records {
+		if existing.ID == record.ID && existing.Progress == backupDeletionPendingProgress {
+			return infraerrors.Conflict("BACKUP_DELETION_PENDING", "backup deletion is pending")
+		}
 		if existing.ID == record.ID && existing.MonthlyArchive != nil {
-			// Preserve durable protection when a progress/restore writer or retry
-			// holds an older record snapshot.
 			snapshot.MonthlyArchive = existing.MonthlyArchive
 			snapshot.ExpiresAt = ""
 			break
@@ -1430,8 +1602,6 @@ func (s *BackupService) saveRecordWithArchive(ctx context.Context, record *Backu
 	if err != nil {
 		return err
 	}
-
-	// 更新已有记录或追加
 	found := false
 	for i := range records {
 		if records[i].ID == record.ID {
@@ -1443,26 +1613,32 @@ func (s *BackupService) saveRecordWithArchive(ctx context.Context, record *Backu
 	if !found {
 		records = append(records, snapshot)
 	}
-
-	// Never discard metadata for retained objects, including permanent archives.
-	// The checkpoint and completed record must commit together so retries cannot
-	// consume a date without an archive, or archive the same date repeatedly.
 	if checkpoint != "" {
-		data, err := json.Marshal(records)
-		if err != nil {
-			return err
+		data, marshalErr := json.Marshal(records)
+		if marshalErr != nil {
+			return marshalErr
 		}
-		if err := s.settingRepo.SetMultiple(ctx, map[string]string{
+		err = s.settingRepo.SetMultiple(ctx, map[string]string{
 			settingKeyBackupRecords:           string(data),
 			settingKeyBackupArchiveCheckpoint: checkpoint,
-		}); err != nil {
-			return err
-		}
-		*record = snapshot
-		return nil
+		})
+	} else {
+		err = s.saveRecordsLocked(ctx, records)
 	}
+	if err != nil {
+		return err
+	}
+	*record = snapshot
+	return nil
+}
 
-	return s.saveRecordsLocked(ctx, records)
+// markBackupDeletionPending keeps the existing failed-status API contract while
+// recording a durable deletion intent. Keys stay available for idempotent retries;
+// restore and download paths reject this non-completed record.
+func markBackupDeletionPending(record *BackupRecord) {
+	record.Status = "failed"
+	record.Progress = backupDeletionPendingProgress
+	record.ErrorMsg = "backup deletion pending; retry deletion to finish"
 }
 
 func (s *BackupService) cleanupOldBackups(ctx context.Context, schedule *BackupScheduleConfig) error {
@@ -1492,6 +1668,11 @@ func (s *BackupService) cleanupOldBackups(ctx context.Context, schedule *BackupS
 	ordinaryCount, archiveCount := 0, 0
 	metadataChanged := false
 	for _, r := range records {
+		// A committed deletion intent survives policy changes and partial failures.
+		if r.Progress == backupDeletionPendingProgress && r.RestoreStatus != "running" {
+			toDelete = append(toDelete, r)
+			continue
+		}
 		shouldDelete := false
 		if r.Status != "completed" {
 			toKeep = append(toKeep, r)
@@ -1532,6 +1713,20 @@ func (s *BackupService) cleanupOldBackups(ctx context.Context, schedule *BackupS
 		} else {
 			toKeep = append(toKeep, r)
 		}
+	}
+
+	if len(toDelete) == 0 {
+		if metadataChanged {
+			return s.saveRecordsLocked(ctx, toKeep)
+		}
+		return nil
+	}
+	for i := range toDelete {
+		markBackupDeletionPending(&toDelete[i])
+	}
+	pending := append(append([]BackupRecord(nil), toKeep...), toDelete...)
+	if err := s.saveRecordsLocked(ctx, pending); err != nil {
+		return fmt.Errorf("save backup cleanup intent: %w", err)
 	}
 
 	var cleanupErrs []error

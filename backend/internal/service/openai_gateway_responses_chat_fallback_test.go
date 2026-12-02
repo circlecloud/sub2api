@@ -209,6 +209,42 @@ func TestForwardResponses_ForceChatCompletionsPreservesBridgeToolSemantics(t *te
 	require.False(t, parallel.Bool())
 }
 
+func TestForwardResponses_ForceChatCompletionsProxyPoolResolvesAndPropagatesMemberURL(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	body := []byte(`{"model":"gpt-5.4","input":"hello","stream":false}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}, "x-request-id": []string{"rid_resp_chat_pool"}},
+		Body: io.NopCloser(strings.NewReader(
+			`{"id":"chatcmpl_json","object":"chat.completion","model":"gpt-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`,
+		)),
+	}}
+	svc := &OpenAIGatewayService{
+		cfg:          rawChatCompletionsTestConfig(),
+		httpUpstream: upstream,
+		proxyResolver: NewProxyResolver(&proxyResolverMemberRepoStub{members: []ProxyPoolMember{
+			{ID: 33, ProxyID: 7, NormalizedURL: "http://pool-openai-fallback.example:8080", Scheme: ProxyProtocolHTTP, Status: ProxyPoolMemberStatusActive, Enabled: true},
+		}}),
+	}
+	account := forceChatResponsesFallbackAccount()
+	account.Proxy = &Proxy{ID: 7, Protocol: ProxyProtocolPool, PoolStrategy: PoolStrategyRoundRobin}
+	proxyID := int64(7)
+	account.ProxyID = &proxyID
+
+	result, err := svc.Forward(context.Background(), c, account, body)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, "http://pool-openai-fallback.example:8080", upstream.lastProxyURL)
+	require.Equal(t, "http://upstream.example/v1/chat/completions", upstream.lastReq.URL.String())
+	require.Equal(t, "hello", gjson.GetBytes(upstream.lastBody, "messages.0.content").String())
+}
+
 func TestForwardResponses_ForceChatCompletionsRoutesStreamingToChatCompletions(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

@@ -824,6 +824,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			reqStream,
 			hasPreviousResponseID,
 		)
+		wsURL, err := s.buildOpenAIResponsesWSURL(account)
+		if err != nil {
+			return nil, fmt.Errorf("build ws url: %w", err)
+		}
+		// Routing is acquired inside each actual WS attempt after its final model is known.
+		wsProxyURL := ""
+
 		maxAttempts := openAIWSReconnectRetryLimit + 1
 		wsAttempts := 0
 		var wsResult *OpenAIForwardResult
@@ -918,6 +925,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				clientPromptCacheKey,
 				wsExecutionScope,
 				token,
+				wsURL,
+				wsProxyURL,
 				wsDecision,
 				isCodexCLI,
 				reqStream,
@@ -1039,6 +1048,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			return wsResult, nil
 		}
+		var failoverErr *UpstreamFailoverError
+		if errors.As(wsErr, &failoverErr) {
+			return nil, failoverErr
+		}
 		s.writeOpenAIWSFallbackErrorResponse(c, account, wsErr)
 		return nil, wsErr
 	}
@@ -1084,10 +1097,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			return nil, err
 		}
 
-		// Get proxy URL
-		proxyURL := ""
-		if account.ProxyID != nil && account.Proxy != nil {
-			proxyURL = account.Proxy.URL()
+		if account.IsOpenAISiwc() {
+			account = siwcDispatchAccount(c, account)
+		}
+		proxyURL, err := s.resolveOpenAIRequestProxyURL(ctx, account, upstreamReq)
+		if err != nil {
+			return nil, fmt.Errorf("resolve proxy: %w", err)
 		}
 
 		// Send request

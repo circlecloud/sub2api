@@ -151,6 +151,7 @@ type AntigravityGatewayService struct {
 	tokenProvider     *AntigravityTokenProvider
 	rateLimitService  *RateLimitService
 	httpUpstream      HTTPUpstream
+	proxyResolver     *ProxyResolver
 	settingService    *SettingService
 	cache             GatewayCache // 用于模型级限流时清除粘性会话绑定
 	schedulerSnapshot *SchedulerSnapshotService
@@ -188,11 +189,25 @@ func NewAntigravityGatewayService(
 		tokenProvider:     tokenProvider,
 		rateLimitService:  rateLimitService,
 		httpUpstream:      httpUpstream,
+		proxyResolver:     proxyResolver,
 		settingService:    settingService,
 		cache:             cache,
 		schedulerSnapshot: schedulerSnapshot,
 		internal500Cache:  internal500Cache,
 	}
+}
+
+func (s *AntigravityGatewayService) ReportProxyPoolUpstreamStatus(ctx context.Context, account *Account, statusCode int) {
+	if s != nil && s.proxyResolver != nil {
+		s.proxyResolver.ReportUpstreamStatusForContext(ctx, account, "", statusCode)
+	}
+}
+
+func (s *AntigravityGatewayService) ResolveAccountProxyURL(ctx context.Context, account *Account, targetURL string) (string, error) {
+	if s == nil {
+		return ResolveAccountProxyURL(ctx, nil, account, targetURL)
+	}
+	return ResolveAccountProxyURL(ctx, s.proxyResolver, account, targetURL)
 }
 
 // GetTokenProvider 返回 token provider

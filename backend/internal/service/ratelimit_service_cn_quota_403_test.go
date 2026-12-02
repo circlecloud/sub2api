@@ -13,6 +13,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type cnQuota403AccountRepoStub struct {
+	rateLimitAccountRepoStub
+	rateLimitedCalls  int
+	lastRateLimitedID int64
+	lastRateLimitedAt time.Time
+}
+
+func (r *cnQuota403AccountRepoStub) SetRateLimited(_ context.Context, id int64, resetAt time.Time) error {
+	r.rateLimitedCalls++
+	r.lastRateLimitedID = id
+	r.lastRateLimitedAt = resetAt
+	return nil
+}
+
 // newCNQuotaExhaustedTestAccount 构造一个 Kimi Coding Plan 账号：
 // account_mode=coding 使 IsCodingPlan() 为真，Extra 带 5h/weekly 窗口快照。
 func newCNQuotaExhaustedTestAccount(resetIn time.Duration) *Account {
@@ -45,13 +59,16 @@ func runKimi403(service *RateLimitService, account *Account, body string) bool {
 }
 
 func TestHandleUpstreamError_KimiQuotaExhausted403RateLimitedToWindowReset(t *testing.T) {
-	repo := &rateLimitAccountRepoStub{}
+	repo := &cnQuota403AccountRepoStub{}
 	blocker := &runtimeBlockRecorder{}
 	service := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
 	service.SetAccountRuntimeBlocker(blocker)
 	account := newCNQuotaExhaustedTestAccount(2 * time.Hour)
+	wantReset, err := time.Parse(time.RFC3339, account.Extra[cnExtraKey(PlatformKimi, cnExtraSuffix5hReset)].(string))
+	require.NoError(t, err)
 
 	shouldDisable := runKimi403(service, account, kimiWeeklyQuotaExhaustedBody)
+	require.True(t, wantReset.Equal(repo.lastRateLimitedAt), "cooldown must use the exact nearer snapshot reset")
 
 	require.True(t, shouldDisable)
 	require.Equal(t, 0, repo.setErrorCalls, "quota exhaustion must never SetError")
@@ -65,7 +82,7 @@ func TestHandleUpstreamError_KimiQuotaExhausted403RateLimitedToWindowReset(t *te
 }
 
 func TestHandleUpstreamError_KimiQuotaExhausted403WithoutSnapshotFallsBackToTemp(t *testing.T) {
-	repo := &rateLimitAccountRepoStub{}
+	repo := &cnQuota403AccountRepoStub{}
 	service := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
 	account := newCNQuotaExhaustedTestAccount(0)
 
@@ -80,7 +97,7 @@ func TestHandleUpstreamError_KimiQuotaExhausted403WithoutSnapshotFallsBackToTemp
 }
 
 func TestHandleUpstreamError_KimiQuotaExhausted403MatchedByMessageOnly(t *testing.T) {
-	repo := &rateLimitAccountRepoStub{}
+	repo := &cnQuota403AccountRepoStub{}
 	service := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
 	account := newCNQuotaExhaustedTestAccount(2 * time.Hour)
 	// 无 error.type 字段，仅靠文案兜底匹配。
@@ -109,7 +126,7 @@ func TestHandleUpstreamError_KimiConcurrencyLimit403StillUsesConcurrencyPath(t *
 }
 
 func TestHandleUpstreamError_KimiGeneric403StillEscalates(t *testing.T) {
-	repo := &rateLimitAccountRepoStub{}
+	repo := &cnQuota403AccountRepoStub{}
 	counter := &openAI403CounterCacheStub{counts: []int64{3}}
 	service := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
 	service.SetOpenAI403CounterCache(counter)
@@ -123,7 +140,7 @@ func TestHandleUpstreamError_KimiGeneric403StillEscalates(t *testing.T) {
 }
 
 func TestHandleUpstreamError_KimiNonCodingPlanQuotaMessageUsesGeneric403(t *testing.T) {
-	repo := &rateLimitAccountRepoStub{}
+	repo := &cnQuota403AccountRepoStub{}
 	counter := &openAI403CounterCacheStub{counts: []int64{3}}
 	service := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
 	service.SetOpenAI403CounterCache(counter)
@@ -139,7 +156,7 @@ func TestHandleUpstreamError_KimiNonCodingPlanQuotaMessageUsesGeneric403(t *test
 }
 
 func TestHandleUpstreamError_NonCNAccessTerminated403KeepsGenericPath(t *testing.T) {
-	repo := &rateLimitAccountRepoStub{}
+	repo := &cnQuota403AccountRepoStub{}
 	counter := &openAI403CounterCacheStub{counts: []int64{1}}
 	service := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
 	service.SetOpenAI403CounterCache(counter)

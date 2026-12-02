@@ -842,6 +842,7 @@ func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
 	return !e.IsCredentialFailure() || e.Scope == GatewayFailureScopeAccount
 }
 
+
 // sseStreamErrorEventError 表示上游 SSE 流体内出现 event:error 帧。
 // RawData 是该事件 data: 行的原始 JSON 字符串
 // （Anthropic 标准结构 {"type":"error","error":{"type":"...","message":"..."}}）。
@@ -943,8 +944,18 @@ func NewGatewayService(
 	resolver *ModelPricingResolver,
 	compositeResolver *CompositeRouteResolver,
 	balanceNotifyService *BalanceNotifyService,
-	userPlatformQuotaRepo UserPlatformQuotaRepository,
+	optionalDeps ...any,
 ) *GatewayService {
+	var userPlatformQuotaRepo UserPlatformQuotaRepository
+	var proxyResolver *ProxyResolver
+	for _, dep := range optionalDeps {
+		switch value := dep.(type) {
+		case UserPlatformQuotaRepository:
+			userPlatformQuotaRepo = value
+		case *ProxyResolver:
+			proxyResolver = value
+		}
+	}
 	userGroupRateTTL := resolveUserGroupRateCacheTTL(cfg)
 	modelsListTTL := resolveModelsListCacheTTL(cfg)
 
@@ -998,6 +1009,30 @@ func NewGatewayService(
 		svc.initDebugGatewayBodyFile(path)
 	}
 	return svc
+}
+
+func (s *GatewayService) ReportProxyPoolUpstreamStatus(ctx context.Context, account *Account, statusCode int) {
+	if s != nil && s.proxyResolver != nil {
+		s.proxyResolver.ReportUpstreamStatusForContext(ctx, account, "", statusCode)
+	}
+}
+
+func (s *GatewayService) HandleProxyPoolTransportFailure(ctx context.Context, account *Account, targetURL string, err error) bool {
+	if s == nil || s.proxyResolver == nil || account == nil || account.Proxy == nil || !account.Proxy.IsPool() || err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	s.proxyResolver.ReportTransportFailureForContext(ctx, account, targetURL, err)
+	return true
+}
+
+func (s *GatewayService) ResolveAccountProxyURL(ctx context.Context, account *Account, targetURL string) (string, error) {
+	if s == nil {
+		return ResolveAccountProxyURL(ctx, nil, account, targetURL)
+	}
+	return ResolveAccountProxyURL(ctx, s.proxyResolver, account, targetURL)
 }
 
 // GenerateSessionHash 从预解析请求计算粘性会话 hash

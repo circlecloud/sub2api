@@ -20,6 +20,9 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
 )
 
+// CloudCodeBaseURL is the canonical Antigravity Cloud Code API endpoint.
+const CloudCodeBaseURL = "https://cloudcode-pa.googleapis.com"
+
 // ForbiddenError 表示上游返回 403 Forbidden
 type ForbiddenError struct {
 	StatusCode int

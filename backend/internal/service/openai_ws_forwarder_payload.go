@@ -481,10 +481,13 @@ func alignStoreDisabledPreviousResponseID(
 
 // Replay 状态所有权不变式：replay 序列中的 json.RawMessage 正文一经放入即视为
 // 不可变，所有持有者共享同一份字节，任何修改都必须整体替换元素或重建 payload。
-// 序列头数组在跨持有者保存时必须新建（combineOpenAIWSReplayItems），禁止通过
-// 共享头 append，否则会写入其他持有者可见的底层数组。
+// []json.RawMessage 的 slice header 可以只读共享，但其底层元素数组不能就地
+// append 或替换元素；合并非空增量必须通过 combineOpenAIWSReplayItems 新建
+// 元素数组。每个 RawMessage 的底层 bytes 仍与原 payload/collector 共享，
+// lineage/Cyber/failover 改写必须创建新正文，不能修改已有正文。
 
-// combineOpenAIWSReplayItems 合并历史与增量为新头数组，正文共享不复制。
+// combineOpenAIWSReplayItems 合并非空增量为新头数组，正文共享不复制。
+// 空增量原样返回 history，此时仍受只读共享约定约束。
 func combineOpenAIWSReplayItems(history, delta []json.RawMessage) []json.RawMessage {
 	if len(delta) == 0 {
 		return history
@@ -507,7 +510,8 @@ func openAIWSPayloadStringView(payload []byte) string {
 func openAIWSRawMessageFromResult(parent []byte, value gjson.Result) json.RawMessage {
 	idx := value.Index
 	if idx > 0 && idx+len(value.Raw) <= len(parent) && string(parent[idx:idx+len(value.Raw)]) == value.Raw {
-		return json.RawMessage(parent[idx : idx+len(value.Raw)])
+		// 限制容量，避免意外 append 覆盖 payload 中相邻的 JSON 正文。
+		return json.RawMessage(parent[idx : idx+len(value.Raw) : idx+len(value.Raw)])
 	}
 	return json.RawMessage(value.Raw)
 }

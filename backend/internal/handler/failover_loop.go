@@ -15,7 +15,125 @@ import (
 // TempUnscheduler 用于 HandleFailoverError 中同账号重试耗尽后的临时封禁。
 // GatewayService 隐式实现此接口。
 type TempUnscheduler interface {
-	TempUnscheduleRetryableError(ctx context.Context, accountID int64, failoverErr *service.UpstreamFailoverError)
+	TempUnscheduleRetryableError(ctx context.Context, account *service.Account, failoverErr *service.UpstreamFailoverError)
+}
+
+type ProxyPoolUpstreamStatusReporter interface {
+	ReportProxyPoolUpstreamStatus(ctx context.Context, account *service.Account, statusCode int)
+}
+
+type openAIImageCooldownPending interface {
+	HasPendingOpenAIImageCooldown() bool
+	FinalizePendingOpenAIImageCooldown(context.Context)
+	DiscardPendingOpenAIImageCooldown()
+}
+
+type pendingOpenAIImageCooldownState struct {
+	accountID   int64
+	pending     openAIImageCooldownPending
+	failoverErr *service.UpstreamFailoverError
+}
+
+// observe records the result of a real upstream attempt. A subsequent attempt
+// on the same account proves the previous member was not the terminal outcome,
+// so the old effect is discarded. Crossing accounts commits the old effect.
+func (s *pendingOpenAIImageCooldownState) observe(ctx context.Context, accountID int64, err error) *service.UpstreamFailoverError {
+	var failoverErr *service.UpstreamFailoverError
+	_ = errors.As(err, &failoverErr)
+	if errors.Is(err, service.ErrNoProxyPoolMembersAvailable) {
+		s.finalizeBeforeUpstreamAttempt(ctx)
+		return failoverErr
+	}
+
+	var pending openAIImageCooldownPending
+	if !errors.As(err, &pending) || !pending.HasPendingOpenAIImageCooldown() {
+		pending = nil
+	}
+	s.replace(ctx, accountID, pending, failoverErr)
+	return failoverErr
+}
+
+func (s *pendingOpenAIImageCooldownState) replace(ctx context.Context, accountID int64, pending openAIImageCooldownPending, failoverErr *service.UpstreamFailoverError) {
+	if s == nil {
+		return
+	}
+	if s.accountID == accountID && s.pending != nil && s.failoverErr != nil && s.failoverErr == failoverErr {
+		return
+	}
+	if s.pending != nil {
+		if s.accountID != accountID {
+			s.finalize(ctx)
+		} else {
+			s.discard()
+		}
+	}
+	if pending == nil {
+		return
+	}
+	s.accountID = accountID
+	s.pending = pending
+	s.failoverErr = failoverErr
+}
+
+// finalizeBeforeUpstreamAttempt resolves a pending effect when failover stops
+// before another upstream request is issued. Cancellation is the exception: it
+// is client-driven and must not create a cooldown.
+func (s *pendingOpenAIImageCooldownState) finalizeBeforeUpstreamAttempt(ctx context.Context) {
+	if ctx != nil && ctx.Err() != nil {
+		s.discard()
+		return
+	}
+	s.finalize(ctx)
+}
+
+func (s *pendingOpenAIImageCooldownState) discardAttempt(err error) *service.UpstreamFailoverError {
+	var failoverErr *service.UpstreamFailoverError
+	_ = errors.As(err, &failoverErr)
+	var attemptPending openAIImageCooldownPending
+	if !errors.As(err, &attemptPending) || !attemptPending.HasPendingOpenAIImageCooldown() {
+		attemptPending = nil
+	}
+	previousPending := s.pending
+	s.discard()
+	if attemptPending != nil && attemptPending != previousPending {
+		attemptPending.DiscardPendingOpenAIImageCooldown()
+	}
+	return failoverErr
+}
+
+// observeIrreversibleAttempt first records the real upstream outcome, then
+// commits only the pending effect produced by that attempt. This ordering is
+// important: a generic error from the next proxy member discards the previous
+// image-only evidence even when downstream output makes further failover unsafe.
+// A client disconnect discards both the previous and current attempt effects.
+func (s *pendingOpenAIImageCooldownState) observeIrreversibleAttempt(ctx context.Context, accountID int64, err error) *service.UpstreamFailoverError {
+	if ctx != nil && ctx.Err() != nil {
+		return s.discardAttempt(err)
+	}
+
+	failoverErr := s.observe(ctx, accountID, err)
+	s.finalize(ctx)
+	return failoverErr
+}
+
+func (s *pendingOpenAIImageCooldownState) finalize(ctx context.Context) {
+	if s == nil || s.pending == nil {
+		return
+	}
+	s.pending.FinalizePendingOpenAIImageCooldown(ctx)
+	s.accountID = 0
+	s.pending = nil
+	s.failoverErr = nil
+}
+
+func (s *pendingOpenAIImageCooldownState) discard() {
+	if s == nil || s.pending == nil {
+		return
+	}
+	s.pending.DiscardPendingOpenAIImageCooldown()
+	s.accountID = 0
+	s.pending = nil
+	s.failoverErr = nil
 }
 
 // FailoverAction 表示 failover 错误处理后的下一步动作
@@ -32,7 +150,7 @@ const (
 
 const (
 	// maxSameAccountRetries 同账号重试次数默认上限（针对 RetryableOnSameAccount 错误）。
-	// 生产调用方通常传入账号级配置 account.GetPoolModeRetryCount()，该常量仅作兜底/测试默认值。
+	// 生产调用方通常传入 service.SameAccountFailoverRetryLimit(account)，该常量仅作兜底/测试默认值。
 	maxSameAccountRetries = 3
 	// sameAccountRetryDelay 同账号重试间隔
 	sameAccountRetryDelay = 500 * time.Millisecond
@@ -188,8 +306,50 @@ func (s *FailoverState) allExclusionsAreProfitVetoed() bool {
 	return true
 }
 
+func (s *FailoverState) observeOpenAIImageCooldownAttempt(ctx context.Context, accountID int64, err error) *service.UpstreamFailoverError {
+	if s == nil {
+		return nil
+	}
+	return s.pendingImageCooldown.observe(ctx, accountID, err)
+}
+
+func (s *FailoverState) observeIrreversibleOpenAIImageCooldownAttempt(ctx context.Context, accountID int64, err error) *service.UpstreamFailoverError {
+	if s == nil {
+		return nil
+	}
+	return s.pendingImageCooldown.observeIrreversibleAttempt(ctx, accountID, err)
+}
+
+func (s *FailoverState) discardPendingOpenAIImageCooldown() {
+	if s == nil {
+		return
+	}
+	s.pendingImageCooldown.discard()
+}
+
+func (s *FailoverState) discardOpenAIImageCooldownAttempt(err error) *service.UpstreamFailoverError {
+	if s == nil {
+		return nil
+	}
+	return s.pendingImageCooldown.discardAttempt(err)
+}
+
+func (s *FailoverState) finalizePendingOpenAIImageCooldown(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	s.pendingImageCooldown.finalize(ctx)
+}
+
+func (s *FailoverState) finalizePendingOpenAIImageCooldownBeforeUpstreamAttempt(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	s.pendingImageCooldown.finalizeBeforeUpstreamAttempt(ctx)
+}
+
 // HandleFailoverError 处理 UpstreamFailoverError，返回下一步动作。
-// 包含：缓存计费判断、同账号重试、临时封禁、切换计数、Antigravity 延时。
+// 包含：缓存计费判断、代理池成员上报、同账号重试、临时封禁、切换计数、Antigravity 延时。
 func (s *FailoverState) HandleFailoverError(
 	ctx context.Context,
 	gatewayService TempUnscheduler,
@@ -201,10 +361,18 @@ func (s *FailoverState) HandleFailoverError(
 	// 客户端已断开：failover 只会用已取消的 context 重新选号并必然失败，
 	// 不应再被当成账号耗尽处理（误报 502）。
 	if ctx != nil && ctx.Err() != nil {
+		s.discardOpenAIImageCooldownAttempt(failoverErr)
 		return FailoverCanceled
 	}
+	if failoverErr == nil {
+		s.observeOpenAIImageCooldownAttempt(ctx, accountID, nil)
+		return FailoverExhausted
+	}
+	s.observeOpenAIImageCooldownAttempt(ctx, accountID, failoverErr)
 	s.LastFailoverErr = failoverErr
-	if failoverErr == nil || !failoverErr.ShouldRetryNextAccount() {
+
+	if !failoverErr.ShouldRetryNextAccount() {
+		s.finalizePendingOpenAIImageCooldown(ctx)
 		return FailoverExhausted
 	}
 
@@ -214,9 +382,6 @@ func (s *FailoverState) HandleFailoverError(
 	if needForceCacheBilling(s.hasBoundSession, failoverErr, sameAccountRetry) {
 		s.ForceCacheBilling = true
 	}
-
-	// 同账号重试：对 RetryableOnSameAccount 的临时性错误，先在同一账号上重试。
-	// 重试次数上限 retryLimit 由调用方传入（账号级 pool_mode_retry_count 配置）。
 	if sameAccountRetry {
 		s.SameAccountRetryCount[accountID]++
 		retryDelay := sameAccountRetryDelayFor(failoverErr, s.SameAccountRetryCount[accountID])
@@ -228,6 +393,7 @@ func (s *FailoverState) HandleFailoverError(
 			zap.Duration("retry_delay", retryDelay),
 		)
 		if !sleepWithContext(ctx, retryDelay) {
+			s.discardPendingOpenAIImageCooldown()
 			return FailoverCanceled
 		}
 		return FailoverContinue
@@ -241,8 +407,14 @@ func (s *FailoverState) HandleFailoverError(
 	// 加入失败列表
 	s.FailedAccountIDs[accountID] = struct{}{}
 
+	if ctx != nil && ctx.Err() != nil {
+		s.discardPendingOpenAIImageCooldown()
+		return FailoverCanceled
+	}
+
 	// 检查是否耗尽
 	if s.SwitchCount >= s.MaxSwitches {
+		s.finalizePendingOpenAIImageCooldown(ctx)
 		return FailoverExhausted
 	}
 
@@ -259,10 +431,16 @@ func (s *FailoverState) HandleFailoverError(
 	if platform == service.PlatformAntigravity {
 		delay := time.Duration(s.SwitchCount-1) * time.Second
 		if !sleepWithContext(ctx, delay) {
+			s.discardPendingOpenAIImageCooldown()
 			return FailoverCanceled
 		}
 	}
+	if ctx != nil && ctx.Err() != nil {
+		s.discardPendingOpenAIImageCooldown()
+		return FailoverCanceled
+	}
 
+	s.finalizePendingOpenAIImageCooldown(ctx)
 	return FailoverContinue
 }
 
@@ -276,7 +454,8 @@ func (s *FailoverState) HandleFailoverError(
 func (s *FailoverState) HandleSelectionExhausted(ctx context.Context) FailoverAction {
 	// 客户端已断开时选号失败是 context canceled 的必然结果，
 	// 不代表账号耗尽，直接按取消终止。
-	if ctx.Err() != nil {
+	if ctx != nil && ctx.Err() != nil {
+		s.discardPendingOpenAIImageCooldown()
 		return FailoverCanceled
 	}
 
@@ -301,8 +480,14 @@ func (s *FailoverState) HandleSelectionExhausted(ctx context.Context) FailoverAc
 			zap.Int("max_switches", s.MaxSwitches),
 		)
 		if !sleepWithContext(ctx, singleAccountBackoffDelay) {
+			s.discardPendingOpenAIImageCooldown()
 			return FailoverCanceled
 		}
+		if ctx != nil && ctx.Err() != nil {
+			s.discardPendingOpenAIImageCooldown()
+			return FailoverCanceled
+		}
+		s.finalizePendingOpenAIImageCooldown(ctx)
 		logger.FromContext(ctx).Warn("gateway.failover_single_account_retry",
 			zap.Int("switch_count", s.SwitchCount),
 			zap.Int("max_switches", s.MaxSwitches),
@@ -315,6 +500,7 @@ func (s *FailoverState) HandleSelectionExhausted(ctx context.Context) FailoverAc
 		}
 		return FailoverContinue
 	}
+	s.finalizePendingOpenAIImageCooldown(ctx)
 	return FailoverExhausted
 }
 

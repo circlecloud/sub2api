@@ -85,23 +85,53 @@ type TokenRefreshService struct {
 	attemptTimeoutOverride time.Duration
 }
 
-// NewTokenRefreshService 创建token刷新服务
+// NewTokenRefreshService 创建 token 刷新服务。可选依赖使用类型识别以兼容旧调用顺序。
 func NewTokenRefreshService(
 	accountRepo AccountRepository,
 	oauthService *OAuthService,
 	openaiOAuthService *OpenAIOAuthService,
 	geminiOAuthService *GeminiOAuthService,
 	antigravityOAuthService *AntigravityOAuthService,
-	cacheInvalidator TokenCacheInvalidator,
-	schedulerCache SchedulerCache,
-	cfg *config.Config,
-	tempUnschedCache TempUnschedCache,
-	grokOAuthServices ...*GrokOAuthService,
+	dependencies ...any,
 ) *TokenRefreshService {
-	refreshCfg := &config.TokenRefreshConfig{}
-	if cfg != nil {
-		refreshCfg = &cfg.TokenRefresh
+	var kiroOAuthService *KiroOAuthService
+	var cacheInvalidator TokenCacheInvalidator
+	var schedulerCache SchedulerCache
+	var cfg *config.Config
+	var tempUnschedCache TempUnschedCache
+	var grokOAuthService *GrokOAuthService
+	var proxyResolver *ProxyResolver
+	var ideOAuthService *AntigravityIDEOAuthService
+	for _, dependency := range dependencies {
+		if value, ok := dependency.(*AntigravityIDEOAuthService); ok {
+			ideOAuthService = value
+		}
+		if value, ok := dependency.(*KiroOAuthService); ok {
+			kiroOAuthService = value
+		}
+		if value, ok := dependency.(TokenCacheInvalidator); ok {
+			cacheInvalidator = value
+		}
+		if value, ok := dependency.(SchedulerCache); ok {
+			schedulerCache = value
+		}
+		if value, ok := dependency.(*config.Config); ok {
+			cfg = value
+		}
+		if value, ok := dependency.(TempUnschedCache); ok {
+			tempUnschedCache = value
+		}
+		if value, ok := dependency.(*GrokOAuthService); ok {
+			grokOAuthService = value
+		}
+		if value, ok := dependency.(*ProxyResolver); ok {
+			proxyResolver = value
+		}
 	}
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	refreshCfg := &cfg.TokenRefresh
 	runCtx, runCancel := context.WithCancel(context.Background())
 	s := &TokenRefreshService{
 		accountRepo:      accountRepo,
@@ -110,6 +140,7 @@ func NewTokenRefreshService(
 		cacheInvalidator: cacheInvalidator,
 		schedulerCache:   schedulerCache,
 		tempUnschedCache: tempUnschedCache,
+		proxyResolver:    proxyResolver,
 		stopCh:           make(chan struct{}),
 		runCtx:           runCtx,
 		runCancel:        runCancel,
@@ -118,7 +149,7 @@ func NewTokenRefreshService(
 		s.candidatePager = pager
 	}
 
-	openAIRefresher := NewOpenAITokenRefresher(openaiOAuthService, accountRepo)
+	openAIRefresher := NewOpenAITokenRefresher(openaiOAuthService, accountRepo, proxyResolver)
 
 	claudeRefresher := NewClaudeTokenRefresher(oauthService)
 	geminiRefresher := NewGeminiTokenRefresher(geminiOAuthService)
@@ -1467,11 +1498,10 @@ func (s *TokenRefreshService) ensureOpenAIPrivacy(ctx context.Context, account *
 		return
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil && s.proxyRepo != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, err := ResolveAccountProxyURL(ctx, s.proxyResolver, account, openAISettingsURL)
+	if err != nil {
+		slog.Warn("token_refresh.resolve_openai_privacy_proxy_failed", "account_id", account.ID, "error", err)
+		return
 	}
 
 	mode := disableOpenAITraining(ctx, s.privacyClientFactory, token, proxyURL)
@@ -1512,11 +1542,14 @@ func (s *TokenRefreshService) ensureAntigravityPrivacy(ctx context.Context, acco
 
 	projectID, _ := account.Credentials["project_id"].(string)
 
-	var proxyURL string
-	if account.ProxyID != nil && s.proxyRepo != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	targetURL := ""
+	if len(antigravity.BaseURLs) > 0 {
+		targetURL = antigravity.BaseURLs[0]
+	}
+	proxyURL, err := ResolveAccountProxyURL(ctx, s.proxyResolver, account, targetURL)
+	if err != nil {
+		slog.Warn("token_refresh.resolve_antigravity_privacy_proxy_failed", "account_id", account.ID, "error", err)
+		return
 	}
 
 	mode := setAntigravityPrivacy(ctx, token, projectID, proxyURL)

@@ -93,9 +93,6 @@ func (s *GatewayService) forwardBedrock(
 	}
 
 	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
 
 	logger.LegacyPrintf("service.gateway", "[Bedrock] 命中 Bedrock 分支: account=%d name=%s model=%s->%s stream=%v",
 		account.ID, account.Name, reqModel, mappedModel, reqStream)
@@ -113,6 +110,10 @@ func (s *GatewayService) forwardBedrock(
 		if err != nil {
 			return nil, fmt.Errorf("create bedrock signer: %w", err)
 		}
+	}
+	proxyURL, err = s.ResolveAccountProxyURL(ctx, account, BuildBedrockURL(region, mappedModel, reqStream))
+	if err != nil {
+		return nil, fmt.Errorf("resolve proxy: %w", err)
 	}
 
 	// 执行上游请求（含重试）
@@ -208,6 +209,24 @@ func (s *GatewayService) executeBedrockUpstream(
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
+			}
+			if s.HandleProxyPoolTransportFailure(ctx, account, upstreamReq.URL.String(), err) {
+				safeErr := sanitizeUpstreamErrorMessage(err.Error())
+				setOpsUpstreamError(c, 0, safeErr, "")
+				appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+					Platform:           account.Platform,
+					AccountID:          account.ID,
+					AccountName:        account.Name,
+					UpstreamStatusCode: 0,
+					UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
+					Kind:               "request_error",
+					Message:            safeErr,
+				})
+				return nil, &UpstreamFailoverError{
+					StatusCode:             http.StatusBadGateway,
+					ResponseBody:           gatewayTransportFailoverBody,
+					RetryableOnSameAccount: true,
+				}
 			}
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
 				UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
@@ -310,7 +329,7 @@ func (s *GatewayService) handleBedrockUpstreamErrors(
 			return nil, &UpstreamFailoverError{
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
-				RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+				RetryableOnSameAccount: ShouldRetryFailoverOnSameAccount(account, resp.StatusCode),
 			}
 		}
 		return s.handleRetryExhaustedError(ctx, resp, c, account, modelKey)
@@ -336,7 +355,7 @@ func (s *GatewayService) handleBedrockUpstreamErrors(
 		return nil, &UpstreamFailoverError{
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           respBody,
-			RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+			RetryableOnSameAccount: ShouldRetryFailoverOnSameAccount(account, resp.StatusCode),
 		}
 	}
 

@@ -94,7 +94,11 @@ type DataImportError struct {
 }
 
 func buildProxyKey(protocol, host string, port int, username, password string) string {
-	return fmt.Sprintf("%s|%s|%d|%s|%s", strings.TrimSpace(protocol), strings.TrimSpace(host), port, strings.TrimSpace(username), strings.TrimSpace(password))
+	protocol = strings.ToLower(strings.TrimSpace(protocol))
+	if protocol == service.ProxyProtocolDirect {
+		return fmt.Sprintf("%s|%s|%d||", protocol, service.ProxyDirectHost, service.ProxyDirectPort)
+	}
+	return fmt.Sprintf("%s|%s|%d|%s|%s", protocol, strings.TrimSpace(host), port, strings.TrimSpace(username), service.NormalizeProxyPassword(protocol, password))
 }
 
 func (h *AccountHandler) ExportData(c *gin.Context) {
@@ -656,19 +660,20 @@ func validateDataHeader(payload DataPayload) error {
 }
 
 func validateDataProxy(item DataProxy) error {
-	if strings.TrimSpace(item.Protocol) == "" {
+	protocol := strings.ToLower(strings.TrimSpace(item.Protocol))
+	if protocol == "" {
 		return errors.New("proxy protocol is required")
 	}
-	if strings.TrimSpace(item.Host) == "" {
-		return errors.New("proxy host is required")
-	}
-	if item.Port <= 0 || item.Port > 65535 {
-		return errors.New("proxy port is invalid")
-	}
-	switch item.Protocol {
-	case "http", "https", "socks5", "socks5h":
-	default:
+	if !service.IsValidProxyProtocol(protocol) {
 		return fmt.Errorf("proxy protocol is invalid: %s", item.Protocol)
+	}
+	if protocol != service.ProxyProtocolDirect {
+		if strings.TrimSpace(item.Host) == "" {
+			return errors.New("proxy host is required")
+		}
+		if item.Port <= 0 || item.Port > 65535 {
+			return errors.New("proxy port is invalid")
+		}
 	}
 	if item.Status != "" {
 		normalizedStatus := normalizeProxyStatus(item.Status)

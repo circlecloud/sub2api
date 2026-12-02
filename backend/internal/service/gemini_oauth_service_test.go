@@ -1122,6 +1122,12 @@ func TestGeminiOAuthService_RefreshAccountToken_WithProxy(t *testing.T) {
 		Platform: PlatformGemini,
 		Type:     AccountTypeOAuth,
 		ProxyID:  &proxyID,
+		Proxy: &Proxy{
+			ID:       proxyID,
+			Protocol: "http",
+			Host:     "proxy.test",
+			Port:     3128,
+		},
 		Credentials: map[string]any{
 			"refresh_token": "rt",
 			"oauth_type":    "code_assist",

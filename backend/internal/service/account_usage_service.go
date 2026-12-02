@@ -4,17 +4,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	httppool "github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
@@ -22,6 +25,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"github.com/tidwall/gjson"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 )
@@ -94,6 +98,10 @@ type accountUpstreamErrorStatsReader interface {
 
 type opsMonitoringStatusReader interface {
 	IsMonitoringEnabled(ctx context.Context) bool
+}
+
+type openAIUsageProbeMethodReader interface {
+	GetOpenAIUsageProbeMethod(ctx context.Context) string
 }
 
 // apiUsageCache 缓存从 Anthropic API 获取的使用率数据（utilization, resets_at）
@@ -237,6 +245,12 @@ type UsageInfo struct {
 	// every model shares both windows; fetchAvailableModels cannot tell the two apart.
 	AntigravityQuotaGroups []*AntigravityQuotaGroup `json:"antigravity_quota_groups,omitempty"`
 
+	// Complete summary identity is independent of displayable ratios/windows.
+	antigravityAttributionConfig *antigravityAttributionConfig
+
+	// 媒体生成用量（按类型聚合）
+	MediaUsage map[string]int64 `json:"media_usage,omitempty"`
+
 	// Grok / xAI 被动额度快照
 	GrokRequestQuota       *xai.QuotaWindow `json:"grok_request_quota,omitempty"`
 	GrokTokenQuota         *xai.QuotaWindow `json:"grok_token_quota,omitempty"`
@@ -265,6 +279,10 @@ type UsageInfo struct {
 	// Antigravity AI Credits 余额
 	AICredits []AICredit `json:"ai_credits,omitempty"`
 
+	OpenAIFileUpload           *UsageProgress `json:"openai_file_upload,omitempty"`
+	OpenAIChatGPTInitUpdatedAt *time.Time     `json:"openai_chatgpt_init_updated_at,omitempty"`
+	PlusPriority               *UsageProgress `json:"plus_priority,omitempty"`
+
 	// Antigravity 废弃模型转发规则 (old_model_id -> new_model_id)
 	ModelForwardingRules map[string]string `json:"model_forwarding_rules,omitempty"`
 
@@ -279,7 +297,7 @@ type UsageInfo struct {
 	IsBanned    bool `json:"is_banned,omitempty"`    // 账号被封（forbidden_type=violation）
 	NeedsReauth bool `json:"needs_reauth,omitempty"` // token 失效需重新授权（401）
 
-	// 错误码（机器可读）：forbidden / unauthenticated / rate_limited / network_error
+	// 错误码（机器可读）：unsupported / forbidden / unauthenticated / rate_limited / network_error
 	ErrorCode string `json:"error_code,omitempty"`
 
 	// 获取 usage 时的错误信息（降级返回，而非 500）
@@ -356,6 +374,9 @@ type AccountUsageService struct {
 	agentIdentityTaskMu     sync.Mutex
 	agentIdentityWS         agentIdentityWSConnectionInvalidator
 	opsMonitoring           opsMonitoringStatusReader
+	openAIProbeMethodReader openAIUsageProbeMethodReader
+	settingService          *SettingService
+	proxyResolver           *ProxyResolver
 }
 
 // NewAccountUsageService 创建AccountUsageService实例
@@ -366,12 +387,32 @@ func NewAccountUsageService(
 	geminiQuotaService *GeminiQuotaService,
 	antigravityQuotaFetcher *AntigravityQuotaFetcher,
 	grokQuotaFetcher *GrokQuotaFetcher,
-	grokQuotaService *GrokQuotaService,
-	openAIQuotaService *OpenAIQuotaService,
-	cache *UsageCache,
-	identityCache IdentityCache,
-	tlsFPProfileService *TLSFingerprintProfileService,
+	args ...any,
 ) *AccountUsageService {
+	var grokQuotaService *GrokQuotaService
+	var openAIQuotaService *OpenAIQuotaService
+	var cache *UsageCache
+	var identityCache IdentityCache
+	var tlsFPProfileService *TLSFingerprintProfileService
+	var proxyResolver *ProxyResolver
+
+	for _, arg := range args {
+		switch value := arg.(type) {
+		case *GrokQuotaService:
+			grokQuotaService = value
+		case *OpenAIQuotaService:
+			openAIQuotaService = value
+		case *UsageCache:
+			cache = value
+		case IdentityCache:
+			identityCache = value
+		case *TLSFingerprintProfileService:
+			tlsFPProfileService = value
+		case *ProxyResolver:
+			proxyResolver = value
+		}
+	}
+
 	return &AccountUsageService{
 		accountRepo:             accountRepo,
 		usageLogRepo:            usageLogRepo,
@@ -384,6 +425,26 @@ func NewAccountUsageService(
 		cache:                   cache,
 		identityCache:           identityCache,
 		tlsFPProfileService:     tlsFPProfileService,
+		proxyResolver:           proxyResolver,
+	}
+}
+
+func (s *AccountUsageService) resolveAccountProxy(ctx context.Context, account *Account, targetURL string) (*ResolvedProxy, error) {
+	if s == nil {
+		return ResolveAccountProxy(ctx, nil, account, targetURL)
+	}
+	return ResolveAccountProxy(ctx, s.proxyResolver, account, targetURL)
+}
+
+func (s *AccountUsageService) reportProxyPoolUpstreamStatus(account *Account, resolved *ResolvedProxy, targetURL string, statusCode int) {
+	if s != nil && s.proxyResolver != nil {
+		s.proxyResolver.ReportResolvedUpstreamStatus(account, resolved, targetURL, statusCode)
+	}
+}
+
+func (s *AccountUsageService) reportProxyPoolUpstreamError(account *Account, resolved *ResolvedProxy, targetURL string, err error) {
+	if s != nil && s.proxyResolver != nil {
+		s.proxyResolver.ReportResolvedUpstreamError(account, resolved, targetURL, err)
 	}
 }
 
@@ -415,14 +476,16 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 	}
 
 	if account.Platform == PlatformOpenAI && account.Type == AccountTypeOAuth {
-		// Usage can come from a stored snapshot even when a probe fails. Neither
-		// that nor a working access token proves a rejected refresh token recovered.
-		return s.getOpenAIUsage(ctx, account, forceProbe)
+		usage, err := s.getOpenAIUsage(ctx, account, forceProbe)
+		if err == nil && usageAllowsRecoverableErrorClear(usage) {
+			s.tryClearRecoverableAccountError(ctx, account)
+		}
+		return usage, err
 	}
 
 	if account.Platform == PlatformGemini {
 		usage, err := s.getGeminiUsage(ctx, account)
-		if err == nil {
+		if err == nil && usageAllowsRecoverableErrorClear(usage) {
 			s.tryClearRecoverableAccountError(ctx, account)
 		}
 		return usage, err
@@ -431,7 +494,7 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 	// Antigravity 平台：使用 AntigravityQuotaFetcher 获取额度
 	if account.Platform == PlatformAntigravity {
 		usage, err := s.getAntigravityUsage(ctx, account, forceProbe)
-		if err == nil {
+		if err == nil && usageAllowsRecoverableErrorClear(usage) {
 			s.tryClearRecoverableAccountError(ctx, account)
 		}
 		return usage, err
@@ -964,7 +1027,7 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 	if account.IsOpenAIAgentIdentity() {
 		authHeaders, authErr := buildAgentIdentityAuthenticationHeaders(ctx, s.accountRepo, s.agentIdentityWS, &s.agentIdentityTaskMu, account)
 		if authErr != nil {
-			return nil, fmt.Errorf("build Agent Identity authentication: %w", authErr)
+			return fmt.Errorf("build Agent Identity authentication: %w", authErr)
 		}
 		for key, values := range authHeaders {
 			for _, value := range values {
@@ -980,8 +1043,8 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 	req.Header.Set("Originator", canonical.originator)
 	req.Header.Set("Version", canonical.version)
 	req.Header.Set("User-Agent", canonical.userAgent)
-	if s.identityCache != nil {
-		if fp, fpErr := s.identityCache.GetFingerprint(reqCtx, account.ID); fpErr == nil && fp != nil && strings.TrimSpace(fp.UserAgent) != "" {
+	if s != nil && s.identityCache != nil {
+		if fp, fpErr := s.identityCache.GetFingerprint(ctx, account.ID); fpErr == nil && fp != nil && strings.TrimSpace(fp.UserAgent) != "" {
 			req.Header.Set("User-Agent", strings.TrimSpace(fp.UserAgent))
 		}
 	}
@@ -990,34 +1053,267 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 	// 强制统一开启时客户端身份不参与构造，探针与真实转发用同一套规范身份出站。
 	enforceCodexIdentityHeadersWithUA(req.Header, account.GetOpenAIUserAgent())
 	setOpenAIChatGPTAccountHeaders(req.Header, account)
+	return nil
+}
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+func (s *AccountUsageService) doOpenAIUsageProbe(ctx context.Context, account *Account, req *http.Request) (*http.Response, error) {
+	targetURL := ""
+	if req != nil && req.URL != nil {
+		targetURL = req.URL.String()
+	}
+	resolvedProxy, err := s.resolveAccountProxy(ctx, account, targetURL)
+	if err != nil {
+		return nil, fmt.Errorf("resolve openai probe proxy: %w", err)
 	}
 	client, err := httppool.GetClient(httppool.Options{
-		ProxyURL:              proxyURL,
+		ProxyURL:              resolvedProxy.URL(),
 		Timeout:               15 * time.Second,
 		ResponseHeaderTimeout: 10 * time.Second,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build openai probe client: %w", err)
 	}
-	resp, err := client.Do(req)
+	resp, err := client.Do(req.WithContext(ctx))
 	if err != nil {
-		return nil, fmt.Errorf("openai codex probe request failed: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	updates, err := extractOpenAICodexProbeUpdates(resp)
-	if err != nil {
+		s.reportProxyPoolUpstreamError(account, resolvedProxy, targetURL, err)
 		return nil, err
+	}
+	if resp != nil {
+		if account != nil && account.Proxy != nil && account.Proxy.IsPoolSwitchStatus(resp.StatusCode) {
+			s.reportProxyPoolUpstreamStatus(account, resolvedProxy, targetURL, resp.StatusCode)
+		} else if s.proxyResolver != nil {
+			s.proxyResolver.ReportResolvedSuccess(ctx, resolvedProxy)
+		}
+	}
+	return resp, nil
+}
+
+// extractOpenAIUsageProbeErrorCode keeps the Wham probe's flat OpenAI errors
+// local to that endpoint. Shared failover and account policies intentionally
+// ignore top-level codes used by other OpenAI-compatible providers.
+func extractOpenAIUsageProbeErrorCode(body []byte) string {
+	if code := strings.TrimSpace(extractUpstreamErrorCode(body)); code != "" {
+		return code
 	}
 	if hasOpenAIQuotaObservation(updates) {
 		s.persistOpenAICodexProbeSnapshotContext(ctx, account.ID, updates)
 		return updates, nil
 	}
-	return nil, nil
+	return ""
+}
+
+func buildOpenAIUsageProbeUnauthorizedError(body []byte) error {
+	msg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(body)))
+	if msg != "" {
+		msg = truncateForLog([]byte(msg), 512)
+		return fmt.Errorf("%w: %s", errOpenAIUsageProbeUnauthorized, msg)
+	}
+	return errOpenAIUsageProbeUnauthorized
+}
+
+func buildOpenAIUsageProbeForbiddenError(body []byte) error {
+	msg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(body)))
+	if msg != "" {
+		msg = truncateForLog([]byte(msg), 512)
+		return fmt.Errorf("openai codex probe returned status 403: %s", msg)
+	}
+	return fmt.Errorf("openai codex probe returned status 403")
+}
+
+func buildOpenAIUsageProbePaymentRequiredError(body []byte) error {
+	msg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(body)))
+	if msg != "" {
+		msg = truncateForLog([]byte(msg), 512)
+		return fmt.Errorf("%w: %s", errOpenAIUsageProbePaymentRequired, msg)
+	}
+	if code := extractOpenAIUsageProbeErrorCode(body); code != "" {
+		return fmt.Errorf("%w: %s", errOpenAIUsageProbePaymentRequired, truncateForLog([]byte(code), 512))
+	}
+	if raw := truncateForLog(body, 512); strings.TrimSpace(raw) != "" {
+		return fmt.Errorf("%w: %s", errOpenAIUsageProbePaymentRequired, raw)
+	}
+	return errOpenAIUsageProbePaymentRequired
+}
+
+func isOpenAIUsageProbeAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errOpenAIUsageProbeUnauthorized) {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(err.Error()))
+	return strings.Contains(lower, "openai codex probe returned status 401") ||
+		strings.Contains(lower, "openai codex probe returned status 403") ||
+		strings.Contains(lower, "unauthorized (401)") ||
+		strings.Contains(lower, "forbidden (403)")
+}
+
+func isOpenAIUsageProbePaymentRequiredError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errOpenAIUsageProbePaymentRequired) {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(err.Error()))
+	return strings.Contains(lower, "openai codex probe returned status 402") ||
+		strings.Contains(lower, "payment required (402)") ||
+		strings.Contains(lower, "workspace deactivated (402)")
+}
+
+func (s *AccountUsageService) handleOpenAIUsageProbeUnauthorized(ctx context.Context, account *Account, body []byte, fallbackErr error) {
+	if s == nil || s.accountRepo == nil || account == nil || account.ID <= 0 {
+		return
+	}
+	upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(body)))
+	if upstreamMsg != "" {
+		upstreamMsg = truncateForLog([]byte(upstreamMsg), 512)
+	}
+	upstreamCode := extractOpenAIUsageProbeErrorCode(body)
+	message := "Unauthorized (401): invalid or expired credentials"
+	switch upstreamCode {
+	case "token_invalidated", "token_revoked":
+		message = "Token revoked (401): account authentication permanently revoked"
+	case "account_deactivated":
+		message = "Account deactivated (401): account has been deactivated"
+	}
+	if upstreamMsg != "" {
+		switch upstreamCode {
+		case "token_invalidated", "token_revoked":
+			message = "Token revoked (401): " + upstreamMsg
+		case "account_deactivated":
+			message = "Account deactivated (401): " + upstreamMsg
+		default:
+			message = "Unauthorized (401): " + upstreamMsg
+		}
+	} else if fallbackErr != nil && strings.TrimSpace(fallbackErr.Error()) != "" {
+		fallbackMsg := strings.TrimSpace(fallbackErr.Error())
+		if !strings.Contains(strings.ToLower(fallbackMsg), "status 401") {
+			message = fallbackMsg
+		}
+	}
+	if err := s.accountRepo.SetError(ctx, account.ID, message); err != nil {
+		slog.Warn("openai_usage_probe_set_error_failed", "account_id", account.ID, "error", err)
+		return
+	}
+	account.Status = StatusError
+	account.ErrorMessage = message
+	slog.Warn("openai_usage_probe_account_marked_error", "account_id", account.ID, "message", message)
+}
+
+func (s *AccountUsageService) handleOpenAIUsageProbeForbidden(ctx context.Context, account *Account, body []byte, fallbackErr error) {
+	if s == nil || s.accountRepo == nil || account == nil || account.ID <= 0 {
+		return
+	}
+	upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(body)))
+	if upstreamMsg != "" {
+		upstreamMsg = truncateForLog([]byte(upstreamMsg), 512)
+	}
+	message := "Access forbidden (403): account may be suspended or lack permissions"
+	if upstreamMsg != "" {
+		message = "Access forbidden (403): " + upstreamMsg
+	} else if fallbackErr != nil && strings.TrimSpace(fallbackErr.Error()) != "" {
+		fallbackMsg := strings.TrimSpace(fallbackErr.Error())
+		if !strings.Contains(strings.ToLower(fallbackMsg), "status 403") {
+			message = fallbackMsg
+		}
+	}
+	if err := s.accountRepo.SetError(ctx, account.ID, message); err != nil {
+		slog.Warn("openai_usage_probe_set_error_failed", "account_id", account.ID, "error", err)
+		return
+	}
+	account.Status = StatusError
+	account.ErrorMessage = message
+	slog.Warn("openai_usage_probe_account_marked_error", "account_id", account.ID, "message", message)
+}
+
+func (s *AccountUsageService) handleOpenAIUsageProbePaymentRequired(ctx context.Context, account *Account, body []byte, fallbackErr error) {
+	if s == nil || s.accountRepo == nil || account == nil || account.ID <= 0 {
+		return
+	}
+	upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(body)))
+	if upstreamMsg != "" {
+		upstreamMsg = truncateForLog([]byte(upstreamMsg), 512)
+	}
+	upstreamCode := extractOpenAIUsageProbeErrorCode(body)
+	message := "Payment required (402): insufficient balance or billing issue"
+	if upstreamCode == "deactivated_workspace" {
+		message = "Workspace deactivated (402): workspace has been deactivated"
+	}
+	if upstreamMsg != "" {
+		if upstreamCode == "deactivated_workspace" {
+			message = "Workspace deactivated (402): " + upstreamMsg
+		} else {
+			message = "Payment required (402): " + upstreamMsg
+		}
+	} else if fallbackErr != nil && strings.TrimSpace(fallbackErr.Error()) != "" {
+		fallbackMsg := strings.TrimSpace(fallbackErr.Error())
+		if !strings.Contains(strings.ToLower(fallbackMsg), "status 402") {
+			message = fallbackMsg
+		}
+	}
+	if err := s.accountRepo.SetError(ctx, account.ID, message); err != nil {
+		slog.Warn("openai_usage_probe_set_error_failed", "account_id", account.ID, "error", err)
+		return
+	}
+	account.Status = StatusError
+	account.ErrorMessage = message
+	slog.Warn("openai_usage_probe_account_marked_error", "account_id", account.ID, "message", message)
+}
+
+func (s *AccountUsageService) applyOpenAICodexProbeSnapshot(ctx context.Context, accountID int64, updates map[string]any) error {
+	if s == nil || s.accountRepo == nil || accountID <= 0 || len(updates) == 0 {
+		return nil
+	}
+	return s.accountRepo.UpdateExtra(ctx, accountID, updates)
+}
+
+func codexSnapshotProvesAvailable(updates map[string]any) bool {
+	if _, complete := updates["codex_usage_complete_at"]; !complete {
+		return false
+	}
+	hasWindow := false
+	for _, name := range []string{"primary", "secondary"} {
+		value, declared := updates["codex_"+name+"_used_percent"]
+		if !declared {
+			return false
+		}
+		if value == nil {
+			continue // Complete WHAM explicitly confirmed that this window is absent.
+		}
+		used, valid := parseCodexSnapshotPercent(value)
+		if !valid || !(used >= 0 && used < 100) {
+			return false
+		}
+		hasWindow = true
+	}
+	return hasWindow
+}
+
+func parseCodexSnapshotPercent(value any) (float64, bool) {
+	switch v := value.(type) {
+	case nil:
+		return 0, false
+	case float64:
+		return v, true
+	case float32:
+		return float64(v), true
+	case int:
+		return float64(v), true
+	case int64:
+		return float64(v), true
+	case int32:
+		return float64(v), true
+	case json.Number:
+		f, err := v.Float64()
+		return f, err == nil
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		return f, err == nil
+	default:
+		return 0, false
+	}
 }
 
 func (s *AccountUsageService) persistOpenAICodexProbeSnapshot(accountID int64, updates map[string]any) {
@@ -1025,10 +1321,7 @@ func (s *AccountUsageService) persistOpenAICodexProbeSnapshot(accountID int64, u
 }
 
 func (s *AccountUsageService) persistOpenAICodexProbeSnapshotContext(ctx context.Context, accountID int64, updates map[string]any) {
-	if s == nil || s.accountRepo == nil || accountID <= 0 {
-		return
-	}
-	if len(updates) == 0 {
+	if s == nil || s.accountRepo == nil || accountID <= 0 || len(updates) == 0 {
 		return
 	}
 
@@ -1054,7 +1347,31 @@ func extractOpenAICodexProbeUpdates(resp *http.Response) (map[string]any, error)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("openai codex probe returned status %d", resp.StatusCode)
 	}
-	return nil, nil
+	return nil, nil, nil
+}
+
+func extractOpenAICodexProbeUpdates(resp *http.Response) (map[string]any, error) {
+	updates, _, err := extractOpenAICodexProbeSnapshot(resp)
+	return updates, err
+}
+
+func extractCodexFiveHourResetAt(updates map[string]any) *time.Time {
+	if len(updates) == 0 {
+		return nil
+	}
+	value, ok := updates["codex_5h_reset_at"]
+	if !ok {
+		return nil
+	}
+	resetAtText, ok := value.(string)
+	if !ok || strings.TrimSpace(resetAtText) == "" {
+		return nil
+	}
+	resetAt, err := time.Parse(time.RFC3339, strings.TrimSpace(resetAtText))
+	if err != nil {
+		return nil
+	}
+	return &resetAt
 }
 
 func mergeAccountExtra(account *Account, updates map[string]any) {
@@ -1204,8 +1521,11 @@ func (s *AccountUsageService) getAntigravityUsage(ctx context.Context, account *
 		fetchCtx, fetchCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer fetchCancel()
 
-		proxyURL := s.antigravityQuotaFetcher.GetProxyURL(fetchCtx, account)
-		fetchResult, err := s.antigravityQuotaFetcher.FetchQuota(fetchCtx, account, proxyURL)
+		targetURL := ""
+		if len(antigravity.BaseURLs) > 0 {
+			targetURL = antigravity.BaseURLs[0]
+		}
+		resolvedProxy, err := s.resolveAccountProxy(fetchCtx, account, targetURL)
 		if err != nil {
 			degraded := buildAntigravityDegradedUsage(err)
 			enrichUsageWithAccountError(degraded, account)
@@ -1215,7 +1535,21 @@ func (s *AccountUsageService) getAntigravityUsage(ctx context.Context, account *
 			})
 			return degraded, nil
 		}
+		fetchResult, err := s.antigravityQuotaFetcher.FetchQuota(fetchCtx, account, resolvedProxy.URL())
+		if err != nil {
+			s.reportProxyPoolUpstreamError(account, resolvedProxy, targetURL, err)
+			degraded := buildAntigravityDegradedUsage(err)
+			enrichUsageWithAccountError(degraded, account)
+			s.cache.antigravityCache.Store(account.ID, &antigravityUsageCache{
+				usageInfo: degraded,
+				timestamp: time.Now(),
+			})
+			return degraded, nil
+		}
 
+		if s.proxyResolver != nil {
+			s.proxyResolver.ReportResolvedSuccess(fetchCtx, resolvedProxy)
+		}
 		enrichUsageWithAccountError(fetchResult.UsageInfo, account)
 		s.cache.antigravityCache.Store(account.ID, &antigravityUsageCache{
 			usageInfo: fetchResult.UsageInfo,
@@ -1451,14 +1785,10 @@ func buildAntigravityDegradedUsage(err error) *UsageInfo {
 	return info
 }
 
-// enrichUsageWithAccountError 结合账号错误状态修正 UsageInfo
-// 场景 1（成功路径）：FetchAvailableModels 正常返回，但账号已因 403 被标记为 error，
+// enrichUsageWithAccountError 结合账号错误状态修正 UsageInfo。
 //
-//	需要在正常 usage 数据上附加 forbidden/validation 信息。
-//
-// 场景 2（降级路径）：被封号的账号 OAuth token 失效，FetchAvailableModels 返回 401，
-//
-//	降级逻辑设置了 needs_reauth，但账号实际是 403 封号/需验证，需覆盖为正确状态。
+// 场景 1（成功路径）：账号已有上游永久错误（403 / 402），需要在正常 usage 数据上附加稳定错误分类。
+// 场景 2（降级路径）：探测先返回 needs_reauth / network_error，但账号实际已被上游判定为永久不可用，需要覆盖为非网络错误。
 func enrichUsageWithAccountError(info *UsageInfo, account *Account) {
 	if info == nil || account == nil || account.Status != StatusError {
 		return
@@ -1820,10 +2150,12 @@ func (s *AccountUsageService) fetchOAuthUsageRaw(ctx context.Context, account *A
 		return nil, fmt.Errorf("no access token available")
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	const claudeUsageURL = "https://api.anthropic.com/api/oauth/usage"
+	resolvedProxy, err := s.resolveAccountProxy(ctx, account, claudeUsageURL)
+	if err != nil {
+		return nil, fmt.Errorf("resolve claude usage proxy: %w", err)
 	}
+	proxyURL := resolvedProxy.URL()
 
 	// 构建完整的选项
 	opts := &ClaudeUsageFetchOptions{
@@ -1840,7 +2172,15 @@ func (s *AccountUsageService) fetchOAuthUsageRaw(ctx context.Context, account *A
 		}
 	}
 
-	return s.usageFetcher.FetchUsageWithOptions(ctx, opts)
+	usage, err := s.usageFetcher.FetchUsageWithOptions(ctx, opts)
+	if err != nil {
+		s.reportProxyPoolUpstreamError(account, resolvedProxy, claudeUsageURL, err)
+		return usage, err
+	}
+	if s.proxyResolver != nil {
+		s.proxyResolver.ReportResolvedSuccess(ctx, resolvedProxy)
+	}
+	return usage, nil
 }
 
 // parseTime 尝试多种格式解析时间
@@ -1857,6 +2197,28 @@ func parseTime(s string) (time.Time, error) {
 		}
 	}
 	return time.Time{}, fmt.Errorf("unable to parse time: %s", s)
+}
+
+func buildUnsupportedUsageInfo(message string) *UsageInfo {
+	now := time.Now()
+	return &UsageInfo{
+		UpdatedAt: &now,
+		ErrorCode: errorCodeUnsupported,
+		Error:     strings.TrimSpace(message),
+	}
+}
+
+func usageAllowsRecoverableErrorClear(info *UsageInfo) bool {
+	if info == nil {
+		return false
+	}
+	if strings.TrimSpace(info.ErrorCode) != "" || strings.TrimSpace(info.Error) != "" {
+		return false
+	}
+	if info.IsForbidden || info.NeedsVerify || info.IsBanned || info.NeedsReauth {
+		return false
+	}
+	return true
 }
 
 func (s *AccountUsageService) tryClearRecoverableAccountError(ctx context.Context, account *Account) {
@@ -2070,3 +2432,4 @@ func buildGeminiUsageProgress(used, limit int64, resetAt time.Time, tokens int64
 func (s *AccountUsageService) GetAccountWindowStats(ctx context.Context, accountID int64, startTime time.Time) (*usagestats.AccountStats, error) {
 	return s.usageLogRepo.GetAccountWindowStats(ctx, accountID, startTime)
 }
+

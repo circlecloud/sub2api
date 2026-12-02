@@ -546,6 +546,16 @@ type CreateProxyInput struct {
 	FallbackMode   string
 	BackupProxyID  *int64
 	ExpiryWarnDays int
+	PoolLinks                           string
+	PoolStrategy                        string
+	PoolEngine                          string
+	PoolHealthCheckURL                  string
+	PoolCheckIntervalSeconds            int
+	PoolFailThreshold                   int
+	PoolRecoverySeconds                 int
+	PoolSwitchOnStatus                  bool
+	PoolAutoDisableOnFailure            bool
+	PoolSwitchStatusCodes               []int
 }
 
 // UpdateProxyInput preserves omitted expiry/backup values; Clear flags explicitly
@@ -564,6 +574,16 @@ type UpdateProxyInput struct {
 	BackupProxyID  *int64
 	ClearBackupID  bool
 	ExpiryWarnDays *int
+	PoolLinks                           string
+	PoolStrategy                        string
+	PoolEngine                          string
+	PoolHealthCheckURL                  string
+	PoolCheckIntervalSeconds            int
+	PoolFailThreshold                   int
+	PoolRecoverySeconds                 int
+	PoolSwitchOnStatus                  bool
+	PoolAutoDisableOnFailure            bool
+	PoolSwitchStatusCodes               []int
 }
 
 type GenerateRedeemCodesInput struct {
@@ -644,10 +664,13 @@ type groupExistenceBatchReader interface {
 }
 
 type proxyQualityTarget struct {
-	Target          string
-	URL             string
-	Method          string
-	AllowedStatuses map[int]struct{}
+	Target             string
+	URL                string
+	Method             string
+	AllowedStatuses    map[int]struct{}
+	BrowserFingerprint bool
+	UserAgent          string
+	Headers            http.Header
 }
 
 var proxyQualityTargets = []proxyQualityTarget{
@@ -708,6 +731,7 @@ type adminServiceImpl struct {
 	accountDuplicateRepo AccountDuplicateRepository
 	accountBillingRepo   AccountBillingSettingsRepository
 	proxyRepo            ProxyRepository
+	proxyPoolMemberRepo  ProxyPoolMemberRepository
 	apiKeyRepo           APIKeyRepository
 	redeemCodeRepo       RedeemCodeRepository
 	userGroupRateRepo    UserGroupRateRepository
@@ -721,12 +745,14 @@ type adminServiceImpl struct {
 	defaultSubAssigner   DefaultSubscriptionAssigner
 	userSubRepo          UserSubscriptionRepository
 	privacyClientFactory PrivacyClientFactory
+	proxyResolver        *ProxyResolver
 	runtimeBlocker       AccountRuntimeBlocker
 	affiliateService     adminRechargeAffiliateAccruer
 	compositeRouteRepo   CompositeModelRouteRepository
 	compositeResolver    *CompositeRouteResolver
 
-	userPlatformQuotaRepo UserPlatformQuotaRepository
+	proxyQualityProbeTargets []proxyQualityTarget // nil uses the standard targets
+	userPlatformQuotaRepo    UserPlatformQuotaRepository
 	// 分组平台变更后用来失效渠道缓存；可为 nil（缓存会在 TTL 到期后自然重建）
 	channelCacheInvalidator ChannelCacheInvalidator
 }
@@ -752,6 +778,7 @@ func NewAdminService(
 	groupRepo AdminGroupRepository,
 	accountRepo AdminAccountRepository,
 	proxyRepo ProxyRepository,
+	proxyPoolMemberRepo ProxyPoolMemberRepository,
 	apiKeyRepo APIKeyRepository,
 	redeemCodeRepo RedeemCodeRepository,
 	userGroupRateRepo UserGroupRateRepository,
@@ -765,6 +792,7 @@ func NewAdminService(
 	defaultSubAssigner DefaultSubscriptionAssigner,
 	userSubRepo UserSubscriptionRepository,
 	privacyClientFactory PrivacyClientFactory,
+	proxyResolver *ProxyResolver,
 	runtimeBlocker AccountRuntimeBlocker,
 	affiliateService *AffiliateService,
 	compositeRouteRepo CompositeModelRouteRepository,
@@ -782,6 +810,7 @@ func NewAdminService(
 		accountDuplicateRepo: accountRepo,
 		accountBillingRepo:   accountRepo,
 		proxyRepo:            proxyRepo,
+		proxyPoolMemberRepo:  proxyPoolMemberRepo,
 		apiKeyRepo:           apiKeyRepo,
 		redeemCodeRepo:       redeemCodeRepo,
 		userGroupRateRepo:    userGroupRateRepo,
@@ -795,6 +824,7 @@ func NewAdminService(
 		defaultSubAssigner:   defaultSubAssigner,
 		userSubRepo:          userSubRepo,
 		privacyClientFactory: privacyClientFactory,
+		proxyResolver:        proxyResolver,
 		runtimeBlocker:       runtimeBlocker,
 		affiliateService:     affiliateService,
 		compositeRouteRepo:   compositeRouteRepo,

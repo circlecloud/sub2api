@@ -477,6 +477,38 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	return resultWithUsage(), nil
 }
 
+func rawChatCompletionsSSEUpstreamError(payload []byte, sseEventType string) (kind string, terminalEventType string) {
+	terminalEventType = rawChatCompletionsSSETerminalErrorEventType(payload, sseEventType)
+	eventType := terminalEventType
+	if eventType == "" {
+		eventType = strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+	}
+	kind = openAIStreamUpstreamErrorKind(string(payload), eventType)
+	return kind, terminalEventType
+}
+
+func rawChatCompletionsSSETerminalErrorEventType(payload []byte, sseEventType string) string {
+	for _, eventType := range []string{
+		strings.ToLower(strings.TrimSpace(sseEventType)),
+		strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "type").String())),
+	} {
+		switch eventType {
+		case "response.failed", "error":
+			return eventType
+		}
+	}
+	if len(payload) == 0 || !gjson.ValidBytes(payload) {
+		return ""
+	}
+	if gjson.GetBytes(payload, "error").Exists() {
+		return "error"
+	}
+	if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(payload, "response.status").String()), "failed") && gjson.GetBytes(payload, "response.error").Exists() {
+		return "response.failed"
+	}
+	return ""
+}
+
 // ensureOpenAIChatStreamUsage 确保 raw Chat Completions 流式请求会让上游返回 usage。
 // usage 也会继续向下游透传，支持级联代理和下游计费系统。
 func ensureOpenAIChatStreamUsage(body []byte) ([]byte, error) {

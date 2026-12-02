@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"net/http"
 	"strings"
 	"unicode/utf8"
@@ -16,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -23,10 +23,10 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-func (s *OpenAIGatewayService) validateUpstreamBaseURL(raw string) (string, error) {
-	normalized, err := s.validateOutboundURL(raw)
-	if err != nil {
-		return "", fmt.Errorf("invalid base_url: %w", err)
+// openAIResponsesTargetURL resolves the account endpoint without client/session policy.
+func (s *OpenAIGatewayService) openAIResponsesTargetURL(account *Account) (string, error) {
+	if account != nil && account.IsOpenAISiwc() {
+		return OpenAISiwcResponsesURL, nil
 	}
 	return normalized, nil
 }
@@ -39,11 +39,35 @@ func (s *OpenAIGatewayService) validateOutboundURL(raw string) (string, error) {
 	if !s.cfg.Security.URLAllowlist.Enabled {
 		return urlvalidator.ValidateURLFormat(raw, s.cfg.Security.URLAllowlist.AllowInsecureHTTP)
 	}
-	return urlvalidator.ValidateHTTPSURL(raw, urlvalidator.ValidationOptions{
+	for key, values := range authHeaders {
+		for _, value := range values {
+			req.Header.Add(key, value)
+		}
+	}
+	return req, nil
+}
+
+func (s *OpenAIGatewayService) validateUpstreamBaseURL(raw string) (string, error) {
+	if s == nil || s.cfg == nil || !s.cfg.Security.URLAllowlist.Enabled {
+		allowInsecureHTTP := false
+		if s != nil && s.cfg != nil {
+			allowInsecureHTTP = s.cfg.Security.URLAllowlist.AllowInsecureHTTP
+		}
+		normalized, err := urlvalidator.ValidateURLFormat(raw, allowInsecureHTTP)
+		if err != nil {
+			return "", fmt.Errorf("invalid base_url: %w", err)
+		}
+		return normalized, nil
+	}
+	normalized, err := urlvalidator.ValidateHTTPSURL(raw, urlvalidator.ValidationOptions{
 		AllowedHosts:     s.cfg.Security.URLAllowlist.UpstreamHosts,
 		RequireAllowlist: true,
 		AllowPrivate:     s.cfg.Security.URLAllowlist.AllowPrivateHosts,
 	})
+	if err != nil {
+		return "", fmt.Errorf("invalid base_url: %w", err)
+	}
+	return normalized, nil
 }
 
 // buildOpenAIResponsesURL 组装 OpenAI Responses 端点。
@@ -69,10 +93,7 @@ func shouldPreserveOpenAIResponsesNoneReasoningEffort(account *Account) bool {
 	if account == nil {
 		return false
 	}
-	if account.IsOpenAIPassthroughEnabled() {
-		return true
-	}
-	if account.IsOpenAIOAuthLike() {
+	if account.IsOpenAISiwc() || account.IsOpenAIOAuthLike() {
 		return true
 	}
 	if !account.IsOpenAIApiKey() {
@@ -142,19 +163,18 @@ func normalizeDeepSeekResponsesRequestBody(account *Account, body []byte) []byte
 	if account == nil {
 		return body
 	}
-	applyStateless := account.UsesNativeCNResponses()
-	applyImages := shouldAliasDeepSeekResponsesInputImages(account)
-	if !applyStateless && !applyImages {
+	native := account.UsesNativeCNResponses()
+	deepSeek := shouldAliasDeepSeekResponsesInputImages(account)
+	if !native && !deepSeek {
 		return body
 	}
-
 	normalized := body
-	if applyStateless {
-		patched, err := sjson.SetBytes(normalized, "store", false)
+	if native {
+		var err error
+		normalized, err = sjson.SetBytes(body, "store", false)
 		if err != nil {
 			return body
 		}
-		normalized = patched
 		if stripped, err := sjson.DeleteBytes(normalized, "previous_response_id"); err == nil {
 			normalized = stripped
 		}
@@ -168,14 +188,13 @@ func normalizeDeepSeekResponsesRequestBody(account *Account, body []byte) []byte
 	if !exists {
 		return normalized
 	}
-
 	changed := false
 	if liftedInput, lifted := apicompat.LiftResponsesToolOutputMedia(input); lifted {
 		requestBody["input"] = liftedInput
 		input = liftedInput
 		changed = true
 	}
-	if applyImages {
+	if deepSeek {
 		if aliased, aliasedChanged := aliasDeepSeekResponsesInputImages(input); aliasedChanged {
 			requestBody["input"] = aliased
 			changed = true
@@ -1001,7 +1020,6 @@ func appendOpenAIResponsesRequestPathSuffix(baseURL, suffix string) string {
 }
 
 func (s *OpenAIGatewayService) replaceModelInResponseBody(body []byte, fromModel, toModel string) []byte {
-	// A mapped request must retain its public name even when upstream uses an alias.
 	if fromModel == "" || toModel == "" || fromModel == toModel || !gjson.ValidBytes(body) {
 		return body
 	}
@@ -1058,7 +1076,12 @@ func deriveOpenAIReasoningEffortFromModel(model string) string {
 		return ""
 	}
 
-	return normalizeOpenAIReasoningEffortForModel(parts[len(parts)-1], modelID)
+	effort := normalizeOpenAIReasoningEffortForModel(parts[len(parts)-1], modelID)
+	// These levels are metadata only when explicitly present in the body.
+	if effort == "none" || effort == "minimal" {
+		return ""
+	}
+	return effort
 }
 
 // deriveOpenAIReasoningEffortFromModelCandidates 依次对每个候选模型做后缀推导，
@@ -2854,7 +2877,7 @@ func normalizeOpenAIReasoningEffortForModel(raw, model string) string {
 // supportsOpenAIReasoningEffortMax reports model families whose upstream scale
 // has a distinct max level. Other models keep the legacy max -> xhigh behavior.
 func supportsOpenAIReasoningEffortMax(model string) bool {
-	if isOpenAIGPT6Model(model) || isOpenAIGPT56Model(model) {
+	if isOpenAIGPT56Model(model) || isOpenAIGPT6Model(model) {
 		return true
 	}
 
