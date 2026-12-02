@@ -32,6 +32,24 @@ export interface PlatformDashboardStats {
   today_actual_cost: number
 }
 
+export interface DashboardActivityItem {
+  date: string
+  requests: number
+  total_tokens: number
+  actual_cost: number
+}
+
+export interface DashboardActivityResponse {
+  items: DashboardActivityItem[]
+  start_date: string
+  end_date: string
+  timezone: string
+}
+
+export interface DashboardActivityParams {
+  timezone: string
+}
+
 export interface UserDashboardStats {
   total_api_keys: number
   active_api_keys: number
@@ -269,6 +287,15 @@ export async function getDashboardStats(): Promise<UserDashboardStats> {
   return data
 }
 
+export async function getDashboardActivity(
+  params?: DashboardActivityParams,
+): Promise<DashboardActivityResponse> {
+  const { data } = await apiClient.get<DashboardActivityResponse>('/usage/dashboard/activity', {
+    params,
+  })
+  return data
+}
+
 /**
  * Get user usage trend data
  * @param params - Query parameters for filtering
@@ -392,6 +419,7 @@ export const usageAPI = {
   getById,
   // Dashboard
   getDashboardStats,
+  getDashboardActivity,
   getDashboardTrend,
   getDashboardModels,
   getMyApiKeyDailyUsage,
