@@ -1,6 +1,31 @@
 package handler
 
 import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/imroc/req/v3"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestSelectForcedOpenAIImageAccount_MissingServiceReturnsTypedDecisionError(t *testing.T) {
@@ -573,6 +598,18 @@ func (openAIImagesPreuploadGatewayOnlyCache) RefreshSessionTTL(ctx context.Conte
 	return nil
 }
 func (openAIImagesPreuploadGatewayOnlyCache) DeleteSessionAccountID(ctx context.Context, groupID int64, sessionHash string) error {
+	return nil
+}
+func (openAIImagesPreuploadGatewayOnlyCache) SetGrokVideoPendingBilling(context.Context, string, []byte, time.Duration) error {
+	return nil
+}
+func (openAIImagesPreuploadGatewayOnlyCache) GetGrokVideoPendingBilling(context.Context, string) ([]byte, error) {
+	return nil, nil
+}
+func (openAIImagesPreuploadGatewayOnlyCache) ClaimGrokVideoBilled(context.Context, string, time.Duration) (bool, error) {
+	return true, nil
+}
+func (openAIImagesPreuploadGatewayOnlyCache) ReleaseGrokVideoBilled(context.Context, string) error {
 	return nil
 }
 func (openAIImagesPreuploadGatewayOnlyCache) SetReasoningContent(context.Context, string, string, time.Duration) error {

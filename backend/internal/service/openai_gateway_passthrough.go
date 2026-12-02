@@ -2575,6 +2575,39 @@ func (s *OpenAIGatewayService) finalizeOpenAIStream429AccountEffectAfterOutput(
 	return true
 }
 
+func (s *OpenAIGatewayService) handleGrokNonStreamingSSEUpstreamError(
+	resp *http.Response,
+	c *gin.Context,
+	eventType string,
+	payload []byte,
+	message string,
+	attemptOverrides ...openAINonStreamingResponseAttempt,
+) {
+	if len(attemptOverrides) == 0 || (eventType != "response.failed" && eventType != "error") {
+		return
+	}
+	attempt := attemptOverrides[0]
+	if attempt.account == nil || attempt.account.Platform != PlatformGrok {
+		return
+	}
+	if hit, _, _ := detectOpenAICyberPolicy(payload); hit || isOpenAIContextWindowError(message, payload) {
+		return
+	}
+	headers := http.Header(nil)
+	if resp != nil {
+		headers = resp.Header
+	}
+	statusCode := openAIStreamErrorStatusCode(payload, message)
+	if ShouldRetryProxyPoolSwitchFailover(attempt.account, statusCode) {
+		return
+	}
+	effectCtx := context.Background()
+	if c != nil && c.Request != nil {
+		effectCtx = c.Request.Context()
+	}
+	s.handleGrokAccountUpstreamError(effectCtx, attempt.account, statusCode, headers, payload)
+}
+
 func (s *OpenAIGatewayService) newOpenAINonStreamingImageSSEFailoverError(
 	resp *http.Response,
 	c *gin.Context,
@@ -2751,9 +2784,12 @@ func (s *OpenAIGatewayService) nonStreamingTerminalFailureFailover(
 	canFailover := !IsResponseCommitted(c)
 	shouldFailover := canFailover && openAIStreamFailedEventShouldFailover(payload, message)
 	if terminalType == "error" {
-		shouldFailover = openAIStreamErrorEventShouldFailover(payload, message)
+		shouldFailover = canFailover && openAIStreamErrorEventShouldFailover(payload, message)
 	}
 	if !shouldFailover {
+		// Explicit-status and failover paths own their Grok account effects.
+		// Semantic failures that cannot fail over still update Grok quota once.
+		s.handleGrokNonStreamingSSEUpstreamError(resp, c, terminalType, payload, message, openAINonStreamingResponseAttempt{account: account})
 		return nil
 	}
 	var headers http.Header
@@ -3514,6 +3550,20 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 		restoredBody = restoreCodexToolNamesFromContext(c, restoredBody)
 		body = restoreOpenAIResponsesInstructionsEchoInResponse(c, restoredBody)
 	} else {
+		terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
+		if terminalOK {
+			msg := extractOpenAISSEErrorMessage(terminalPayload)
+			if failoverErr := s.newOpenAINonStreamingImageSSEFailoverError(resp, c, true, terminalType, terminalPayload, msg, mappedModel, attemptOverrides...); failoverErr != nil {
+				return nil, failoverErr
+			}
+			if terminalType == "response.failed" {
+				if msg == "" {
+					msg = "Upstream compact response failed"
+				}
+				return nil, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
+			}
+		}
+		usage = s.parseSSEUsageFromBody(bodyText)
 		if originalModel != "" && mappedModel != "" && originalModel != mappedModel {
 			bodyText = s.replaceModelInSSEBody(bodyText, mappedModel, originalModel)
 		}

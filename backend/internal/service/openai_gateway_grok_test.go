@@ -1345,7 +1345,7 @@ func TestForwardGrokMediaAppliesAccountModelMappingAfterEndpointNormalization(t 
 			require.NoError(t, err)
 			require.JSONEq(t, tt.wantBody, string(upstream.lastBody))
 			require.Equal(t, tt.wantRequestModel, result.Model)
-			require.Equal(t, tt.wantRequestModel, result.BillingModel)
+			require.Equal(t, tt.wantUpstream, result.BillingModel)
 			require.Equal(t, tt.wantUpstream, result.UpstreamModel)
 		})
 	}
@@ -1479,7 +1479,7 @@ func TestForwardGrokMediaImagesEditMultipartConvertsToJSON(t *testing.T) {
 	require.Equal(t, "edit this private image", gjson.GetBytes(upstream.lastBody, "prompt").String())
 	require.True(t, strings.HasPrefix(gjson.GetBytes(upstream.lastBody, "image.url").String(), "data:image/png;base64,"))
 	require.False(t, gjson.GetBytes(upstream.lastBody, "image.image_url").Exists())
-	require.Equal(t, "grok-imagine-edit", result.BillingModel)
+	require.Equal(t, "vendor-image-edit", result.BillingModel)
 	require.Equal(t, "vendor-image-edit", result.UpstreamModel)
 }
 
@@ -1796,7 +1796,7 @@ func TestForwardGrokMediaVideoMutationEndpoints(t *testing.T) {
 			require.Equal(t, "video-mutation-123", result.ResponseID)
 			require.Equal(t, 0, result.VideoCount)
 			require.Equal(t, 6, result.VideoDurationSeconds)
-			require.Equal(t, "grok-imagine-video", result.BillingModel)
+			require.Equal(t, "vendor-video-mutation", result.BillingModel)
 			require.Equal(t, "vendor-video-mutation", result.UpstreamModel)
 		})
 	}
@@ -3702,7 +3702,7 @@ func TestOpenAIWSHTTPBridgeGrok429PersistsRateLimit(t *testing.T) {
 	upstream := &httpUpstreamRecorder{resp: &http.Response{
 		StatusCode: http.StatusTooManyRequests,
 		Header:     http.Header{"Retry-After": []string{"45"}},
-		Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"rate limited"}}`)),
+		Body:       io.NopCloser(strings.NewReader(`{"error":{"type":"rate_limit_exceeded","message":"Rate limit reached for gpt-image on input-images per min."}}`)),
 	}}
 	svc := &OpenAIGatewayService{accountRepo: repo, httpUpstream: upstream}
 	account := &Account{ID: 68, Platform: PlatformGrok, Type: AccountTypeOAuth, Concurrency: 1}
@@ -3711,13 +3711,16 @@ func TestOpenAIWSHTTPBridgeGrok429PersistsRateLimit(t *testing.T) {
 	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(
 		context.Background(), nil, account, "token",
 		[]byte(`{"type":"response.create","model":"grok-4.3","input":"hi"}`),
-		64, "grok-4.3", "", "", "", "cache-id", 1,
+		64, "grok-4.3", true, "", "", "", "cache-id", 1,
 		nil,
 		func([]byte) error { return nil },
 	)
 
 	require.Error(t, err)
 	require.Nil(t, result)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.False(t, failoverErr.HasPendingOpenAIImageCooldown(), "Grok HTTP bridge must not attach OpenAI image pending outcomes")
 	require.Equal(t, 1, repo.rateLimitedCalls)
 	require.WithinDuration(t, before.Add(45*time.Second), repo.lastRateLimitResetAt, time.Second)
 	require.Zero(t, repo.tempUnschedCalls)
@@ -3755,7 +3758,7 @@ func TestOpenAIWSHTTPBridgeSSEErrorSideEffectsRunOncePerPlatform(t *testing.T) {
 
 			result, err := svc.proxyOpenAIWSHTTPBridgeTurn(
 				context.Background(), c, account, "sk-test", payload, len(payload),
-				"gpt-5", "", "", "", "", 1,
+				"gpt-5", false, "", "", "", "", 1,
 				nil,
 				func([]byte) error {
 					writes++
@@ -3777,6 +3780,163 @@ func TestOpenAIWSHTTPBridgeSSEErrorSideEffectsRunOncePerPlatform(t *testing.T) {
 	}
 }
 
+func TestOpenAIWSErrorEventGrok429UsesOneGrokEffectWithoutOpenAIImagePending(t *testing.T) {
+	repo := &grokQuotaAccountRepo{}
+	svc := &OpenAIGatewayService{accountRepo: repo}
+	account := &Account{ID: 681, Platform: PlatformGrok, Type: AccountTypeOAuth}
+	headers := http.Header{"Retry-After": []string{"45"}}
+	payload := []byte(`{"type":"error","error":{"status_code":429,"code":"rate_limit_exceeded","type":"rate_limit_error","message":"Rate limit reached for gpt-image on input-images per min."}}`)
+
+	effect := svc.handleOpenAIWSErrorEventTransientFailure(context.Background(), account, "grok-4.3", headers, payload, true)
+	effect = svc.persistOpenAIWSRateLimitSignal(
+		effect,
+		context.Background(),
+		account,
+		headers,
+		payload,
+		"rate_limit_exceeded",
+		"rate_limit_error",
+		"Rate limit reached for gpt-image on input-images per min.",
+		true,
+	)
+	effect = svc.handleOpenAIWSAccountUpstreamErrorOnce(effect, context.Background(), account, http.StatusTooManyRequests, headers, payload, "grok-4.3")
+	failoverErr := effect.attachTo(&UpstreamFailoverError{StatusCode: http.StatusTooManyRequests})
+
+	require.True(t, effect.Handled)
+	require.True(t, effect.AccountStateChanged)
+	require.Nil(t, effect.outcome.pendingOpenAIImageCooldown)
+	require.False(t, failoverErr.HasPendingOpenAIImageCooldown())
+	require.Equal(t, 1, repo.updateCalls, "one WS error event must update the Grok quota snapshot once")
+	require.Equal(t, 1, repo.rateLimitedCalls, "one WS error event must rate-limit the Grok account once")
+	require.Zero(t, repo.tempUnschedCalls)
+	require.False(t, svc.isOpenAIAccountModelRuntimeBlocked(account, "grok-4.3"))
+}
+
+func TestOpenAIStreamingPassthroughGrok429UsesGrokQuotaWithoutOpenAIPending(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repo := &grokQuotaAccountRepo{}
+	svc := &OpenAIGatewayService{accountRepo: repo}
+	account := &Account{ID: 682, Platform: PlatformGrok, Type: AccountTypeOAuth, Name: "grok-sse"}
+	payload := `{"type":"response.failed","response":{"error":{"status_code":429,"code":"rate_limit_exceeded","type":"rate_limit_error","message":"Rate limit reached for gpt-image on input-images per min."}}}`
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type": []string{"text/event-stream"},
+			"Retry-After":  []string{"45"},
+			"X-Request-Id": []string{"req-grok-sse-429"},
+		},
+		Body: io.NopCloser(strings.NewReader("data: " + payload + "\n\n")),
+	}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+
+	_, err := svc.handleStreamingResponsePassthrough(
+		c.Request.Context(),
+		resp,
+		c,
+		account,
+		time.Now(),
+		"grok-4.3",
+		"grok-4.3",
+		true,
+	)
+
+	require.Error(t, err)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
+	require.JSONEq(t, `{
+		"type":"response.failed",
+		"response":{"error":{"status_code":429,"code":"rate_limit_exceeded","type":"rate_limit_error","message":"Rate limit reached for gpt-image on input-images per min."}},
+		"error":{"status_code":429,"code":"rate_limit_exceeded","type":"rate_limit_error","message":"Rate limit reached for gpt-image on input-images per min."}
+	}`, string(failoverErr.ResponseBody))
+	require.Equal(t, "45", failoverErr.ResponseHeaders.Get("Retry-After"))
+	require.Equal(t, "req-grok-sse-429", failoverErr.ResponseHeaders.Get("X-Request-Id"))
+	require.False(t, failoverErr.HasPendingOpenAIImageCooldown())
+	require.Equal(t, 1, repo.updateCalls)
+	require.Equal(t, 1, repo.rateLimitedCalls)
+	require.Zero(t, repo.tempUnschedCalls)
+	require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
+	require.False(t, svc.isOpenAIAccountModelRuntimeBlocked(account, "grok-4.3"))
+}
+
+func TestOpenAIWSGrok5xxUsesTempUnscheduleForDialAndResponseFailed(t *testing.T) {
+	tests := []struct {
+		name string
+		run  func(*OpenAIGatewayService, *Account) openAIWSAccountUpstreamErrorEffect
+	}{
+		{
+			name: "dial error",
+			run: func(svc *OpenAIGatewayService, account *Account) openAIWSAccountUpstreamErrorEffect {
+				return svc.handleOpenAIWSDialTransientFailure(context.Background(), account, "grok-4.3", &openAIWSDialError{
+					StatusCode:      http.StatusBadGateway,
+					ResponseHeaders: http.Header{"X-Request-Id": []string{"req-grok-dial-502"}},
+					ResponseBody:    []byte(`{"error":{"message":"bad gateway"}}`),
+				})
+			},
+		},
+		{
+			name: "response failed",
+			run: func(svc *OpenAIGatewayService, account *Account) openAIWSAccountUpstreamErrorEffect {
+				payload := []byte(`{"type":"response.failed","response":{"error":{"status_code":500,"code":"server_error","type":"server_error","message":"Internal error"}}}`)
+				_ = svc.handleOpenAIWSTerminalTransientFailure(context.Background(), account, "grok-4.3", http.Header{}, payload)
+				return openAIWSAccountUpstreamErrorEffect{Handled: true, AccountStateChanged: svc.isOpenAIAccountRuntimeBlocked(account)}
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			repo := &grokQuotaAccountRepo{}
+			svc := &OpenAIGatewayService{accountRepo: repo}
+			account := &Account{ID: 683, Platform: PlatformGrok, Type: AccountTypeOAuth}
+
+			effect := test.run(svc, account)
+			failoverErr := effect.attachTo(&UpstreamFailoverError{StatusCode: http.StatusBadGateway})
+
+			require.True(t, effect.Handled)
+			require.True(t, effect.AccountStateChanged)
+			require.False(t, failoverErr.HasPendingOpenAIImageCooldown())
+			require.Zero(t, repo.updateCalls)
+			require.Equal(t, 1, repo.tempUnschedCalls)
+			require.Zero(t, repo.rateLimitedCalls)
+			require.Equal(t, "grok upstream temporary error", repo.lastTempUnschedReason)
+			require.False(t, svc.isOpenAIAccountModelRuntimeBlocked(account, "grok-4.3"))
+		})
+	}
+}
+
+func TestOpenAIWSErrorEventGrokProxySwitchStatusDoesNotPolluteAccount(t *testing.T) {
+	repo := &grokQuotaAccountRepo{}
+	svc := &OpenAIGatewayService{accountRepo: repo}
+	account := &Account{
+		ID:       684,
+		Platform: PlatformGrok,
+		Type:     AccountTypeOAuth,
+		Proxy: &Proxy{
+			Protocol:              ProxyProtocolPool,
+			PoolSwitchOnStatus:    true,
+			PoolSwitchStatusCodes: []int{http.StatusServiceUnavailable},
+		},
+	}
+	payload := []byte(`{"type":"error","error":{"status_code":503,"code":"server_error","type":"server_error","message":"proxy member unavailable"}}`)
+
+	effect := svc.handleOpenAIWSErrorEventTransientFailure(context.Background(), account, "grok-4.3", http.Header{}, payload, true)
+	effect = svc.handleOpenAIWSAccountUpstreamErrorOnce(effect, context.Background(), account, http.StatusServiceUnavailable, http.Header{}, payload, "grok-4.3")
+	failoverErr := effect.attachTo(&UpstreamFailoverError{StatusCode: http.StatusServiceUnavailable})
+
+	require.True(t, ShouldRetryProxyPoolSwitchFailover(account, http.StatusServiceUnavailable))
+	require.True(t, effect.Handled)
+	require.False(t, effect.AccountStateChanged)
+	require.False(t, failoverErr.HasPendingOpenAIImageCooldown())
+	require.Zero(t, repo.updateCalls)
+	require.Zero(t, repo.rateLimitedCalls)
+	require.Zero(t, repo.tempUnschedCalls)
+	require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+	require.False(t, svc.isOpenAIAccountModelRuntimeBlocked(account, "grok-4.3"))
+}
+
 func TestOpenAIWSHTTPBridgeGrokExhaustedSuccessPersistsRateLimit(t *testing.T) {
 	repo := &grokQuotaAccountRepo{}
 	resetAt := time.Now().Add(20 * time.Minute).UTC().Truncate(time.Second)
@@ -3791,7 +3951,7 @@ func TestOpenAIWSHTTPBridgeGrokExhaustedSuccessPersistsRateLimit(t *testing.T) {
 	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(
 		context.Background(), nil, account, "token",
 		[]byte(`{"type":"response.create","model":"grok-4.3","input":"hi"}`),
-		64, "grok-4.3", "", "", "", "cache-id", 1,
+		64, "grok-4.3", false, "", "", "", "cache-id", 1,
 		nil,
 		func([]byte) error { return nil },
 	)
@@ -3824,6 +3984,51 @@ func TestFailoverOpenAIUpstreamHTTPErrorUsesOnlyGrokRateLimitPolicy(t *testing.T
 	require.NotNil(t, failoverErr)
 	require.Equal(t, 1, repo.rateLimitedCalls)
 	require.Zero(t, repo.tempUnschedCalls)
+}
+
+func TestFailoverOpenAIUpstreamHTTPErrorGrokAPIKeyPoolMode5xxDoesNotTempUnschedule(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	tests := []struct {
+		name          string
+		statusCode    int
+		wantRetryable bool
+	}{
+		{name: "configured same-account retry", statusCode: http.StatusBadGateway, wantRetryable: true},
+		{name: "unconfigured same-account retry", statusCode: http.StatusServiceUnavailable},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &grokQuotaAccountRepo{}
+			svc := &OpenAIGatewayService{accountRepo: repo}
+			account := &Account{
+				ID:       710 + int64(i),
+				Platform: PlatformGrok,
+				Type:     AccountTypeAPIKey,
+				Credentials: map[string]any{
+					"pool_mode":                    true,
+					"pool_mode_retry_status_codes": []any{float64(http.StatusBadGateway)},
+				},
+			}
+			resp := &http.Response{StatusCode: tt.statusCode, Header: http.Header{}}
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+			failoverErr := svc.failoverOpenAIUpstreamHTTPError(
+				context.Background(), c, account, resp,
+				[]byte(`{"error":{"message":"grok upstream temporary error"}}`),
+				"grok upstream temporary error", "grok-4.3",
+			)
+
+			require.NotNil(t, failoverErr)
+			require.Equal(t, tt.wantRetryable, failoverErr.RetryableOnSameAccount)
+			require.Zero(t, repo.tempUnschedCalls)
+			require.Nil(t, account.TempUnschedulableUntil)
+			require.Empty(t, account.TempUnschedulableReason)
+			require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+		})
+	}
 }
 
 func TestPatchGrokResponsesBody_StripsReasoningContentNull(t *testing.T) {

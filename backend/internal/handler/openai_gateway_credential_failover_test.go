@@ -27,7 +27,7 @@ func TestGatewayChatCredentialStopDoesNotSelectAnotherAccountAndReturnsSafe503(t
 		ClientMessage:     "invalid_client client_secret=must-not-leak",
 	}
 	state := NewFailoverState(3, false)
-	action := state.HandleFailoverError(context.Background(), &mockTempUnscheduler{}, 71, service.PlatformGrok, 0, stopErr)
+	action := state.HandleFailoverError(context.Background(), &mockTempUnscheduler{}, nil, 71, service.PlatformGrok, 0, stopErr)
 
 	require.Equal(t, FailoverExhausted, action)
 	require.Zero(t, state.SwitchCount)
@@ -329,7 +329,7 @@ func TestOpsClassificationTreatsCredentialFailureAsAuthNotInference(t *testing.T
 		},
 	})
 
-	phase, _, owner, source := classifyOpsErrorLog(c, "upstream_error", service.GrokCredentialUnavailableClientMessage, "", http.StatusServiceUnavailable)
+	phase, _, owner, source := classifyOpsErrorLog(c, "upstream_error", service.GrokCredentialUnavailableClientMessage, "", "", http.StatusServiceUnavailable)
 	require.Equal(t, "account_auth", phase)
 	require.Equal(t, "provider", owner)
 	require.Equal(t, "gateway", source)
@@ -346,22 +346,6 @@ func TestOpsClassificationTreatsCredentialFailureAsAuthNotInference(t *testing.T
 }
 
 func TestOpsRecoveredCredentialFailoverDoesNotCreateRequestError(t *testing.T) {
-	setupOpsErrorLogTestQueue(t, 2)
-	gin.SetMode(gin.TestMode)
-	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	router := gin.New()
-	router.Use(OpsErrorLoggerMiddleware(ops))
-	router.GET("/openai/v1/responses", func(c *gin.Context) {
-		c.Set(service.OpsUpstreamErrorsKey, []*service.OpsUpstreamErrorEvent{
-			{Stage: string(service.GatewayFailureStageInference), UpstreamStatusCode: http.StatusForbidden, Message: "earlier inference failure"},
-			{
-				Stage: string(service.GatewayFailureStageAccountAuth), Scope: string(service.GatewayFailureScopeAccount),
-				Reason: string(service.GrokCredentialReasonRevoked), Message: "Grok OAuth credentials require account action",
-			},
-		})
-		c.JSON(http.StatusOK, gin.H{"ok": true})
-	})
-
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/openai/v1/responses", nil))
 

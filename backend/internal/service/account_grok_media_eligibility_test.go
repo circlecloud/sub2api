@@ -67,24 +67,67 @@ func TestGrokMediaGenerationEligibility(t *testing.T) {
 }
 
 func TestGrokMediaCapabilityKeepsUnobservedAndInconclusiveOAuthAsCandidates(t *testing.T) {
-	unobserved := &Account{Platform: PlatformGrok, Type: AccountTypeOAuth}
-	eligible, reason := unobserved.GrokMediaGenerationEligibility()
-	require.False(t, eligible)
-	require.Equal(t, "billing_unobserved", reason)
-	require.True(t, unobserved.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityGrokMediaGeneration))
-
-	inconclusive := &Account{
-		Platform: PlatformGrok,
-		Type:     AccountTypeOAuth,
-		Extra: map[string]any{grokBillingExtraKey: &xai.BillingSummary{
-			StatusCode: http.StatusOK,
-			Partial:    true,
-		}},
+	usagePercent := 12.5
+	tests := []struct {
+		name         string
+		account      *Account
+		wantReason   string
+		wantEligible bool
+		want         bool
+	}{
+		{
+			name:         "eligible paid oauth",
+			account:      &Account{Platform: PlatformGrok, Type: AccountTypeOAuth, Extra: map[string]any{grokBillingExtraKey: &xai.BillingSummary{StatusCode: http.StatusOK, UsagePercent: &usagePercent}}},
+			wantReason:   "eligible",
+			wantEligible: true,
+			want:         true,
+		},
+		{
+			name:       "unobserved oauth remains a probe candidate",
+			account:    &Account{Platform: PlatformGrok, Type: AccountTypeOAuth},
+			wantReason: "billing_unobserved",
+			want:       true,
+		},
+		{
+			name: "observed free tier remains filtered",
+			account: &Account{Platform: PlatformGrok, Type: AccountTypeOAuth, Extra: map[string]any{grokBillingExtraKey: &xai.BillingSummary{
+				StatusCode:        http.StatusOK,
+				WeeklyStatusCode:  http.StatusOK,
+				MonthlyStatusCode: http.StatusOK,
+				MonthlyUpdatedAt:  "2026-07-17T00:00:00Z",
+			}}},
+			wantReason: "billing_free_tier",
+		},
+		{
+			name: "inconclusive billing remains eligible",
+			account: &Account{Platform: PlatformGrok, Type: AccountTypeOAuth, Extra: map[string]any{grokBillingExtraKey: &xai.BillingSummary{
+				StatusCode: http.StatusOK,
+				Partial:    true,
+			}}},
+			wantReason:   "billing_inconclusive",
+			wantEligible: true,
+			want:         true,
+		},
+		{
+			name:       "forbidden billing remains filtered",
+			account:    &Account{Platform: PlatformGrok, Type: AccountTypeOAuth, Extra: map[string]any{grokBillingExtraKey: &xai.BillingSummary{StatusCode: http.StatusForbidden}}},
+			wantReason: "billing_forbidden",
+		},
+		{
+			name:       "operator disabled remains filtered",
+			account:    &Account{Platform: PlatformGrok, Type: AccountTypeOAuth, Extra: map[string]any{GrokMediaEligibleExtraKey: false}},
+			wantReason: "override_disabled",
+		},
 	}
-	eligible, reason = inconclusive.GrokMediaGenerationEligibility()
-	require.True(t, eligible)
-	require.Equal(t, "billing_inconclusive", reason)
-	require.True(t, inconclusive.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityGrokMediaGeneration))
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			eligible, reason := tt.account.GrokMediaGenerationEligibility()
+			require.Equal(t, tt.wantEligible, eligible)
+			require.Equal(t, tt.wantReason, reason)
+			require.Equal(t, tt.want, tt.account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityGrokMediaGeneration))
+		})
+	}
 }
 
 func TestGrokMediaCapabilityFiltersOnlyGeneration(t *testing.T) {

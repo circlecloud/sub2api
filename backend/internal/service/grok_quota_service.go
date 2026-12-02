@@ -52,6 +52,7 @@ type GrokQuotaResetResult struct {
 type GrokQuotaService struct {
 	accountRepo    AccountRepository
 	proxyRepo      ProxyRepository
+	proxyResolver  *ProxyResolver
 	tokenProvider  *GrokTokenProvider
 	httpUpstream   HTTPUpstream
 	usageLogRepo   UsageLogRepository
@@ -66,20 +67,26 @@ func NewGrokQuotaService(
 	tokenProvider *GrokTokenProvider,
 	httpUpstream HTTPUpstream,
 	cfg *config.Config,
-	usageLogRepos ...UsageLogRepository,
+	args ...any,
 ) *GrokQuotaService {
-	var usageLogRepo UsageLogRepository
-	if len(usageLogRepos) > 0 {
-		usageLogRepo = usageLogRepos[0]
-	}
-	return &GrokQuotaService{
+	service := &GrokQuotaService{
 		accountRepo:   accountRepo,
 		proxyRepo:     proxyRepo,
 		tokenProvider: tokenProvider,
 		httpUpstream:  httpUpstream,
-		usageLogRepo:  usageLogRepo,
 		cfg:           cfg,
 	}
+	for _, arg := range args {
+		switch value := arg.(type) {
+		case UsageLogRepository:
+			service.usageLogRepo = value
+		case *SettingService:
+			service.settingService = value
+		case *ProxyResolver:
+			service.proxyResolver = value
+		}
+	}
+	return service
 }
 
 func (s *GrokQuotaService) SetSettingService(settingService *SettingService) {
@@ -144,7 +151,7 @@ func (s *GrokQuotaService) ProbeUsage(ctx context.Context, accountID int64) (*Gr
 }
 
 func (s *GrokQuotaService) probeUsage(ctx context.Context, accountID int64) (*GrokQuotaProbeResult, error) {
-	account, token, proxyURL, err := s.prepareProbe(ctx, accountID)
+	account, token, err := s.prepareProbe(ctx, accountID)
 	if err != nil {
 		return nil, err
 	}
@@ -161,6 +168,10 @@ func (s *GrokQuotaService) probeUsage(ctx context.Context, accountID int64) (*Gr
 
 	callCtx, cancel := context.WithTimeout(ctx, grokQuotaUpstreamTimeout)
 	defer cancel()
+	proxyURL, err := s.resolveProxyURL(callCtx, account, targetURL)
+	if err != nil {
+		return nil, infraerrors.Newf(http.StatusBadGateway, "GROK_QUOTA_PROXY_UNAVAILABLE", "failed to resolve quota proxy: %v", err)
+	}
 	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusInternalServerError, "GROK_QUOTA_PROBE_REQUEST_BUILD_FAILED", "failed to build upstream request: %v", err)
@@ -273,7 +284,7 @@ func (s *GrokQuotaService) ProbeMediaEligibility(ctx context.Context, accountID 
 }
 
 func (s *GrokQuotaService) probeBilling(ctx context.Context, accountID int64) (*GrokQuotaProbeResult, error) {
-	account, token, proxyURL, err := s.prepareProbe(ctx, accountID)
+	account, token, err := s.prepareProbe(ctx, accountID)
 	if err != nil {
 		return nil, err
 	}
@@ -290,11 +301,11 @@ func (s *GrokQuotaService) probeBilling(ctx context.Context, accountID int64) (*
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		weekly.summary, weekly.status, weekly.err = s.fetchBilling(probeCtx, account, token, proxyURL, true)
+		weekly.summary, weekly.status, weekly.err = s.fetchBilling(probeCtx, account, token, true)
 	}()
 	go func() {
 		defer wg.Done()
-		monthly.summary, monthly.status, monthly.err = s.fetchBilling(probeCtx, account, token, proxyURL, false)
+		monthly.summary, monthly.status, monthly.err = s.fetchBilling(probeCtx, account, token, false)
 	}()
 	wg.Wait()
 
@@ -383,12 +394,15 @@ func (s *GrokQuotaService) fetchBilling(
 	ctx context.Context,
 	account *Account,
 	token string,
-	proxyURL string,
 	weekly bool,
 ) (*xai.BillingSummary, int, error) {
 	billingURL, err := buildGrokBillingURL(account, s.cfg, weekly)
 	if err != nil {
 		return nil, 0, infraerrors.Newf(http.StatusBadRequest, "GROK_QUOTA_BASE_URL_INVALID", "invalid Grok base_url: %v", err)
+	}
+	proxyURL, err := s.resolveProxyURL(ctx, account, billingURL)
+	if err != nil {
+		return nil, 0, infraerrors.Newf(http.StatusBadGateway, "GROK_QUOTA_PROXY_UNAVAILABLE", "failed to resolve billing proxy: %v", err)
 	}
 	for attempt := 0; attempt < grokBillingMaxAttempts; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, billingURL, nil)
@@ -499,44 +513,59 @@ func (s *GrokQuotaService) ResetQuota(ctx context.Context, accountID int64) (*Gr
 	return nil, infraerrors.New(http.StatusNotImplemented, "GROK_QUOTA_RESET_UNSUPPORTED", "xAI does not expose a Grok subscription quota reset endpoint for OAuth accounts")
 }
 
-func (s *GrokQuotaService) prepareProbe(ctx context.Context, accountID int64) (*Account, string, string, error) {
+func (s *GrokQuotaService) prepareProbe(ctx context.Context, accountID int64) (*Account, string, error) {
 	if s == nil || s.tokenProvider == nil || s.httpUpstream == nil {
-		return nil, "", "", infraerrors.New(http.StatusInternalServerError, "GROK_QUOTA_NOT_CONFIGURED", "grok quota service is not configured")
+		return nil, "", infraerrors.New(http.StatusInternalServerError, "GROK_QUOTA_NOT_CONFIGURED", "grok quota service is not configured")
 	}
 	account, err := s.loadGrokOAuthAccount(ctx, accountID)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", err
 	}
-	proxyURL := s.resolveProxyURL(ctx, account)
+	account, err = s.loadConfiguredProxy(ctx, account)
+	if err != nil {
+		return nil, "", infraerrors.Newf(http.StatusBadGateway, "GROK_QUOTA_PROXY_UNAVAILABLE", "failed to load configured proxy: %v", err)
+	}
 
 	// Quota diagnostics must remain available while scheduling is paused (for
 	// example after a 402). Use the same credential checks and refresh protocol
 	// as an admin connection test, without the model-request scheduling gate.
 	token, err := s.tokenProvider.GetAccessTokenForManualTest(ctx, account)
 	if err != nil {
-		return nil, "", "", infraerrors.Newf(http.StatusBadGateway, "GROK_QUOTA_TOKEN_UNAVAILABLE", "failed to acquire access token: %v", err)
+		return nil, "", infraerrors.Newf(http.StatusBadGateway, "GROK_QUOTA_TOKEN_UNAVAILABLE", "failed to acquire access token: %v", err)
 	}
 	if strings.TrimSpace(token) == "" {
-		return nil, "", "", infraerrors.New(http.StatusBadGateway, "GROK_QUOTA_TOKEN_UNAVAILABLE", "access token is empty")
+		return nil, "", infraerrors.New(http.StatusBadGateway, "GROK_QUOTA_TOKEN_UNAVAILABLE", "access token is empty")
 	}
 
-	return account, token, proxyURL, nil
+	return account, token, nil
 }
 
-func (s *GrokQuotaService) resolveProxyURL(ctx context.Context, account *Account) string {
-	if account == nil || account.ProxyID == nil {
-		return ""
+func (s *GrokQuotaService) loadConfiguredProxy(ctx context.Context, account *Account) (*Account, error) {
+	if account == nil || account.ProxyID == nil || account.Proxy != nil || s == nil || s.proxyRepo == nil {
+		return account, nil
 	}
-	switch {
-	case account.Proxy != nil:
-		return account.Proxy.URL()
-	case s != nil && s.proxyRepo != nil:
-		if proxy, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && proxy != nil {
-			account.Proxy = proxy
-			return proxy.URL()
-		}
+	proxy, err := s.proxyRepo.GetByID(ctx, *account.ProxyID)
+	if err != nil {
+		return nil, err
 	}
-	return ""
+	if proxy == nil {
+		return account, nil
+	}
+	accountCopy := *account
+	accountCopy.Proxy = proxy
+	return &accountCopy, nil
+}
+
+func (s *GrokQuotaService) resolveProxyURL(ctx context.Context, account *Account, targetURL string) (string, error) {
+	proxyAccount, err := s.loadConfiguredProxy(ctx, account)
+	if err != nil {
+		return "", err
+	}
+	var resolver *ProxyResolver
+	if s != nil {
+		resolver = s.proxyResolver
+	}
+	return ResolveAccountProxyURL(ctx, resolver, proxyAccount, targetURL)
 }
 
 func (s *GrokQuotaService) loadGrokOAuthAccount(ctx context.Context, accountID int64) (*Account, error) {

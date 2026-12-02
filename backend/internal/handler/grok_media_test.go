@@ -1,12 +1,19 @@
 package handler
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -219,4 +226,87 @@ func (r grokMediaFallbackAccountRepo) ListSchedulableUngroupedByPlatform(ctx con
 
 func (r grokMediaFallbackAccountRepo) ListSchedulableUngroupedByPlatforms(ctx context.Context, platforms []string) ([]service.Account, error) {
 	return r.ListSchedulableByPlatforms(ctx, platforms)
+}
+
+func TestOpenAIGatewayHandlerGrokMediaGeneration_FallbackSchedulerReturnsNoEligibleAccount(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(6401)
+	userID := int64(6402)
+	repo := grokMediaFallbackAccountRepo{accounts: []service.Account{{
+		ID:          6403,
+		Platform:    service.PlatformGrok,
+		Type:        service.AccountTypeOAuth,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Extra:       map[string]any{service.GrokMediaEligibleExtraKey: false},
+	}}}
+	cfg := &config.Config{RunMode: config.RunModeSimple}
+	cfg.Gateway.Scheduling.LoadBatchEnabled = false
+	billingCache := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(billingCache.Stop)
+	concurrencyService := service.NewConcurrencyService(nil)
+	gatewayService := service.NewOpenAIGatewayService(
+		repo,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		cfg,
+		nil,
+		concurrencyService,
+		service.NewBillingService(cfg, nil),
+		nil,
+		billingCache,
+		nil,
+		&service.DeferredService{},
+		nil,
+		nil,
+		nil,
+		nil,
+	)
+	handler := NewOpenAIGatewayHandler(
+		gatewayService,
+		concurrencyService,
+		billingCache,
+		&service.APIKeyService{},
+		nil,
+		nil,
+		nil,
+		nil,
+		cfg,
+	)
+
+	body := []byte(`{"model":"grok-imagine","prompt":"draw a cat"}`)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/images/generations", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
+		ID:      6404,
+		UserID:  userID,
+		GroupID: &groupID,
+		User:    &service.User{ID: userID, Status: service.StatusActive},
+		Group: &service.Group{
+			ID:                   groupID,
+			Platform:             service.PlatformGrok,
+			Status:               service.StatusActive,
+			AllowImageGeneration: true,
+		},
+	})
+	c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: userID, Concurrency: 0})
+
+	handler.GrokImages(c)
+
+	var payload struct {
+		Error struct {
+			Type string `json:"type"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &payload))
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	require.Equal(t, "grok_media_no_eligible_account", payload.Error.Type)
 }

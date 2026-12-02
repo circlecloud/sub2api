@@ -56,6 +56,7 @@ export interface GrokTokenInfo {
 }
 
 export interface GrokSSOToOAuthRequest {
+  account_id?: number
   sso_tokens: string[]
   name?: string
   notes?: string | null
@@ -82,6 +83,7 @@ export interface GrokSSOToOAuthItemResult {
 
 export interface GrokSSOToOAuthResponse {
   created: GrokSSOToOAuthItemResult[]
+  updated: GrokSSOToOAuthItemResult[]
   failed: GrokSSOToOAuthItemResult[]
 }
 

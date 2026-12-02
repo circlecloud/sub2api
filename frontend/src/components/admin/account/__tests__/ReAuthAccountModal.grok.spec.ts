@@ -8,14 +8,14 @@ const source = readFileSync(
 )
 
 describe('ReAuthAccountModal Grok re-auth paths', () => {
-  it('exposes SSO cookie and refresh-token options; password auth stays hidden', () => {
+  it('exposes SSO cookie and platform-routed refresh-token options; password auth stays hidden', () => {
     expect(source).toContain(':show-sso-option="isGrok"')
     expect(source).toContain(':show-email-password-option="false"')
     expect(source).toContain(':show-refresh-token-option="isOpenAIReauthWithOAuthMethods || isAntigravity || isGrok"')
     expect(source).not.toContain('@authorize-password=')
   })
 
-  it('wires SSO and RT reauth without batch account create', () => {
+  it('wires SSO and platform-routed RT reauth without batch account create', () => {
     expect(source).toContain('@import-sso="handleGrokImportSSO"')
     expect(source).toContain('@validate-refresh-token="handleValidateRefreshToken"')
     expect(source).toContain('await handleGrokValidateRefreshToken(refreshTokenInput)')
@@ -26,14 +26,14 @@ describe('ReAuthAccountModal Grok re-auth paths', () => {
     expect(source).toContain('applyOAuthCredentials')
   })
 
-  it('hides footer code-exchange button for SSO/RT input methods', () => {
-    expect(source).toContain("method === 'sso_cookie'")
-    expect(source).toContain("method === 'refresh_token'")
+  it('shows the footer code-exchange button only for manual input', () => {
+    expect(source).toContain('v-if="!isSIWC && isManualInputMethod"')
+    expect(source).toContain("return method === 'manual'")
   })
 
-  it('defaults reauth to refresh_token or sso_cookie (not password)', () => {
+  it('routes initial input method by platform and keeps Grok off password auth', () => {
     expect(source).toContain('grokInitialInputMethod')
-    expect(source).toContain(':initial-input-method="grokInitialInputMethod"')
+    expect(source).toContain(':initial-input-method="isGrok ? grokInitialInputMethod : oauthInputMethod"')
     expect(source).toContain("return 'sso_cookie'")
     expect(source).toContain("return 'refresh_token'")
     expect(source).not.toContain("return 'email_password'")

@@ -33,13 +33,17 @@ func TestEnsureSimpleModeStartup(t *testing.T) {
 				if tt.seed {
 					// The first seeding operation backfills auto-created Grok groups.
 					mock.ExpectExec(`UPDATE "groups"`).WillReturnResult(sqlmock.NewResult(0, 0))
-					// Existing groups exercise the complete seeding path without inserts.
-					for i := 0; i < 5; i++ {
-						mock.ExpectQuery(`SELECT COUNT\(.*FROM "groups"`).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
-					}
-					// Antigravity only counts; other platforms check the default name.
-					for i := 0; i < 4; i++ {
-						mock.ExpectQuery(`SELECT "groups"\."id" FROM "groups"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
+					// Existing groups exercise all six platforms without inserts.
+					for _, platform := range []string{"anthropic", "openai", "gemini", "kiro", "grok", "antigravity"} {
+						mock.ExpectQuery(`SELECT COUNT\(.*FROM "groups"`).
+							WithArgs(platform).
+							WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
+						// Antigravity only counts; other platforms check the default name.
+						if platform != "antigravity" {
+							mock.ExpectQuery(`SELECT "groups"\."id" FROM "groups"`).
+								WithArgs(platform + "-default").
+								WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
+						}
 					}
 					// Platform map iteration order is unspecified.
 					mock.MatchExpectationsInOrder(false)

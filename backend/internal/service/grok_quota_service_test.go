@@ -381,7 +381,7 @@ func TestGrokQuotaServiceFetchBillingRetries502ThenSucceeds(t *testing.T) {
 	}}
 	svc := &GrokQuotaService{httpUpstream: upstream}
 
-	summary, status, err := svc.fetchBilling(context.Background(), account, "access-token", "", true)
+	summary, status, err := svc.fetchBilling(context.Background(), account, "access-token", true)
 
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, status)
@@ -403,7 +403,7 @@ func TestGrokQuotaServiceFetchBillingRetriesTransportErrorThenSucceeds(t *testin
 	}}
 	svc := &GrokQuotaService{httpUpstream: upstream}
 
-	summary, status, err := svc.fetchBilling(context.Background(), account, "access-token", "", true)
+	summary, status, err := svc.fetchBilling(context.Background(), account, "access-token", true)
 
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, status)
@@ -420,7 +420,7 @@ func TestGrokQuotaServiceFetchBillingStopsAfterSingleTransientRetry(t *testing.T
 	}}
 	svc := &GrokQuotaService{httpUpstream: upstream}
 
-	summary, status, err := svc.fetchBilling(context.Background(), account, "access-token", "", true)
+	summary, status, err := svc.fetchBilling(context.Background(), account, "access-token", true)
 
 	require.Error(t, err)
 	require.Nil(t, summary)
@@ -450,7 +450,7 @@ func TestGrokQuotaServiceFetchBillingDoesNotRetryNonTransientStatuses(t *testing
 			}}
 			svc := &GrokQuotaService{httpUpstream: upstream}
 
-			summary, status, err := svc.fetchBilling(context.Background(), account, "access-token", "", true)
+			summary, status, err := svc.fetchBilling(context.Background(), account, "access-token", true)
 
 			if tt.wantErr {
 				require.Error(t, err)

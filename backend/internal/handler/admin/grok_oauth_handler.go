@@ -125,18 +125,10 @@ func (h *GrokOAuthHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 
-	var proxyURL string
-	if req.ProxyID != nil {
-		proxy, err := h.adminService.GetProxy(c.Request.Context(), *req.ProxyID)
-		if err != nil {
-			response.ErrorFrom(c, err)
-			return
-		}
-		if proxy == nil {
-			response.BadRequest(c, "GROK_OAUTH_PROXY_NOT_FOUND: proxy not found")
-			return
-		}
-		proxyURL = proxy.URL()
+	proxyURL, err := h.grokOAuthService.ResolveProxyIDURL(c.Request.Context(), req.ProxyID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
 	}
 	tokenInfo, err := h.grokOAuthService.RefreshToken(c.Request.Context(), refreshToken, proxyURL, req.ClientID)
 	if err != nil {
@@ -347,6 +339,7 @@ type GrokSSOToOAuthItemResult struct {
 
 type GrokSSOToOAuthResponse struct {
 	Created []GrokSSOToOAuthItemResult `json:"created"`
+	Updated []GrokSSOToOAuthItemResult `json:"updated"`
 	Failed  []GrokSSOToOAuthItemResult `json:"failed"`
 }
 
@@ -373,6 +366,26 @@ func (h *GrokOAuthHandler) CreateAccountsFromSSO(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
+	if req.AccountID != nil {
+		if len(tokens) != 1 {
+			response.BadRequest(c, "exactly one sso token is required when account_id is provided")
+			return
+		}
+		result := GrokSSOToOAuthResponse{
+			Created: make([]GrokSSOToOAuthItemResult, 0),
+			Updated: make([]GrokSSOToOAuthItemResult, 0, 1),
+			Failed:  make([]GrokSSOToOAuthItemResult, 0, 1),
+		}
+		item, ok := h.updateAccountFromSSOToken(ctx, req, tokens[0])
+		if ok {
+			result.Updated = append(result.Updated, item)
+		} else {
+			result.Failed = append(result.Failed, item)
+		}
+		response.Success(c, result)
+		return
+	}
+
 	workerCount := grokSSOImportConcurrency
 	if len(tokens) < workerCount {
 		workerCount = len(tokens)
@@ -397,6 +410,7 @@ func (h *GrokOAuthHandler) CreateAccountsFromSSO(c *gin.Context) {
 
 	result := GrokSSOToOAuthResponse{
 		Created: make([]GrokSSOToOAuthItemResult, 0, len(tokens)),
+		Updated: make([]GrokSSOToOAuthItemResult, 0),
 		Failed:  make([]GrokSSOToOAuthItemResult, 0),
 	}
 	for _, item := range items {
@@ -450,6 +464,7 @@ func (h *GrokOAuthHandler) updateAccountFromSSOToken(ctx context.Context, req Gr
 	item.Account = dto.AccountFromService(account)
 	return item, true
 }
+
 func (h *GrokOAuthHandler) safeCreateAccountFromSSOToken(ctx context.Context, req GrokSSOToOAuthRequest, token string, index, total int) (result grokSSOImportWorkerResult) {
 	defer func() {
 		if recovered := recover(); recovered != nil {

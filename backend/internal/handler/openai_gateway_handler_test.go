@@ -28,10 +28,14 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/alicebob/miniredis/v2"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
+	"github.com/imroc/req/v3"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -1185,6 +1189,10 @@ func TestOpenAIResponses_StickyNoSlotExceedConcurrencySkipsAccountSlotAndRelease
 	requestCtx := context.WithValue(context.Background(), ctxkey.RequestID, "req-sticky-exceed-proxy")
 	c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", strings.NewReader(`{"model":"gpt-5.4","input":"hi","stream":false}`)).WithContext(requestCtx)
 	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request.Header.Set("session_id", "sticky-exceed-proxy-session")
+	groupIDCopy := groupID
+	c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{ID: 705, GroupID: &groupIDCopy, User: &service.User{ID: 1}})
+	c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1, Concurrency: 1})
 
 	h.Responses(c)
 
@@ -3030,6 +3038,60 @@ func TestResolveOpenAIMessagesDispatchMappedModel(t *testing.T) {
 	})
 }
 
+func TestOpenAIGatewayMessagesDispatchGateAllowsGrokGroups(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("openai_group_without_dispatch_flag_is_rejected", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}`))
+		groupID := int64(4101)
+		c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+			ID:      5101,
+			GroupID: &groupID,
+			User:    &service.User{ID: 6101},
+			Group: &service.Group{
+				ID:                    groupID,
+				Platform:              service.PlatformOpenAI,
+				AllowMessagesDispatch: false,
+			},
+		})
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 6101, Concurrency: 1})
+
+		h := &OpenAIGatewayHandler{}
+		h.Messages(c)
+
+		require.Equal(t, http.StatusForbidden, rec.Code)
+		require.Equal(t, "permission_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
+		require.Contains(t, rec.Body.String(), "This group does not allow /v1/messages dispatch")
+	})
+
+	t.Run("grok_group_without_dispatch_flag_reaches_gateway_dependencies", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"grok-4.3","messages":[{"role":"user","content":"hi"}]}`))
+		groupID := int64(4102)
+		c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+			ID:      5102,
+			GroupID: &groupID,
+			User:    &service.User{ID: 6102},
+			Group: &service.Group{
+				ID:                    groupID,
+				Platform:              service.PlatformGrok,
+				AllowMessagesDispatch: false,
+			},
+		})
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 6102, Concurrency: 1})
+
+		h := &OpenAIGatewayHandler{}
+		h.Messages(c)
+
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		require.Equal(t, "api_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
+		require.NotContains(t, rec.Body.String(), "This group does not allow /v1/messages dispatch")
+	})
+}
+
 func TestOpenAIModelMappedBody(t *testing.T) {
 	body := []byte(`{"model":"alias","input":"hello"}`)
 	calls := 0
@@ -3063,6 +3125,80 @@ func TestOpenAIModelMappedBodyCache(t *testing.T) {
 	require.Equal(t, "gpt-5.3-codex", gjson.GetBytes(third, "model").String())
 	require.Equal(t, body, unmapped)
 	require.Same(t, &first[0], &second[0])
+}
+
+func TestOpenAIRectifierRetrySelection_ReacquiresProxyPoolSlotWithPerIPLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const poolID int64 = 9909
+	memberRepo := &openAIHandlerProxyPoolMemberRepoStub{members: []service.ProxyPoolMember{{
+		ID:            9091,
+		ProxyID:       poolID,
+		NormalizedURL: "http://rectifier-proxy.example:8080",
+		Scheme:        service.ProxyProtocolHTTP,
+		Status:        service.ProxyPoolMemberStatusActive,
+		Enabled:       true,
+	}}}
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	proxyResolver := service.NewProxyResolverWithAssignmentCache(memberRepo, nil, repository.NewProxyPoolAssignmentCache(rdb))
+	account := service.Account{
+		ID:          911,
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeAPIKey,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Concurrency: 4,
+		Extra: map[string]any{
+			service.AccountProxyPoolConfigExtraKey: map[string]any{"count": 1, "concurrency": 1},
+		},
+		Proxy: &service.Proxy{
+			ID:                         poolID,
+			Protocol:                   service.ProxyProtocolPool,
+			PoolAllowSharedAccounts:    true,
+			PoolAllowSharedAccountsSet: true,
+			PoolCandidateEnabled:       false,
+			PoolCandidateEnabledSet:    true,
+		},
+	}
+	cfg := &config.Config{RunMode: config.RunModeSimple}
+	h := newOpenAIHandlerForEndpointCapabilityTestWithOptionalDeps(t, []service.Account{account}, cfg, nil, nil, proxyResolver)
+
+	heldCtx, heldCancel := context.WithCancel(context.Background())
+	defer heldCancel()
+	_, held, heldRelease, err := proxyResolver.PrepareAccountProxyPoolRequest(heldCtx, &account)
+	require.NoError(t, err)
+	require.True(t, held)
+	defer heldRelease()
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	selection := h.newRectifierRetrySelection(canceledCtx, &account)
+	require.NotNil(t, selection)
+	require.False(t, selection.Acquired)
+	require.NotNil(t, selection.WaitPlan)
+	require.True(t, selection.WaitPlan.DetachFromRequestContext)
+	require.Equal(t, "proxy_ip", selection.WaitPlan.Scope)
+	require.Equal(t, 1, selection.WaitPlan.MaxConcurrency, "rectifier retry must use effective per-IP capacity")
+	require.NotNil(t, selection.WaitPlan.AcquireProxySlot)
+	require.NotNil(t, selection.AcquireProxySlot)
+
+	release, acquired, err := h.concurrencyHelper.TryAcquireAccountSelectionPlan(context.Background(), selection.WaitPlan)
+	require.NoError(t, err)
+	require.False(t, acquired, "occupied proxy IP must block the rectifier retry")
+	require.Nil(t, release)
+
+	heldRelease()
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", nil).WithContext(canceledCtx)
+	streamStarted := false
+	release, slotResult := h.acquireResponsesAccountSlot(c, nil, "", selection, true, &streamStarted, zap.NewNop())
+	require.Equal(t, openAISlotAcquireOK, slotResult, "rectifier retry must acquire the proxy IP after capacity is released")
+	require.NotNil(t, release)
+	require.Equal(t, http.StatusOK, rec.Code)
+	release()
 }
 
 func TestOpenAIAcquireResponsesAccountSlot_RectifierRetryDetachesCanceledRequestContext(t *testing.T) {
@@ -5464,6 +5600,143 @@ func awaitOpenAIHandlerBillingCommand(t *testing.T, applied <-chan *service.Usag
 	}
 }
 
+func runOpenAINoProxyPoolModeRetryCase(t *testing.T, tt openAINoProxyPoolModeRetryCase) openAINoProxyPoolModeRetryResult {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+
+	groupID := tt.baseID + 1
+	accountID := tt.baseID*100 + 1
+	credentials := make(map[string]any, len(tt.credentials)+3)
+	for key, value := range tt.credentials {
+		credentials[key] = value
+	}
+	credentials["pool_mode"] = true
+	credentials["pool_mode_retry_count"] = float64(1)
+	credentials["pool_mode_retry_status_codes"] = []any{float64(http.StatusBadGateway)}
+
+	group := &service.Group{
+		ID:             groupID,
+		Hydrated:       true,
+		Platform:       service.PlatformOpenAI,
+		Status:         service.StatusActive,
+		RateMultiplier: 1,
+	}
+	if tt.configureGroup != nil {
+		tt.configureGroup(group)
+	}
+	account := service.Account{
+		ID:          accountID,
+		Name:        "no-proxy-pool-mode-retry",
+		Platform:    service.PlatformOpenAI,
+		Type:        tt.accountType,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		GroupIDs:    []int64{groupID},
+		Credentials: credentials,
+		Extra:       tt.extra,
+	}
+	require.Nil(t, account.Proxy)
+
+	upstream := &openAIHandlerHTTPUpstreamSequenceStub{responses: []openAIHandlerHTTPUpstreamStub{
+		{
+			statusCode: http.StatusBadGateway,
+			headers:    http.Header{"Content-Type": []string{"application/json"}, "X-Request-Id": []string{"req_pool_mode_retry_failed"}},
+			body:       `{"error":{"type":"server_error","message":"temporary retryable failure"}}`,
+		},
+		tt.success,
+	}}
+	memberRepo := &openAIHandlerProxyPoolMemberRepoStub{}
+	proxyResolver := service.NewProxyResolver(memberRepo)
+	t.Cleanup(proxyResolver.Stop)
+	usageCreated := make(chan *service.UsageLog, 2)
+	billingApplied := make(chan *service.UsageBillingCommand, 2)
+	usageRepo := &openAIHandlerUsageLogRepoStub{created: usageCreated}
+	billingRepo := &openAIHandlerUsageBillingRepoStub{applied: billingApplied}
+	userRepo := &openAIHandlerUserRepoStub{user: &service.User{ID: 1, Balance: 100, Concurrency: 1}}
+	userSubscriptionRepo := &openAIHandlerUserSubscriptionRepoStub{}
+	cfg := &config.Config{RunMode: config.RunModeStandard}
+	cfg.Default.RateMultiplier = 1
+	cfg.Gateway.Scheduling.LoadBatchEnabled = false
+	h := newOpenAIHandlerForEndpointCapabilityTestWithUsageBillingDeps(
+		t,
+		[]service.Account{account},
+		cfg,
+		upstream,
+		usageRepo,
+		billingRepo,
+		userRepo,
+		userSubscriptionRepo,
+		proxyResolver,
+	)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(tt.body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+		ID:      tt.baseID + 2,
+		UserID:  1,
+		GroupID: &groupID,
+		User:    &service.User{ID: 1, Balance: 100, Concurrency: 1},
+		Group:   group,
+		Status:  service.StatusActive,
+	})
+	c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1, Concurrency: 1})
+
+	tt.run(h, c)
+
+	usageLog := awaitOpenAIHandlerUsageLog(t, usageCreated)
+	billingCommand := awaitOpenAIHandlerBillingCommand(t, billingApplied)
+	require.Equalf(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	require.Equal(t, []int64{accountID, accountID}, upstream.calls)
+	require.Equal(t, []string{"", ""}, upstream.proxyURLs, "无 Proxy 账号的同账号重试不得解析或使用代理")
+	require.Zero(t, memberRepo.memberQueries, "无 Proxy 账号不得调用 proxy resolver 查询成员")
+	require.Empty(t, memberRepo.failures, "无 Proxy 账号不得上报 proxy pool member failure")
+	require.NotContains(t, w.Body.String(), "temporary retryable failure")
+	require.Equal(t, 1, usageRepo.snapshot().calls, "同账号重试只应记录最终成功请求一次")
+	require.Equal(t, 1, billingRepo.calls, "同账号重试只应对最终成功请求应用计费一次")
+	require.Len(t, usageCreated, 0, "不得额外记录失败重试的 usage log")
+	require.Len(t, billingApplied, 0, "不得额外计费失败重试")
+	require.Equal(t, accountID, usageLog.AccountID)
+	require.NotNil(t, usageLog.GroupID)
+	require.Equal(t, groupID, *usageLog.GroupID)
+	require.Equal(t, tt.success.headers.Get("X-Request-Id"), usageLog.RequestID)
+	require.Equal(t, service.RequestTypeSync, usageLog.EffectiveRequestType())
+	require.Equal(t, accountID, billingCommand.AccountID)
+	require.Equal(t, usageLog.RequestID, billingCommand.RequestID)
+
+	return openAINoProxyPoolModeRetryResult{response: w, usageLog: usageLog, billingCommand: billingCommand}
+}
+
+func TestOpenAIAlphaSearch_PoolModeRetriesSameAccountWithoutProxy(t *testing.T) {
+	webSearchPrice := 0.005
+	got := runOpenAINoProxyPoolModeRetryCase(t, openAINoProxyPoolModeRetryCase{
+		baseID:      7800,
+		path:        "/openai/v1/alpha/search",
+		body:        `{"id":"search-session","model":"gpt-5.6-sol","commands":{"search_query":[{"q":"news"}]}}`,
+		accountType: service.AccountTypeAPIKey,
+		credentials: map[string]any{
+			"api_key": "sk-alpha-pool-mode-retry",
+		},
+		success: openAIHandlerHTTPUpstreamStub{
+			statusCode: http.StatusOK,
+			headers:    http.Header{"Content-Type": []string{"application/json"}, "X-Request-Id": []string{"req_alpha_pool_mode_retry_ok"}},
+			body:       `{"encrypted_output":"ciphertext","output":"search retry ok"}`,
+		},
+		configureGroup: func(group *service.Group) {
+			group.WebSearchPricePerCall = &webSearchPrice
+		},
+		run: func(h *OpenAIGatewayHandler, c *gin.Context) { h.AlphaSearch(c) },
+	})
+
+	require.JSONEq(t, `{"encrypted_output":"ciphertext","output":"search retry ok"}`, got.response.Body.String())
+	require.NotNil(t, got.usageLog.BillingMode)
+	require.Equal(t, string(service.BillingModePerRequest), *got.usageLog.BillingMode)
+	require.InDelta(t, webSearchPrice, got.usageLog.ActualCost, 1e-12)
+	require.InDelta(t, webSearchPrice, got.billingCommand.BalanceCost, 1e-12)
+}
+
 func TestOpenAIEmbeddings_FailsOverToNextBillingGroupAfterAccountSelectionExhausted(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -7714,6 +7987,100 @@ func TestOpenAIResponses_ImageModelRouteUsageOnlyDisconnectUsesMandatoryFallback
 	}
 }
 
+func TestOpenAIResponses_ImageModelRouteUsageOnlyDisconnectPreservesRequestContextValues(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(2)
+	usageRepo := &openAIHandlerUsageLogRepoStub{}
+	billingRepo := &openAIHandlerUsageBillingRepoStub{}
+	quotaRepo := &openAIHandlerUserPlatformQuotaRepoStub{
+		incrementPlatforms: make(chan string, 1),
+	}
+	inputPrice := 3e-6
+	outputPrice := 15e-6
+	imageOutputPrice := 15e-6
+	channelService := service.NewChannelService(&openAIHandlerChannelPricingRepoStub{
+		channels: []service.Channel{{
+			ID:       1,
+			Status:   service.StatusActive,
+			GroupIDs: []int64{groupID},
+			ModelPricing: []service.ChannelModelPricing{{
+				Platform:         service.PlatformOpenAI,
+				Models:           []string{"gpt-image-2"},
+				BillingMode:      service.BillingModeToken,
+				InputPrice:       &inputPrice,
+				OutputPrice:      &outputPrice,
+				ImageOutputPrice: &imageOutputPrice,
+			}},
+		}},
+		groupPlatforms: map[int64]string{groupID: service.PlatformOpenAI},
+	}, nil, nil, nil, nil)
+	cfg := &config.Config{RunMode: config.RunModeStandard}
+	pricingResolver := service.NewModelPricingResolver(channelService, service.NewBillingService(cfg, nil))
+	userRepo := openAIHandlerUserRepoStub{user: &service.User{ID: 1, Balance: 100}}
+	account := service.Account{ID: 717, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey}
+	h := newOpenAIHandlerForEndpointCapabilityTestWithUsageBillingDeps(
+		t,
+		[]service.Account{account},
+		cfg,
+		nil,
+		usageRepo,
+		billingRepo,
+		userRepo,
+		nil,
+		quotaRepo,
+		pricingResolver,
+	)
+	pool := service.NewUsageRecordWorkerPoolWithOptions(service.UsageRecordWorkerPoolOptions{
+		WorkerCount:      1,
+		QueueSize:        1,
+		TaskTimeout:      time.Second,
+		OverflowPolicy:   "drop",
+		AutoScaleEnabled: false,
+	})
+	pool.Stop()
+	h.usageRecordWorkerPool = pool
+
+	parentCtx := context.WithValue(context.Background(), ctxkey.ClientRequestID, "usage-only-platform")
+	parentCtx = context.WithValue(parentCtx, ctxkey.ForcePlatform, service.PlatformAntigravity)
+	requestCtx, cancelRequest := context.WithCancel(parentCtx)
+	cancelRequest()
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", strings.NewReader(`{}`)).WithContext(requestCtx)
+	apiKey := &service.APIKey{
+		ID:      117,
+		UserID:  1,
+		GroupID: &groupID,
+		User:    &service.User{ID: 1, Balance: 100},
+		Group:   &service.Group{ID: groupID, Platform: service.PlatformOpenAI, RateMultiplier: 1, AllowImageGeneration: true},
+	}
+	result := &service.OpenAIForwardResult{
+		RequestID:                   "upstream-usage-only-platform",
+		Model:                       "gpt-image-2",
+		Stream:                      true,
+		ClientDisconnected:          true,
+		ResponsesFinalUsageCaptured: true,
+		Usage:                       service.OpenAIUsage{InputTokens: 1000, OutputTokens: 1000, ImageOutputTokens: 1000},
+		UpstreamEndpoint:            "/v1/responses",
+	}
+
+	h.recordResponsesImageRouteSuccess(c, apiKey, middleware.AuthSubject{UserID: 1, Concurrency: 1}, nil, []byte(`{}`), "gpt-image-2", service.ChannelMappingResult{}, &account, result)
+
+	require.Equal(t, 1, usageRepo.snapshot().calls)
+	require.NotNil(t, usageRepo.snapshot().lastLog)
+	require.NoError(t, usageRepo.snapshot().lastContextErr)
+	require.Equal(t, "usage-only-platform", usageRepo.snapshot().lastClientRequestID)
+	require.Equal(t, "client:usage-only-platform", usageRepo.snapshot().lastLog.RequestID)
+	require.Greater(t, usageRepo.snapshot().lastLog.ActualCost, 0.0)
+	select {
+	case platform := <-quotaRepo.incrementPlatforms:
+		require.Equal(t, service.PlatformAntigravity, platform)
+	case <-time.After(time.Second):
+		t.Fatal("expected quota increment to preserve request-time force platform")
+	}
+}
+
 func TestOpenAIResponses_ImageModelRouteUsageCapturesInboundEndpointBeforeAsyncTask(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -8256,60 +8623,275 @@ type openAIWSProxyLeaseTrackingCache struct {
 	onRelease func(openAIWSProxyLeaseKey)
 }
 
-func TestOpenAIWSTurnBillingModelPreservesImagePricingModel(t *testing.T) {
-	tests := []struct {
-		name             string
-		resultModel      string
-		mapping          service.ChannelMappingResult
-		requestedModel   string
-		upstreamModel    string
-		wantBillingModel string
+func (c *openAIWSProxyLeaseTrackingCache) AcquireMember(ctx context.Context, poolID, accountID int64, requestID, leaseToken, sessionKey string, memberIDs, tried []int64, maxConcurrency int, ttl time.Duration) (service.ProxyPoolAcquireResult, error) {
+	result, err := c.ProxyPoolAssignmentCache.AcquireMember(ctx, poolID, accountID, requestID, leaseToken, sessionKey, memberIDs, tried, maxConcurrency, ttl)
+	if err == nil && result.MemberID > 0 && result.LeaseToken != "" {
+		c.onAcquire(openAIWSProxyLeaseKey{poolID, accountID, requestID, result.LeaseToken, result.MemberID}, result.Created)
+	}
+	return result, err
+}
+
+func (c *openAIWSProxyLeaseTrackingCache) ReleaseRequest(ctx context.Context, poolID, accountID int64, requestID, leaseToken string, memberID int64) error {
+	c.onRelease(openAIWSProxyLeaseKey{poolID, accountID, requestID, leaseToken, memberID})
+	return c.openAIHandlerCountingProxyPoolAssignmentCache.ReleaseRequest(ctx, poolID, accountID, requestID, leaseToken, memberID)
+}
+
+func TestOpenAIResponsesWebSocket_StickyNoSlotActionIsTurnLocalAndReleasesSlotsOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		action                  string
+		stickyAccountHasProxy   bool
+		wantAccountAcquireIDs   []int64
+		wantAccountReleaseCount int32
 	}{
 		{
-			name:             "upstream billing preserves image model",
-			resultModel:      "gpt-image-2",
-			mapping:          service.ChannelMappingResult{BillingModelSource: service.BillingModelSourceUpstream},
-			requestedModel:   "gpt-5.6-sol",
-			upstreamModel:    "gpt-5.6-sol",
-			wantBillingModel: "gpt-image-2",
+			name:                  "exceed_concurrency",
+			action:                service.OpenAIStickySessionNoSlotActionExceedConcurrency,
+			stickyAccountHasProxy: true,
+			// The first-turn bypass is one-shot; passthrough now acquires a normal slot for turn 2.
+			wantAccountAcquireIDs:   []int64{9931, 9931},
+			wantAccountReleaseCount: 1,
 		},
 		{
-			name:             "unmapped channel preserves image model",
-			resultModel:      "gpt-image-2",
-			mapping:          service.ChannelMappingResult{MappedModel: "gpt-5.6-sol", BillingModelSource: service.BillingModelSourceChannelMapped},
-			requestedModel:   "gpt-5.6-sol",
-			upstreamModel:    "gpt-5.6-sol",
-			wantBillingModel: "gpt-image-2",
+			name:                    "switch_account",
+			action:                  service.OpenAIStickySessionNoSlotActionSwitchAccount,
+			wantAccountAcquireIDs:   []int64{9931, 9932, 9932},
+			wantAccountReleaseCount: 2,
 		},
-		{
-			name:             "requested source overrides image model",
-			resultModel:      "gpt-image-2",
-			mapping:          service.ChannelMappingResult{BillingModelSource: service.BillingModelSourceRequested},
-			requestedModel:   "public-image-alias",
-			upstreamModel:    "gpt-5.6-sol",
-			wantBillingModel: "public-image-alias",
-		},
-		{
-			name:             "mapped channel source overrides image model",
-			resultModel:      "gpt-image-2",
-			mapping:          service.ChannelMappingResult{MappedModel: "priced-channel-model", BillingModelSource: service.BillingModelSourceChannelMapped},
-			requestedModel:   "public-image-alias",
-			upstreamModel:    "gpt-5.6-sol",
-			wantBillingModel: "priced-channel-model",
-		},
-		{
-			name:             "text turn falls back to upstream model",
-			mapping:          service.ChannelMappingResult{BillingModelSource: service.BillingModelSourceUpstream},
-			requestedModel:   "public-alias",
-			upstreamModel:    "gpt-5.6-sol",
-			wantBillingModel: "gpt-5.6-sol",
-		},
-	}
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := &service.OpenAIForwardResult{BillingModel: tt.resultModel}
-			require.Equal(t, tt.wantBillingModel, openAIWSTurnBillingModel(result, tt.mapping, tt.requestedModel, tt.upstreamModel))
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{CompressionMode: coderws.CompressionContextTakeover})
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.CloseNow() }()
+				for turn := 1; turn <= 2; turn++ {
+					readCtx, cancelRead := context.WithTimeout(r.Context(), 3*time.Second)
+					_, _, readErr := conn.Read(readCtx)
+					cancelRead()
+					if readErr != nil {
+						return
+					}
+					writeCtx, cancelWrite := context.WithTimeout(r.Context(), 3*time.Second)
+					writeErr := conn.Write(writeCtx, coderws.MessageText, []byte(fmt.Sprintf(
+						`{"type":"response.completed","response":{"id":"resp_turn_%d","model":"gpt-5.4","usage":{"input_tokens":1,"output_tokens":1}}}`,
+						turn,
+					)))
+					cancelWrite()
+					if writeErr != nil {
+						return
+					}
+				}
+			}))
+			defer upstream.Close()
+
+			const (
+				groupID  int64 = 4231
+				poolID   int64 = 7331
+				memberID int64 = 7431
+			)
+			memberRepo := &openAIHandlerProxyPoolMemberRepoStub{members: []service.ProxyPoolMember{{
+				ID:            memberID,
+				ProxyID:       poolID,
+				NormalizedURL: "direct://",
+				Scheme:        service.ProxyProtocolDirect,
+				Status:        service.ProxyPoolMemberStatusActive,
+				Enabled:       true,
+			}}}
+			mr := miniredis.RunT(t)
+			rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = rdb.Close() })
+			var leaseMu sync.Mutex
+			createdLeases := make(map[openAIWSProxyLeaseKey]int)
+			releasedLeases := make(map[openAIWSProxyLeaseKey]int)
+			var acquiredLeases []openAIWSProxyLeaseKey
+			assignmentCache := &openAIWSProxyLeaseTrackingCache{
+				openAIHandlerCountingProxyPoolAssignmentCache: &openAIHandlerCountingProxyPoolAssignmentCache{ProxyPoolAssignmentCache: repository.NewProxyPoolAssignmentCache(rdb)},
+				onAcquire: func(key openAIWSProxyLeaseKey, created bool) {
+					leaseMu.Lock()
+					defer leaseMu.Unlock()
+					acquiredLeases = append(acquiredLeases, key)
+					if created {
+						createdLeases[key]++
+					}
+				},
+				onRelease: func(key openAIWSProxyLeaseKey) {
+					leaseMu.Lock()
+					defer leaseMu.Unlock()
+					releasedLeases[key]++
+				},
+			}
+			proxyResolver := service.NewProxyResolverWithAssignmentCache(memberRepo, nil, assignmentCache)
+			t.Cleanup(proxyResolver.Stop)
+
+			proxy := &service.Proxy{
+				ID:                         poolID,
+				Protocol:                   service.ProxyProtocolPool,
+				PoolAllowSharedAccounts:    true,
+				PoolAllowSharedAccountsSet: true,
+				PoolCandidateEnabled:       false,
+				PoolCandidateEnabledSet:    true,
+			}
+			newAccount := func(id int64, priority int, withProxy bool) service.Account {
+				account := service.Account{
+					ID:          id,
+					Name:        fmt.Sprintf("sticky-turn-local-%d", id),
+					Platform:    service.PlatformOpenAI,
+					Type:        service.AccountTypeAPIKey,
+					Status:      service.StatusActive,
+					Schedulable: true,
+					Concurrency: 1,
+					Priority:    priority,
+					GroupIDs:    []int64{groupID},
+					Credentials: map[string]any{"api_key": "sk-test", "base_url": upstream.URL},
+					Extra: map[string]any{
+						"openai_apikey_responses_websockets_v2_enabled": true,
+						"openai_apikey_responses_websockets_v2_mode":    service.OpenAIWSIngressModePassthrough,
+					},
+				}
+				if withProxy {
+					account.Proxy = proxy
+					account.Extra[service.AccountProxyPoolConfigExtraKey] = map[string]any{"count": 1, "concurrency": 1}
+				}
+				return account
+			}
+			sticky := newAccount(9931, 0, tc.stickyAccountHasProxy)
+			alternate := newAccount(9932, 1, !tc.stickyAccountHasProxy)
+			accounts := []service.Account{sticky, alternate}
+			stickyCache := &openAIHandlerMutableStickyCache{
+				openAIHandlerStickyCacheStub: &openAIHandlerStickyCacheStub{},
+				accountID:                    sticky.ID,
+			}
+			var acquireMu sync.Mutex
+			acquireIDs := make([]int64, 0, len(tc.wantAccountAcquireIDs))
+			type slotKey struct {
+				accountID int64
+				requestID string
+			}
+			acquiredSlots := make(map[slotKey]int)
+			releasedSlots := make(map[slotKey]int)
+			concurrencyCache := &openAIWSTurnSlotTrackingCache{
+				concurrencyCacheMock: &concurrencyCacheMock{
+					acquireUserSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
+					acquireAccountSlotFn: func(_ context.Context, accountID int64, _ int, requestID string) (bool, error) {
+						acquireMu.Lock()
+						defer acquireMu.Unlock()
+						acquireIDs = append(acquireIDs, accountID)
+						acquired := len(acquireIDs) > 1
+						if acquired {
+							acquiredSlots[slotKey{accountID, requestID}]++
+						}
+						return acquired, nil
+					},
+				},
+				onAccountRelease: func(accountID int64, requestID string) {
+					acquireMu.Lock()
+					defer acquireMu.Unlock()
+					releasedSlots[slotKey{accountID, requestID}]++
+				},
+			}
+			concurrencyService := service.NewConcurrencyService(concurrencyCache)
+			cfg := &config.Config{RunMode: config.RunModeSimple}
+			cfg.Default.RateMultiplier = 1
+			cfg.Security.URLAllowlist.Enabled = false
+			cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+			cfg.Gateway.OpenAIWS.Enabled = true
+			cfg.Gateway.OpenAIWS.APIKeyEnabled = true
+			cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
+			cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+			cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 3
+			cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
+			cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
+			cfg.Gateway.OpenAIWS.StickySessionNoSlotAction = tc.action
+			cfg.Gateway.OpenAIWS.LBTopK = 1
+			cfg.Gateway.Scheduling.LoadBatchEnabled = false
+			billingCacheService := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg)
+			gatewayService := service.NewOpenAIGatewayService(
+				openAIHandlerAccountRepoStub{accounts: accounts}, &openAIHandlerUsageLogRepoStub{}, nil, nil, nil, nil,
+				stickyCache, cfg, nil, concurrencyService, service.NewBillingService(cfg, nil), nil, billingCacheService,
+				nil, &service.DeferredService{}, nil, nil, nil, nil, proxyResolver,
+			)
+			h := &OpenAIGatewayHandler{
+				gatewayService:      gatewayService,
+				billingCacheService: billingCacheService,
+				apiKeyService:       &service.APIKeyService{},
+				concurrencyHelper:   NewConcurrencyHelper(concurrencyService, SSEPingFormatNone, time.Second),
+				cfg:                 cfg,
+			}
+			apiKey := &service.APIKey{ID: 1831, GroupID: func() *int64 { id := groupID; return &id }(), User: &service.User{ID: 1731}}
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), ctxkey.RequestID, "req-ws-sticky-turn-local"))
+				c.Set(string(middleware.ContextKeyAPIKey), apiKey)
+				c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: apiKey.User.ID, Concurrency: 1})
+				c.Next()
+			})
+			handlerDone := make(chan struct{})
+			router.GET("/openai/v1/responses", func(c *gin.Context) {
+				h.ResponsesWebSocket(c)
+				close(handlerDone)
+			})
+			handlerServer := httptest.NewServer(router)
+			defer handlerServer.Close()
+
+			headers := http.Header{"session_id": []string{"sticky-turn-local-session"}}
+			dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
+			clientConn, _, err := coderws.Dial(
+				dialCtx,
+				"ws"+strings.TrimPrefix(handlerServer.URL, "http")+"/openai/v1/responses",
+				&coderws.DialOptions{HTTPHeader: headers, CompressionMode: coderws.CompressionContextTakeover},
+			)
+			cancelDial()
+			require.NoError(t, err)
+			defer func() { _ = clientConn.CloseNow() }()
+
+			for turn := 1; turn <= 2; turn++ {
+				writeCtx, cancelWrite := context.WithTimeout(context.Background(), 3*time.Second)
+				err = clientConn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.4","stream":false}`))
+				cancelWrite()
+				require.NoError(t, err)
+				event := readOpenAIWSClientEventOfType(t, clientConn, "response.completed")
+				require.Equal(t, fmt.Sprintf("resp_turn_%d", turn), gjson.GetBytes(event, "response.id").String())
+			}
+			require.NoError(t, clientConn.Close(coderws.StatusNormalClosure, "done"))
+			select {
+			case <-handlerDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("websocket handler did not finish")
+			}
+
+			require.Equal(t, tc.wantAccountReleaseCount, atomic.LoadInt32(&concurrencyCache.releaseAccountCalled), "each acquired account slot must be released exactly once")
+			func() {
+				leaseMu.Lock()
+				defer leaseMu.Unlock()
+				require.Len(t, acquiredLeases, 3, "initial selection, upstream proxy resolution, and second-turn admission")
+				require.Equal(t, acquiredLeases[0], acquiredLeases[1], "upstream resolution must reuse the first-turn lease")
+				require.NotEqual(t, acquiredLeases[0].leaseToken, acquiredLeases[2].leaseToken, "turn 2 must acquire a fresh lease")
+				require.Equal(t, map[openAIWSProxyLeaseKey]int{acquiredLeases[0]: 1, acquiredLeases[2]: 1}, createdLeases, "exactly one creation per turn lease")
+				require.Equal(t, createdLeases, releasedLeases, "release every created lease once; reuse is not another release obligation")
+				require.Equal(t, int32(len(createdLeases)), assignmentCache.releaseCalls.Load(), "no untracked or duplicate releases")
+			}()
+			proxyAccount := alternate
+			if tc.stickyAccountHasProxy {
+				proxyAccount = sticky
+			}
+			counts, countErr := assignmentCache.GetActiveMemberCounts(context.Background(), poolID, proxyAccount.ProxyPoolBindingAccountID(), []int64{memberID})
+			require.NoError(t, countErr)
+			require.Zero(t, counts[memberID])
+			acquireMu.Lock()
+			require.Equal(t, tc.wantAccountAcquireIDs, acquireIDs)
+			require.Len(t, acquiredSlots, int(tc.wantAccountReleaseCount))
+			for slot, count := range acquiredSlots {
+				require.Equal(t, 1, count, "each successful acquisition must have a unique slot: %v", slot)
+			}
+			require.Equal(t, acquiredSlots, releasedSlots, "release each successful slot once, never release a failed acquisition")
+			acquireMu.Unlock()
+			require.Zero(t, atomic.LoadInt32(&concurrencyCache.accountWaitCount), "one-shot no-slot state must not create a later-turn wait plan")
+			_, setIDs, _, _ := stickyCache.snapshot()
+			require.Empty(t, setIDs, "the first-turn preserve marker must remain one-shot and must not rewrite the sticky binding")
 		})
 	}
 }

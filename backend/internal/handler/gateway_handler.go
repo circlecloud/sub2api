@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"net/http"
 	"strconv"
@@ -23,6 +24,7 @@ import (
 	pkgerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/kiro"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
@@ -1374,13 +1376,20 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 	}
 
 	if len(availableModels) > 0 || (platform == service.PlatformOpenAI && availableModels != nil) {
-		writeModelsList(c, platform, availableModels)
+		// Grok 模型列表保留上游 capability 字段；其余平台使用渠道工具链需要的统一兼容结构。
+		if platform == service.PlatformGrok {
+			writeGrokModelsList(c, availableModels)
+			return
+		}
+		writeModelsListResponse(c, buildCompatibleModelsListResponse(availableModels, platform).Data)
 		return
 	}
-
-	// Fallback to default models
-	if platform == service.PlatformOpenAI {
-		writeModelsListResponse(c, openai.DefaultModels)
+	if restrictedInventory {
+		if platform == service.PlatformGrok {
+			writeGrokModelsList(c, nil)
+			return
+		}
+		writeModelsListResponse(c, buildCompatibleModelsListResponse(nil, platform).Data)
 		return
 	}
 

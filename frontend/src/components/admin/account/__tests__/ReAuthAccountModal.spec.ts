@@ -13,6 +13,10 @@ const {
   applyOAuthCredentialsMock,
   importCodexSessionMock,
   createOpenAICodexPATMock,
+  createGrokFromSSOMock,
+  grokValidateSSOTokenMock,
+  grokBuildCredentialsMock,
+  grokBuildExtraInfoMock,
   openAIValidateRefreshTokenMock,
   openAIGenerateAuthUrlMock,
   openAIGenerateWebAuthUrlMock,
@@ -35,6 +39,10 @@ const {
   applyOAuthCredentialsMock: vi.fn(),
   importCodexSessionMock: vi.fn(),
   createOpenAICodexPATMock: vi.fn(),
+  createGrokFromSSOMock: vi.fn(),
+  grokValidateSSOTokenMock: vi.fn(),
+  grokBuildCredentialsMock: vi.fn(),
+  grokBuildExtraInfoMock: vi.fn(),
   openAIValidateRefreshTokenMock: vi.fn(),
   openAIGenerateAuthUrlMock: vi.fn(),
   openAIGenerateWebAuthUrlMock: vi.fn(),
@@ -78,6 +86,9 @@ vi.mock('@/api/admin', () => ({
       exchangeCode: vi.fn(),
       importCodexSession: importCodexSessionMock,
       createOpenAICodexPAT: createOpenAICodexPATMock
+    },
+    grok: {
+      createFromSSO: createGrokFromSSOMock
     }
   }
 }))
@@ -129,6 +140,14 @@ vi.mock('@/composables/useOpenAIOAuth', () => ({
 
 vi.mock('@/composables/useGeminiOAuth', () => ({
   useGeminiOAuth: () => createOAuthMock()
+}))
+
+vi.mock('@/composables/useGrokOAuth', () => ({
+  useGrokOAuth: () => createOAuthMock({
+    validateSSOToken: grokValidateSSOTokenMock,
+    buildCredentials: grokBuildCredentialsMock,
+    buildExtraInfo: grokBuildExtraInfoMock
+  })
 }))
 
 vi.mock('@/composables/useOpenAILogin', async () => {
@@ -414,6 +433,10 @@ describe('admin/account/ReAuthAccountModal', () => {
     applyOAuthCredentialsMock.mockReset()
     importCodexSessionMock.mockReset()
     createOpenAICodexPATMock.mockReset()
+    createGrokFromSSOMock.mockReset()
+    grokValidateSSOTokenMock.mockReset()
+    grokBuildCredentialsMock.mockReset()
+    grokBuildExtraInfoMock.mockReset()
     openAIValidateRefreshTokenMock.mockReset()
     openAIGenerateAuthUrlMock.mockReset()
     openAIGenerateWebAuthUrlMock.mockReset()
@@ -553,8 +576,25 @@ describe('admin/account/ReAuthAccountModal', () => {
   })
 
   it('reauthorizes the current Grok account from a single SSO token', async () => {
+    const account = {
+      id: 55,
+      name: 'Grok OAuth',
+      platform: 'grok',
+      type: 'oauth',
+      proxy_id: 9,
+      credentials: { access_token: 'old-access', refresh_token: 'old-refresh' }
+    } as any
+    const tokenInfo = {
+      access_token: 'new-access',
+      refresh_token: 'new-refresh',
+      email: 'grok@example.com'
+    }
     const credentials = { access_token: 'new-access', refresh_token: 'new-refresh' }
+    const extra = { email: 'grok@example.com' }
     const updated = { ...account, credentials }
+    grokValidateSSOTokenMock.mockResolvedValue(tokenInfo)
+    grokBuildCredentialsMock.mockReturnValue(credentials)
+    grokBuildExtraInfoMock.mockReturnValue(extra)
     applyOAuthCredentialsMock.mockResolvedValue(updated)
     const wrapper = mountModal(account)
     await flushPromises()
@@ -564,12 +604,16 @@ describe('admin/account/ReAuthAccountModal', () => {
     await wrapper.get('[data-testid="emit-import-sso"]').trigger('click')
     await flushPromises()
 
+    expect(grokValidateSSOTokenMock).toHaveBeenCalledWith('sso-token', 9)
+    expect(grokBuildCredentialsMock).toHaveBeenCalledWith(tokenInfo)
+    expect(grokBuildExtraInfoMock).toHaveBeenCalledWith(tokenInfo)
     expect(applyOAuthCredentialsMock).toHaveBeenCalledWith(55, {
       type: 'oauth',
       credentials,
       extra
     })
     expect(wrapper.emitted('reauthorized')?.[0]?.[0]).toEqual(updated)
+    expect(createGrokFromSSOMock).not.toHaveBeenCalled()
   })
 
   it('keeps only unbound or same-account mailboxes for OpenAI Login re-auth', async () => {

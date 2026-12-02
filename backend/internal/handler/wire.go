@@ -151,6 +151,8 @@ func ProvideSettingHandler(settingService *service.SettingService, buildInfo Bui
 	return h
 }
 
+// ProvideOpenAIGatewayHandler wires Kiro native forwarding, balance usage details,
+// Grok quota eligibility, Ops diagnostics, and the security-audit coordinator.
 func ProvideOpenAIGatewayHandler(
 	gatewayService *service.OpenAIGatewayService,
 	pluginManager *service.PluginManager,
@@ -169,9 +171,21 @@ func ProvideOpenAIGatewayHandler(
 	compositeResolver *service.CompositeRouteResolver,
 ) *OpenAIGatewayHandler {
 	gatewayService.SetPluginManager(pluginManager)
-	h := NewOpenAIGatewayHandler(gatewayService, concurrencyService, billingCacheService, apiKeyService,
-		usageRecordWorkerPool, errorPassthroughService, contentModerationService, opsService, cfg)
-	h.compositeResolver = compositeResolver
+	h := NewOpenAIGatewayHandler(
+		gatewayService,
+		kiroGatewayService,
+		concurrencyService,
+		billingCacheService,
+		usageService,
+		apiKeyService,
+		usageRecordWorkerPool,
+		errorPassthroughService,
+		contentModerationService,
+		opsService,
+		grokQuotaService,
+		cfg,
+		coordinator,
+	)
 	h.securityAuditCoordinator = coordinator
 	h.compositeResolver = compositeResolver
 	return h

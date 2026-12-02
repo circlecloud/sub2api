@@ -1463,11 +1463,8 @@ func (s *AccountTestService) grokTestAccessToken(ctx context.Context, account *A
 	}
 }
 
-func (s *AccountTestService) grokTestProxyURL(account *Account) string {
-	if account.ProxyID != nil && account.Proxy != nil {
-		return account.Proxy.URL()
-	}
-	return ""
+func (s *AccountTestService) grokTestProxyURL(ctx context.Context, account *Account, targetURL string) (string, error) {
+	return ResolveAccountProxyURL(ctx, s.proxyResolver, account, targetURL)
 }
 
 func (s *AccountTestService) prepareGrokTestSSE(c *gin.Context) {
@@ -1594,6 +1591,10 @@ func (s *AccountTestService) testGrokResponsesConnection(c *gin.Context, ctx con
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid Grok base URL: %s", err.Error()))
 	}
+	proxyURL, err := s.grokTestProxyURL(ctx, account, apiURL)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve proxy: %s", err.Error()))
+	}
 
 	s.prepareGrokTestSSE(c)
 
@@ -1615,7 +1616,7 @@ func (s *AccountTestService) testGrokResponsesConnection(c *gin.Context, ctx con
 	}
 	s.applyGrokTestRequestHeaders(req, account, authToken, "application/json, text/event-stream")
 
-	resp, err := s.httpUpstream.Do(req, s.grokTestProxyURL(account), account.ID, account.Concurrency)
+	resp, err := s.accountTestHTTPUpstream().Do(req, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
 		return s.sendAccountTestRequestError(c, fmt.Sprintf("Grok Responses API request failed: %s", err.Error()))
 	}
@@ -1649,6 +1650,10 @@ func (s *AccountTestService) testGrokImageGeneration(c *gin.Context, ctx context
 	apiURL, err := buildGrokMediaURL(account, s.cfg, endpoint, "")
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid Grok media base URL: %s", err.Error()))
+	}
+	proxyURL, err := s.grokTestProxyURL(ctx, account, apiURL)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve proxy: %s", err.Error()))
 	}
 
 	s.prepareGrokTestSSE(c)
@@ -1703,7 +1708,7 @@ func (s *AccountTestService) testGrokImageGeneration(c *gin.Context, ctx context
 			s.applyGrokTestRequestHeaders(req, account, authToken, "application/json")
 			req.ContentLength = int64(len(payloadBytes))
 		}
-		resp, doErr = s.httpUpstream.Do(req, s.grokTestProxyURL(account), account.ID, account.Concurrency)
+		resp, doErr = s.accountTestHTTPUpstream().Do(req, proxyURL, account.ID, account.Concurrency)
 		if doErr == nil {
 			break
 		}
@@ -1794,7 +1799,7 @@ func (s *AccountTestService) testGrokVideoGeneration(c *gin.Context, ctx context
 	}
 	s.applyGrokTestRequestHeaders(req, account, authToken, "application/json")
 
-	resp, err := s.httpUpstream.Do(req, s.grokTestProxyURL(account), account.ID, account.Concurrency)
+	resp, err := s.accountTestHTTPUpstream().Do(req, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Grok video request failed: %s", err.Error()))
 	}
@@ -1835,7 +1840,7 @@ func (s *AccountTestService) testGrokVideoGeneration(c *gin.Context, ctx context
 			return s.sendErrorAndEnd(c, "Failed to create Grok video status request")
 		}
 		s.applyGrokTestRequestHeaders(statusReq, account, authToken, "application/json")
-		statusResp, err := s.httpUpstream.Do(statusReq, s.grokTestProxyURL(account), account.ID, account.Concurrency)
+		statusResp, err := s.accountTestHTTPUpstream().Do(statusReq, proxyURL, account.ID, account.Concurrency)
 		if err != nil {
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Grok video status failed: %s", err.Error()))
 		}
@@ -1853,7 +1858,7 @@ func (s *AccountTestService) testGrokVideoGeneration(c *gin.Context, ctx context
 		}
 		switch st {
 		case "done", "completed", "succeeded", "success":
-			return s.emitGrokVideoResult(c, ctx, account, authToken, requestID, statusBody)
+			return s.emitGrokVideoResult(c, ctx, account, authToken, requestID, statusBody, proxyURL)
 		case "failed", "error", "canceled", "cancelled":
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Grok video failed: %s", string(statusBody)))
 		}
@@ -1958,6 +1963,10 @@ User query:
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid Grok base URL: %s", err.Error()))
 	}
+	proxyURL, err := s.grokTestProxyURL(ctx, account, apiURL)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve proxy: %s", err.Error()))
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, bytes.NewReader(payloadBytes))
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Failed to create standalone web_search probe request")
@@ -2024,6 +2033,10 @@ func (s *AccountTestService) testGrokTTS(c *gin.Context, ctx context.Context, ac
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid Grok TTS URL: %s", err.Error()))
 	}
+	proxyURL, err := s.grokTestProxyURL(ctx, account, apiURL)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve proxy: %s", err.Error()))
+	}
 
 	s.prepareGrokTestSSE(c)
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: "grok-voice-tts"})
@@ -2086,6 +2099,10 @@ func (s *AccountTestService) testGrokSTT(c *gin.Context, ctx context.Context, ac
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid Grok STT URL: %s", err.Error()))
 	}
+	proxyURL, err := s.grokTestProxyURL(ctx, account, apiURL)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve proxy: %s", err.Error()))
+	}
 
 	s.prepareGrokTestSSE(c)
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: "grok-voice-stt"})
@@ -2136,7 +2153,7 @@ func (s *AccountTestService) testGrokSTT(c *gin.Context, ctx context.Context, ac
 	}
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
-	resp, err := s.httpUpstream.Do(req, s.grokTestProxyURL(account), account.ID, account.Concurrency)
+	resp, err := s.accountTestHTTPUpstream().Do(req, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Grok STT failed: %s", err.Error()))
 	}
@@ -2196,6 +2213,10 @@ func (s *AccountTestService) testGrokRealtime(c *gin.Context, ctx context.Contex
 	}
 	u.RawQuery = q.Encode()
 	wsURL := u.String()
+	proxyURL, err := s.grokTestProxyURL(ctx, account, wsURL)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve proxy: %s", err.Error()))
+	}
 
 	s.prepareGrokTestSSE(c)
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: model})
@@ -2207,7 +2228,7 @@ func (s *AccountTestService) testGrokRealtime(c *gin.Context, ctx context.Contex
 	if account.IsGrokOAuth() {
 		applyGrokCLIHeaders(headers)
 	}
-	account.ApplyHeaderOverrides(ctx, headers)
+	account.ApplyHeaderOverrides(ctx, headers, q.Get("model"))
 
 	dialer := s.grokWSDialer
 	if dialer == nil {
@@ -2217,7 +2238,7 @@ func (s *AccountTestService) testGrokRealtime(c *gin.Context, ctx context.Contex
 	dialCtx, cancel := context.WithTimeout(ctx, grokRealtimeProbeTimeout)
 	defer cancel()
 
-	conn, status, _, dialErr := dialer.Dial(dialCtx, wsURL, headers, s.grokTestProxyURL(account))
+	conn, status, _, dialErr := dialer.Dial(dialCtx, wsURL, headers, proxyURL)
 	if dialErr != nil {
 		detail := dialErr.Error()
 		var hs *openAIWSHandshakeError

@@ -1,11 +1,36 @@
 package handler
 
 import (
+	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 )
 
 type canceledChatImageResponseWriter struct {
 	*httptest.ResponseRecorder
 	writeCalls int
+}
+
+func TestMaybeHandleChatCompletionsImageRoute_DoesNotOverrideGrok(t *testing.T) {
+	h := &OpenAIGatewayHandler{gatewayService: &service.OpenAIGatewayService{}}
+	apiKey := &service.APIKey{Group: &service.Group{Platform: service.PlatformGrok}}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	handled := h.maybeHandleChatCompletionsImageRoute(
+		c,
+		apiKey,
+		middleware2.AuthSubject{},
+		nil,
+		nil,
+		"grok-imagine",
+		false,
+		service.ChannelMappingResult{},
+		time.Time{},
+		nil,
+		nil,
+	)
+
+	require.False(t, handled)
 }
 
 func TestOpenAIChatCompletionsImage_DoesNotSelectAccountWhenParseFails(t *testing.T) {
