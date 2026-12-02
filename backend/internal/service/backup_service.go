@@ -79,36 +79,55 @@ type DBDumper interface {
 	Restore(ctx context.Context, data io.Reader) error
 }
 
-// BackupObjectStore abstracts object storage for backup files
+// BackupObjectStore extends the shared object store contract with file-backed
+// uploads used by large backup archives and split parts.
 type BackupObjectStore interface {
-	Upload(ctx context.Context, key string, body io.Reader, contentType string) (sizeBytes int64, err error)
+	ObjectStore
 	UploadFile(ctx context.Context, key string, filePath string, contentType string) (sizeBytes int64, err error)
-	Download(ctx context.Context, key string) (io.ReadCloser, error)
-	Delete(ctx context.Context, key string) error
-	PresignURL(ctx context.Context, key string, expiry time.Duration) (string, error)
-	HeadBucket(ctx context.Context) error
 }
 
-// BackupObjectStoreFactory creates an object store from S3 config
-type BackupObjectStoreFactory func(ctx context.Context, cfg *BackupS3Config) (BackupObjectStore, error)
+// BackupObjectStoreFactory is the backup-specific factory contract.
+type BackupObjectStoreFactory interface {
+	NewBackupObjectStore(ctx context.Context, cfg *BackupS3Config) (BackupObjectStore, error)
+}
+
+type backupObjectStoreFactoryFunc func(ctx context.Context, cfg *BackupS3Config) (BackupObjectStore, error)
+
+func (f backupObjectStoreFactoryFunc) NewBackupObjectStore(ctx context.Context, cfg *BackupS3Config) (BackupObjectStore, error) {
+	return f(ctx, cfg)
+}
+
+// NewBackupObjectStore lets the shared repository factory satisfy the backup
+// factory contract while keeping UploadFile out of the general ObjectStore.
+func (f ObjectStoreFactory) NewBackupObjectStore(ctx context.Context, cfg *BackupS3Config) (BackupObjectStore, error) {
+	store, err := f(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	backupStore, ok := store.(BackupObjectStore)
+	if !ok {
+		return nil, errors.New("object store does not support backup file uploads")
+	}
+	return backupStore, nil
+}
+
+func normalizeBackupObjectStoreFactory(factory any) BackupObjectStoreFactory {
+	switch typed := factory.(type) {
+	case nil:
+		return nil
+	case BackupObjectStoreFactory:
+		return typed
+	case func(context.Context, *BackupS3Config) (BackupObjectStore, error):
+		return backupObjectStoreFactoryFunc(typed)
+	default:
+		return nil
+	}
+}
 
 // ─── 数据模型 ───
 
-// BackupS3Config S3 兼容存储配置（支持 Cloudflare R2）
-type BackupS3Config struct {
-	Endpoint        string `json:"endpoint"` // e.g. https://<account_id>.r2.cloudflarestorage.com
-	Region          string `json:"region"`   // R2 用 "auto"
-	Bucket          string `json:"bucket"`
-	AccessKeyID     string `json:"access_key_id"`
-	SecretAccessKey string `json:"secret_access_key,omitempty"` //nolint:revive // field name follows AWS convention
-	Prefix          string `json:"prefix"`                      // S3 key 前缀，如 "backups/"
-	ForcePathStyle  bool   `json:"force_path_style"`
-}
-
-// IsConfigured 检查必要字段是否已配置
-func (c *BackupS3Config) IsConfigured() bool {
-	return c.Bucket != "" && c.AccessKeyID != "" && c.SecretAccessKey != ""
-}
+// BackupS3Config 保留备份领域兼容类型名。
+type BackupS3Config = S3CompatibleConfig
 
 // BackupScheduleConfig 定时备份配置
 type BackupScheduleConfig struct {
@@ -202,7 +221,7 @@ func NewBackupService(
 	settingRepo SettingRepository,
 	cfg *config.Config,
 	encryptor SecretEncryptor,
-	storeFactory BackupObjectStoreFactory,
+	storeFactory any,
 	dumper DBDumper,
 ) *BackupService {
 	bgCtx, bgCancel := context.WithCancel(context.Background())
@@ -211,7 +230,7 @@ func NewBackupService(
 		dbCfg:                   &cfg.Database,
 		encryptor:               encryptor,
 		encryptionKeyConfigured: cfg.Totp.EncryptionKeyConfigured,
-		storeFactory:            storeFactory,
+		storeFactory:            normalizeBackupObjectStoreFactory(storeFactory),
 		dumper:                  dumper,
 		bgCtx:                   bgCtx,
 		bgCancel:                bgCancel,
@@ -1486,6 +1505,13 @@ func (s *BackupService) resolveS3ConfigProxy(ctx context.Context, cfg *BackupS3C
 		return nil, fmt.Errorf("resolve backup proxy %d: %w", *resolved.ProxyID, err)
 	}
 	return &resolved, nil
+}
+
+func (s *BackupService) newBackupObjectStore(ctx context.Context, cfg *BackupS3Config) (BackupObjectStore, error) {
+	if s.storeFactory == nil {
+		return nil, errors.New("backup object store factory is not configured")
+	}
+	return s.storeFactory.NewBackupObjectStore(ctx, cfg)
 }
 
 func (s *BackupService) getOrCreateStore(ctx context.Context, cfg *BackupS3Config) (BackupObjectStore, error) {

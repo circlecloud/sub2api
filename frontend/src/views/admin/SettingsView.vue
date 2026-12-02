@@ -9149,6 +9149,13 @@ import {
 import type {
   AuthSourceDefaultsState,
   AuthSourceType,
+  OpenAIChatImageObjectStorageSettings,
+  OpenAIChatImageObjectStorageURLStrategy,
+  OpenAIImageBackendConfig,
+  OpenAIImageBackendModelMappingSettings,
+  OpenAIImageResponsesModelMappingSettings,
+  OpenAIWebBackendConfig,
+  OpenAIWebBackendModelMappingSettings,
   OpenAISettings,
   SystemSettings,
   UpdateOpenAISettingsRequest,
@@ -9989,6 +9996,537 @@ const schedulingThresholdPlatforms = SCHEDULING_THRESHOLD_PLATFORMS;
 // 不渲染尚未归一化的平台，保持模板非空绑定）。
 function platformQuotaRows(map: DefaultPlatformQuotasMap | undefined): string[] {
   return listPlatformIds().filter((platform) => !!map?.[platform]);
+}
+
+function createDefaultOpenAIChatImageObjectStorageSettings(): OpenAIChatImageObjectStorageSettings {
+  return createBackendDefaultOpenAIChatImageObjectStorageSettings();
+}
+
+function createBackendDefaultOpenAIChatImageObjectStorageSettings(): OpenAIChatImageObjectStorageSettings {
+  return {
+    enabled: false,
+    endpoint: "",
+    region: "us-east-1",
+    bucket: "",
+    access_key_id: "",
+    secret_access_key: "",
+    secret_access_key_configured: false,
+    prefix: "openai-images",
+    force_path_style: true,
+    url_strategy: "presigned_url",
+    public_base_url: "",
+    presign_ttl_seconds: 86400,
+    upload_timeout_seconds: 30,
+    max_bytes: 20971520,
+    mirror_remote_url: true,
+    fallback_to_data_url: false,
+    proxy_id: null,
+  };
+}
+
+function hasNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+function normalizePositiveNumber(
+  value: unknown,
+  fallback: number,
+): number {
+  const normalized = Number(value);
+  return Number.isFinite(normalized) && normalized > 0 ? normalized : fallback;
+}
+
+function normalizeProxyID(value: unknown): number | null {
+  const normalized = Number(value);
+  return Number.isInteger(normalized) && normalized > 0 ? normalized : null;
+}
+
+function normalizeProxyIDForPayload(value: unknown): number {
+  return normalizeProxyID(value) ?? 0;
+}
+
+function normalizeOptionalString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function hasStringDifference(
+  value: unknown,
+  baseline: string,
+  allowEmptyDifference: boolean,
+): boolean {
+  const normalized = normalizeOptionalString(value);
+  if (!allowEmptyDifference && normalized === "") {
+    return false;
+  }
+  return normalized !== baseline;
+}
+
+function hasBooleanDifference(value: unknown, baseline: boolean): boolean {
+  return typeof value === "boolean" && value !== baseline;
+}
+
+function hasNumberDifference(
+  value: unknown,
+  baseline: number,
+  allowNonPositiveDifference: boolean,
+): boolean {
+  const normalized = Number(value);
+  if (!Number.isFinite(normalized)) {
+    return false;
+  }
+  if (!allowNonPositiveDifference && normalized <= 0) {
+    return false;
+  }
+  return normalized !== baseline;
+}
+
+function hasURLStrategyDifference(
+  value: unknown,
+  baseline: OpenAIChatImageObjectStorageURLStrategy,
+): boolean {
+  return (value === "public_url" || value === "presigned_url") && value !== baseline;
+}
+
+function isOpenAIChatImageObjectStorageLegacyEmpty(
+  settings: Partial<OpenAIChatImageObjectStorageSettings> | null | undefined,
+): boolean {
+  if (!settings) {
+    return true;
+  }
+
+  return ![
+    settings.enabled === true,
+    hasNonEmptyString(settings.endpoint),
+    hasNonEmptyString(settings.region),
+    hasNonEmptyString(settings.bucket),
+    hasNonEmptyString(settings.access_key_id),
+    settings.secret_access_key_configured === true,
+    hasNonEmptyString(settings.prefix),
+    settings.force_path_style === true,
+    settings.url_strategy === "public_url" ||
+      settings.url_strategy === "presigned_url",
+    hasNonEmptyString(settings.public_base_url),
+    Number(settings.presign_ttl_seconds) > 0,
+    Number(settings.upload_timeout_seconds) > 0,
+    Number(settings.max_bytes) > 0,
+    settings.mirror_remote_url === true,
+    settings.fallback_to_data_url === true,
+    normalizeProxyID(settings.proxy_id) !== null,
+  ].some(Boolean);
+}
+
+function hasOpenAIChatImageObjectStorageLoadTrace(
+  settings: Partial<OpenAIChatImageObjectStorageSettings> | null | undefined,
+): boolean {
+  if (!settings) {
+    return false;
+  }
+
+  const defaults = createBackendDefaultOpenAIChatImageObjectStorageSettings();
+
+  return [
+    settings.enabled === true,
+    hasStringDifference(settings.endpoint, defaults.endpoint, false),
+    hasStringDifference(settings.region, defaults.region, false),
+    hasStringDifference(settings.bucket, defaults.bucket, false),
+    hasStringDifference(settings.access_key_id, defaults.access_key_id, false),
+    settings.secret_access_key_configured === true,
+    hasStringDifference(settings.prefix, defaults.prefix, false),
+    hasBooleanDifference(settings.force_path_style, defaults.force_path_style),
+    hasURLStrategyDifference(settings.url_strategy, defaults.url_strategy),
+    hasStringDifference(settings.public_base_url, defaults.public_base_url, false),
+    hasNumberDifference(
+      settings.presign_ttl_seconds,
+      defaults.presign_ttl_seconds,
+      false,
+    ),
+    hasNumberDifference(
+      settings.upload_timeout_seconds,
+      defaults.upload_timeout_seconds,
+      false,
+    ),
+    hasNumberDifference(settings.max_bytes, defaults.max_bytes, false),
+    hasBooleanDifference(settings.mirror_remote_url, defaults.mirror_remote_url),
+    hasBooleanDifference(
+      settings.fallback_to_data_url,
+      defaults.fallback_to_data_url,
+    ),
+    normalizeProxyID(settings.proxy_id) !== defaults.proxy_id,
+  ].some(Boolean);
+}
+
+function shouldUseOpenAIChatImageObjectStorageDevDefaults(
+  settings: Partial<OpenAIChatImageObjectStorageSettings> | null | undefined,
+): boolean {
+  return (
+    isOpenAIChatImageObjectStorageLegacyEmpty(settings) ||
+    !hasOpenAIChatImageObjectStorageLoadTrace(settings)
+  );
+}
+
+const openAIChatImageObjectStorageTrackedFields = [
+  "endpoint",
+  "region",
+  "bucket",
+  "access_key_id",
+  "prefix",
+  "force_path_style",
+  "url_strategy",
+  "public_base_url",
+  "presign_ttl_seconds",
+  "upload_timeout_seconds",
+  "max_bytes",
+  "mirror_remote_url",
+  "fallback_to_data_url",
+  "proxy_id",
+] as const;
+
+type OpenAIChatImageObjectStorageTrackedField =
+  (typeof openAIChatImageObjectStorageTrackedFields)[number];
+type OpenAIChatImageObjectStorageFallbackMask = Record<
+  OpenAIChatImageObjectStorageTrackedField,
+  boolean
+>;
+
+function createOpenAIChatImageObjectStorageFallbackMask(): OpenAIChatImageObjectStorageFallbackMask {
+  return {
+    endpoint: false,
+    region: false,
+    bucket: false,
+    access_key_id: false,
+    prefix: false,
+    force_path_style: false,
+    url_strategy: false,
+    public_base_url: false,
+    presign_ttl_seconds: false,
+    upload_timeout_seconds: false,
+    max_bytes: false,
+    mirror_remote_url: false,
+    fallback_to_data_url: false,
+    proxy_id: false,
+  };
+}
+
+let openAIChatImageObjectStorageServerBase =
+  createBackendDefaultOpenAIChatImageObjectStorageSettings();
+let openAIChatImageObjectStorageDisplayFallbackMask =
+  createOpenAIChatImageObjectStorageFallbackMask();
+
+function normalizeOpenAIChatImageObjectStorageServerSettings(
+  settings: Partial<OpenAIChatImageObjectStorageSettings> | null | undefined,
+): OpenAIChatImageObjectStorageSettings {
+  const defaults = createBackendDefaultOpenAIChatImageObjectStorageSettings();
+
+  if (shouldUseOpenAIChatImageObjectStorageDevDefaults(settings)) {
+    return defaults;
+  }
+
+  return {
+    enabled: settings?.enabled === true,
+    endpoint: typeof settings?.endpoint === "string" ? settings.endpoint : defaults.endpoint,
+    region: hasNonEmptyString(settings?.region) ? settings.region : defaults.region,
+    bucket: typeof settings?.bucket === "string" ? settings.bucket : defaults.bucket,
+    access_key_id:
+      typeof settings?.access_key_id === "string"
+        ? settings.access_key_id
+        : defaults.access_key_id,
+    secret_access_key: "",
+    secret_access_key_configured:
+      settings?.secret_access_key_configured === true,
+    prefix: hasNonEmptyString(settings?.prefix) ? settings.prefix : defaults.prefix,
+    force_path_style:
+      typeof settings?.force_path_style === "boolean"
+        ? settings.force_path_style
+        : defaults.force_path_style,
+    url_strategy:
+      settings?.url_strategy === "public_url" ||
+      settings?.url_strategy === "presigned_url"
+        ? settings.url_strategy
+        : defaults.url_strategy,
+    public_base_url:
+      typeof settings?.public_base_url === "string"
+        ? settings.public_base_url
+        : defaults.public_base_url,
+    presign_ttl_seconds: normalizePositiveNumber(
+      settings?.presign_ttl_seconds,
+      defaults.presign_ttl_seconds,
+    ),
+    upload_timeout_seconds: normalizePositiveNumber(
+      settings?.upload_timeout_seconds,
+      defaults.upload_timeout_seconds,
+    ),
+    max_bytes: normalizePositiveNumber(
+      settings?.max_bytes,
+      defaults.max_bytes,
+    ),
+    mirror_remote_url:
+      typeof settings?.mirror_remote_url === "boolean"
+        ? settings.mirror_remote_url
+        : defaults.mirror_remote_url,
+    fallback_to_data_url:
+      typeof settings?.fallback_to_data_url === "boolean"
+        ? settings.fallback_to_data_url
+        : defaults.fallback_to_data_url,
+    proxy_id: normalizeProxyID(settings?.proxy_id),
+  };
+}
+
+function normalizeOpenAIChatImageObjectStorageSettings(
+  settings: Partial<OpenAIChatImageObjectStorageSettings> | null | undefined,
+): OpenAIChatImageObjectStorageSettings {
+  const defaults = createDefaultOpenAIChatImageObjectStorageSettings();
+
+  if (shouldUseOpenAIChatImageObjectStorageDevDefaults(settings)) {
+    return defaults;
+  }
+
+  return {
+    enabled: settings?.enabled === true,
+    endpoint: hasNonEmptyString(settings?.endpoint)
+      ? settings.endpoint
+      : defaults.endpoint,
+    region: hasNonEmptyString(settings?.region)
+      ? settings.region
+      : defaults.region,
+    bucket: hasNonEmptyString(settings?.bucket)
+      ? settings.bucket
+      : defaults.bucket,
+    access_key_id: hasNonEmptyString(settings?.access_key_id)
+      ? settings.access_key_id
+      : defaults.access_key_id,
+    secret_access_key: "",
+    secret_access_key_configured:
+      settings?.secret_access_key_configured === true,
+    prefix: hasNonEmptyString(settings?.prefix)
+      ? settings.prefix
+      : defaults.prefix,
+    force_path_style:
+      typeof settings?.force_path_style === "boolean"
+        ? settings.force_path_style
+        : defaults.force_path_style,
+    url_strategy:
+      settings?.url_strategy === "public_url" ||
+      settings?.url_strategy === "presigned_url"
+        ? settings.url_strategy
+        : defaults.url_strategy,
+    public_base_url:
+      typeof settings?.public_base_url === "string"
+        ? settings.public_base_url
+        : defaults.public_base_url,
+    presign_ttl_seconds: normalizePositiveNumber(
+      settings?.presign_ttl_seconds,
+      defaults.presign_ttl_seconds,
+    ),
+    upload_timeout_seconds: normalizePositiveNumber(
+      settings?.upload_timeout_seconds,
+      defaults.upload_timeout_seconds,
+    ),
+    max_bytes: normalizePositiveNumber(
+      settings?.max_bytes,
+      defaults.max_bytes,
+    ),
+    mirror_remote_url:
+      typeof settings?.mirror_remote_url === "boolean"
+        ? settings.mirror_remote_url
+        : defaults.mirror_remote_url,
+    fallback_to_data_url:
+      typeof settings?.fallback_to_data_url === "boolean"
+        ? settings.fallback_to_data_url
+        : defaults.fallback_to_data_url,
+    proxy_id: normalizeProxyID(settings?.proxy_id),
+  };
+}
+
+function syncOpenAIChatImageObjectStorageState(
+  settings: Partial<OpenAIChatImageObjectStorageSettings> | null | undefined,
+) {
+  const displaySettings = normalizeOpenAIChatImageObjectStorageSettings(settings);
+  const serverBase = normalizeOpenAIChatImageObjectStorageServerSettings(settings);
+  const fallbackMask = createOpenAIChatImageObjectStorageFallbackMask();
+
+  for (const field of openAIChatImageObjectStorageTrackedFields) {
+    fallbackMask[field] = displaySettings[field] !== serverBase[field];
+  }
+
+  form.openai_chat_image_object_storage = displaySettings;
+  openAIChatImageObjectStorageServerBase = serverBase;
+  openAIChatImageObjectStorageDisplayFallbackMask = fallbackMask;
+}
+
+function buildOpenAIChatImageObjectStoragePayload(
+  settings: OpenAIChatImageObjectStorageSettings,
+): OpenAIChatImageObjectStorageSettings {
+  const normalizedSettings: OpenAIChatImageObjectStorageSettings = {
+    ...settings,
+    secret_access_key: settings.secret_access_key?.trim() || "",
+  };
+
+  const devDefaults = createDefaultOpenAIChatImageObjectStorageSettings();
+  const payload: OpenAIChatImageObjectStorageSettings = {
+    ...openAIChatImageObjectStorageServerBase,
+    enabled: normalizedSettings.enabled,
+    secret_access_key: normalizedSettings.secret_access_key,
+    secret_access_key_configured:
+      normalizedSettings.secret_access_key_configured,
+  };
+
+  const assignTrackedField = <K extends OpenAIChatImageObjectStorageTrackedField>(
+    field: K,
+    value: OpenAIChatImageObjectStorageSettings[K],
+  ) => {
+    if (
+      openAIChatImageObjectStorageDisplayFallbackMask[field] &&
+      value === devDefaults[field]
+    ) {
+      return;
+    }
+
+    payload[field] = value;
+  };
+
+  assignTrackedField("endpoint", normalizedSettings.endpoint);
+  assignTrackedField("region", normalizedSettings.region);
+  assignTrackedField("bucket", normalizedSettings.bucket);
+  assignTrackedField("access_key_id", normalizedSettings.access_key_id);
+  assignTrackedField("prefix", normalizedSettings.prefix);
+  assignTrackedField("force_path_style", normalizedSettings.force_path_style);
+  assignTrackedField("url_strategy", normalizedSettings.url_strategy);
+  assignTrackedField("public_base_url", normalizedSettings.public_base_url);
+  assignTrackedField(
+    "presign_ttl_seconds",
+    normalizedSettings.presign_ttl_seconds,
+  );
+  assignTrackedField(
+    "upload_timeout_seconds",
+    normalizedSettings.upload_timeout_seconds,
+  );
+  assignTrackedField("max_bytes", normalizedSettings.max_bytes);
+  assignTrackedField("mirror_remote_url", normalizedSettings.mirror_remote_url);
+  assignTrackedField(
+    "fallback_to_data_url",
+    normalizedSettings.fallback_to_data_url,
+  );
+  assignTrackedField("proxy_id", normalizeProxyID(normalizedSettings.proxy_id));
+
+  payload.proxy_id = normalizeProxyIDForPayload(normalizedSettings.proxy_id);
+
+  return payload;
+}
+
+function createDefaultOpenAIImageBackendModelMappingSettings(): OpenAIImageBackendModelMappingSettings {
+  return {
+    default_model: "auto",
+    model_mapping: {},
+  };
+}
+
+function normalizeOpenAIImageBackendModelMappingSettings(
+  settings: Partial<OpenAIImageBackendModelMappingSettings> | null | undefined,
+): OpenAIImageBackendModelMappingSettings {
+  const defaultModel = String(settings?.default_model || "").trim() || "auto";
+  const modelMappingEntries = Object.entries(settings?.model_mapping ?? {}).flatMap(
+    ([requestedModel, backendModel]) => {
+      const normalizedRequestedModel = requestedModel.trim();
+      if (!normalizedRequestedModel) {
+        return [];
+      }
+
+      const normalizedBackendModel = String(backendModel || "").trim() || "auto";
+      return [[normalizedRequestedModel, normalizedBackendModel] as const];
+    },
+  );
+
+  return {
+    default_model: defaultModel,
+    model_mapping: Object.fromEntries(modelMappingEntries),
+  };
+}
+
+function buildOpenAIWebBackendModelMappingPayload(
+  settings: OpenAIImageBackendModelMappingSettings,
+): OpenAIWebBackendModelMappingSettings {
+  return normalizeOpenAIImageBackendModelMappingSettings(settings);
+}
+
+function createDefaultOpenAIImageBackendConfig(): OpenAIImageBackendConfig {
+  return {
+    timezone: 'America/New_York',
+    prompt_max_length: 1024,
+    poll_timeout_seconds: 300,
+    poll_min_interval_seconds: 10,
+  };
+}
+
+function normalizeOpenAIImageBackendConfig(
+  settings: Partial<OpenAIImageBackendConfig> | null | undefined,
+): OpenAIImageBackendConfig {
+  const defaults = createDefaultOpenAIImageBackendConfig();
+  const normalizeNumber = (value: unknown, fallback: number) => {
+    const normalized = Number(value);
+    return Number.isFinite(normalized) ? normalized : fallback;
+  };
+  const normalizeInteger = (value: unknown, fallback: number, min: number, max: number) =>
+    Math.min(max, Math.max(min, Math.trunc(normalizeNumber(value, fallback))));
+  const pollTimeoutSeconds = normalizeInteger(
+    settings?.poll_timeout_seconds,
+    defaults.poll_timeout_seconds,
+    30,
+    600,
+  );
+  const pollMinIntervalSeconds = normalizeInteger(
+    settings?.poll_min_interval_seconds,
+    defaults.poll_min_interval_seconds,
+    1,
+    Math.min(60, pollTimeoutSeconds - 1),
+  );
+
+  return {
+    timezone: settings?.timezone?.trim() || defaults.timezone,
+    prompt_max_length: normalizeNumber(settings?.prompt_max_length, defaults.prompt_max_length),
+    poll_timeout_seconds: pollTimeoutSeconds,
+    poll_min_interval_seconds: pollMinIntervalSeconds,
+  };
+}
+
+function buildOpenAIWebBackendConfigPayload(
+  settings: Partial<OpenAIImageBackendConfig> | null | undefined,
+): OpenAIWebBackendConfig {
+  return normalizeOpenAIImageBackendConfig(settings);
+}
+
+function createDefaultOpenAIImageResponsesModelMappingSettings(): OpenAIImageResponsesModelMappingSettings {
+  return {
+    default_model: "",
+    model_mapping: {},
+  };
+}
+
+function normalizeOpenAIImageResponsesModelMappingSettings(
+  settings: Partial<OpenAIImageResponsesModelMappingSettings> | null | undefined,
+): OpenAIImageResponsesModelMappingSettings {
+  const defaultModel = String(settings?.default_model || "").trim();
+  const modelMappingEntries = Object.entries(settings?.model_mapping ?? {}).flatMap(
+    ([requestedModel, responsesModel]) => {
+      const normalizedRequestedModel = requestedModel.trim();
+      if (!normalizedRequestedModel) {
+        return [];
+      }
+
+      const normalizedResponsesModel = String(responsesModel || "").trim();
+      return [[normalizedRequestedModel, normalizedResponsesModel] as const];
+    },
+  );
+
+  return {
+    default_model: defaultModel,
+    model_mapping: Object.fromEntries(modelMappingEntries),
+  };
+}
+
+function buildOpenAIImageResponsesModelMappingPayload(
+  settings: OpenAIImageResponsesModelMappingSettings,
+): OpenAIImageResponsesModelMappingSettings {
+  return normalizeOpenAIImageResponsesModelMappingSettings(settings);
 }
 
 function createDefaultOpenAIStreamRectifierAdaptiveSettings() {
@@ -11996,6 +12534,17 @@ function buildOpenAISettingsPayload(): UpdateOpenAISettingsRequest {
   };
 }
 
+
+async function saveImageObjectStorageSettings() {
+  const updated = await adminAPI.settings.updateOpenAISettings({
+    openai_chat_image_object_storage: buildOpenAIChatImageObjectStoragePayload(
+      form.openai_chat_image_object_storage,
+    ),
+  });
+  // Apply only this tab's returned configuration, leaving OpenAI drafts untouched.
+  syncOpenAIChatImageObjectStorageState(updated.openai_chat_image_object_storage);
+  appStore.showSuccess(t("admin.settings.settingsSaved"));
+}
 
 async function saveSettings() {
   saving.value = true;

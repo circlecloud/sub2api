@@ -35,6 +35,7 @@ type openAIReferenceInput struct {
 func classifyOpenAIResponsesImagesReferences(task *OpenAIImageTask) ([]openAIReferenceInput, []fireFlyTextFileReference, error) {
 	return classifyOpenAIResponsesImagesReferencesWithImagePolicy(task, false)
 }
+
 // Excel reference images keep original bytes; text attachments retain shared limits.
 func classifyOpenAIResponsesImagesReferencesWithImagePolicy(task *OpenAIImageTask, unlimitedImages bool) ([]openAIReferenceInput, []fireFlyTextFileReference, error) {
 	if task == nil {

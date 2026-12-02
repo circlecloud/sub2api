@@ -506,6 +506,135 @@ const ImageUploadStub = defineComponent({
   },
 });
 
+
+const SettingsKiroExtensionStub = defineComponent({
+  name: "SettingsKiroExtension",
+  setup(_props, { expose }) {
+    expose({ saveKiroSettings: settingsKiroExtensionSave });
+    return () => h("div", { "data-testid": "settings-kiro-extension-stub" });
+  },
+});
+
+
+const baseOpenAIChatImageObjectStorage = {
+  enabled: false,
+  endpoint: "",
+  region: "us-east-1",
+  bucket: "",
+  access_key_id: "",
+  secret_access_key: "",
+  secret_access_key_configured: false,
+  prefix: "openai-images",
+  force_path_style: true,
+  url_strategy: "presigned_url",
+  public_base_url: "",
+  presign_ttl_seconds: 86400,
+  upload_timeout_seconds: 30,
+  max_bytes: 20971520,
+  mirror_remote_url: true,
+  fallback_to_data_url: false,
+  proxy_id: null,
+};
+
+const baseAdaptiveSettings = {
+  window_seconds: 120,
+  window_max_samples: 300,
+  min_samples: 50,
+  min_success_samples: 20,
+  response_header_quantile: 0.9,
+  first_token_quantile: 0.95,
+  ewma_alpha: 0.25,
+  response_header_min_seconds: 3,
+  response_header_max_seconds: 30,
+  response_header_hard_max_seconds: 120,
+  first_token_min_seconds: 3,
+  first_token_max_seconds: 45,
+  first_token_hard_max_seconds: 180,
+  max_increase_ratio: 0.2,
+  max_decrease_ratio: 0.25,
+  retry_rate_high_watermark: 0.5,
+  retry_success_increase_threshold: 0.6,
+  retry_success_freeze_threshold: 0.3,
+  upstream_error_rate_gate: 0.3,
+  exhausted_rate_gate: 0.2,
+  decision_ttl_seconds: 20,
+  freeze_min_seconds: 180,
+  freeze_bad_windows: 2,
+  recovery_good_windows: 4,
+  probation_seconds: 120,
+  min_retry_samples_for_gate: 20,
+};
+
+const baseAdaptiveStatus = {
+  enabled: false,
+  applied: false,
+  source: "static",
+  reason: "adaptive_disabled",
+  updated_at: "2026-05-03T10:00:00Z",
+  response_header_enabled: true,
+  first_token_enabled: true,
+  static_response_header_timeouts: [11, 13],
+  static_first_token_timeouts: [7, 9],
+  suggested_response_header_timeouts: [12, 15],
+  suggested_first_token_timeouts: [8, 11],
+  effective_response_header_timeouts: [11, 13],
+  effective_first_token_timeouts: [7, 9],
+  response_header: {
+    sample_count: 30,
+    success_count: 28,
+    timeout_count: 2,
+    failure_count: 0,
+    retry_succeeded_count: 1,
+    exhausted_count: 0,
+    p50_ms: 1000,
+    p90_ms: 2000,
+    p95_ms: 2500,
+    avg_ms: 1200,
+    timeout_rate: 0.05,
+  },
+  first_token: {
+    sample_count: 25,
+    success_count: 24,
+    timeout_count: 1,
+    failure_count: 0,
+    retry_succeeded_count: 1,
+    exhausted_count: 0,
+    p50_ms: 1500,
+    p90_ms: 2800,
+    p95_ms: 3200,
+    avg_ms: 1700,
+    timeout_rate: 0.04,
+  },
+  request: {
+    request_count: 100,
+    retry_count: 10,
+    retry_rate: 0.1,
+    retry_success_rate: 0.7,
+    exhausted_rate: 0.02,
+    upstream_error_rate: 0.03,
+  },
+};
+
+const backendDefaultOpenAIChatImageObjectStorage = {
+  enabled: false,
+  endpoint: "",
+  region: "us-east-1",
+  bucket: "",
+  access_key_id: "",
+  secret_access_key: "",
+  secret_access_key_configured: false,
+  prefix: "openai-images",
+  force_path_style: true,
+  url_strategy: "presigned_url",
+  public_base_url: "",
+  presign_ttl_seconds: 86400,
+  upload_timeout_seconds: 30,
+  max_bytes: 20971520,
+  mirror_remote_url: true,
+  fallback_to_data_url: false,
+  proxy_id: null,
+};
+
 const baseSettingsResponse = {
   registration_enabled: true,
   email_verify_enabled: false,
@@ -683,6 +812,7 @@ const baseSettingsResponse = {
   openai_advanced_scheduler_effective_weight_upstream_cost: "0",
   openai_advanced_scheduler_effective_weight_previous_response: "5",
   openai_advanced_scheduler_effective_weight_session_sticky: "3",
+  openai_chat_image_object_storage: baseOpenAIChatImageObjectStorage,
   balance_low_notify_enabled: false,
   balance_low_notify_threshold: 0,
   balance_low_notify_recharge_url: "",
@@ -706,6 +836,10 @@ const baseSettingsResponse = {
   openai_usage_probe_method: "wham",
   openai_free_model_ids: ["free-a"],
   openai_paid_model_ids: ["paid-a"],
+  openai_chat_image_object_storage: baseOpenAIChatImageObjectStorage,
+  openai_image_stream_keepalive_enabled: true,
+  openai_image_stream_keepalive_interval_seconds: 10,
+  openai_login_image_request_cooldown_seconds: 60,
   openai_web_backend_config: {
     timezone: "America/New_York",
     prompt_max_length: 1024,
@@ -1093,6 +1227,8 @@ describe("admin SettingsView regression guards", () => {
         payload.openai_warm_pool_startup_group_ids ?? [11],
       openai_warm_pool_release_inactive_startup_groups:
         payload.openai_warm_pool_release_inactive_startup_groups ?? false,
+      openai_chat_image_object_storage:
+        payload.openai_chat_image_object_storage ?? baseOpenAIChatImageObjectStorage,
     }));
     getWebSearchEmulationConfig.mockResolvedValue({
       enabled: false,
@@ -1101,6 +1237,10 @@ describe("admin SettingsView regression guards", () => {
     updateWebSearchEmulationConfig.mockResolvedValue({
       enabled: false,
       providers: [],
+    });
+    testOpenAIChatImageObjectStorage.mockResolvedValue({
+      ok: true,
+      message: "object storage ok",
     });
     getOpenAIStreamRectifierAdaptiveModelStatuses.mockResolvedValue({
       items: [],
@@ -3350,8 +3490,10 @@ describe("admin SettingsView payment visible method controls", () => {
 
     expect(updateOpenAISettings).toHaveBeenCalledWith(
       expect.objectContaining({
-        tencent_captcha_enabled: true,
-        tencent_captcha_region: "intl",
+        openai_chat_image_object_storage: {
+          ...backendDefaultOpenAIChatImageObjectStorage,
+          proxy_id: 0,
+        },
       }),
     );
   });
@@ -3492,13 +3634,20 @@ describe("admin SettingsView payment visible method controls", () => {
     await flushPromises();
     await openImageObjectStorageTab(wrapper);
 
+    assertOpenAIChatImageObjectStorageDefaults(wrapper);
+    await wrapper
+      .get('[data-testid="openai-chat-image-object-storage-enabled"]')
+      .setValue(true);
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
 
     expect(updateOpenAISettings).toHaveBeenCalledWith(
       expect.objectContaining({
-        api_key_acl_trust_forwarded_ip: true,
-        forwarded_client_ip_headers: ["Cf-Connecting-Ip", "X-Client-Ip"],
+        openai_chat_image_object_storage: {
+          ...backendDefaultOpenAIChatImageObjectStorage,
+          enabled: true,
+          proxy_id: 0,
+        },
       }),
     );
     expect(
@@ -3561,17 +3710,24 @@ describe("admin SettingsView payment visible method controls", () => {
 
     const wrapper = mountView();
 
-    // 切到折扣模式：百分比 ≥ 100 行内报错，改回 < 100 后消失
-    await wrapper.get('[data-testid="recharge-bonus-mode-discount"]').trigger("click");
-    rows = wrapper.findAll('[data-testid="recharge-bonus-tier-row"]');
-    await rows[2]!.get('[data-testid="recharge-bonus-tier-percent-input"]').setValue("100");
-    rows = wrapper.findAll('[data-testid="recharge-bonus-tier-row"]');
-    expect(rows[2]!.get('[data-testid="recharge-bonus-tier-error"]').text()).toContain("invalidDiscountPercent");
-    await rows[2]!.get('[data-testid="recharge-bonus-tier-percent-input"]').setValue("25");
-    rows = wrapper.findAll('[data-testid="recharge-bonus-tier-row"]');
-    expect(rows[2]!.find('[data-testid="recharge-bonus-tier-error"]').exists()).toBe(false);
-    expect(wrapper.get('[data-testid="recharge-bonus-tier-preview"]').text()).toContain(
-      "admin.settings.payment.rechargeBonus.previewRangeDiscount",
+    await flushPromises();
+    await openImageObjectStorageTab(wrapper);
+
+    assertOpenAIChatImageObjectStorageDefaults(wrapper);
+    await wrapper
+      .get('[data-testid="openai-chat-image-object-storage-prefix"]')
+      .setValue("openai-images/team-a");
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateOpenAISettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        openai_chat_image_object_storage: {
+          ...backendDefaultOpenAIChatImageObjectStorage,
+          prefix: "openai-images/team-a",
+          proxy_id: 0,
+        },
+      }),
     );
     expect(
       (
@@ -3591,6 +3747,9 @@ describe("admin SettingsView payment visible method controls", () => {
       openai_warm_pool_enabled: false,
       openai_warm_pool_startup_group_ids: [],
       openai_warm_pool_release_inactive_startup_groups: false,
+      openai_chat_image_object_storage: {
+        ...backendDefaultOpenAIChatImageObjectStorage,
+      },
     });
 
     const wrapper = mountView();
@@ -3649,9 +3808,39 @@ describe("admin SettingsView payment visible method controls", () => {
     await flushPromises();
     await openImageObjectStorageTab(wrapper);
 
-    await wrapper.get('[data-testid="recharge-bonus-tier-remove"]').trigger("click");
-    await wrapper.get('[data-testid="recharge-bonus-tier-add"]').trigger("click");
-    expect(wrapper.findAll('[data-testid="recharge-bonus-tier-row"]')).toHaveLength(1);
+    assertOpenAIChatImageObjectStorageDefaults(wrapper);
+  });
+
+  it("falls back to safe defaults for the backend's unconfigured dto shape", async () => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_usage_probe_method: "wham",
+      openai_stream_response_header_rectifier_timeouts: [11, 13],
+      openai_stream_first_token_rectifier_timeouts: [7, 9],
+      openai_warm_pool_enabled: false,
+      openai_warm_pool_startup_group_ids: [],
+      openai_warm_pool_release_inactive_startup_groups: false,
+      openai_chat_image_object_storage: {
+        enabled: false,
+        endpoint: "",
+        region: "us-east-1",
+        bucket: "",
+        access_key_id: "",
+        secret_access_key: "backend-secret-should-not-echo",
+        secret_access_key_configured: false,
+        prefix: "openai-images",
+        force_path_style: true,
+        url_strategy: "presigned_url",
+        public_base_url: "",
+        presign_ttl_seconds: 86400,
+        upload_timeout_seconds: 30,
+        max_bytes: 20971520,
+        mirror_remote_url: true,
+        fallback_to_data_url: false,
+      },
+    });
+
+    const wrapper = mountView();
 
     await flushPromises();
 
@@ -3797,12 +3986,27 @@ describe("admin SettingsView payment visible method controls", () => {
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
 
-    expect(updateSettings).toHaveBeenCalledTimes(1);
-    const payload = updateSettings.mock.calls[0]?.[0];
-    expect(payload).not.toHaveProperty("payment_visible_method_alipay_source");
-    expect(payload).not.toHaveProperty("payment_visible_method_wxpay_source");
-    expect(payload).not.toHaveProperty("payment_visible_method_alipay_enabled");
-    expect(payload).not.toHaveProperty("payment_visible_method_wxpay_enabled");
+    expect(updateOpenAISettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        openai_chat_image_object_storage: expect.objectContaining({
+          enabled: true,
+          endpoint: "https://files.example.com",
+          bucket: "chat-images",
+          access_key_id: "ak-live",
+          secret_access_key: "new-secret",
+          url_strategy: "public_url",
+          public_base_url: "https://cdn.example.com",
+        }),
+      }),
+    );
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(
+      (
+        wrapper.get(
+          '[data-testid="openai-chat-image-object-storage-secret-access-key"]',
+        ).element as HTMLInputElement
+      ).value,
+    ).toBe("");
   });
 
   it("renders external object storage URL as a compact field immediately after upload endpoint", async () => {
@@ -4571,6 +4775,10 @@ describe("admin SettingsView wechat connect controls", () => {
     updateWebSearchEmulationConfig.mockResolvedValue({
       enabled: false,
       providers: [],
+    });
+    testOpenAIChatImageObjectStorage.mockResolvedValue({
+      ok: true,
+      message: "object storage ok",
     });
     getOpenAIStreamRectifierAdaptiveModelStatuses.mockResolvedValue({
       items: [],

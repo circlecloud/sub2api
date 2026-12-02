@@ -15,27 +15,33 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
-// S3BackupStore implements service.BackupObjectStore using AWS S3 compatible storage
+// S3BackupStore implements service.ObjectStore using AWS S3 compatible storage.
 type S3BackupStore struct {
 	client *s3.Client
 	bucket string
 }
 
-// NewS3BackupStoreFactory returns a BackupObjectStoreFactory that creates S3-backed stores
-func NewS3BackupStoreFactory() service.BackupObjectStoreFactory {
-	return func(ctx context.Context, cfg *service.BackupS3Config) (service.BackupObjectStore, error) {
+// NewS3ObjectStoreFactory returns an ObjectStoreFactory that creates S3-backed stores.
+func NewS3ObjectStoreFactory() service.ObjectStoreFactory {
+	return func(ctx context.Context, cfg *service.S3CompatibleConfig) (service.ObjectStore, error) {
 		client, err := newS3Client(ctx, s3ClientParams{
 			Endpoint:        cfg.Endpoint,
 			Region:          cfg.Region,
 			AccessKeyID:     cfg.AccessKeyID,
 			SecretAccessKey: cfg.SecretAccessKey,
 			ForcePathStyle:  cfg.ForcePathStyle,
+			ProxyURL:        cfg.ProxyURL,
 		})
 		if err != nil {
 			return nil, err
 		}
 		return &S3BackupStore{client: client, bucket: cfg.Bucket}, nil
 	}
+}
+
+// NewS3BackupStoreFactory keeps the legacy backup-specific factory name.
+func NewS3BackupStoreFactory() service.BackupObjectStoreFactory {
+	return NewS3ObjectStoreFactory()
 }
 
 func (s *S3BackupStore) Upload(ctx context.Context, key string, body io.Reader, contentType string) (int64, error) {

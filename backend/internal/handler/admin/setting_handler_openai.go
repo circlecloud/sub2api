@@ -72,6 +72,168 @@ type UpdateOpenAISettingsRequest struct {
 	OpenAIImageResponsesModelMapping            *dto.OpenAIImageResponsesModelMappingSettings `json:"openai_image_responses_model_mapping"`
 }
 
+func applyOpenAISettingsToSystemSettingsDTO(target *dto.SystemSettings, settings *service.SystemSettings) {
+	if target == nil {
+		return
+	}
+	openAI := buildOpenAISettingsDTO(settings)
+	target.EnableOpenAIStreamRectifier = openAI.EnableOpenAIStreamRectifier
+	target.EnableOpenAIStreamResponseHeaderRectifier = openAI.EnableOpenAIStreamResponseHeaderRectifier
+	target.EnableOpenAIStreamFirstTokenRectifier = openAI.EnableOpenAIStreamFirstTokenRectifier
+	target.EnableOpenAIStreamRectifierAdaptive = openAI.EnableOpenAIStreamRectifierAdaptive
+	target.OpenAIStreamRectifierAdaptive = openAI.OpenAIStreamRectifierAdaptive
+	target.OpenAIStreamResponseHeaderRectifierTimeouts = openAI.OpenAIStreamResponseHeaderRectifierTimeouts
+	target.OpenAIStreamFirstTokenRectifierTimeouts = openAI.OpenAIStreamFirstTokenRectifierTimeouts
+	target.OpenAIUsageProbeMethod = openAI.OpenAIUsageProbeMethod
+	target.OpenAIIntelligenceDetection = openAI.OpenAIIntelligenceDetection.Clone()
+	target.OpenAIModelRouterBlock = openAI.OpenAIModelRouterBlock.Clone()
+	target.OpenAIHideGroupNameInErrors = openAI.OpenAIHideGroupNameInErrors
+	target.OpenAIExcelToolTransport = openAI.OpenAIExcelToolTransport.Clone()
+	target.OpenAIExcelJSONRawFields = openAI.OpenAIExcelJSONRawFields.Clone()
+	target.OpenAIExcelToolFilter = openAI.OpenAIExcelToolFilter.Clone()
+	target.OpenAIExcelProtocolRepairEnabled = openAI.OpenAIExcelProtocolRepairEnabled
+	target.OpenAIExcelFastBillingEnabled = openAI.OpenAIExcelFastBillingEnabled
+	target.OpenAIExcelFastBillingModels = append([]string{}, openAI.OpenAIExcelFastBillingModels...)
+	target.OpenAIExcelFreeModels = append([]string{}, openAI.OpenAIExcelFreeModels...)
+	target.OpenAIExcelPaidModels = append([]string{}, openAI.OpenAIExcelPaidModels...)
+	target.OpenAIExcelContextCompactThreshold = openAI.OpenAIExcelContextCompactThreshold
+	target.OpenAIExcelRetryIntervals = append([]int{}, openAI.OpenAIExcelRetryIntervals...)
+	target.OpenAIExcelRetryStatusCodes = append([]int{}, openAI.OpenAIExcelRetryStatusCodes...)
+	target.OpenAIExcelRetrySSEErrorCodes = append([]string{}, openAI.OpenAIExcelRetrySSEErrorCodes...)
+	target.OpenAIExcelTempUnschedulableRules = cloneAdminOpenAIExcelTempUnschedulableRules(openAI.OpenAIExcelTempUnschedulableRules)
+	target.OpenAIExcelBlankDeltaThreshold = openAI.OpenAIExcelBlankDeltaThreshold
+	target.OpenAIExcelBlankDeltaAction = openAI.OpenAIExcelBlankDeltaAction
+	target.OpenAIImageStreamKeepaliveEnabled = openAI.OpenAIImageStreamKeepaliveEnabled
+	target.OpenAIImageStreamKeepaliveIntervalSeconds = openAI.OpenAIImageStreamKeepaliveIntervalSeconds
+	target.OpenAILoginImageRequestCooldownSeconds = openAI.OpenAILoginImageRequestCooldownSeconds
+	target.OpenAISubscriptionPriorityResetEnabled = openAI.OpenAISubscriptionPriorityResetEnabled
+	target.OpenAISubscriptionPriorityExpiryEnabled = openAI.OpenAISubscriptionPriorityExpiryEnabled
+	target.OpenAISchedulingMode = openAI.OpenAISchedulingMode
+	target.OpenAIStickySessionCapacityRatio = openAI.OpenAIStickySessionCapacityRatio
+	target.OpenAIStickySessionTTLSeconds = openAI.OpenAIStickySessionTTLSeconds
+	target.OpenAIStickySessionRenewalSeconds = openAI.OpenAIStickySessionRenewalSeconds
+	target.OpenAIStickySessionNoSlotAction = openAI.OpenAIStickySessionNoSlotAction
+	target.OpenAIWarmPoolEnabled = openAI.OpenAIWarmPoolEnabled
+	target.OpenAIWarmPoolBucketTargetSize = openAI.OpenAIWarmPoolBucketTargetSize
+	target.OpenAIWarmPoolBucketRefillBelow = openAI.OpenAIWarmPoolBucketRefillBelow
+	target.OpenAIWarmPoolBucketSyncFillMin = openAI.OpenAIWarmPoolBucketSyncFillMin
+	target.OpenAIWarmPoolBucketEntryTTLSeconds = openAI.OpenAIWarmPoolBucketEntryTTLSeconds
+	target.OpenAIWarmPoolBucketRefillCooldownSeconds = openAI.OpenAIWarmPoolBucketRefillCooldownSeconds
+	target.OpenAIWarmPoolBucketRefillIntervalSeconds = openAI.OpenAIWarmPoolBucketRefillIntervalSeconds
+	target.OpenAIWarmPoolGlobalTargetSize = openAI.OpenAIWarmPoolGlobalTargetSize
+	target.OpenAIWarmPoolGlobalRefillBelow = openAI.OpenAIWarmPoolGlobalRefillBelow
+	target.OpenAIWarmPoolGlobalEntryTTLSeconds = openAI.OpenAIWarmPoolGlobalEntryTTLSeconds
+	target.OpenAIWarmPoolGlobalRefillCooldownSeconds = openAI.OpenAIWarmPoolGlobalRefillCooldownSeconds
+	target.OpenAIWarmPoolGlobalRefillIntervalSeconds = openAI.OpenAIWarmPoolGlobalRefillIntervalSeconds
+	target.OpenAIWarmPoolNetworkErrorPoolSize = openAI.OpenAIWarmPoolNetworkErrorPoolSize
+	target.OpenAIWarmPoolNetworkErrorEntryTTLSeconds = openAI.OpenAIWarmPoolNetworkErrorEntryTTLSeconds
+	target.OpenAIWarmPoolProbeMaxCandidates = openAI.OpenAIWarmPoolProbeMaxCandidates
+	target.OpenAIWarmPoolProbeConcurrency = openAI.OpenAIWarmPoolProbeConcurrency
+	target.OpenAIWarmPoolProbeTimeoutSeconds = openAI.OpenAIWarmPoolProbeTimeoutSeconds
+	target.OpenAIWarmPoolProbeFailureCooldownSeconds = openAI.OpenAIWarmPoolProbeFailureCooldownSeconds
+	target.OpenAIWarmPoolStartupGroupIDs = openAI.OpenAIWarmPoolStartupGroupIDs
+	target.OpenAIWarmPoolReleaseInactiveStartupGroups = openAI.OpenAIWarmPoolReleaseInactiveStartupGroups
+}
+
+func buildOpenAISettingsDTO(settings *service.SystemSettings) dto.OpenAISettings {
+	defaultBackendModelMapping := defaultOpenAIImageBackendModelMappingSettingsDTO()
+	defaultBackendConfig := defaultOpenAIImageBackendConfigSettingsDTO()
+	sessionDefaults := service.DefaultOpenAISessionSchedulingSettings()
+	excelDefaults := (*service.SettingService)(nil).GetOpenAIExcelSettings(nil)
+	response := dto.OpenAISettings{
+		OpenAIExcelToolTransport:                excelDefaults.ToolTransport.Clone(),
+		OpenAIExcelJSONRawFields:                excelDefaults.JSONRawFields.Clone(),
+		OpenAIExcelToolFilter:                   excelDefaults.ToolFilter.Clone(),
+		OpenAIExcelFastBillingModels:            excelDefaults.FastBillingModels,
+		OpenAIExcelFreeModels:                   excelDefaults.FreeModels,
+		OpenAIExcelPaidModels:                   excelDefaults.PaidModels,
+		OpenAIExcelContextCompactThreshold:      excelDefaults.ContextCompactThreshold,
+		OpenAIIntelligenceDetection:             service.DefaultOpenAIIntelligenceDetectionConfig(),
+		OpenAIModelRouterBlock:                  service.OpenAIModelRouterBlockConfig{}.Clone(),
+		OpenAISubscriptionPriorityResetEnabled:  sessionDefaults.SubscriptionPriorityResetEnabled,
+		OpenAISubscriptionPriorityExpiryEnabled: sessionDefaults.SubscriptionPriorityExpiryEnabled,
+		OpenAISchedulingMode:                    sessionDefaults.Mode,
+		OpenAIStickySessionCapacityRatio:        sessionDefaults.CapacityRatio,
+		OpenAIStickySessionTTLSeconds:           sessionDefaults.TTLSeconds,
+		OpenAIStickySessionRenewalSeconds:       sessionDefaults.RenewalSeconds,
+		OpenAIStickySessionNoSlotAction:         service.OpenAIStickySessionNoSlotActionWait,
+		OpenAIExcelRetryIntervals:               []int{},
+		OpenAIExcelRetryStatusCodes:             excelDefaults.RetryStatusCodes,
+		OpenAIExcelRetrySSEErrorCodes:           excelDefaults.RetrySSEErrorCodes,
+		OpenAIExcelTempUnschedulableRules:       excelDefaults.TempUnschedulableRules,
+		OpenAIExcelBlankDeltaThreshold:          excelDefaults.BlankDeltaThreshold,
+		OpenAIExcelBlankDeltaAction:             "complete_tools",
+		OpenAIChatImageObjectStorage:            defaultOpenAIChatImageObjectStorageSettingsDTO(),
+		OpenAIWebBackendModelMapping:            defaultBackendModelMapping,
+		OpenAIWebBackendConfig:                  defaultBackendConfig,
+		OpenAIImageBackendModelMapping:          defaultBackendModelMapping,
+		OpenAIImageBackendConfig:                defaultBackendConfig,
+		OpenAIImageResponsesModelMapping:        defaultOpenAIImageResponsesModelMappingSettingsDTO(),
+	}
+	if settings == nil {
+		response.OpenAIWarmPoolStartupGroupIDs = make([]int64, 0)
+		return response
+	}
+
+	response.EnableOpenAIStreamRectifier = settings.EnableOpenAIStreamRectifier
+	response.EnableOpenAIStreamResponseHeaderRectifier = settings.EnableOpenAIStreamResponseHeaderRectifier
+	response.EnableOpenAIStreamFirstTokenRectifier = settings.EnableOpenAIStreamFirstTokenRectifier
+	response.EnableOpenAIStreamRectifierAdaptive = settings.EnableOpenAIStreamRectifierAdaptive
+	response.OpenAIStreamRectifierAdaptive = openAIStreamRectifierAdaptiveSettingsFromService(settings.OpenAIStreamRectifierAdaptiveSettings)
+	response.OpenAIStreamResponseHeaderRectifierTimeouts = append([]int(nil), settings.OpenAIStreamResponseHeaderRectifierTimeouts...)
+	response.OpenAIStreamFirstTokenRectifierTimeouts = append([]int(nil), settings.OpenAIStreamFirstTokenRectifierTimeouts...)
+	response.OpenAIUsageProbeMethod = settings.OpenAIUsageProbeMethod
+	response.OpenAIIntelligenceDetection = settings.OpenAIIntelligenceDetection.Clone()
+	response.OpenAIModelRouterBlock = settings.OpenAIModelRouterBlock.Clone()
+	response.OpenAIHideGroupNameInErrors = settings.OpenAIHideGroupNameInErrors
+	response.OpenAIExcelFreeModels = append([]string{}, settings.OpenAIExcelFreeModels...)
+	response.OpenAIExcelPaidModels = append([]string{}, settings.OpenAIExcelPaidModels...)
+	response.OpenAIExcelToolTransport = adminOpenAIExcelToolTransportConfig(settings)
+	response.OpenAIExcelJSONRawFields = adminOpenAIExcelJSONRawFieldsConfig(settings)
+	response.OpenAIExcelToolFilter = adminOpenAIExcelToolFilterConfig(settings)
+	response.OpenAIExcelProtocolRepairEnabled = resolveBoolSetting(settings.OpenAIExcelProtocolRepairEnabled, false)
+	response.OpenAIExcelFastBillingEnabled = settings.OpenAIExcelFastBillingEnabled
+	response.OpenAIExcelFastBillingModels = append([]string{}, settings.OpenAIExcelFastBillingModels...)
+	response.OpenAIExcelContextCompactThreshold = settings.OpenAIExcelContextCompactThreshold
+	response.OpenAIExcelRetryIntervals = append([]int{}, settings.OpenAIExcelRetryIntervals...)
+	response.OpenAIExcelRetryStatusCodes = append([]int{}, settings.OpenAIExcelRetryStatusCodes...)
+	response.OpenAIExcelRetrySSEErrorCodes = append([]string{}, settings.OpenAIExcelRetrySSEErrorCodes...)
+	response.OpenAIExcelTempUnschedulableRules = cloneAdminOpenAIExcelTempUnschedulableRules(settings.OpenAIExcelTempUnschedulableRules)
+	response.OpenAIExcelBlankDeltaThreshold = settings.OpenAIExcelBlankDeltaThreshold
+	response.OpenAIExcelBlankDeltaAction = settings.OpenAIExcelBlankDeltaAction
+	response.OpenAIImageStreamKeepaliveEnabled = settings.OpenAIImageStreamKeepaliveEnabled
+	response.OpenAIImageStreamKeepaliveIntervalSeconds = settings.OpenAIImageStreamKeepaliveIntervalSeconds
+	response.OpenAILoginImageRequestCooldownSeconds = settings.OpenAILoginImageRequestCooldownSeconds
+	response.OpenAISubscriptionPriorityResetEnabled = settings.OpenAISubscriptionPriorityResetEnabled
+	response.OpenAISubscriptionPriorityExpiryEnabled = settings.OpenAISubscriptionPriorityExpiryEnabled
+	response.OpenAISchedulingMode = settings.OpenAISchedulingMode
+	response.OpenAIStickySessionCapacityRatio = settings.OpenAIStickySessionCapacityRatio
+	response.OpenAIStickySessionTTLSeconds = settings.OpenAIStickySessionTTLSeconds
+	response.OpenAIStickySessionRenewalSeconds = settings.OpenAIStickySessionRenewalSeconds
+	response.OpenAIStickySessionNoSlotAction = service.NormalizeOpenAIStickySessionNoSlotAction(settings.OpenAIStickySessionNoSlotAction)
+	response.OpenAIWarmPoolEnabled = settings.OpenAIWarmPoolEnabled
+	response.OpenAIWarmPoolBucketTargetSize = settings.OpenAIWarmPoolBucketTargetSize
+	response.OpenAIWarmPoolBucketRefillBelow = settings.OpenAIWarmPoolBucketRefillBelow
+	response.OpenAIWarmPoolBucketSyncFillMin = settings.OpenAIWarmPoolBucketSyncFillMin
+	response.OpenAIWarmPoolBucketEntryTTLSeconds = settings.OpenAIWarmPoolBucketEntryTTLSeconds
+	response.OpenAIWarmPoolBucketRefillCooldownSeconds = settings.OpenAIWarmPoolBucketRefillCooldownSeconds
+	response.OpenAIWarmPoolBucketRefillIntervalSeconds = settings.OpenAIWarmPoolBucketRefillIntervalSeconds
+	response.OpenAIWarmPoolGlobalTargetSize = settings.OpenAIWarmPoolGlobalTargetSize
+	response.OpenAIWarmPoolGlobalRefillBelow = settings.OpenAIWarmPoolGlobalRefillBelow
+	response.OpenAIWarmPoolGlobalEntryTTLSeconds = settings.OpenAIWarmPoolGlobalEntryTTLSeconds
+	response.OpenAIWarmPoolGlobalRefillCooldownSeconds = settings.OpenAIWarmPoolGlobalRefillCooldownSeconds
+	response.OpenAIWarmPoolGlobalRefillIntervalSeconds = settings.OpenAIWarmPoolGlobalRefillIntervalSeconds
+	response.OpenAIWarmPoolNetworkErrorPoolSize = settings.OpenAIWarmPoolNetworkErrorPoolSize
+	response.OpenAIWarmPoolNetworkErrorEntryTTLSeconds = settings.OpenAIWarmPoolNetworkErrorEntryTTLSeconds
+	response.OpenAIWarmPoolProbeMaxCandidates = settings.OpenAIWarmPoolProbeMaxCandidates
+	response.OpenAIWarmPoolProbeConcurrency = settings.OpenAIWarmPoolProbeConcurrency
+	response.OpenAIWarmPoolProbeTimeoutSeconds = settings.OpenAIWarmPoolProbeTimeoutSeconds
+	response.OpenAIWarmPoolProbeFailureCooldownSeconds = settings.OpenAIWarmPoolProbeFailureCooldownSeconds
+	response.OpenAIWarmPoolStartupGroupIDs = ensureInt64SliceForJSON(settings.OpenAIWarmPoolStartupGroupIDs)
+	response.OpenAIWarmPoolReleaseInactiveStartupGroups = settings.OpenAIWarmPoolReleaseInactiveStartupGroups
+	return response
+}
+
 func applyOpenAIModelListSettingsToDTO(target *dto.OpenAISettings, settings *service.OpenAIModelListSettings) {
 	if target == nil {
 		return
@@ -273,6 +435,565 @@ func openAIStreamRectifierPhaseMetricsFromService(metrics service.OpenAIStreamRe
 		RetryRate:           metrics.RetryRate,
 		RetrySuccessRate:    metrics.RetrySuccessRate,
 	}
+}
+
+func (h *SettingHandler) GetOpenAISettings(c *gin.Context) {
+	settings, err := h.settingService.GetAllSettings(c.Request.Context())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if err := adminOpenAIExcelToolTransportConfig(settings).Validate(); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if err := adminOpenAIExcelJSONRawFieldsConfig(settings).Validate(); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	openAIChatImageObjectStorage, err := h.getOpenAIChatImageObjectStorageSettings(c.Request.Context())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	openAIImageBackendModelMapping, err := h.getOpenAIImageBackendModelMappingSettings(c.Request.Context())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	openAIImageBackendConfig, err := h.getOpenAIImageBackendConfigSettings(c.Request.Context())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	openAIImageResponsesModelMapping, err := h.getOpenAIImageResponsesModelMappingSettings(c.Request.Context())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	openAIModelLists, err := h.settingService.GetOpenAIModelListSettings(c.Request.Context())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	payload := buildOpenAISettingsDTO(settings)
+	payload.OpenAIResponsesDeveloperPrefixModels = h.settingService.GetOpenAIResponsesDeveloperPrefixModels(c.Request.Context())
+	payload.OpenAIChatImageObjectStorage = openAIChatImageObjectStorage
+	payload.OpenAIWebBackendModelMapping = openAIImageBackendModelMapping
+	payload.OpenAIWebBackendConfig = openAIImageBackendConfig
+	payload.OpenAIImageBackendModelMapping = openAIImageBackendModelMapping
+	payload.OpenAIImageBackendConfig = openAIImageBackendConfig
+	payload.OpenAIImageResponsesModelMapping = openAIImageResponsesModelMapping
+	applyOpenAIModelListSettingsToDTO(&payload, openAIModelLists)
+	payload.OpenAIWebImageModelIDs = service.OpenAIImageBackendModelIDsForModelsList(c.Request.Context(), h.settingService)
+	response.Success(c, payload)
+}
+
+func (h *SettingHandler) UpdateOpenAISettings(c *gin.Context) {
+	var req UpdateOpenAISettingsRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+
+	ctx := c.Request.Context()
+	additionalUpdates := make(map[string]string, 5)
+	if req.OpenAIResponsesDeveloperPrefixModels != nil {
+		encoded, err := json.Marshal(service.NormalizeOpenAIResponsesDeveloperPrefixModels(*req.OpenAIResponsesDeveloperPrefixModels))
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		additionalUpdates[service.SettingKeyOpenAIResponsesDeveloperPrefixModels] = string(encoded)
+	}
+
+	openAIModelLists, err := h.settingService.GetOpenAIModelListSettings(ctx)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if req.OpenAIFreeModelIDs != nil || req.OpenAIPaidModelIDs != nil {
+		candidate := &service.OpenAIModelListSettings{}
+		if openAIModelLists != nil {
+			candidate.FreeModelIDs = append([]string(nil), openAIModelLists.FreeModelIDs...)
+			candidate.PaidModelIDs = append([]string(nil), openAIModelLists.PaidModelIDs...)
+		}
+		if req.OpenAIFreeModelIDs != nil {
+			candidate.FreeModelIDs = append([]string(nil), (*req.OpenAIFreeModelIDs)...)
+		}
+		if req.OpenAIPaidModelIDs != nil {
+			candidate.PaidModelIDs = append([]string(nil), (*req.OpenAIPaidModelIDs)...)
+		}
+		modelListUpdates, normalizedModelLists, err := service.PrepareOpenAIModelListSettingsUpdates(candidate)
+		if err != nil {
+			response.BadRequest(c, err.Error())
+			return
+		}
+		for key, value := range modelListUpdates {
+			additionalUpdates[key] = value
+		}
+		openAIModelLists = normalizedModelLists
+	}
+
+	openAIChatImageObjectStorage := defaultOpenAIChatImageObjectStorageSettingsDTO()
+	if req.OpenAIChatImageObjectStorage != nil {
+		if h.openAIChatImageObjectStorageService == nil {
+			response.BadRequest(c, "OpenAI chat image object storage service is unavailable")
+			return
+		}
+		cfg := openAIChatImageObjectStorageServiceConfigFromDTO(*req.OpenAIChatImageObjectStorage)
+		if err := h.openAIChatImageObjectStorageService.ValidateConfigForUpdate(ctx, cfg); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		encoded, responseCfg, err := h.openAIChatImageObjectStorageService.PrepareConfigValueForUpdate(ctx, cfg)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		additionalUpdates[service.SettingKeyOpenAIChatImageObjectStorageConfig] = encoded
+		openAIChatImageObjectStorage = openAIChatImageObjectStorageSettingsFromService(responseCfg)
+	} else {
+		cfg, err := h.getOpenAIChatImageObjectStorageSettings(ctx)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		openAIChatImageObjectStorage = cfg
+	}
+
+	openAIImageBackendModelMapping := defaultOpenAIImageBackendModelMappingSettingsDTO()
+	requestedOpenAIBackendModelMapping := req.OpenAIWebBackendModelMapping
+	if requestedOpenAIBackendModelMapping == nil {
+		requestedOpenAIBackendModelMapping = req.OpenAIImageBackendModelMapping
+	}
+	if requestedOpenAIBackendModelMapping != nil {
+		cfg := service.NormalizeOpenAIImageBackendModelMappingConfig(openAIImageBackendModelMappingServiceConfigFromDTO(*requestedOpenAIBackendModelMapping))
+		encoded, err := json.Marshal(cfg)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		additionalUpdates[service.SettingKeyOpenAIWebBackendModelMapping] = string(encoded)
+		openAIImageBackendModelMapping = openAIImageBackendModelMappingSettingsFromService(cfg)
+	} else {
+		cfg, err := h.getOpenAIImageBackendModelMappingSettings(ctx)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		openAIImageBackendModelMapping = cfg
+	}
+
+	openAIImageBackendConfig := defaultOpenAIImageBackendConfigSettingsDTO()
+	currentOpenAIImageBackendConfig, err := h.settingService.GetOpenAIWebBackendConfig(ctx)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	requestedOpenAIBackendConfig := req.OpenAIWebBackendConfig
+	if requestedOpenAIBackendConfig == nil {
+		requestedOpenAIBackendConfig = req.OpenAIImageBackendConfig
+	}
+	if requestedOpenAIBackendConfig != nil {
+		cfg := mergeOpenAIImageBackendConfigPatch(currentOpenAIImageBackendConfig, *requestedOpenAIBackendConfig)
+		if err := service.ValidateOpenAIImageBackendTimezone(cfg.Timezone); err != nil {
+			response.BadRequest(c, err.Error())
+			return
+		}
+		encoded, err := service.MarshalOpenAIImageBackendConfig(cfg)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		additionalUpdates[service.SettingKeyOpenAIWebBackendConfig] = encoded
+		openAIImageBackendConfig = openAIImageBackendConfigSettingsFromService(cfg)
+	} else {
+		openAIImageBackendConfig = openAIImageBackendConfigSettingsFromService(currentOpenAIImageBackendConfig)
+	}
+
+	openAIImageResponsesModelMapping := defaultOpenAIImageResponsesModelMappingSettingsDTO()
+	if req.OpenAIImageResponsesModelMapping != nil {
+		cfg := service.NormalizeOpenAIImageResponsesModelMappingConfig(openAIImageResponsesModelMappingServiceConfigFromDTO(*req.OpenAIImageResponsesModelMapping))
+		encoded, err := json.Marshal(cfg)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		additionalUpdates[service.SettingKeyOpenAIImageResponsesModelMappingConfig] = string(encoded)
+		openAIImageResponsesModelMapping = openAIImageResponsesModelMappingSettingsFromService(cfg)
+	} else {
+		cfg, err := h.getOpenAIImageResponsesModelMappingSettings(ctx)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		openAIImageResponsesModelMapping = cfg
+	}
+
+	previousSettings, err := h.settingService.GetAllSettings(ctx)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if previousSettings == nil {
+		previousSettings = &service.SystemSettings{}
+	}
+	if req.OpenAIExcelToolTransport.Config == nil {
+		if err := adminOpenAIExcelToolTransportConfig(previousSettings).Validate(); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
+	if req.OpenAIExcelJSONRawFields.Config == nil {
+		if err := adminOpenAIExcelJSONRawFieldsConfig(previousSettings).Validate(); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
+	updatedSettings := *previousSettings
+	applyAdminOpenAISettingsUpdate(&updatedSettings, previousSettings, req)
+	if err := (service.OpenAISessionSchedulingSettings{
+		Mode:           updatedSettings.OpenAISchedulingMode,
+		CapacityRatio:  updatedSettings.OpenAIStickySessionCapacityRatio,
+		TTLSeconds:     updatedSettings.OpenAIStickySessionTTLSeconds,
+		RenewalSeconds: updatedSettings.OpenAIStickySessionRenewalSeconds,
+	}).Validate(); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+
+	if err := h.settingService.UpdateOpenAISettingsWithAdditionalUpdates(ctx, &updatedSettings, additionalUpdates); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	excel := h.settingService.GetOpenAIExcelSettings(ctx)
+	protocolRepairEnabled := excel.ProtocolRepairEnabled
+	toolTransport := excel.ToolTransport.Clone()
+	updatedSettings.OpenAIExcelToolTransport = &toolTransport
+	updatedSettings.OpenAIExcelToolTransportSet = false
+	jsonRawFields := excel.JSONRawFields.Clone()
+	updatedSettings.OpenAIExcelJSONRawFields = &jsonRawFields
+	updatedSettings.OpenAIExcelJSONRawFieldsSet = false
+	toolFilter := excel.ToolFilter.Clone()
+	updatedSettings.OpenAIExcelToolFilter = &toolFilter
+	updatedSettings.OpenAIExcelToolFilterSet = false
+	updatedSettings.OpenAIExcelProtocolRepairEnabled = &protocolRepairEnabled
+	updatedSettings.OpenAIExcelFastBillingEnabled = excel.FastBillingEnabled
+	updatedSettings.OpenAIExcelFastBillingModels = excel.FastBillingModels
+	updatedSettings.OpenAIExcelFreeModels = excel.FreeModels
+	updatedSettings.OpenAIExcelPaidModels = excel.PaidModels
+	updatedSettings.OpenAIExcelContextCompactThreshold = excel.ContextCompactThreshold
+	updatedSettings.OpenAIExcelRetryIntervals = excel.RetryIntervals
+	updatedSettings.OpenAIExcelRetryStatusCodes = excel.RetryStatusCodes
+	updatedSettings.OpenAIExcelRetrySSEErrorCodes = excel.RetrySSEErrorCodes
+	updatedSettings.OpenAIExcelTempUnschedulableRules = cloneAdminOpenAIExcelTempUnschedulableRules(excel.TempUnschedulableRules)
+	h.auditOpenAISettingsUpdate(c, previousSettings, &updatedSettings)
+
+	payload := buildOpenAISettingsDTO(&updatedSettings)
+	payload.OpenAIResponsesDeveloperPrefixModels = h.settingService.GetOpenAIResponsesDeveloperPrefixModels(ctx)
+	payload.OpenAIChatImageObjectStorage = openAIChatImageObjectStorage
+	payload.OpenAIWebBackendModelMapping = openAIImageBackendModelMapping
+	payload.OpenAIWebBackendConfig = openAIImageBackendConfig
+	payload.OpenAIImageBackendModelMapping = openAIImageBackendModelMapping
+	payload.OpenAIImageBackendConfig = openAIImageBackendConfig
+	payload.OpenAIImageResponsesModelMapping = openAIImageResponsesModelMapping
+	applyOpenAIModelListSettingsToDTO(&payload, openAIModelLists)
+	response.Success(c, payload)
+}
+
+func (h *SettingHandler) auditOpenAISettingsUpdate(c *gin.Context, before *service.SystemSettings, after *service.SystemSettings) {
+	if before == nil || after == nil {
+		return
+	}
+	changed := appendAdminOpenAIDiff(nil, before, after)
+	if len(changed) == 0 {
+		return
+	}
+	subject, _ := middleware.GetAuthSubjectFromContext(c)
+	role, _ := middleware.GetUserRoleFromContext(c)
+	slog.Info("settings updated",
+		"audit", true,
+		"user_id", subject.UserID,
+		"role", role,
+		"changed", changed,
+	)
+}
+
+func applyAdminOpenAISettingsUpdate(target *service.SystemSettings, previous *service.SystemSettings, req UpdateOpenAISettingsRequest) {
+	if target == nil {
+		return
+	}
+	if previous == nil {
+		previous = &service.SystemSettings{}
+	}
+
+	target.EnableOpenAIStreamRectifier = resolveBoolSetting(req.EnableOpenAIStreamRectifier, previous.EnableOpenAIStreamRectifier)
+	target.EnableOpenAIStreamResponseHeaderRectifier = resolveBoolSetting(req.EnableOpenAIStreamResponseHeaderRectifier, previous.EnableOpenAIStreamResponseHeaderRectifier)
+	target.EnableOpenAIStreamFirstTokenRectifier = resolveBoolSetting(req.EnableOpenAIStreamFirstTokenRectifier, previous.EnableOpenAIStreamFirstTokenRectifier)
+	target.EnableOpenAIStreamRectifierAdaptive = resolveBoolSetting(req.EnableOpenAIStreamRectifierAdaptive, previous.EnableOpenAIStreamRectifierAdaptive)
+	if req.OpenAIStreamRectifierAdaptive != nil {
+		target.OpenAIStreamRectifierAdaptiveSettings = service.NormalizeOpenAIStreamRectifierAdaptiveSettings(openAIStreamRectifierAdaptiveSettingsToService(*req.OpenAIStreamRectifierAdaptive))
+	} else {
+		target.OpenAIStreamRectifierAdaptiveSettings = service.NormalizeOpenAIStreamRectifierAdaptiveSettings(previous.OpenAIStreamRectifierAdaptiveSettings)
+	}
+	if req.OpenAIStreamResponseHeaderRectifierTimeouts != nil {
+		target.OpenAIStreamResponseHeaderRectifierTimeouts = append([]int(nil), (*req.OpenAIStreamResponseHeaderRectifierTimeouts)...)
+	} else {
+		target.OpenAIStreamResponseHeaderRectifierTimeouts = append([]int(nil), previous.OpenAIStreamResponseHeaderRectifierTimeouts...)
+	}
+	if req.OpenAIStreamFirstTokenRectifierTimeouts != nil {
+		target.OpenAIStreamFirstTokenRectifierTimeouts = append([]int(nil), (*req.OpenAIStreamFirstTokenRectifierTimeouts)...)
+	} else {
+		target.OpenAIStreamFirstTokenRectifierTimeouts = append([]int(nil), previous.OpenAIStreamFirstTokenRectifierTimeouts...)
+	}
+	target.OpenAIIntelligenceDetection = previous.OpenAIIntelligenceDetection.Clone()
+	if req.OpenAIIntelligenceDetection != nil {
+		target.OpenAIIntelligenceDetection = req.OpenAIIntelligenceDetection.Clone()
+	}
+	target.OpenAIModelRouterBlock = previous.OpenAIModelRouterBlock.Clone()
+	if req.OpenAIModelRouterBlock.Config != nil {
+		target.OpenAIModelRouterBlock = req.OpenAIModelRouterBlock.Config.Clone()
+	}
+	target.OpenAIHideGroupNameInErrors = previous.OpenAIHideGroupNameInErrors
+	if req.OpenAIHideGroupNameInErrors != nil {
+		target.OpenAIHideGroupNameInErrors = *req.OpenAIHideGroupNameInErrors
+	}
+	target.OpenAIUsageProbeMethod = previous.OpenAIUsageProbeMethod
+	if req.OpenAIUsageProbeMethod != nil {
+		target.OpenAIUsageProbeMethod = service.NormalizeOpenAIUsageProbeMethod(*req.OpenAIUsageProbeMethod)
+	}
+	applyAdminOpenAIExcelToolTransportUpdate(target, previous, req.OpenAIExcelToolTransport)
+	applyAdminOpenAIExcelJSONRawFieldsUpdate(target, previous, req.OpenAIExcelJSONRawFields)
+	applyAdminOpenAIExcelToolFilterUpdate(target, previous, req.OpenAIExcelToolFilter)
+	applyAdminOpenAIExcelModelSettingsUpdate(target, previous, req.OpenAIExcelFreeModels, req.OpenAIExcelPaidModels, req.OpenAIExcelContextCompactThreshold, req.OpenAIExcelFastBillingEnabled, req.OpenAIExcelFastBillingModels)
+	applyAdminOpenAIExcelSettingsUpdate(target, previous, req.OpenAIExcelRetryIntervals, req.OpenAIExcelRetryStatusCodes, req.OpenAIExcelRetrySSEErrorCodes, req.OpenAIExcelBlankDeltaThreshold, req.OpenAIExcelBlankDeltaAction, req.OpenAIExcelTempUnschedulableRules, req.OpenAIExcelProtocolRepairEnabled)
+	target.OpenAIImageStreamKeepaliveEnabled = resolveBoolSetting(req.OpenAIImageStreamKeepaliveEnabled, previous.OpenAIImageStreamKeepaliveEnabled)
+	target.OpenAIImageStreamKeepaliveIntervalSeconds = service.NormalizeOpenAIImageStreamKeepaliveIntervalSeconds(resolveIntSetting(req.OpenAIImageStreamKeepaliveIntervalSeconds, previous.OpenAIImageStreamKeepaliveIntervalSeconds))
+	target.OpenAILoginImageRequestCooldownSeconds = service.NormalizeOpenAILoginImageRequestCooldownSeconds(resolveIntSetting(req.OpenAILoginImageRequestCooldownSeconds, previous.OpenAILoginImageRequestCooldownSeconds))
+	target.OpenAISubscriptionPriorityResetEnabled = previous.OpenAISubscriptionPriorityResetEnabled
+	if req.OpenAISubscriptionPriorityResetEnabled != nil {
+		target.OpenAISubscriptionPriorityResetEnabled = *req.OpenAISubscriptionPriorityResetEnabled
+	}
+	target.OpenAISubscriptionPriorityExpiryEnabled = previous.OpenAISubscriptionPriorityExpiryEnabled
+	if req.OpenAISubscriptionPriorityExpiryEnabled != nil {
+		target.OpenAISubscriptionPriorityExpiryEnabled = *req.OpenAISubscriptionPriorityExpiryEnabled
+	}
+	target.OpenAISchedulingMode = previous.OpenAISchedulingMode
+	if req.OpenAISchedulingMode != nil {
+		target.OpenAISchedulingMode = *req.OpenAISchedulingMode
+	}
+	target.OpenAIStickySessionCapacityRatio = previous.OpenAIStickySessionCapacityRatio
+	if req.OpenAIStickySessionCapacityRatio != nil {
+		target.OpenAIStickySessionCapacityRatio = *req.OpenAIStickySessionCapacityRatio
+	}
+	target.OpenAIStickySessionTTLSeconds = previous.OpenAIStickySessionTTLSeconds
+	if req.OpenAIStickySessionTTLSeconds != nil {
+		target.OpenAIStickySessionTTLSeconds = *req.OpenAIStickySessionTTLSeconds
+	}
+	target.OpenAIStickySessionRenewalSeconds = previous.OpenAIStickySessionRenewalSeconds
+	if req.OpenAIStickySessionRenewalSeconds != nil {
+		target.OpenAIStickySessionRenewalSeconds = *req.OpenAIStickySessionRenewalSeconds
+	}
+	target.OpenAIStickySessionNoSlotAction = previous.OpenAIStickySessionNoSlotAction
+	if req.OpenAIStickySessionNoSlotAction != nil {
+		target.OpenAIStickySessionNoSlotAction = service.NormalizeOpenAIStickySessionNoSlotAction(*req.OpenAIStickySessionNoSlotAction)
+	} else {
+		target.OpenAIStickySessionNoSlotAction = service.NormalizeOpenAIStickySessionNoSlotAction(target.OpenAIStickySessionNoSlotAction)
+	}
+
+	warmPoolDefaults := adminOpenAIWarmPoolSettingsFromSystemSettings(previous)
+	warmPoolSettings := sanitizeAdminOpenAIWarmPoolSettings(service.OpenAIWarmPoolSettings{
+		Enabled:                      resolveBoolSetting(req.OpenAIWarmPoolEnabled, warmPoolDefaults.Enabled),
+		BucketTargetSize:             resolveIntSetting(req.OpenAIWarmPoolBucketTargetSize, warmPoolDefaults.BucketTargetSize),
+		BucketRefillBelow:            resolveIntSetting(req.OpenAIWarmPoolBucketRefillBelow, warmPoolDefaults.BucketRefillBelow),
+		BucketSyncFillMin:            resolveIntSetting(req.OpenAIWarmPoolBucketSyncFillMin, warmPoolDefaults.BucketSyncFillMin),
+		BucketEntryTTLSeconds:        resolveIntSetting(req.OpenAIWarmPoolBucketEntryTTLSeconds, warmPoolDefaults.BucketEntryTTLSeconds),
+		BucketRefillCooldownSeconds:  resolveIntSetting(req.OpenAIWarmPoolBucketRefillCooldownSeconds, warmPoolDefaults.BucketRefillCooldownSeconds),
+		BucketRefillIntervalSeconds:  resolveIntSetting(req.OpenAIWarmPoolBucketRefillIntervalSeconds, warmPoolDefaults.BucketRefillIntervalSeconds),
+		GlobalTargetSize:             resolveIntSetting(req.OpenAIWarmPoolGlobalTargetSize, warmPoolDefaults.GlobalTargetSize),
+		GlobalRefillBelow:            resolveIntSetting(req.OpenAIWarmPoolGlobalRefillBelow, warmPoolDefaults.GlobalRefillBelow),
+		GlobalEntryTTLSeconds:        resolveIntSetting(req.OpenAIWarmPoolGlobalEntryTTLSeconds, warmPoolDefaults.GlobalEntryTTLSeconds),
+		GlobalRefillCooldownSeconds:  resolveIntSetting(req.OpenAIWarmPoolGlobalRefillCooldownSeconds, warmPoolDefaults.GlobalRefillCooldownSeconds),
+		GlobalRefillIntervalSeconds:  resolveIntSetting(req.OpenAIWarmPoolGlobalRefillIntervalSeconds, warmPoolDefaults.GlobalRefillIntervalSeconds),
+		NetworkErrorPoolSize:         resolveIntSetting(req.OpenAIWarmPoolNetworkErrorPoolSize, warmPoolDefaults.NetworkErrorPoolSize),
+		NetworkErrorEntryTTLSeconds:  resolveIntSetting(req.OpenAIWarmPoolNetworkErrorEntryTTLSeconds, warmPoolDefaults.NetworkErrorEntryTTLSeconds),
+		ProbeMaxCandidates:           resolveIntSetting(req.OpenAIWarmPoolProbeMaxCandidates, warmPoolDefaults.ProbeMaxCandidates),
+		ProbeConcurrency:             resolveIntSetting(req.OpenAIWarmPoolProbeConcurrency, warmPoolDefaults.ProbeConcurrency),
+		ProbeTimeoutSeconds:          resolveIntSetting(req.OpenAIWarmPoolProbeTimeoutSeconds, warmPoolDefaults.ProbeTimeoutSeconds),
+		ProbeFailureCooldownSeconds:  resolveIntSetting(req.OpenAIWarmPoolProbeFailureCooldownSeconds, warmPoolDefaults.ProbeFailureCooldownSeconds),
+		StartupGroupIDs:              resolveInt64SliceSetting(req.OpenAIWarmPoolStartupGroupIDs, warmPoolDefaults.StartupGroupIDs),
+		ReleaseInactiveStartupGroups: resolveBoolSetting(req.OpenAIWarmPoolReleaseInactiveStartupGroups, warmPoolDefaults.ReleaseInactiveStartupGroups),
+	}, warmPoolDefaults)
+
+	target.OpenAIWarmPoolEnabled = warmPoolSettings.Enabled
+	target.OpenAIWarmPoolBucketTargetSize = warmPoolSettings.BucketTargetSize
+	target.OpenAIWarmPoolBucketRefillBelow = warmPoolSettings.BucketRefillBelow
+	target.OpenAIWarmPoolBucketSyncFillMin = warmPoolSettings.BucketSyncFillMin
+	target.OpenAIWarmPoolBucketEntryTTLSeconds = warmPoolSettings.BucketEntryTTLSeconds
+	target.OpenAIWarmPoolBucketRefillCooldownSeconds = warmPoolSettings.BucketRefillCooldownSeconds
+	target.OpenAIWarmPoolBucketRefillIntervalSeconds = warmPoolSettings.BucketRefillIntervalSeconds
+	target.OpenAIWarmPoolGlobalTargetSize = warmPoolSettings.GlobalTargetSize
+	target.OpenAIWarmPoolGlobalRefillBelow = warmPoolSettings.GlobalRefillBelow
+	target.OpenAIWarmPoolGlobalEntryTTLSeconds = warmPoolSettings.GlobalEntryTTLSeconds
+	target.OpenAIWarmPoolGlobalRefillCooldownSeconds = warmPoolSettings.GlobalRefillCooldownSeconds
+	target.OpenAIWarmPoolGlobalRefillIntervalSeconds = warmPoolSettings.GlobalRefillIntervalSeconds
+	target.OpenAIWarmPoolNetworkErrorPoolSize = warmPoolSettings.NetworkErrorPoolSize
+	target.OpenAIWarmPoolNetworkErrorEntryTTLSeconds = warmPoolSettings.NetworkErrorEntryTTLSeconds
+	target.OpenAIWarmPoolProbeMaxCandidates = warmPoolSettings.ProbeMaxCandidates
+	target.OpenAIWarmPoolProbeConcurrency = warmPoolSettings.ProbeConcurrency
+	target.OpenAIWarmPoolProbeTimeoutSeconds = warmPoolSettings.ProbeTimeoutSeconds
+	target.OpenAIWarmPoolProbeFailureCooldownSeconds = warmPoolSettings.ProbeFailureCooldownSeconds
+	target.OpenAIWarmPoolStartupGroupIDs = warmPoolSettings.StartupGroupIDs
+	target.OpenAIWarmPoolReleaseInactiveStartupGroups = warmPoolSettings.ReleaseInactiveStartupGroups
+}
+
+func appendAdminOpenAIDiff(changed []string, before *service.SystemSettings, after *service.SystemSettings) []string {
+	if before == nil || after == nil {
+		return changed
+	}
+	if !reflect.DeepEqual(before.OpenAIIntelligenceDetection, after.OpenAIIntelligenceDetection) {
+		changed = append(changed, "openai_intelligence_detection")
+	}
+	if before.EnableOpenAIStreamRectifier != after.EnableOpenAIStreamRectifier {
+		changed = append(changed, "enable_openai_stream_rectifier")
+	}
+	if before.EnableOpenAIStreamResponseHeaderRectifier != after.EnableOpenAIStreamResponseHeaderRectifier {
+		changed = append(changed, "enable_openai_stream_response_header_rectifier")
+	}
+	if before.EnableOpenAIStreamFirstTokenRectifier != after.EnableOpenAIStreamFirstTokenRectifier {
+		changed = append(changed, "enable_openai_stream_first_token_rectifier")
+	}
+	if before.EnableOpenAIStreamRectifierAdaptive != after.EnableOpenAIStreamRectifierAdaptive {
+		changed = append(changed, "enable_openai_stream_rectifier_adaptive")
+	}
+	if service.NormalizeOpenAIStreamRectifierAdaptiveSettings(before.OpenAIStreamRectifierAdaptiveSettings) != service.NormalizeOpenAIStreamRectifierAdaptiveSettings(after.OpenAIStreamRectifierAdaptiveSettings) {
+		changed = append(changed, "openai_stream_rectifier_adaptive")
+	}
+	if !slices.Equal(before.OpenAIStreamResponseHeaderRectifierTimeouts, after.OpenAIStreamResponseHeaderRectifierTimeouts) {
+		changed = append(changed, "openai_stream_response_header_rectifier_timeouts")
+	}
+	if !slices.Equal(before.OpenAIStreamFirstTokenRectifierTimeouts, after.OpenAIStreamFirstTokenRectifierTimeouts) {
+		changed = append(changed, "openai_stream_first_token_rectifier_timeouts")
+	}
+	if before.OpenAIUsageProbeMethod != after.OpenAIUsageProbeMethod {
+		changed = append(changed, "openai_usage_probe_method")
+	}
+	if !slices.Equal(before.OpenAIExcelFreeModels, after.OpenAIExcelFreeModels) {
+		changed = append(changed, service.SettingKeyOpenAIExcelFreeModels)
+	}
+	if !slices.Equal(before.OpenAIExcelPaidModels, after.OpenAIExcelPaidModels) {
+		changed = append(changed, service.SettingKeyOpenAIExcelPaidModels)
+	}
+	changed = appendAdminOpenAIExcelToolTransportDiff(changed, before, after)
+	changed = appendAdminOpenAIExcelJSONRawFieldsDiff(changed, before, after)
+	changed = appendAdminOpenAIExcelToolFilterDiff(changed, before, after)
+	if resolveBoolSetting(before.OpenAIExcelProtocolRepairEnabled, false) != resolveBoolSetting(after.OpenAIExcelProtocolRepairEnabled, false) {
+		changed = append(changed, service.SettingKeyOpenAIExcelProtocolRepairEnabled)
+	}
+	if before.OpenAIExcelFastBillingEnabled != after.OpenAIExcelFastBillingEnabled {
+		changed = append(changed, service.SettingKeyOpenAIExcelFastBillingEnabled)
+	}
+	if !slices.Equal(before.OpenAIExcelFastBillingModels, after.OpenAIExcelFastBillingModels) {
+		changed = append(changed, service.SettingKeyOpenAIExcelFastBillingModels)
+	}
+	if before.OpenAIExcelContextCompactThreshold != after.OpenAIExcelContextCompactThreshold {
+		changed = append(changed, service.SettingKeyOpenAIExcelContextCompactThreshold)
+	}
+	if !slices.Equal(before.OpenAIExcelRetryIntervals, after.OpenAIExcelRetryIntervals) {
+		changed = append(changed, service.SettingKeyOpenAIExcelRetryIntervals)
+	}
+	if !slices.Equal(before.OpenAIExcelRetryStatusCodes, after.OpenAIExcelRetryStatusCodes) {
+		changed = append(changed, service.SettingKeyOpenAIExcelRetryStatusCodes)
+	}
+	if !slices.Equal(before.OpenAIExcelRetrySSEErrorCodes, after.OpenAIExcelRetrySSEErrorCodes) {
+		changed = append(changed, service.SettingKeyOpenAIExcelRetrySSEErrorCodes)
+	}
+	if !equalAdminOpenAIExcelTempUnschedulableRules(before.OpenAIExcelTempUnschedulableRules, after.OpenAIExcelTempUnschedulableRules) {
+		changed = append(changed, service.SettingKeyOpenAIExcelTempUnschedulableRules)
+	}
+	if before.OpenAIExcelBlankDeltaThreshold != after.OpenAIExcelBlankDeltaThreshold {
+		changed = append(changed, service.SettingKeyOpenAIExcelBlankDeltaThreshold)
+	}
+	if before.OpenAIExcelBlankDeltaAction != after.OpenAIExcelBlankDeltaAction {
+		changed = append(changed, service.SettingKeyOpenAIExcelBlankDeltaAction)
+	}
+	if before.OpenAIImageStreamKeepaliveEnabled != after.OpenAIImageStreamKeepaliveEnabled {
+		changed = append(changed, "openai_image_stream_keepalive_enabled")
+	}
+	if before.OpenAIImageStreamKeepaliveIntervalSeconds != after.OpenAIImageStreamKeepaliveIntervalSeconds {
+		changed = append(changed, "openai_image_stream_keepalive_interval_seconds")
+	}
+	if before.OpenAILoginImageRequestCooldownSeconds != after.OpenAILoginImageRequestCooldownSeconds {
+		changed = append(changed, "openai_login_image_request_cooldown_seconds")
+	}
+	if before.OpenAIStickySessionNoSlotAction != after.OpenAIStickySessionNoSlotAction {
+		changed = append(changed, "openai_sticky_session_no_slot_action")
+	}
+	if before.OpenAIWarmPoolEnabled != after.OpenAIWarmPoolEnabled {
+		changed = append(changed, "openai_warm_pool_enabled")
+	}
+	if before.OpenAIWarmPoolBucketTargetSize != after.OpenAIWarmPoolBucketTargetSize {
+		changed = append(changed, "openai_warm_pool_bucket_target_size")
+	}
+	if before.OpenAIWarmPoolBucketRefillBelow != after.OpenAIWarmPoolBucketRefillBelow {
+		changed = append(changed, "openai_warm_pool_bucket_refill_below")
+	}
+	if before.OpenAIWarmPoolBucketSyncFillMin != after.OpenAIWarmPoolBucketSyncFillMin {
+		changed = append(changed, "openai_warm_pool_bucket_sync_fill_min")
+	}
+	if before.OpenAIWarmPoolBucketEntryTTLSeconds != after.OpenAIWarmPoolBucketEntryTTLSeconds {
+		changed = append(changed, "openai_warm_pool_bucket_entry_ttl_seconds")
+	}
+	if before.OpenAIWarmPoolBucketRefillCooldownSeconds != after.OpenAIWarmPoolBucketRefillCooldownSeconds {
+		changed = append(changed, "openai_warm_pool_bucket_refill_cooldown_seconds")
+	}
+	if before.OpenAIWarmPoolBucketRefillIntervalSeconds != after.OpenAIWarmPoolBucketRefillIntervalSeconds {
+		changed = append(changed, "openai_warm_pool_bucket_refill_interval_seconds")
+	}
+	if before.OpenAIWarmPoolGlobalTargetSize != after.OpenAIWarmPoolGlobalTargetSize {
+		changed = append(changed, "openai_warm_pool_global_target_size")
+	}
+	if before.OpenAIWarmPoolGlobalRefillBelow != after.OpenAIWarmPoolGlobalRefillBelow {
+		changed = append(changed, "openai_warm_pool_global_refill_below")
+	}
+	if before.OpenAIWarmPoolGlobalEntryTTLSeconds != after.OpenAIWarmPoolGlobalEntryTTLSeconds {
+		changed = append(changed, "openai_warm_pool_global_entry_ttl_seconds")
+	}
+	if before.OpenAIWarmPoolGlobalRefillCooldownSeconds != after.OpenAIWarmPoolGlobalRefillCooldownSeconds {
+		changed = append(changed, "openai_warm_pool_global_refill_cooldown_seconds")
+	}
+	if before.OpenAIWarmPoolGlobalRefillIntervalSeconds != after.OpenAIWarmPoolGlobalRefillIntervalSeconds {
+		changed = append(changed, "openai_warm_pool_global_refill_interval_seconds")
+	}
+	if before.OpenAIWarmPoolNetworkErrorPoolSize != after.OpenAIWarmPoolNetworkErrorPoolSize {
+		changed = append(changed, "openai_warm_pool_network_error_pool_size")
+	}
+	if before.OpenAIWarmPoolNetworkErrorEntryTTLSeconds != after.OpenAIWarmPoolNetworkErrorEntryTTLSeconds {
+		changed = append(changed, "openai_warm_pool_network_error_entry_ttl_seconds")
+	}
+	if before.OpenAIWarmPoolProbeMaxCandidates != after.OpenAIWarmPoolProbeMaxCandidates {
+		changed = append(changed, "openai_warm_pool_probe_max_candidates")
+	}
+	if before.OpenAIWarmPoolProbeConcurrency != after.OpenAIWarmPoolProbeConcurrency {
+		changed = append(changed, "openai_warm_pool_probe_concurrency")
+	}
+	if before.OpenAIWarmPoolProbeTimeoutSeconds != after.OpenAIWarmPoolProbeTimeoutSeconds {
+		changed = append(changed, "openai_warm_pool_probe_timeout_seconds")
+	}
+	if before.OpenAIWarmPoolProbeFailureCooldownSeconds != after.OpenAIWarmPoolProbeFailureCooldownSeconds {
+		changed = append(changed, "openai_warm_pool_probe_failure_cooldown_seconds")
+	}
+	if !slices.Equal(before.OpenAIWarmPoolStartupGroupIDs, after.OpenAIWarmPoolStartupGroupIDs) {
+		changed = append(changed, "openai_warm_pool_startup_group_ids")
+	}
+	if before.OpenAIWarmPoolReleaseInactiveStartupGroups != after.OpenAIWarmPoolReleaseInactiveStartupGroups {
+		changed = append(changed, "openai_warm_pool_release_inactive_startup_groups")
+	}
+	return changed
 }
 
 func openAIStreamRectifierAdaptiveSettingsFromService(settings service.OpenAIStreamRectifierAdaptiveSettings) dto.OpenAIStreamRectifierAdaptiveSettings {

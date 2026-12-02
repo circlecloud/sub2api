@@ -308,6 +308,11 @@ const supportsOpenAIImageTest = computed(() => {
 })
 
 const supportsImageTest = computed(() => supportsGeminiImageTest.value || supportsOpenAIImageTest.value)
+const { attachments, isReadingImage, imageFileInput, clearImageUpload, removeAttachment, onImageFileChange, attachmentRequest } = useAccountTestAttachments({
+  enabled: () => supportsImageTest.value,
+  onError: (key) => { errorMessage.value = t(key); status.value = 'error' }
+})
+watch([() => props.account?.id, () => props.show], clearImageUpload, { flush: 'sync' })
 
 const sortTestModels = (models: ClaudeModel[]) => {
   const priorityMap = new Map(prioritizedGeminiModels.map((id, index) => [id, index]))

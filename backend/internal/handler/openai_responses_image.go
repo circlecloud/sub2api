@@ -1036,6 +1036,25 @@ func copyOpenAIImageTerminalResponseHeaders(c *gin.Context, header http.Header) 
 	}
 }
 
+// handleOpenAIImageLocalError terminates local preparation failures before any
+// account scheduling or failover attribution. Cancellation has no response body.
+func (h *OpenAIGatewayHandler) handleOpenAIImageLocalError(c *gin.Context, err error, streamStarted bool) bool {
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	if message, ok := service.OpenAIImageSizeRequestErrorDetail(err); ok {
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+		h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", message, streamStarted)
+		return true
+	}
+	var localErr *service.OpenAIImagesTextRenderError
+	if !errors.As(err, &localErr) {
+		return false
+	}
+	h.handleStreamingAwareErrorWithCode(c, localErr.StatusCode, localErr.ErrorType, localErr.Code, localErr.Message, streamStarted, false)
+	return true
+}
+
 
 func resolveOpenAIImageUpstreamLabel(upstream service.OpenAIImageProtocol) string {
 	switch upstream {
