@@ -140,6 +140,11 @@ func OutputTokens(v int) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldEQ(FieldOutputTokens, v))
 }
 
+// ThinkingTokens applies equality check predicate on the "thinking_tokens" field. It's identical to ThinkingTokensEQ.
+func ThinkingTokens(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldThinkingTokens, v))
+}
+
 // CacheCreationTokens applies equality check predicate on the "cache_creation_tokens" field. It's identical to CacheCreationTokensEQ.
 func CacheCreationTokens(v int) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldEQ(FieldCacheCreationTokens, v))
@@ -1153,6 +1158,46 @@ func OutputTokensLT(v int) predicate.UsageLog {
 // OutputTokensLTE applies the LTE predicate on the "output_tokens" field.
 func OutputTokensLTE(v int) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldLTE(FieldOutputTokens, v))
+}
+
+// ThinkingTokensEQ applies the EQ predicate on the "thinking_tokens" field.
+func ThinkingTokensEQ(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldThinkingTokens, v))
+}
+
+// ThinkingTokensNEQ applies the NEQ predicate on the "thinking_tokens" field.
+func ThinkingTokensNEQ(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNEQ(FieldThinkingTokens, v))
+}
+
+// ThinkingTokensIn applies the In predicate on the "thinking_tokens" field.
+func ThinkingTokensIn(vs ...int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIn(FieldThinkingTokens, vs...))
+}
+
+// ThinkingTokensNotIn applies the NotIn predicate on the "thinking_tokens" field.
+func ThinkingTokensNotIn(vs ...int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotIn(FieldThinkingTokens, vs...))
+}
+
+// ThinkingTokensGT applies the GT predicate on the "thinking_tokens" field.
+func ThinkingTokensGT(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGT(FieldThinkingTokens, v))
+}
+
+// ThinkingTokensGTE applies the GTE predicate on the "thinking_tokens" field.
+func ThinkingTokensGTE(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGTE(FieldThinkingTokens, v))
+}
+
+// ThinkingTokensLT applies the LT predicate on the "thinking_tokens" field.
+func ThinkingTokensLT(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLT(FieldThinkingTokens, v))
+}
+
+// ThinkingTokensLTE applies the LTE predicate on the "thinking_tokens" field.
+func ThinkingTokensLTE(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLTE(FieldThinkingTokens, v))
 }
 
 // CacheCreationTokensEQ applies the EQ predicate on the "cache_creation_tokens" field.

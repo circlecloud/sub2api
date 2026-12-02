@@ -720,7 +720,18 @@ func TestBulkUpdateAccountsInvalidatesProbeSnapshotForIdentityCredentials(t *tes
 
 func TestBulkUpdateAccountsInvalidatesProbeSnapshotForProxyUpdate(t *testing.T) {
 	proxyID := int64(9)
-	baseRepo := &upstreamBillingProbeAccountRepo{}
+	oldProxyID := int64(7)
+	baseRepo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{
+		1: {
+			ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive,
+			Credentials: map[string]any{"api_key": "sk-test"},
+			ProxyID:     &oldProxyID,
+			Extra: map[string]any{
+				UpstreamBillingProbeEnabledExtraKey: true,
+				UpstreamBillingProbeExtraKey:        map[string]any{"status": "ok"},
+			},
+		},
+	}}
 	input := &BulkUpdateAccountsInput{
 		AccountIDs: []int64{1},
 		ProxyID:    &proxyID,

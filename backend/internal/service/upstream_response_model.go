@@ -281,7 +281,13 @@ func upstreamModelMismatch(sentModel, responseModel string) *bool {
 	return &mismatch
 }
 
-func upstreamModelsMatchForAudit(sentModel, responseModel string) bool {
+func upstreamModelsMatchForAudit(platform, sentModel, responseModel string) bool {
+	// Ignore channel prefixes only in the comparison copies used for auditing.
+	sentModel = strings.TrimSpace(sentModel[strings.LastIndex(sentModel, "/")+1:])
+	responseModel = strings.TrimSpace(responseModel[strings.LastIndex(responseModel, "/")+1:])
+	if sentModel == "" || responseModel == "" {
+		return false
+	}
 	if strings.EqualFold(sentModel, responseModel) {
 		return true
 	}

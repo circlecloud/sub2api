@@ -1,6 +1,191 @@
 package apicompat
 
-import "testing"
+import (
+	"encoding/base64"
+	"encoding/json"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func assertThinkingRoundTrip(t *testing.T, outputs []ResponsesOutput, want []AnthropicContentBlock) {
+	t.Helper()
+	if len(outputs) != len(want) {
+		t.Fatalf("output count = %d, want %d", len(outputs), len(want))
+	}
+	var roundTrip []ResponsesOutput
+	var expected []AnthropicContentBlock
+	for i, block := range want {
+		outputType := map[string]string{"text": "message", "thinking": "reasoning", "redacted_thinking": "reasoning", "tool_use": "function_call"}[block.Type]
+		if outputs[i].Type != outputType {
+			t.Fatalf("output %d type = %q, want %q", i, outputs[i].Type, outputType)
+		}
+		if block.Type == "tool_use" {
+			if outputs[i].Arguments != string(block.Input) || outputs[i].Name != block.Name {
+				t.Fatalf("tool output changed: %#v", outputs[i])
+			}
+			continue // Request-side pairing removes unanswered tool calls.
+		}
+		roundTrip = append(roundTrip, outputs[i])
+		expected = append(expected, block)
+	}
+	input, err := json.Marshal(roundTrip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, messages, err := convertResponsesInputToAnthropic("", input, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []AnthropicContentBlock
+	for _, message := range messages {
+		var blocks []AnthropicContentBlock
+		if err := json.Unmarshal(message.Content, &blocks); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, blocks...)
+	}
+	if !reflect.DeepEqual(got, expected) {
+		t.Fatalf("round trip blocks = %#v, want %#v", got, expected)
+	}
+}
+
+func TestAnthropicToResponses_Opus55ThinkingEnvelopeRoundTrip(t *testing.T) {
+	blocks := []AnthropicContentBlock{
+		{Type: "text", Text: "before"},
+		{Type: "thinking", Thinking: "  original\n思考  ", Signature: "signed"},
+		{Type: "text", Text: "between"},
+		{Type: "thinking", Signature: "empty-signed"},
+		{Type: "redacted_thinking", Data: "opaque-redacted"},
+		{Type: "tool_use", ID: "toolu_1", Name: "lookup", Input: json.RawMessage(`{}`)},
+		{Type: "text", Text: "after"},
+	}
+	out := AnthropicToResponsesResponse(&AnthropicResponse{Model: "claude-opus-5-5", Content: blocks})
+	if len(out.Output) != len(blocks) {
+		t.Fatalf("outputs = %d, want %d", len(out.Output), len(blocks))
+	}
+	for _, i := range []int{1, 3, 4} {
+		if !strings.HasPrefix(out.Output[i].EncryptedContent, anthropicThinkingEnvelopePrefix) {
+			t.Fatalf("output %d missing envelope", i)
+		}
+	}
+	assertThinkingRoundTrip(t, out.Output, blocks)
+	ordered := AnthropicToResponsesResponseWithOptions(&AnthropicResponse{Model: "claude-opus-5-5", Content: blocks}, AnthropicToResponsesResponseOptions{PreserveContentOrder: true})
+	assertThinkingRoundTrip(t, ordered.Output, blocks)
+}
+
+func TestAnthropicEventToResponses_Opus55ThinkingEnvelopeRoundTrip(t *testing.T) {
+	for _, enabledByMapping := range []bool{false, true} {
+		t.Run(map[bool]string{false: "upstream-model", true: "mapped-model"}[enabledByMapping], func(t *testing.T) {
+			state := NewAnthropicEventToResponsesState()
+			state.Model = "client-alias"
+			state.PreserveThinkingSignatures = enabledByMapping
+			model := "claude-opus-5-5"
+			if enabledByMapping {
+				model = "upstream-alias"
+			}
+			var done []ResponsesOutput
+			var final *ResponsesResponse
+			feed := func(evt AnthropicStreamEvent) {
+				for _, out := range AnthropicEventToResponsesEvents(&evt, state) {
+					if out.Type == "response.output_item.done" {
+						done = append(done, *out.Item)
+					}
+					if out.Type == "response.completed" {
+						final = out.Response
+					}
+					if strings.Contains(out.Delta, "signature-") {
+						t.Fatalf("signature exposed as visible delta: %q", out.Delta)
+					}
+				}
+			}
+			feed(AnthropicStreamEvent{Type: "message_start", Message: &AnthropicResponse{Model: model}})
+			want := []AnthropicContentBlock{
+				{Type: "text", Text: "before"},
+				{Type: "thinking", Thinking: "initial plus delta", Signature: "signature-start-part1-part2"},
+				{Type: "text", Text: "between"},
+				{Type: "redacted_thinking", Data: "redacted-data"},
+				{Type: "thinking", Signature: "signature-empty"},
+				{Type: "thinking", Thinking: "last", Signature: "signature-last"},
+				{Type: "tool_use", ID: "toolu_1", Name: "lookup", Input: json.RawMessage(`{}`)},
+				{Type: "text", Text: "after"},
+			}
+			for i, block := range want {
+				start := block
+				if block.Type == "text" {
+					start.Text = ""
+				}
+				if i == 1 {
+					start.Thinking = "initial"
+					start.Signature = "signature-start"
+				}
+				feed(AnthropicStreamEvent{Type: "content_block_start", Index: &i, ContentBlock: &start})
+				if block.Type == "text" {
+					feed(AnthropicStreamEvent{Type: "content_block_delta", Index: &i, Delta: &AnthropicDelta{Type: "text_delta", Text: block.Text}})
+				}
+				if i == 1 {
+					feed(AnthropicStreamEvent{Type: "content_block_delta", Index: &i, Delta: &AnthropicDelta{Type: "thinking_delta", Thinking: " plus delta"}})
+					for _, signature := range []string{"-part1", "-part2"} {
+						feed(AnthropicStreamEvent{Type: "content_block_delta", Index: &i, Delta: &AnthropicDelta{Type: "signature_delta", Signature: signature}})
+					}
+				}
+				feed(AnthropicStreamEvent{Type: "content_block_stop", Index: &i})
+			}
+			feed(AnthropicStreamEvent{Type: "message_stop"})
+			if final == nil || final.Model != "client-alias" || !reflect.DeepEqual(done, final.Output) {
+				t.Fatalf("done and completed output/model mismatch: %#v", final)
+			}
+			assertThinkingRoundTrip(t, final.Output, want)
+			if !reflect.DeepEqual(state.CurrentThinking, AnthropicContentBlock{}) {
+				t.Fatal("thinking state not cleared")
+			}
+		})
+	}
+}
+
+func TestAnthropicThinkingEnvelope_InvalidInput(t *testing.T) {
+	for _, payload := range []string{"%%%", base64.RawStdEncoding.EncodeToString([]byte(`{`)), base64.RawStdEncoding.EncodeToString([]byte(`{"type":"thinking"}`)), base64.RawStdEncoding.EncodeToString([]byte(`{"type":"redacted_thinking"}`)), base64.RawStdEncoding.EncodeToString([]byte(`{"type":"text","signature":"sig"}`))} {
+		input, _ := json.Marshal([]ResponsesOutput{{Type: "reasoning", EncryptedContent: anthropicThinkingEnvelopePrefix + payload}})
+		if _, _, err := convertResponsesInputToAnthropic("", input, true); err == nil {
+			t.Errorf("accepted invalid envelope %q", payload)
+		}
+		if _, _, err := convertResponsesInputToAnthropic("", input, false); err != nil {
+			t.Errorf("non-Opus input should ignore envelopes: %v", err)
+		}
+	}
+}
+
+func TestAnthropicToResponses_NonOpusThinkingAggregation(t *testing.T) {
+	blocks := []AnthropicContentBlock{{Type: "text", Text: "first"}, {Type: "thinking", Thinking: "summary", Signature: "secret"}, {Type: "redacted_thinking", Data: "hidden"}, {Type: "text", Text: "last"}}
+	resp := &AnthropicResponse{ID: "msg_default", Model: "claude-sonnet-4-5", Content: blocks}
+	out := AnthropicToResponsesResponse(resp)
+	if len(out.Output) != 2 || out.Output[0].Type != "reasoning" || out.Output[0].EncryptedContent != "" || len(out.Output[1].Content) != 2 {
+		t.Fatalf("non-Opus aggregation changed: %#v", out.Output)
+	}
+	if out.Output[1].Content[0].Text != "first" || out.Output[1].Content[1].Text != "last" {
+		t.Fatalf("non-Opus text parts changed: %#v", out.Output[1].Content)
+	}
+	zeroOptions := AnthropicToResponsesResponseWithOptions(resp, AnthropicToResponsesResponseOptions{})
+	zeroOptions.CreatedAt = out.CreatedAt
+	if len(zeroOptions.Output) != len(out.Output) {
+		t.Fatalf("zero options output count = %d, want %d", len(zeroOptions.Output), len(out.Output))
+	}
+	for i := range zeroOptions.Output {
+		zeroOptions.Output[i].ID = out.Output[i].ID
+	}
+	if !reflect.DeepEqual(zeroOptions, out) {
+		t.Fatalf("zero options response = %#v, want %#v", zeroOptions, out)
+	}
+	state := NewAnthropicEventToResponsesState()
+	AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "message_start", Message: &AnthropicResponse{Model: "claude-sonnet-4-5"}}, state)
+	AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "content_block_start", ContentBlock: &AnthropicContentBlock{Type: "thinking"}}, state)
+	AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "content_block_delta", Delta: &AnthropicDelta{Type: "thinking_delta", Thinking: "summary"}}, state)
+	AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "content_block_delta", Delta: &AnthropicDelta{Type: "signature_delta", Signature: "secret"}}, state)
+	AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "content_block_stop"}, state)
+	if len(state.Outputs) != 1 || state.Outputs[0].EncryptedContent != "" || state.Outputs[0].Summary[0].Text != "summary" {
+		t.Fatalf("non-Opus stream changed: %#v", state.Outputs)
+	}
+}
 
 // TestAnthropicEventToResponses_TextEmitsContentPart pins that a message text
 // stream emits response.content_part.added, and that it precedes the first

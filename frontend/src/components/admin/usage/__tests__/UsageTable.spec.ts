@@ -154,9 +154,12 @@ vi.mock('vue-i18n', async () => {
     'usage.latencyDetailTitle': '请求耗时详情',
     'usage.latencyDetailAuth': '认证',
     'usage.latencyDetailRouting': '路由',
+    'usage.latencyDetailRequestDuration': '请求时长',
     'usage.latencyDetailFirstByte': '首字节',
     'usage.latencyDetailFirstEvent': '首事件',
     'usage.latencyDetailResponse': '响应时长',
+    'usage.latencyOutputDuration': '输出时长',
+    'usage.latencyOutputRate': '输出速率',
     'usage.latencyDetailTotal': '耗时总计',
   }
   return {
@@ -380,6 +383,7 @@ describe('admin UsageTable request type, token cells and tooltip', () => {
     wrapper.unmount()
   })
 
+  const latencyLabels = ['认证', '路由', '请求时长', '首字节', '首事件', '响应时长', '输出时长', '耗时总计']
 
   it('shows ordered /responses request timings from the row and preserves the latency cell', async () => {
     const wrapper = mountLatencyRow({
@@ -388,7 +392,9 @@ describe('admin UsageTable request type, token cells and tooltip', () => {
       request_type: 'stream',
       auth_latency_ms: 3,
       routing_latency_ms: 17,
+      gateway_prepare_latency_ms: 999,
       first_byte_ms: 1420,
+      upstream_latency_ms: 2130,
       stream_first_event_ms: 81,
       first_token_ms: 1501,
       duration_ms: 4320,
@@ -404,8 +410,20 @@ describe('admin UsageTable request type, token cells and tooltip', () => {
     await wrapper.get('[data-testid="usage-latency-tooltip-trigger"]').trigger('mouseenter')
     expect(wrapper.get('[data-testid="usage-latency-tooltip-title"]').text()).toBe('请求耗时详情')
     const rows = wrapper.findAll('[data-testid="usage-latency-detail"]')
-    expect(rows.map(row => row.findAll('span')[1].text())).toEqual([
+    expect(rows.map(row => row.findAll('span')[0].text())).toEqual([
+      ...latencyLabels.slice(0, -1), '输出速率', latencyLabels.at(-1),
     ])
+    expect(rows.map(row => row.findAll('span')[1].text())).toEqual([
+      '3ms', '17ms', '710ms', '1.42s', '81ms', '2.90s', '2.82s', '35.47 t/s', '4.32s',
+    ])
+    expect(rows[8].classes()).toContain('font-semibold')
+    const tooltip = wrapper.get('[data-testid="usage-latency-tooltip"]')
+    expect(tooltip.classes()).toEqual(expect.arrayContaining([
+      'w-max', 'max-w-[calc(100vw-1rem)]', 'whitespace-normal',
+      'sm:whitespace-nowrap', '[&_span]:whitespace-nowrap', 'px-3', 'py-2.5',
+    ]))
+    expect(wrapper.get('[data-testid="usage-latency-details"]').classes()).toContain('min-w-0')
+    expect(rows[2].classes()).toContain('gap-2')
     await wrapper.get('[data-testid="usage-latency-tooltip-trigger"]').trigger('mouseleave')
     expect(wrapper.find('[data-testid="usage-latency-tooltip-title"]').exists()).toBe(false)
     wrapper.unmount()
@@ -427,8 +445,44 @@ describe('admin UsageTable request type, token cells and tooltip', () => {
     })
     await wrapper.get('[data-testid="usage-latency-tooltip-trigger"]').trigger('mouseenter')
     const rows = wrapper.findAll('[data-testid="usage-latency-detail"]')
+    expect(rows).toHaveLength(expectedRowCount)
+    if (value === 0) {
+      expect(rows.map(row => row.findAll('span')[0].text())).toEqual(latencyLabels)
+      expect(rows.map(row => row.findAll('span')[1].text())).toEqual(Array(8).fill('0ms'))
+    }
+    expect(wrapper.get('[data-testid="usage-latency-tooltip"]').text()).not.toContain('—')
     expect(wrapper.find('[data-testid="output-tps"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Output TPS')
+    wrapper.unmount()
+  })
+
+  it('shows output duration and output rate in the tooltip only', async () => {
+    const wrapper = mountLatencyRow({
+      duration_ms: 4320,
+      first_token_ms: 1500,
+      first_byte_ms: 1420,
+      stream_first_event_ms: 80,
+      output_tokens: 1234,
+    })
+    expect(wrapper.find('[data-testid="usage-output-rate"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="usage-latency-tooltip-trigger"]').trigger('mouseenter')
+    expect(wrapper.get('[data-latency-key="output-duration"]').findAll('span')[1].text()).toBe('2.82s')
+    expect(wrapper.get('[data-latency-key="output-rate"]').findAll('span')[1].text()).toBe('437.59 t/s')
+    wrapper.unmount()
+  })
+
+  it('keeps the outer output TPS consistent with the tooltip output rate', async () => {
+    const wrapper = mountLatencyRow({
+      request_type: 'stream', image_count: 0, billing_mode: 'token',
+      duration_ms: 27_160, first_token_ms: 5_360, output_tokens: 585,
+    })
+    const outerRate = wrapper.get('[data-testid="output-tps"]').text()
+    expect(outerRate).toBe('26.8 t/s')
+    await wrapper.get('[data-testid="usage-latency-tooltip-trigger"]').trigger('mouseenter')
+    expect(wrapper.get('[data-latency-key="output-duration"]').findAll('span')[1].text()).toBe('21.80s')
+    const tooltipRate = wrapper.get('[data-latency-key="output-rate"]').findAll('span')[1].text()
+    expect(tooltipRate).toBe('26.83 t/s')
+    expect(`${Number.parseFloat(tooltipRate).toFixed(1)} t/s`).toBe(outerRate)
     wrapper.unmount()
   })
 
@@ -606,8 +660,26 @@ describe('admin UsageTable request type, token cells and tooltip', () => {
     })
     expect(wrapper.get('[data-testid="output-tps"]').text()).toBe('111.1 t/s')
     await wrapper.get('[data-testid="usage-latency-tooltip-trigger"]').trigger('mouseenter')
+    expect(wrapper.get('[data-latency-key="output-rate"]').findAll('span')[1].text()).toBe('111.11 t/s')
+    wrapper.unmount()
+  })
+
+  it.each([
+    { name: 'missing output tokens', output_tokens: undefined },
+    { name: 'null output tokens', output_tokens: null },
+    { name: 'zero output tokens', output_tokens: 0 },
+    { name: 'negative output tokens', output_tokens: -1 },
+    { name: 'NaN output tokens', output_tokens: NaN },
+    { name: 'infinite output tokens', output_tokens: Infinity },
+    { name: 'empty output tokens', output_tokens: '' },
+    { name: 'invalid output tokens', output_tokens: 'invalid' },
+    { name: 'overflowing output rate', output_tokens: Number.MAX_VALUE, duration_ms: 101 },
+  ])('hides output rate for $name while retaining valid output duration', async (values) => {
+    const wrapper = mountLatencyRow({ duration_ms: 1000, first_token_ms: 100, ...values })
+    await wrapper.get('[data-testid="usage-latency-tooltip-trigger"]').trigger('mouseenter')
     expect(wrapper.find('[data-latency-key="output-duration"]').exists()).toBe(true)
     expect(wrapper.find('[data-latency-key="output-rate"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="usage-output-rate"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -622,6 +694,7 @@ describe('admin UsageTable request type, token cells and tooltip', () => {
     expect(wrapper.text()).not.toContain('Output TPS')
     expect(wrapper.get('[data-testid="usage-first-byte"]').text()).toBe('80ms')
     await wrapper.get('[data-testid="usage-latency-tooltip-trigger"]').trigger('mouseenter')
+    expect(wrapper.get('[data-testid="usage-latency-tooltip"]').exists()).toBe(true)
     expect(wrapper.get('[data-latency-key="first-byte"]').text()).toContain('80ms')
     wrapper.unmount()
   })
@@ -630,10 +703,44 @@ describe('admin UsageTable request type, token cells and tooltip', () => {
     { total: 1500, firstByte: 1500, expected: '0ms' },
     { total: 1500, firstByte: 0, expected: '1.50s' },
     { total: '1500', firstByte: '200', expected: '1.30s' },
+    { total: 100, firstByte: 101, expected: null },
+    { total: null, firstByte: 100, expected: null },
+    { total: 100, firstByte: undefined, expected: null },
+    { total: -1, firstByte: 0, expected: null },
+    { total: 100, firstByte: -1, expected: null },
+    { total: NaN, firstByte: 0, expected: null },
+    { total: 100, firstByte: Infinity, expected: null },
+    { total: Infinity, firstByte: 100, expected: null },
+    { total: 100, firstByte: NaN, expected: null },
+    { total: '', firstByte: 0, expected: null },
+    { total: 100, firstByte: ' ', expected: null },
+    { total: 'invalid', firstByte: 0, expected: null },
+    { total: 100, firstByte: false, expected: null },
     { total: 120000, firstByte: 1000, expected: '1m 59s' },
   ])('derives response duration from $total minus $firstByte', async ({ total, firstByte, expected }) => {
     const wrapper = mountLatencyRow({ duration_ms: total, first_byte_ms: firstByte })
     await wrapper.get('[data-testid="usage-latency-tooltip-trigger"]').trigger('mouseenter')
+    const response = wrapper.find('[data-latency-key="response"]')
+    if (expected == null) {
+      expect(response.exists()).toBe(false)
+    } else {
+      expect(response.findAll('span')[1].text()).toBe(expected)
+    }
+    wrapper.unmount()
+  })
+
+  it.each([
+    { name: 'missing upstream latency', upstream_latency_ms: undefined, first_byte_ms: 100 },
+    { name: 'missing first-byte latency', upstream_latency_ms: 200, first_byte_ms: undefined },
+    { name: 'negative request duration', upstream_latency_ms: 100, first_byte_ms: 101 },
+  ])('hides request duration for $name', async ({ upstream_latency_ms, first_byte_ms }) => {
+    const wrapper = mountLatencyRow({
+      gateway_prepare_latency_ms: 999,
+      upstream_latency_ms,
+      first_byte_ms,
+    })
+    await wrapper.get('[data-testid="usage-latency-tooltip-trigger"]').trigger('mouseenter')
+    expect(wrapper.find('[data-latency-key="request-duration"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -646,6 +753,10 @@ describe('admin UsageTable request type, token cells and tooltip', () => {
       stream_first_event_ms: '',
     })
     await wrapper.get('[data-testid="usage-latency-tooltip-trigger"]').trigger('mouseenter')
+    const rows = wrapper.findAll('[data-testid="usage-latency-detail"]')
+    expect(rows.map(row => row.findAll('span')[0].text())).toEqual(['认证'])
+    expect(rows.map(row => row.findAll('span')[1].text())).toEqual(['0ms'])
+    expect(wrapper.get('[data-testid="usage-latency-tooltip"]').text()).not.toContain('—')
     expect(wrapper.find('[data-testid="output-tps"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Output TPS')
     wrapper.unmount()

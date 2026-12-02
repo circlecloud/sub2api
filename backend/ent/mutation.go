@@ -46980,6 +46980,8 @@ type UsageLogMutation struct {
 	addinput_tokens              *int
 	output_tokens                *int
 	addoutput_tokens             *int
+	thinking_tokens              *int
+	addthinking_tokens           *int
 	cache_creation_tokens        *int
 	addcache_creation_tokens     *int
 	cache_read_tokens            *int
@@ -47951,6 +47953,62 @@ func (m *UsageLogMutation) AddedOutputTokens() (r int, exists bool) {
 func (m *UsageLogMutation) ResetOutputTokens() {
 	m.output_tokens = nil
 	m.addoutput_tokens = nil
+}
+
+// SetThinkingTokens sets the "thinking_tokens" field.
+func (m *UsageLogMutation) SetThinkingTokens(i int) {
+	m.thinking_tokens = &i
+	m.addthinking_tokens = nil
+}
+
+// ThinkingTokens returns the value of the "thinking_tokens" field in the mutation.
+func (m *UsageLogMutation) ThinkingTokens() (r int, exists bool) {
+	v := m.thinking_tokens
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldThinkingTokens returns the old "thinking_tokens" field's value of the UsageLog entity.
+// If the UsageLog object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UsageLogMutation) OldThinkingTokens(ctx context.Context) (v int, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldThinkingTokens is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldThinkingTokens requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldThinkingTokens: %w", err)
+	}
+	return oldValue.ThinkingTokens, nil
+}
+
+// AddThinkingTokens adds i to the "thinking_tokens" field.
+func (m *UsageLogMutation) AddThinkingTokens(i int) {
+	if m.addthinking_tokens != nil {
+		*m.addthinking_tokens += i
+	} else {
+		m.addthinking_tokens = &i
+	}
+}
+
+// AddedThinkingTokens returns the value that was added to the "thinking_tokens" field in this mutation.
+func (m *UsageLogMutation) AddedThinkingTokens() (r int, exists bool) {
+	v := m.addthinking_tokens
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetThinkingTokens resets all changes to the "thinking_tokens" field.
+func (m *UsageLogMutation) ResetThinkingTokens() {
+	m.thinking_tokens = nil
+	m.addthinking_tokens = nil
 }
 
 // SetCacheCreationTokens sets the "cache_creation_tokens" field.
@@ -49946,7 +50004,7 @@ func (m *UsageLogMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *UsageLogMutation) Fields() []string {
-	fields := make([]string, 0, 49)
+	fields := make([]string, 0, 50)
 	if m.user != nil {
 		fields = append(fields, usagelog.FieldUserID)
 	}
@@ -49997,6 +50055,9 @@ func (m *UsageLogMutation) Fields() []string {
 	}
 	if m.output_tokens != nil {
 		fields = append(fields, usagelog.FieldOutputTokens)
+	}
+	if m.thinking_tokens != nil {
+		fields = append(fields, usagelog.FieldThinkingTokens)
 	}
 	if m.cache_creation_tokens != nil {
 		fields = append(fields, usagelog.FieldCacheCreationTokens)
@@ -50142,6 +50203,8 @@ func (m *UsageLogMutation) Field(name string) (ent.Value, bool) {
 		return m.InputTokens()
 	case usagelog.FieldOutputTokens:
 		return m.OutputTokens()
+	case usagelog.FieldThinkingTokens:
+		return m.ThinkingTokens()
 	case usagelog.FieldCacheCreationTokens:
 		return m.CacheCreationTokens()
 	case usagelog.FieldCacheReadTokens:
@@ -50253,6 +50316,8 @@ func (m *UsageLogMutation) OldField(ctx context.Context, name string) (ent.Value
 		return m.OldInputTokens(ctx)
 	case usagelog.FieldOutputTokens:
 		return m.OldOutputTokens(ctx)
+	case usagelog.FieldThinkingTokens:
+		return m.OldThinkingTokens(ctx)
 	case usagelog.FieldCacheCreationTokens:
 		return m.OldCacheCreationTokens(ctx)
 	case usagelog.FieldCacheReadTokens:
@@ -50448,6 +50513,13 @@ func (m *UsageLogMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetOutputTokens(v)
+		return nil
+	case usagelog.FieldThinkingTokens:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetThinkingTokens(v)
 		return nil
 	case usagelog.FieldCacheCreationTokens:
 		v, ok := value.(int)
@@ -50704,6 +50776,9 @@ func (m *UsageLogMutation) AddedFields() []string {
 	if m.addoutput_tokens != nil {
 		fields = append(fields, usagelog.FieldOutputTokens)
 	}
+	if m.addthinking_tokens != nil {
+		fields = append(fields, usagelog.FieldThinkingTokens)
+	}
 	if m.addcache_creation_tokens != nil {
 		fields = append(fields, usagelog.FieldCacheCreationTokens)
 	}
@@ -50784,6 +50859,8 @@ func (m *UsageLogMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedInputTokens()
 	case usagelog.FieldOutputTokens:
 		return m.AddedOutputTokens()
+	case usagelog.FieldThinkingTokens:
+		return m.AddedThinkingTokens()
 	case usagelog.FieldCacheCreationTokens:
 		return m.AddedCacheCreationTokens()
 	case usagelog.FieldCacheReadTokens:
@@ -50857,6 +50934,13 @@ func (m *UsageLogMutation) AddField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.AddOutputTokens(v)
+		return nil
+	case usagelog.FieldThinkingTokens:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddThinkingTokens(v)
 		return nil
 	case usagelog.FieldCacheCreationTokens:
 		v, ok := value.(int)
@@ -51224,6 +51308,9 @@ func (m *UsageLogMutation) ResetField(name string) error {
 		return nil
 	case usagelog.FieldOutputTokens:
 		m.ResetOutputTokens()
+		return nil
+	case usagelog.FieldThinkingTokens:
+		m.ResetThinkingTokens()
 		return nil
 	case usagelog.FieldCacheCreationTokens:
 		m.ResetCacheCreationTokens()

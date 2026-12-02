@@ -118,7 +118,8 @@ func (r *opsRepository) BatchInsertErrorLogs(ctx context.Context, inputs []*serv
 		if input == nil {
 			continue
 		}
-		if _, err = stmt.ExecContext(ctx, opsInsertErrorLogArgs(input)...); err != nil {
+		_, err = stmt.ExecContext(ctx, opsInsertErrorLogArgs(input)...)
+		if err != nil {
 			return inserted, err
 		}
 		inserted++

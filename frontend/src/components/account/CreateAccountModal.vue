@@ -2643,9 +2643,9 @@
         </div>
       </div>
 
-      <!-- Grok OAuth Header Override (OAuth 类型没有 apikey 容器，需要独立区域) -->
+      <!-- OAuth Header Override: OAuth 类型使用独立区域。 -->
       <div
-        v-if="form.platform === 'grok' && isOAuthFlow"
+        v-if="isHeaderOverrideAvailable && isOAuthFlow"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <div class="mb-3 flex items-center justify-between">
@@ -7379,6 +7379,19 @@ const handleKiroAuthorized = async (credentials: Record<string, unknown>) => {
   await createAccountAndFinish('kiro', 'oauth', mergedCredentials, { ...form.extra })
 }
 
+const applyCreateHeaderOverrides = (credentials: Record<string, unknown>, platform: string, type: string): boolean => {
+  if (!isHeaderOverrideCapable(platform, type)) return true
+  if (headerOverrideEnabled.value) {
+    const error = validateHeaderOverrideRows(headerOverrideRows.value)
+    if (error) {
+      appStore.showError(t(`admin.accounts.headerOverride.${error}`))
+      return false
+    }
+  }
+  applyHeaderOverride(credentials, headerOverrideEnabled.value, headerOverrideRows.value, 'create')
+  return true
+}
+
 const createAccountAndFinish = async (
   platform: AccountPlatform,
   type: AccountType,
@@ -7388,6 +7401,7 @@ const createAccountAndFinish = async (
   if (type !== 'firefly' && !applyTempUnschedConfig(credentials)) {
     return
   }
+  if (!applyCreateHeaderOverrides(credentials, platform, type)) return
   // Inject quota limits for apikey/bedrock/service_account accounts
   let finalExtra = withUpstreamRequestIdHeader(extra)
   if (supportsAccountQuota(type)) {
@@ -7917,6 +7931,7 @@ const buildOpenAICodexImportCredentialExtras = (): Record<string, unknown> | nul
   if (!applyTempUnschedConfig(credentials)) {
     return null
   }
+  if (!applyCreateHeaderOverrides(credentials, 'openai', currentOpenAIAccountType.value)) return null
   return credentials
 }
 
@@ -8152,6 +8167,8 @@ const handleOpenAIBatchRT = async (refreshTokenInput: string, clientId?: string)
         const accountName = refreshTokens.length > 1 && (form.name.trim() || !tokenInfo.email?.trim()) ? `${baseName} #${i + 1}` : baseName
 
         if (shouldCreateOpenAI) {
+          if (!applyTempUnschedConfig(credentials)) return
+          if (!applyCreateHeaderOverrides(credentials, 'openai', currentOpenAIAccountType.value)) return
           await adminAPI.accounts.create({
             name: accountName,
             notes: form.notes,

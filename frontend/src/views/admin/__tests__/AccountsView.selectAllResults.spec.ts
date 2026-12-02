@@ -3,6 +3,11 @@ import { flushPromises, mount } from '@vue/test-utils'
 
 import AccountsView from '../AccountsView.vue'
 
+vi.mock('@/api/admin/settings', async () => ({
+  ...await vi.importActual('@/api/admin/settings'),
+  getOpenAISettings: vi.fn().mockResolvedValue({  })
+}))
+
 const {
   listAccounts,
   listWithEtag,

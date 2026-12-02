@@ -88,6 +88,25 @@
           label-key="display_name"
           :placeholder="loadingModels ? t('common.loading') + '...' : t('admin.accounts.selectTestModel')"
         />
+        <div
+          v-if="modelAudit.requested_model || modelAudit.upstream_model || modelAudit.upstream_response_model"
+          class="flex min-w-0 items-center gap-1 overflow-x-auto whitespace-nowrap text-xs text-gray-500 dark:text-gray-400"
+          data-testid="test-model-audit"
+        >
+          <span>{{ t('admin.accounts.testModelAuditRequestedModel') }}: {{ modelAudit.requested_model || t('admin.accounts.testModelAuditPlaceholder') }}</span>
+          <span aria-hidden="true"> → </span>
+          <span>{{ t('admin.accounts.testModelAuditUpstreamModel') }}: {{ modelAudit.upstream_model || t('admin.accounts.testModelAuditPlaceholder') }}</span>
+          <span aria-hidden="true"> → </span>
+          <span>{{ t('admin.accounts.testModelAuditResponseModel') }}: {{ modelAudit.upstream_response_model || t('admin.accounts.testModelAuditPlaceholder') }}</span>
+        </div>
+        <div
+          v-if="modelAudit.upstream_model_mismatch === true && modelAudit.upstream_response_model?.trim()"
+          data-testid="test-model-warning"
+          class="inline-flex rounded px-1 py-px text-[10px] font-medium ring-1 ring-inset"
+          :class="modelVariant ? 'bg-amber-50 text-amber-700 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-500/30' : 'bg-orange-50 text-orange-700 ring-orange-200 dark:bg-orange-500/10 dark:text-orange-300 dark:ring-orange-500/30'"
+        >
+          {{ modelVariant ? t('usage.modelVariant') : t('usage.modelMismatch') }}
+        </div>
       </div>
 
       <div v-if="canUseOpenAICompactTest || showWebSVGTestMode" class="space-y-1.5" data-testid="openai-test-mode">
@@ -221,6 +240,8 @@
         </div>
         <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.grok.audioUploadHint') }}</p>
       </div>
+
+
 
       <!-- Terminal Output -->
       <div class="group relative">
@@ -1073,55 +1094,96 @@ const startTest = async () => {
       }
     }
 
-    // Use the configured API base; EventSource does not support POST.
-    const url = buildApiUrl(`/admin/accounts/${props.account.id}/test`)
+    if (supportsImageUpload.value) Object.assign(requestBody, attachmentRequest.value)
 
-    // Use fetch with streaming for SSE since EventSource doesn't support POST
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem('auth_token')}`,
-        'Content-Type': 'application/json',
-        [ADMIN_UI_REQUEST_HEADER]: '1'
-      },
-      body: JSON.stringify(requestBody),
-      signal: abortController.signal
-    })
+    const performRequest = async () => {
+      if (generation !== testGeneration) return
+      // Use fetch with streaming for SSE since EventSource doesn't support POST.
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${localStorage.getItem('auth_token')}`,
+          'Content-Type': 'application/json',
+          [ADMIN_UI_REQUEST_HEADER]: '1'
+        },
+        body: JSON.stringify(requestBody),
+        signal: abortController!.signal
+      })
 
-    if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`)
-    }
-
-    const reader = response.body?.getReader()
-    if (!reader) {
-      throw new Error(t('admin.accounts.grok.noResponseBody'))
-    }
-
-    const decoder = new TextDecoder()
-    let buffer = ''
-
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-
-      buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split('\n')
-      buffer = lines.pop() || ''
-
-      for (const line of lines) {
-        if (line.startsWith('data: ')) {
-          const jsonStr = line.slice(6).trim()
-          if (jsonStr) {
-            try {
-              const event = JSON.parse(jsonStr)
-              handleEvent(event)
-            } catch (e) {
-              console.error('Failed to parse SSE event:', e)
-            }
-          }
+      if (generation !== testGeneration) { await response.body?.cancel(); return }
+      if (!response.ok) {
+        let payload: Record<string, unknown> = {}
+        adminHttpStatus.value = response.status
+        try {
+          const body = await response.text()
+          if (generation !== testGeneration) return
+          upstreamError.value = { error_response_body: body }
+          const parsed = JSON.parse(body)
+          if (parsed && typeof parsed === 'object') payload = parsed as Record<string, unknown>
+        } catch {
+          // Preserve non-JSON response bodies as plain text diagnostics.
+        }
+        throw {
+          status: response.status,
+          code: typeof payload.code === 'string' ? payload.code : undefined,
+          reason: typeof payload.reason === 'string' ? payload.reason : undefined,
+          message: t('admin.accounts.testFailed')
         }
       }
+
+      adminHttpStatus.value = undefined
+      upstreamError.value = {}
+      const reader = response.body?.getReader()
+      if (!reader) {
+        throw new Error(t('admin.accounts.grok.noResponseBody'))
+      }
+
+      const decoder = new TextDecoder()
+      // Reference collages can exceed 33 MiB as base64. Accumulate fragments
+      // without repeatedly copying/scanning the entire unfinished SSE line.
+      let lineParts: string[] = []
+      let sawCompletion = false
+
+      const processSSELine = (line: string) => {
+        const normalized = line.endsWith('\r') ? line.slice(0, -1) : line
+        if (!normalized.startsWith('data:')) return
+        const jsonStr = normalized.slice(5).trim()
+        if (!jsonStr) return
+        try {
+          const event = JSON.parse(jsonStr)
+          if (event.type === 'test_complete') sawCompletion = true
+          handleEvent(event)
+        } catch {
+          // Malformed debug frames can contain credentials; never log parser input.
+        }
+      }
+
+      const consumeChunk = (chunk: string) => {
+        const lines = chunk.split('\n')
+        for (let i = 0; i < lines.length - 1; i++) {
+          lineParts.push(lines[i])
+          processSSELine(lineParts.join(''))
+          lineParts = []
+        }
+        if (lines[lines.length - 1]) lineParts.push(lines[lines.length - 1])
+      }
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (generation !== testGeneration) { await reader.cancel(); return }
+        if (done) {
+          // A final SSE frame may not include a trailing newline.
+          break
+        }
+
+      }
+      if (!sawCompletion && status.value !== 'error') {
+        flushStreamingContent()
+        status.value = 'error'
+        errorMessage.value = t('admin.accounts.testStreamIncomplete')
+      }
     }
+    await performRequest()
   } catch (error: unknown) {
     if (generation !== testGeneration) return
     if (error instanceof DOMException && error.name === 'AbortError') {
@@ -1129,9 +1191,13 @@ const startTest = async () => {
       return
     }
     status.value = 'error'
-    const msg = error instanceof Error ? error.message : t('common.unknownError')
-    errorMessage.value = msg
-    addLine(t('admin.accounts.errorPrefix', { message: msg }), 'text-red-400')
+    const msg = error instanceof Error
+        ? error.message
+        : typeof error === 'object' && error && 'message' in error && typeof (error as { message?: unknown }).message === 'string'
+          ? (error as { message: string }).message
+          : t('common.unknownError')
+    errorMessage.value = errorMessage.value.trim() || msg.trim() || t('common.unknownError')
+    addLine(t('admin.accounts.errorPrefix', { message: errorMessage.value }), 'text-red-400')
   }
 }
 
@@ -1161,7 +1227,18 @@ const handleEvent = (event: ModelAudit & UpstreamErrorDetails & {
   audio_url?: string
   video_url?: string
   mime_type?: string
-}) => {
+  byte_size?: number
+  image_role?: 'original' | 'upscaled'
+  image_pair_id?: string
+} & Record<string, unknown>) => {
+  if ('requested_model' in event || 'upstream_model' in event || 'upstream_response_model' in event || 'upstream_model_mismatch' in event) {
+    modelAudit.value = {
+      requested_model: event.requested_model,
+      upstream_model: event.upstream_model,
+      upstream_response_model: event.upstream_response_model,
+      upstream_model_mismatch: event.upstream_model_mismatch
+    }
+  }
   switch (event.type) {
     case 'test_start':
       addLine(t('admin.accounts.connectedToApi'), 'text-green-400')
@@ -1251,16 +1328,17 @@ const handleEvent = (event: ModelAudit & UpstreamErrorDetails & {
         status.value = 'success'
       } else {
         status.value = 'error'
-        errorMessage.value = event.error || t('admin.accounts.testFailed')
+        errorMessage.value = event.error?.trim() || errorMessage.value.trim() || t('admin.accounts.testFailed')
       }
       break
 
     case 'error':
-      status.value = 'error'
-      errorMessage.value = event.error || t('common.unknownError')
-      if (streamingContent.value) {
-        addLine(streamingContent.value, 'text-green-300')
-        streamingContent.value = ''
+      upstreamError.value = {
+        upstream_status_code: event.upstream_status_code,
+        upstream_response_received: event.upstream_response_received,
+        error_response_body: event.error_response_body,
+        error_response_body_truncated: event.error_response_body_truncated,
+        error_response_body_limit: event.error_response_body_limit
       }
       status.value = 'error'
       errorMessage.value = event.error?.trim() || errorMessage.value.trim() || t('common.unknownError')

@@ -733,7 +733,11 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 		upstreamReq.Header.Set("Content-Type", contentType)
 	}
 	// 账号级请求头覆写最后应用，配置值优先于内置默认头。
-	account.ApplyHeaderOverrides(upstreamReq.Context(), upstreamReq.Header)
+	headerModel := ""
+	if endpoint.RequiresRequestBody() {
+		headerModel = headerOverrideBodyModel(body, contentType)
+	}
+	account.ApplyHeaderOverrides(upstreamReq.Context(), upstreamReq.Header, headerModel)
 
 	proxyURL, err := s.ResolveAccountProxyURL(ctx, account, upstreamReq.URL.String())
 	if err != nil {

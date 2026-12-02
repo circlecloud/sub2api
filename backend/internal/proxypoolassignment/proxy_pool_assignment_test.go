@@ -1,6 +1,10 @@
 package proxypoolassignment_test
 
 import (
+	"context"
+	"errors"
+	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -85,6 +89,39 @@ func testAccount(id int64, count, concurrency int, shared bool) *service.Account
 			PoolAllowSharedAccountsSet: true,
 		},
 	}
+}
+
+func TestAssignmentRequestLifecycleReleasesCapacity(t *testing.T) {
+	resolver, cache := newTestResolverWithCache(t, &memberRepo{members: testMembers(1)})
+	t.Cleanup(resolver.Stop)
+	account := testAccount(7, 1, 2, false)
+	firstCtx, cancelFirst := context.WithCancel(context.Background())
+	defer cancelFirst()
+	secondCtx, cancelSecond := context.WithCancel(context.Background())
+	defer cancelSecond()
+	_, acquired, releaseFirst, err := resolver.PrepareAccountProxyPoolRequest(firstCtx, account)
+	require.NoError(t, err)
+	require.True(t, acquired)
+	_, acquired, releaseSecond, err := resolver.PrepareAccountProxyPoolRequest(secondCtx, account)
+	require.NoError(t, err)
+	require.True(t, acquired)
+	counts, err := cache.GetActiveMemberCounts(context.Background(), 9, 7, []int64{1})
+	require.NoError(t, err)
+	require.Equal(t, 2, counts[1])
+	releaseFirst()
+	counts, err = cache.GetActiveMemberCounts(context.Background(), 9, 7, []int64{1})
+	require.NoError(t, err)
+	require.Equal(t, 1, counts[1])
+	cancelSecond()
+	require.Eventually(t, func() bool {
+		counts, err := cache.GetActiveMemberCounts(context.Background(), 9, 7, []int64{1})
+		return err == nil && counts[1] == 0
+	}, time.Second, 10*time.Millisecond)
+	releaseSecond()
+	resolver.ClearAccountProxyPoolAssignment(context.Background(), 7)
+	members, err := cache.GetAccountMembers(context.Background(), 9, 7)
+	require.NoError(t, err)
+	require.Empty(t, members)
 }
 
 func TestMissingAccountConfigUsesDefaultAssignment(t *testing.T) {

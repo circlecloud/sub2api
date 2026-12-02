@@ -181,11 +181,11 @@ func (s *OpenAIGatewayService) buildOpenAIWSHeaders(
 		enforceCodexIdentityHeadersWithUA(headers, s.codexIdentityOverrideUA(account))
 	}
 
-	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）。
+	// 账号请求头覆写：routingModel 来自最终发送的 WS payload。
 	// 覆盖所有 WS 模式（ctx_pool/dedicated/passthrough）的握手头。
 	// 握手头是连接级的：按连接作用域解析变量（不含 request_id），连接池再按
 	// 上报身份分桶（见 normalizeOpenAIWSHandshakeCompatibility）。
-	account.ApplyHeaderOverrides(withHeaderOverrideConnectionScope(ctx), headers)
+	account.ApplyHeaderOverrides(withHeaderOverrideConnectionScope(ctx), headers, routingModel)
 	setOpenAICodexRoutingHint(headers, account, routingModel, routingServiceTier)
 	logOpenAIRoutingDiagnostics(
 		ctx,

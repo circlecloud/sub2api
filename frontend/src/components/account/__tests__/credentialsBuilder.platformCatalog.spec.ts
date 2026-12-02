@@ -31,7 +31,7 @@ import {
   type CnApiProtocol
 } from '../credentialsBuilder'
 
-// ===== 改为读取平台清单之前的实现，作为等价基准（补入之后内置登记的 Command Code） =====
+// ===== 平台清单等价基准：保留内置供应商能力及 OpenAI/Grok OAuth 请求头覆写 =====
 
 const legacyOpenCode = {
   goBase: 'https://opencode.ai/zen/go/v1',
@@ -66,10 +66,10 @@ function legacySupportsResponses(platform: string): boolean {
 }
 
 function legacyHeaderOverride(platform: string, type: string): boolean {
-  if (['anthropic', 'openai', 'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'command_code', 'cline'].includes(platform)) {
+  if (['anthropic', 'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'command_code', 'cline'].includes(platform)) {
     return type === 'apikey'
   }
-  if (platform === 'grok') return type === 'apikey' || type === 'oauth'
+  if (platform === 'grok' || platform === 'openai') return type === 'apikey' || type === 'oauth'
   return false
 }
 

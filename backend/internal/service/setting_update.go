@@ -717,6 +717,8 @@ func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
 	}
 
 	s.refreshModelRouterBlockCache(settings.OpenAIModelRouterBlock)
+	// Turn-state runtime fields are updated only from successfully written keys;
+	// a storage read here may predate a concurrent settings update.
 	// 先使 inflight singleflight 失效，再刷新缓存，缩小旧值覆盖新值的竞态窗口
 	versionBoundsSF.Forget("version_bounds")
 	versionBoundsCache.Store(&cachedVersionBounds{

@@ -29,7 +29,9 @@ func TestUpdateSettingsCyberAllowlistRoundTripAndImmediateRefresh(t *testing.T) 
 	resetGatewayForwardingSettingsCacheForTest(t)
 	defer svc.refreshCachedSettings(&SystemSettings{})
 	require.False(t, svc.IsCyberPolicyUserAllowlisted(ctx, 12))
-	settings := &SystemSettings{CyberPolicyUserAllowlist: "12, 34"}
+	settings := &SystemSettings{
+		CyberPolicyUserAllowlist: "12, 34",
+	}
 	require.NoError(t, svc.UpdateSettings(ctx, settings))
 	require.True(t, svc.IsCyberPolicyUserAllowlisted(ctx, 12))
 	require.Equal(t, "12, 34", svc.parseSettings(repo.values).CyberPolicyUserAllowlist)

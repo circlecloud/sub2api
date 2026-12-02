@@ -102,6 +102,27 @@ type ProxyPoolAssignmentSummary struct {
 	ProxyConcurrencySlots []ProxyPoolConcurrencySlot `json:"proxy_concurrency_slots,omitempty"`
 }
 
+// ProxyPoolAssignmentScope separates routing bindings while retaining shared
+// member ownership and per-account member concurrency accounting.
+type ProxyPoolAssignmentScope string
+
+const (
+	ProxyPoolAssignmentOriginal ProxyPoolAssignmentScope = "original"
+)
+
+type proxyPoolAssignmentScopeContextKey struct{}
+
+func WithProxyPoolAssignmentScope(ctx context.Context, scope ProxyPoolAssignmentScope) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, proxyPoolAssignmentScopeContextKey{}, scope)
+}
+
+func ProxyPoolAssignmentScopeFromContext(ctx context.Context) ProxyPoolAssignmentScope {
+	return ProxyPoolAssignmentOriginal
+}
+
 type proxyPoolRequestDoneContextKey struct{}
 type proxyPoolNoLeaseContextKey struct{}
 type proxyPoolPreferredURLsContextKey struct{}
@@ -457,6 +478,13 @@ func (s *ProxyPoolAssignmentService) ensureAccountMembersLocked(ctx context.Cont
 		}
 	}
 	return selected, summary, nil
+}
+
+func (s *ProxyPoolAssignmentService) assignmentCandidates(ctx context.Context, proxy *Proxy, now time.Time, query ProxyPoolAssignmentCandidateQuery) ([]ProxyPoolMember, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.assignmentCandidateBatch(ctx, proxyPoolCandidateProxySnapshot(proxy), now, query)
 }
 
 func (s *ProxyPoolAssignmentService) assignmentCandidateBatch(ctx context.Context, proxy *Proxy, now time.Time, query ProxyPoolAssignmentCandidateQuery) ([]ProxyPoolMember, error) {

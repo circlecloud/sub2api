@@ -387,6 +387,271 @@ func TestSettingService_OpenAIHideGroupNameInErrors(t *testing.T) {
 	}
 }
 
+func TestSettingService_UpdateOpenAISettings_OpenAIStreamRectifier_PersistsAndRefreshesCache(t *testing.T) {
+	repo := &settingUpdateRepoStub{
+		values: map[string]string{
+			SettingKeyEnableOpenAIStreamRectifier:                 "true",
+			SettingKeyEnableOpenAIStreamResponseHeaderRectifier:   "true",
+			SettingKeyEnableOpenAIStreamFirstTokenRectifier:       "true",
+			SettingKeyOpenAIStreamResponseHeaderRectifierTimeouts: `[8,10,12]`,
+			SettingKeyOpenAIStreamFirstTokenRectifierTimeouts:     `[5,8,10]`,
+		},
+	}
+
+	gatewayForwardingSF.Forget("gateway_forwarding")
+	gatewayForwardingCache.Store((*cachedGatewayForwardingSettings)(nil))
+	t.Cleanup(func() {
+		gatewayForwardingSF.Forget("gateway_forwarding")
+		gatewayForwardingCache.Store((*cachedGatewayForwardingSettings)(nil))
+	})
+
+	svc := NewSettingService(repo, &config.Config{Gateway: config.GatewayConfig{
+		OpenAIStreamRectifierEnabled:                true,
+		OpenAIStreamResponseHeaderRectifierEnabled:  true,
+		OpenAIStreamFirstTokenRectifierEnabled:      true,
+		OpenAIStreamResponseHeaderRectifierTimeouts: []int{8, 10, 12},
+		OpenAIStreamFirstTokenRectifierTimeouts:     []int{5, 8, 10},
+	}})
+	err := svc.UpdateOpenAISettings(context.Background(), &SystemSettings{
+		EnableOpenAIStreamRectifier:                 false,
+		EnableOpenAIStreamResponseHeaderRectifier:   false,
+		EnableOpenAIStreamFirstTokenRectifier:       true,
+		OpenAIStreamResponseHeaderRectifierTimeouts: []int{11, 13},
+		OpenAIStreamFirstTokenRectifierTimeouts:     []int{7, 9},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "false", repo.updates[SettingKeyEnableOpenAIStreamRectifier])
+	require.Equal(t, "false", repo.updates[SettingKeyEnableOpenAIStreamResponseHeaderRectifier])
+	require.Equal(t, "true", repo.updates[SettingKeyEnableOpenAIStreamFirstTokenRectifier])
+	require.Equal(t, `[11,13]`, repo.updates[SettingKeyOpenAIStreamResponseHeaderRectifierTimeouts])
+	require.Equal(t, `[7,9]`, repo.updates[SettingKeyOpenAIStreamFirstTokenRectifierTimeouts])
+	require.False(t, svc.IsOpenAIStreamRectifierEnabled(context.Background()))
+	header, first := svc.GetOpenAIStreamRectifierTimeouts(context.Background())
+	require.Equal(t, []int{11, 13}, header)
+	require.Equal(t, []int{7, 9}, first)
+}
+
+func TestSettingService_UpdateOpenAISettings_OpenAIWarmPool_PersistsAndRefreshesCache(t *testing.T) {
+	repo := &settingUpdateRepoStub{
+		values: map[string]string{
+			SettingKeyOpenAIStickySessionNoSlotAction:            "wait",
+			SettingKeyOpenAIWarmPoolEnabled:                      "true",
+			SettingKeyOpenAIWarmPoolBucketTargetSize:             "10",
+			SettingKeyOpenAIWarmPoolBucketRefillBelow:            "3",
+			SettingKeyOpenAIWarmPoolBucketSyncFillMin:            "1",
+			SettingKeyOpenAIWarmPoolBucketEntryTTLSeconds:        "30",
+			SettingKeyOpenAIWarmPoolBucketRefillCooldownSeconds:  "15",
+			SettingKeyOpenAIWarmPoolBucketRefillIntervalSeconds:  "30",
+			SettingKeyOpenAIWarmPoolGlobalTargetSize:             "30",
+			SettingKeyOpenAIWarmPoolGlobalRefillBelow:            "10",
+			SettingKeyOpenAIWarmPoolGlobalEntryTTLSeconds:        "300",
+			SettingKeyOpenAIWarmPoolGlobalRefillCooldownSeconds:  "60",
+			SettingKeyOpenAIWarmPoolGlobalRefillIntervalSeconds:  "300",
+			SettingKeyOpenAIWarmPoolNetworkErrorPoolSize:         "3",
+			SettingKeyOpenAIWarmPoolNetworkErrorEntryTTLSeconds:  "120",
+			SettingKeyOpenAIWarmPoolProbeMaxCandidates:           "24",
+			SettingKeyOpenAIWarmPoolProbeConcurrency:             "4",
+			SettingKeyOpenAIWarmPoolProbeTimeoutSeconds:          "15",
+			SettingKeyOpenAIWarmPoolProbeFailureCooldownSeconds:  "120",
+			SettingKeyOpenAIWarmPoolStartupGroupIDs:              "5,2,5",
+			SettingKeyOpenAIWarmPoolReleaseInactiveStartupGroups: "true",
+		},
+	}
+	openAIWarmPoolSF.Forget("openai_warm_pool")
+	openAIWarmPoolCache.Store((*cachedOpenAIWarmPoolSettings)(nil))
+	t.Cleanup(func() {
+		openAIWarmPoolSF.Forget("openai_warm_pool")
+		openAIWarmPoolCache.Store((*cachedOpenAIWarmPoolSettings)(nil))
+	})
+
+	svc := NewSettingService(repo, &config.Config{})
+	err := svc.UpdateOpenAISettings(context.Background(), &SystemSettings{
+		OpenAIStickySessionNoSlotAction:            OpenAIStickySessionNoSlotActionExceedConcurrency,
+		OpenAIWarmPoolEnabled:                      false,
+		OpenAIWarmPoolBucketTargetSize:             21,
+		OpenAIWarmPoolBucketRefillBelow:            8,
+		OpenAIWarmPoolBucketSyncFillMin:            4,
+		OpenAIWarmPoolBucketEntryTTLSeconds:        45,
+		OpenAIWarmPoolBucketRefillCooldownSeconds:  18,
+		OpenAIWarmPoolBucketRefillIntervalSeconds:  36,
+		OpenAIWarmPoolGlobalTargetSize:             44,
+		OpenAIWarmPoolGlobalRefillBelow:            12,
+		OpenAIWarmPoolGlobalEntryTTLSeconds:        600,
+		OpenAIWarmPoolGlobalRefillCooldownSeconds:  90,
+		OpenAIWarmPoolGlobalRefillIntervalSeconds:  420,
+		OpenAIWarmPoolNetworkErrorPoolSize:         5,
+		OpenAIWarmPoolNetworkErrorEntryTTLSeconds:  240,
+		OpenAIWarmPoolProbeMaxCandidates:           33,
+		OpenAIWarmPoolProbeConcurrency:             6,
+		OpenAIWarmPoolProbeTimeoutSeconds:          19,
+		OpenAIWarmPoolProbeFailureCooldownSeconds:  180,
+		OpenAIWarmPoolStartupGroupIDs:              []int64{9, 3, 9},
+		OpenAIWarmPoolReleaseInactiveStartupGroups: true,
+	})
+	require.NoError(t, err)
+
+	require.Equal(t, OpenAIStickySessionNoSlotActionExceedConcurrency, repo.updates[SettingKeyOpenAIStickySessionNoSlotAction])
+	require.Equal(t, "false", repo.updates[SettingKeyOpenAIWarmPoolEnabled])
+	require.Equal(t, "21", repo.updates[SettingKeyOpenAIWarmPoolBucketTargetSize])
+	require.Equal(t, "8", repo.updates[SettingKeyOpenAIWarmPoolBucketRefillBelow])
+	require.Equal(t, "4", repo.updates[SettingKeyOpenAIWarmPoolBucketSyncFillMin])
+	require.Equal(t, "44", repo.updates[SettingKeyOpenAIWarmPoolGlobalTargetSize])
+	require.Equal(t, "12", repo.updates[SettingKeyOpenAIWarmPoolGlobalRefillBelow])
+	require.Equal(t, "33", repo.updates[SettingKeyOpenAIWarmPoolProbeMaxCandidates])
+	require.Equal(t, "6", repo.updates[SettingKeyOpenAIWarmPoolProbeConcurrency])
+	require.Equal(t, "19", repo.updates[SettingKeyOpenAIWarmPoolProbeTimeoutSeconds])
+	require.Equal(t, "180", repo.updates[SettingKeyOpenAIWarmPoolProbeFailureCooldownSeconds])
+	require.Equal(t, "3,9", repo.updates[SettingKeyOpenAIWarmPoolStartupGroupIDs])
+	require.Equal(t, "true", repo.updates[SettingKeyOpenAIWarmPoolReleaseInactiveStartupGroups])
+
+	warmPool := svc.GetOpenAIWarmPoolSettings(context.Background())
+	require.Zero(t, repo.getMultipleCalls)
+	require.Equal(t, OpenAIStickySessionNoSlotActionExceedConcurrency, svc.GetOpenAIStickySessionNoSlotAction(context.Background()))
+	require.False(t, warmPool.Enabled)
+	require.Equal(t, 21, warmPool.BucketTargetSize)
+	require.Equal(t, 8, warmPool.BucketRefillBelow)
+	require.Equal(t, 4, warmPool.BucketSyncFillMin)
+	require.Equal(t, 44, warmPool.GlobalTargetSize)
+	require.Equal(t, 12, warmPool.GlobalRefillBelow)
+	require.Equal(t, 600, warmPool.GlobalEntryTTLSeconds)
+	require.Equal(t, 5, warmPool.NetworkErrorPoolSize)
+	require.Equal(t, 240, warmPool.NetworkErrorEntryTTLSeconds)
+	require.Equal(t, 33, warmPool.ProbeMaxCandidates)
+	require.Equal(t, 6, warmPool.ProbeConcurrency)
+	require.Equal(t, 19, warmPool.ProbeTimeoutSeconds)
+	require.Equal(t, 180, warmPool.ProbeFailureCooldownSeconds)
+	require.Equal(t, []int64{3, 9}, warmPool.StartupGroupIDs)
+	require.True(t, warmPool.ReleaseInactiveStartupGroups)
+}
+
+func TestSettingService_UpdateSettings_PreservesOpenAISettingsAndSkipsOpenAIUpdates(t *testing.T) {
+	repo := &settingUpdateRepoStub{
+		allowGetValue: true,
+		values: map[string]string{
+			SettingKeySiteName:                                   "before-site",
+			SettingKeyEnableOpenAIStreamRectifier:                "true",
+			SettingKeyOpenAIUsageProbeMethod:                     "wham",
+			SettingKeyOpenAIStickySessionNoSlotAction:            OpenAIStickySessionNoSlotActionSwitchAccount,
+			SettingKeyOpenAIWarmPoolEnabled:                      "false",
+			SettingKeyOpenAIWarmPoolBucketTargetSize:             "10",
+			SettingKeyOpenAIWarmPoolStartupGroupIDs:              "5,2,5",
+			SettingKeyOpenAIWarmPoolReleaseInactiveStartupGroups: "true",
+		},
+	}
+	gatewayForwardingSF.Forget("gateway_forwarding")
+	gatewayForwardingCache.Store((*cachedGatewayForwardingSettings)(nil))
+	openAIWarmPoolSF.Forget("openai_warm_pool")
+	openAIWarmPoolCache.Store((*cachedOpenAIWarmPoolSettings)(nil))
+	t.Cleanup(func() {
+		gatewayForwardingSF.Forget("gateway_forwarding")
+		gatewayForwardingCache.Store((*cachedGatewayForwardingSettings)(nil))
+		openAIWarmPoolSF.Forget("openai_warm_pool")
+		openAIWarmPoolCache.Store((*cachedOpenAIWarmPoolSettings)(nil))
+	})
+
+	svc := NewSettingService(repo, &config.Config{})
+	err := svc.UpdateSettings(context.Background(), &SystemSettings{SiteName: "after-site"})
+	require.NoError(t, err)
+
+	require.Equal(t, "after-site", repo.updates[SettingKeySiteName])
+	_, wroteRectifier := repo.updates[SettingKeyEnableOpenAIStreamRectifier]
+	_, wroteProbeMethod := repo.updates[SettingKeyOpenAIUsageProbeMethod]
+	_, wroteStickySessionNoSlotAction := repo.updates[SettingKeyOpenAIStickySessionNoSlotAction]
+	_, wroteWarmPoolEnabled := repo.updates[SettingKeyOpenAIWarmPoolEnabled]
+	_, wroteWarmPoolStartupGroups := repo.updates[SettingKeyOpenAIWarmPoolStartupGroupIDs]
+	require.False(t, wroteRectifier)
+	require.False(t, wroteProbeMethod)
+	require.False(t, wroteStickySessionNoSlotAction)
+	require.False(t, wroteWarmPoolEnabled)
+	require.False(t, wroteWarmPoolStartupGroups)
+
+	require.True(t, svc.IsOpenAIStreamRectifierEnabled(context.Background()))
+	require.Equal(t, string(OpenAIUsageProbeMethodWham), svc.GetOpenAIUsageProbeMethod(context.Background()))
+	require.Equal(t, OpenAIStickySessionNoSlotActionSwitchAccount, svc.GetOpenAIStickySessionNoSlotAction(context.Background()))
+	warmPool := svc.GetOpenAIWarmPoolSettings(context.Background())
+	require.Zero(t, repo.getMultipleCalls)
+	require.False(t, warmPool.Enabled)
+	require.Equal(t, 10, warmPool.BucketTargetSize)
+	require.Equal(t, []int64{2, 5}, warmPool.StartupGroupIDs)
+	require.True(t, warmPool.ReleaseInactiveStartupGroups)
+}
+
+func TestSettingService_UpdateSettings_GetAllFailurePreservesCachesAndSkipsNotification(t *testing.T) {
+	gatewayForwardingSF.Forget("gateway_forwarding")
+	cachedGateway := &cachedGatewayForwardingSettings{
+		openAIStreamRectifier:                  true,
+		openAIStreamResponseHeaderTimeouts:     []int{11, 13},
+		openAIImageStreamKeepaliveEnabled:      true,
+		openAIImageStreamKeepaliveInterval:     17,
+		openAILoginImageRequestCooldownSeconds: 90,
+	}
+	gatewayForwardingCache.Store(cachedGateway)
+	openAIWarmPoolSF.Forget("openai_warm_pool")
+	cachedWarmPool := &cachedOpenAIWarmPoolSettings{
+		settings: OpenAIWarmPoolSettings{
+			Enabled:          true,
+			BucketTargetSize: 23,
+			StartupGroupIDs:  []int64{3, 9},
+		},
+	}
+	openAIWarmPoolCache.Store(cachedWarmPool)
+	t.Cleanup(func() {
+		gatewayForwardingSF.Forget("gateway_forwarding")
+		gatewayForwardingCache.Store((*cachedGatewayForwardingSettings)(nil))
+		openAIWarmPoolSF.Forget("openai_warm_pool")
+		openAIWarmPoolCache.Store((*cachedOpenAIWarmPoolSettings)(nil))
+	})
+
+	repo := &settingUpdateRepoStub{getAllErr: errors.New("database read unavailable")}
+	svc := NewSettingService(repo, &config.Config{})
+	notifications := 0
+	svc.SetOnUpdateCallback(func() { notifications++ })
+
+	err := svc.UpdateSettings(context.Background(), &SystemSettings{SiteName: "after-site"})
+	require.NoError(t, err)
+	require.Equal(t, "after-site", repo.updates[SettingKeySiteName])
+	require.Zero(t, notifications)
+
+	gotGateway, ok := gatewayForwardingCache.Load().(*cachedGatewayForwardingSettings)
+	require.True(t, ok)
+	require.Same(t, cachedGateway, gotGateway)
+	require.True(t, gotGateway.openAIStreamRectifier)
+	require.Equal(t, []int{11, 13}, gotGateway.openAIStreamResponseHeaderTimeouts)
+	require.True(t, gotGateway.openAIImageStreamKeepaliveEnabled)
+	require.Equal(t, 17, gotGateway.openAIImageStreamKeepaliveInterval)
+	require.Equal(t, 90, gotGateway.openAILoginImageRequestCooldownSeconds)
+
+	gotWarmPool, ok := openAIWarmPoolCache.Load().(*cachedOpenAIWarmPoolSettings)
+	require.True(t, ok)
+	require.Same(t, cachedWarmPool, gotWarmPool)
+	require.True(t, gotWarmPool.settings.Enabled)
+	require.Equal(t, 23, gotWarmPool.settings.BucketTargetSize)
+	require.Equal(t, []int64{3, 9}, gotWarmPool.settings.StartupGroupIDs)
+}
+
+func TestSettingService_GetAllSettings_ParsesNotifyAndWebSearchFields(t *testing.T) {
+	repo := &settingUpdateRepoStub{values: map[string]string{
+		SettingKeyWebSearchEmulationConfig:    `{"enabled":true,"providers":[{"type":"brave","api_key_configured":true}]}`,
+		SettingKeyBalanceLowNotifyEnabled:     "true",
+		SettingKeyBalanceLowNotifyThreshold:   "12.5",
+		SettingKeyBalanceLowNotifyRechargeURL: "https://example.com/recharge",
+		SettingKeyAccountQuotaNotifyEnabled:   "true",
+		SettingKeyAccountQuotaNotifyEmails:    `[{"email":"ops@example.com","disabled":false,"verified":true}]`,
+	}}
+	svc := NewSettingService(repo, &config.Config{})
+
+	settings, err := svc.GetAllSettings(context.Background())
+	require.NoError(t, err)
+	require.True(t, settings.WebSearchEmulationEnabled)
+	require.True(t, settings.BalanceLowNotifyEnabled)
+	require.Equal(t, 12.5, settings.BalanceLowNotifyThreshold)
+	require.Equal(t, "https://example.com/recharge", settings.BalanceLowNotifyRechargeURL)
+	require.True(t, settings.AccountQuotaNotifyEnabled)
+	require.Len(t, settings.AccountQuotaNotifyEmails, 1)
+	require.Equal(t, "ops@example.com", settings.AccountQuotaNotifyEmails[0].Email)
+	require.True(t, settings.AccountQuotaNotifyEmails[0].Verified)
+}
+
 func TestParseDefaultSubscriptions_NormalizesValues(t *testing.T) {
 	got := parseDefaultSubscriptions(`[{"group_id":11,"validity_days":30},{"group_id":11,"validity_days":60},{"group_id":0,"validity_days":10},{"group_id":12,"validity_days":99999}]`)
 	require.Equal(t, []DefaultSubscriptionSetting{

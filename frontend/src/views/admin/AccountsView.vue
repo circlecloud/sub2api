@@ -344,7 +344,7 @@
             </div>
           </template>
           <template #cell-capacity="{ row }">
-            <AccountCapacityCell :account="row" />
+            <AccountCapacityCell :account="row" :snapshot-scope="accountSnapshotScope" @test-intelligence="openIntelligenceTest" @refresh-intelligence="refreshIntelligenceAccount" @intelligence-terminal="finishIntelligenceObservation" @intelligence-terminal-pending="beginIntelligenceCompletion" @merge-capacity="mergeCapacitySnapshot" @merge-intelligence="mergeIntelligenceSnapshot" />
           </template>
           <template #cell-status="{ row }">
             <div class="flex items-center gap-1.5">
@@ -670,6 +670,44 @@ import AccountTodayStatsCell from '@/components/account/AccountTodayStatsCell.vu
 import AccountGroupsCell from '@/components/account/AccountGroupsCell.vue'
 import AccountGroupsEditModal from '@/components/account/AccountGroupsEditModal.vue'
 import AccountCapacityCell from '@/components/account/AccountCapacityCell.vue'
+import { type AccountCapacitySnapshot } from '@/api/admin/accounts'
+import { getOpenAISettings } from '@/api/admin/settings'
+async function loadIntelligenceEngine() {
+  try {
+    const settings = await getOpenAISettings()
+    if (accountSnapshotsDisposed) return
+    const selection = findIntelligenceEngine(settings.openai_intelligence_detection?.engine)
+    if (selection) setActiveIntelligenceEngine(selection.id)
+  } catch { /* Account management remains available when settings cannot be read. */ }
+}
+const accountSnapshotScope = ref(0)
+let accountSnapshotsDisposed = false
+function clearAccountSnapshots() {
+  ++accountSnapshotScope.value
+  intelligenceRefreshGenerations.clear()
+}
+const capacitySnapshotFields = [
+  'current_concurrency', 'proxy_pool_assignment', 'active_sessions', 'current_rpm'
+] as const
+// Targeted snapshots received during a list request take precedence over that
+// request's older runtime fields, without freezing unrelated fields or rows.
+let pendingAutoRefreshCapacityPatches: Map<number, Partial<Account>> | undefined
+
+function mergeCapacitySnapshot(accountId: number, account: AccountCapacitySnapshot, scope: number | undefined) {
+  if (accountSnapshotsDisposed || scope !== accountSnapshotScope.value) return
+  const current = accounts.value.find(row => row.id === accountId)
+  if (!current) return
+  const patch = Object.fromEntries(capacitySnapshotFields
+    .filter(field => account[field] !== undefined)
+    .map(field => [field, account[field]])) as Partial<Account>
+  if (!Object.keys(patch).length) return
+  pendingAutoRefreshCapacityPatches?.set(accountId, {
+    ...pendingAutoRefreshCapacityPatches.get(accountId), ...patch
+  })
+  const next = normalizeAutoRefreshRuntimeSnapshot({ ...current, ...patch })
+  accounts.value = accounts.value.map(row => row.id === next.id ? next : row)
+  syncAccountRefs(next)
+}
 import UpstreamBillingRateCell from '@/components/account/UpstreamBillingRateCell.vue'
 import AccountPriorityCell from '@/components/account/AccountPriorityCell.vue'
 import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
@@ -1671,6 +1709,7 @@ const saveAccountFilterValues = () => {
 
 const debouncedReload = () => {
   saveAccountFilterValues()
+  clearAccountSnapshots()
   clearSelection()
   syncAccountListDerivedParams()
   hasPendingListSync.value = false
@@ -1680,6 +1719,7 @@ const debouncedReload = () => {
 }
 
 const handlePageChange = (page: number) => {
+  clearAccountSnapshots()
   syncAccountListDerivedParams()
   hasPendingListSync.value = false
   resetAutoRefreshCache()
@@ -1688,6 +1728,7 @@ const handlePageChange = (page: number) => {
 }
 
 const handlePageSizeChange = (size: number) => {
+  clearAccountSnapshots()
   syncAccountListDerivedParams()
   hasPendingListSync.value = false
   resetAutoRefreshCache()
@@ -2012,6 +2053,7 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
     current.current_concurrency !== next.current_concurrency ||
     current.current_window_cost !== next.current_window_cost ||
     current.active_sessions !== next.active_sessions ||
+    current.current_rpm !== next.current_rpm ||
     current.schedulable !== next.schedulable ||
     current.status !== next.status ||
     current.rate_limit_reset_at !== next.rate_limit_reset_at ||
@@ -2071,6 +2113,9 @@ const refreshAccountsIncrementally = async () => {
   if (autoRefreshFetching.value) return
   syncAccountListDerivedParams()
   autoRefreshFetching.value = true
+  const scope = accountSnapshotScope.value
+  const capacityPatches = new Map<number, Partial<Account>>()
+  pendingAutoRefreshCapacityPatches = capacityPatches
   try {
     const result = await adminAPI.accounts.listWithEtag(
       pagination.page,
@@ -2079,13 +2124,14 @@ const refreshAccountsIncrementally = async () => {
       { etag: autoRefreshETag.value }
     )
 
+    if (accountSnapshotsDisposed || scope !== accountSnapshotScope.value) return
     if (result.etag) {
       autoRefreshETag.value = result.etag
     }
     if (!result.notModified && result.data) {
       pagination.total = result.data.total || 0
       pagination.pages = result.data.pages || 0
-      mergeAccountsIncrementally(result.data.items || [])
+      mergeAccountsIncrementally(result.data.items || [], capacityPatches)
       hasPendingListSync.value = false
     }
     upstreamBillingNow.value = Date.now()
@@ -2094,6 +2140,7 @@ const refreshAccountsIncrementally = async () => {
   } catch (error) {
     console.error('Auto refresh failed:', error)
   } finally {
+    if (pendingAutoRefreshCapacityPatches === capacityPatches) pendingAutoRefreshCapacityPatches = undefined
     autoRefreshFetching.value = false
   }
 }
@@ -3357,6 +3404,8 @@ const handleClickOutside = (event: MouseEvent) => {
 }
 
 onMounted(async () => {
+  void loadIntelligenceEngine()
+  loadGoogleUsageDisplaySettings()
   if (typeof window !== 'undefined') {
     desktopViewportMediaQuery = window.matchMedia(desktopViewportQuery)
     isDesktopViewport.value = desktopViewportMediaQuery.matches

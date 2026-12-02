@@ -102,6 +102,7 @@ import BaseDialog from '@/components/common/BaseDialog.vue'
 import { adminAPI } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
 import type { AdminDataImportResult, AdminDataPayload } from '@/types'
+import { filterLegacyStateHeaderOverrides } from '@/components/account/credentialsBuilder'
 
 interface Props {
   show: boolean
@@ -291,7 +292,13 @@ const handleImport = async () => {
       }
       dataPayloads.push(parsed)
     }
-    const dataPayload = mergeDataPayloads(dataPayloads)
+    const mergedPayload = mergeDataPayloads(dataPayloads)
+    const dataPayload = {
+      ...mergedPayload,
+      accounts: mergedPayload.accounts.map(account => account?.credentials && typeof account.credentials === 'object'
+        ? { ...account, credentials: filterLegacyStateHeaderOverrides(account.credentials) }
+        : account)
+    }
 
     const res = await adminAPI.accounts.importData({
       data: dataPayload,

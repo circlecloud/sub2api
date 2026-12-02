@@ -5,13 +5,26 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
+
+type openAIWSExecutionScopeDialer struct{ url string }
+
+func (d *openAIWSExecutionScopeDialer) Dial(ctx context.Context, _ string, headers http.Header, _ string) (openAIWSClientConn, int, http.Header, error) {
+	conn, response, err := coderws.Dial(ctx, d.url, &coderws.DialOptions{HTTPHeader: headers})
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	return &coderOpenAIWSClientConn{conn: conn}, response.StatusCode, response.Header, nil
+}
 
 // 场景：codex 子智能体经 HTTP 入站、网关内部走 WS 池转发时，与父线程共用 session_id 头。
 // turn state 必须落在执行作用域键下，而不是按 session_id 算出的会话哈希下，
@@ -122,14 +135,35 @@ func TestOpenAIGatewayService_Forward_WSv2_ExecutionScopeUsesOriginalIdentity(t 
 	cfg.Gateway.OpenAIWS.MinIdlePerAccount = 0
 	cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 1
 
-	completed := func(id string) []byte {
-		return []byte(`{"type":"response.completed","response":{"id":"` + id + `","model":"gpt-5.1","usage":{"input_tokens":1,"output_tokens":1}}}`)
-	}
-	captureConn := &openAIWSCaptureConn{events: [][]byte{completed("resp_a"), completed("resp_b"), completed("resp_c")}}
-	handshake := http.Header{}
-	handshake.Set(openAIWSTurnStateHeader, "turn-state-from-upstream")
+	var connections atomic.Int32
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, http.Header{http.CanonicalHeaderKey(openAIWSTurnStateHeader): {"handshake-only"}})
+		if err != nil {
+			t.Errorf("upgrade websocket: %v", err)
+			return
+		}
+		connections.Add(1)
+		defer conn.Close()
+		for i := 1; ; i++ {
+			var request map[string]any
+			if err := conn.ReadJSON(&request); err != nil {
+				return
+			}
+			// Request metadata passes through; the native session cache uses the handshake.
+			if err := conn.WriteJSON(map[string]any{"type": "response.metadata", "headers": map[string]string{openAIWSTurnStateHeader: fmt.Sprintf("request-state-%d", i)}}); err != nil {
+				t.Errorf("write metadata: %v", err)
+				return
+			}
+			if err := conn.WriteJSON(map[string]any{"type": "response.completed", "response": map[string]any{"id": fmt.Sprintf("resp_%d", i), "model": "gpt-5.1", "usage": map[string]int{"input_tokens": 1, "output_tokens": 1}}}); err != nil {
+				t.Errorf("write completion: %v", err)
+				return
+			}
+		}
+	}))
+	defer server.Close()
 	pool := newOpenAIWSConnPool(cfg)
-	pool.setClientDialerForTest(&openAIWSCaptureDialer{conn: captureConn, handshake: handshake})
+	pool.setClientDialerForTest(&openAIWSExecutionScopeDialer{url: "ws" + strings.TrimPrefix(server.URL, "http")})
 	defer pool.Close()
 
 	stateStore := NewOpenAIWSStateStore(nil)
@@ -181,10 +215,13 @@ func TestOpenAIGatewayService_Forward_WSv2_ExecutionScopeUsesOriginalIdentity(t 
 	scopeB, _ := resolveOpenAIWSExecutionScope(cB, rawB, apiKeyID)
 	require.NotEmpty(t, scopeA)
 	require.NotEqual(t, scopeA, scopeB, "不同 session_id 的会话必须落在不同的作用域")
-	_, boundA := stateStore.GetSessionTurnState(groupID, scopeA)
+	stateA, boundA := stateStore.GetSessionTurnState(groupID, scopeA)
 	require.True(t, boundA, "会话 A 的 turn state 应落在按原始 session_id 算出的作用域")
-	_, boundB := stateStore.GetSessionTurnState(groupID, scopeB)
+	require.Equal(t, "handshake-only", stateA)
+	stateB, boundB := stateStore.GetSessionTurnState(groupID, scopeB)
 	require.True(t, boundB, "会话 B 的 turn state 应落在按原始 session_id 算出的作用域")
+
+	require.Equal(t, "handshake-only", stateB)
 
 	injected := resolveCodexFingerprintIDs(account, "", codexFingerprintFull)
 	require.NotNil(t, injected)
@@ -196,6 +233,12 @@ func TestOpenAIGatewayService_Forward_WSv2_ExecutionScopeUsesOriginalIdentity(t 
 	cC, rawC := forward("session-c", threadBody)
 	scopeC, threadC := resolveOpenAIWSExecutionScope(cC, rawC, apiKeyID)
 	require.Equal(t, "child-thread", threadC)
-	_, boundC := stateStore.GetSessionTurnState(groupID, scopeC)
+	stateC, boundC := stateStore.GetSessionTurnState(groupID, scopeC)
 	require.True(t, boundC, "客户端自带线程标识时，键必须与按原始报文算出的一致，不受账号 namespace 改写影响")
+	require.Equal(t, "handshake-only", stateC)
+	require.EqualValues(t, 1, connections.Load(), "requests must reuse the same upstream connection")
+	stateA, _ = stateStore.GetSessionTurnState(groupID, scopeA)
+	stateB, _ = stateStore.GetSessionTurnState(groupID, scopeB)
+	require.Equal(t, "handshake-only", stateA)
+	require.Equal(t, "handshake-only", stateB)
 }

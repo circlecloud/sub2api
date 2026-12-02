@@ -1,5 +1,10 @@
 
 import AccountsView from '../AccountsView.vue'
+import AccountCapacityCell from '@/components/account/AccountCapacityCell.vue'
+import AccountIntelligenceTestModal from '@/components/admin/account/AccountIntelligenceTestModal.vue'
+import { observeIntelligence, testIntelligence, cancelIntelligence } from '@/api/admin/accounts'
+
+vi.mock('@/api/admin/accounts', async () => ({ ...await vi.importActual('@/api/admin/accounts'), getById, observeIntelligence: vi.fn(), testIntelligence: vi.fn(), cancelIntelligence: vi.fn() }))
 
 const {
   updateAccount,

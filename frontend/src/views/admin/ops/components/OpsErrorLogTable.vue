@@ -45,12 +45,15 @@
         </template>
 
         <template #cell-model="{ row }">
-          <div v-if="hasModelMapping(row)" class="space-y-0.5 text-xs">
-            <div class="break-all font-medium text-gray-900 dark:text-white">{{ row.requested_model }}</div>
-            <div class="break-all text-gray-500 dark:text-gray-400"><span class="mr-0.5">↳</span>{{ row.upstream_model }}</div>
+          <div class="flex items-center gap-1">
+            <div v-if="hasModelMapping(row)" class="space-y-0.5 text-xs">
+              <div class="break-all font-medium text-gray-900 dark:text-white">{{ row.requested_model }}</div>
+              <div class="break-all text-gray-500 dark:text-gray-400"><span class="mr-0.5">↳</span>{{ row.upstream_model }}</div>
+            </div>
+            <span v-else-if="displayModel(row)" class="text-sm font-medium text-gray-900 dark:text-white">{{ displayModel(row) }}</span>
+            <span v-else class="text-sm text-gray-400 dark:text-gray-500">-</span>
+
           </div>
-          <span v-else-if="displayModel(row)" class="text-sm font-medium text-gray-900 dark:text-white">{{ displayModel(row) }}</span>
-          <span v-else class="text-sm text-gray-400 dark:text-gray-500">-</span>
         </template>
 
         <template #cell-group="{ row }">
@@ -112,11 +115,12 @@
               {{ row.status_code }}
             </span>
             <span
-              v-if="row.severity"
-              :class="['rounded px-1.5 py-0.5 text-[10px] font-medium', getSeverityClass(row.severity)]"
-            >{{ row.severity }}</span>
+              v-if="displaySeverity(row)"
+              :class="['rounded px-1.5 py-0.5 text-[10px] font-medium', getSeverityClass(displaySeverity(row))]"
+            >{{ displaySeverity(row) }}</span>
             <span
-              v-if="row.request_type != null && row.request_type > 0"
+              v-if="effectiveRequestType(row) > 0"
+              data-testid="request-type-badge"
               class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium bg-gray-100 text-gray-800 dark:bg-dark-700 dark:text-gray-200"
             >{{ formatRequestType(row.request_type) }}</span>
           </div>

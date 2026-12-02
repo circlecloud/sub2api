@@ -101,6 +101,15 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 	if isClientCanceledTransportError(ctx, err) {
 		return err
 	}
+	if IsModelRouterBlocked(err) {
+		return err
+	}
+	if rectifier, ok := getOpenAIStreamFirstTokenRectifier(ctx); ok && rectifier.ResponseHeaderTimeout > 0 {
+		var timeoutErr *UpstreamResponseHeaderTimeoutError
+		if errors.As(err, &timeoutErr) {
+			return s.newOpenAIStreamFirstTokenRectifierTimeoutError(ctx, c, account, rectifier, "response_header")
+		}
+	}
 	safeErr := sanitizeUpstreamErrorMessage(err.Error())
 	setOpsUpstreamError(c, 0, safeErr, "")
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{

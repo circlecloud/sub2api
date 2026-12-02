@@ -143,6 +143,647 @@ describe('BulkEditAccountModal', () => {
     } as any)
   })
 
+  it('places every bulk modification checkbox after its associated label on the right and preserves label activation', async () => {
+    const seenIds = new Set<string>()
+    const scenarios = [
+      { platform: 'openai', type: 'oauth' },
+      { platform: 'openai', type: 'apikey' },
+      { platform: 'openai', type: 'firefly' },
+      { platform: 'anthropic', type: 'oauth' },
+      { platform: 'openai', type: 'oauth', shadow: 'excel' },
+      { platform: 'openai', type: 'oauth', shadow: 'spark' },
+      { platform: 'openai', type: 'oauth', shadow: 'mixed' }
+    ]
+    for (const scenario of scenarios) {
+      const selectedAccounts = [1, 2].map(id => ({
+        id, platform: scenario.platform, type: scenario.type,
+        ...(scenario.shadow && (scenario.shadow !== 'mixed' || id === 2)
+          ? { parent_account_id: 10, upstream_protocol: scenario.shadow === 'spark' ? 'default' : 'excel', quota_dimension: scenario.shadow === 'spark' ? 'spark' : 'global' }
+          : {})
+      }))
+      const wrapper = mountModal({ selectedPlatforms: [scenario.platform], selectedTypes: [scenario.type], selectedAccounts }, document.body)
+      try {
+        await flushPromises()
+        const checkboxes = wrapper.findAll<HTMLInputElement>('input[type="checkbox"][id^="bulk-edit-"][id$="-enabled"]')
+        expect(checkboxes.length).toBeGreaterThan(0)
+        for (const checkbox of checkboxes) {
+          const id = checkbox.element.id
+          seenIds.add(id)
+          const label = wrapper.get<HTMLLabelElement>(`label[for="${id}"]`)
+          const row = checkbox.element.parentElement!
+          expect(label.element.control, id).toBe(checkbox.element)
+          expect(checkbox.element.closest('label'), id).toBeNull()
+          expect(row.classList.contains('flex'), id).toBe(true)
+          expect(row.classList.contains('items-center'), id).toBe(true)
+          expect(row.classList.contains('justify-between'), id).toBe(true)
+          expect(row.contains(label.element), id).toBe(true)
+          expect(row.lastElementChild, id).toBe(checkbox.element)
+          expect(Boolean(label.element.compareDocumentPosition(checkbox.element) & Node.DOCUMENT_POSITION_FOLLOWING), id).toBe(true)
+          const disabled = checkbox.element.matches(':disabled')
+          expect(checkbox.element.checked, id).toBe(false)
+          label.element.click()
+          await nextTick()
+          expect(checkbox.element.checked, id).toBe(!disabled)
+          label.element.click()
+          await nextTick()
+          expect(checkbox.element.checked, id).toBe(false)
+        }
+        if (scenario.shadow === 'spark' || scenario.shadow === 'mixed') {
+          expect(wrapper.get('#bulk-edit-base-url-enabled').element.matches(':disabled')).toBe(true)
+          expect(wrapper.get('#bulk-edit-custom-error-codes-enabled').element.matches(':disabled')).toBe(true)
+          expect(wrapper.get('#bulk-edit-header-override-enabled').element.matches(':disabled')).toBe(false)
+          expect(wrapper.get('#bulk-edit-groups-enabled').element.matches(':disabled')).toBe(false)
+        }
+        await wrapper.get('form').trigger('submit')
+        await flushPromises()
+        expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+      } finally {
+        wrapper.unmount()
+      }
+    }
+    expect([...seenIds].sort()).toEqual([
+      'openai-long-context-billing', 'openai-image-size-tiers', 'base-url', 'model-restriction', 'custom-error-codes',
+      'intercept-warmup', 'header-override', 'excel-fast', 'temp-unsched', 'proxy',
+      'concurrency', 'load-factor', 'priority', 'rate-multiplier', 'expires-at',
+      'openai-passthrough', 'openai-passthrough-model-filter', 'openai-flatten-namespaces', 'openai-ws-mode', 'openai-apikey-ws-mode',
+      'firefly-anonymous-credential-count', 'openai-images-backend', 'openai-codex-cli-only',
+      'openai-codex-app-server', 'openai-codex-fingerprint-mode', 'upstream-billing-auto-probe',
+      'openai-endpoint-capabilities', 'openai-responses-mode', 'openai-compact-mode',
+      'openai-compact-model-mapping', 'auto-pause-on-expired', 'rpm-limit',
+      'intelligence', 'status', 'groups'
+    ].map(field => `bulk-edit-${field}-enabled`).sort())
+  })
+
+  it.each(['spark', 'excel', 'mixed', 'filtered'])('saves local scheduling fields and explicit zero multiplier for %s targets', async mode => {
+    const spark = { id: 1, platform: 'openai', type: 'oauth', parent_account_id: 10, quota_dimension: 'spark' }
+    const excel = { id: 2, platform: 'openai', type: 'oauth', parent_account_id: 10, upstream_protocol: 'excel', quota_dimension: 'global' }
+    const selectedAccounts = mode === 'spark' ? [spark, { ...spark, id: 2 }] : mode === 'excel' ? [{ ...excel, id: 1 }, excel] : [spark, excel]
+    const filters = { platform: 'openai', type: 'oauth' }
+    const wrapper = mountModal({ selectedAccounts, selectedPlatforms: ['openai'], selectedTypes: ['oauth'],
+      ...(mode === 'filtered' ? { target: { mode: 'filtered', filters, selectedPlatforms: ['openai'], selectedTypes: ['oauth'] } } : {}) })
+    await flushPromises()
+    for (const [field, value] of [['concurrency', 6], ['load-factor', 3], ['priority', 8], ['rate-multiplier', 0]] as const) {
+      const toggle = wrapper.get(`#bulk-edit-${field}-enabled`)
+      expect(toggle.element.matches(':disabled')).toBe(false)
+      await toggle.setValue(true)
+      await wrapper.get(`#bulk-edit-${field}`).setValue(value)
+    }
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const updates = { concurrency: 6, load_factor: 3, priority: 8, rate_multiplier: 0 }
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    if (mode === 'filtered') expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith({ filters, ...updates })
+    else expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], updates)
+    wrapper.unmount()
+  })
+
+  it('keeps Excel bulk models empty until explicitly selected and sends an empty mapping to restore inheritance', async () => {
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth'],
+      selectedAccounts: [1, 2].map(id => ({ id, platform: 'openai', type: 'oauth', parent_account_id: 10, upstream_protocol: 'excel', quota_dimension: 'global' })) })
+    await flushPromises()
+    await wrapper.get('#bulk-edit-model-restriction-enabled').setValue(true)
+    const selector = wrapper.getComponent(ModelWhitelistSelector)
+    expect(selector.props('availableModels')).toEqual([])
+    expect(selector.props('modelValue')).toEqual([])
+    expect(wrapper.text()).not.toContain('admin.accounts.excelModelInheritanceHint')
+    expect(wrapper.text()).not.toContain('admin.accounts.openai.testMode')
+    expect(wrapper.find('#bulk-edit-openai-compact-section').exists()).toBe(false)
+    selector.vm.$emit('update:modelValue', ['manual-excel-model'])
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenLastCalledWith([1, 2], { credentials: { model_mapping: { 'manual-excel-model': 'manual-excel-model' } } })
+    selector.vm.$emit('update:modelValue', [])
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenLastCalledWith([1, 2], { credentials: { model_mapping: {} } })
+    wrapper.unmount()
+  })
+
+  describe('Excel bulk capabilities', () => {
+    const excel = (id: number) => ({ id, platform: 'openai', type: 'oauth', parent_account_id: 10, upstream_protocol: 'excel', quota_dimension: 'global' })
+    const mountExcel = (count = 2) => mountModal({ accountIds: Array.from({ length: count }, (_, i) => i + 1),
+      selectedAccounts: Array.from({ length: count }, (_, i) => excel(i + 1)), selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+
+      const wrapper = mountExcel(count)
+      await flushPromises()
+      expect(wrapper.getComponent(ExcelFastBillingFields).props('modelValue')).toBeNull()
+      expect(wrapper.get('[data-testid="excel-fast-billing"]').classes()).toEqual(expect.arrayContaining(['border-t', 'pt-4']))
+      await wrapper.get('#bulk-edit-status-enabled').setValue(true)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(getLastBulkUpdatePayload()).toEqual({ status: 'active' })
+      wrapper.unmount()
+    })
+
+    it.each([null, { enabled: false, models: [] }, { enabled: true, models: [] }, { enabled: true, models: [' x ', 'x', 'y'] }])('serializes explicit Fast override %j', async config => {
+      const wrapper = mountExcel()
+      await wrapper.get('#bulk-edit-excel-fast-enabled').setValue(true)
+      wrapper.getComponent(ExcelFastBillingFields).vm.$emit('update:modelValue', config)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(getLastBulkUpdatePayload()).toEqual({ credentials: { excel_fast_billing: config === null ? null : { ...config, models: config.models.length ? ['x', 'y'] : [] } } })
+      wrapper.unmount()
+    })
+
+    it('sets temporary rules and explicitly disables and clears them', async () => {
+      const wrapper = mountExcel()
+      await wrapper.get('#bulk-edit-temp-unsched-enabled').setValue(true)
+      await wrapper.get('[data-testid="temp-unsched-toggle"]').trigger('click')
+      await wrapper.get('[data-testid="temp-unsched-preset-transport"]').trigger('click')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(getLastBulkUpdatePayload().credentials).toEqual({ temp_unschedulable_enabled: true, temp_unschedulable_rules: [{ error_code: 0, duration_minutes: 10, keywords: ['timeout', 'connection', 'tls', 'dns', 'proxy'], description: 'admin.accounts.tempUnschedulable.presets.transportDesc', scope: 'model' }] })
+      await wrapper.get('[data-testid="temp-unsched-keywords-0"]').setValue('')
+      await wrapper.get('[data-testid="temp-unsched-scope-account-0"]').setValue(true)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(getLastBulkUpdatePayload().credentials.temp_unschedulable_rules[0]).toMatchObject({ error_code: 0, keywords: [], scope: 'account' })
+      await wrapper.get('[data-testid="temp-unsched-toggle"]').trigger('click')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(getLastBulkUpdatePayload()).toEqual({ credentials: { temp_unschedulable_enabled: false, temp_unschedulable_rules: [] } })
+      wrapper.unmount()
+    })
+
+    it('restores global rules with an explicit false and empty list when Excel local rules are cleared', async () => {
+      const wrapper = mountExcel()
+      await wrapper.get('#bulk-edit-temp-unsched-enabled').setValue(true)
+      await wrapper.get('[data-testid="temp-unsched-toggle"]').trigger('click')
+      expect(wrapper.getComponent(TempUnschedRulesFields).props('enabled')).toBe(true)
+      expect(wrapper.text()).toContain('admin.accounts.tempUnschedulable.excelClearHint')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(getLastBulkUpdatePayload()).toEqual({ credentials: { temp_unschedulable_enabled: false, temp_unschedulable_rules: [] } })
+      wrapper.unmount()
+    })
+
+    it('rejects enabled empty temporary rules for mixed Excel and ordinary targets', async () => {
+      const wrapper = mountModal({ accountIds: [1, 2], selectedAccounts: [excel(1), { id: 2, platform: 'openai', type: 'oauth' }], selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+      await flushPromises()
+      expect(wrapper.get('[data-testid="excel-temp-unsched-inheritance"]').exists()).toBe(true)
+      await wrapper.get('#bulk-edit-temp-unsched-enabled').setValue(true)
+      await wrapper.get('[data-testid="temp-unsched-toggle"]').trigger('click')
+      expect(wrapper.getComponent(TempUnschedRulesFields).props('enabled')).toBe(true)
+      expect(wrapper.getComponent(TempUnschedRulesFields).props('modelValue')).toEqual([])
+      expect(wrapper.text()).not.toContain('admin.accounts.tempUnschedulable.excelClearHint')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+      expect(showError).toHaveBeenCalledWith('admin.accounts.tempUnschedulable.rulesInvalid')
+      await wrapper.get('[data-testid="temp-unsched-toggle"]').trigger('click')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(getLastBulkUpdatePayload()).toEqual({ credentials: { temp_unschedulable_enabled: false, temp_unschedulable_rules: [] } })
+      wrapper.unmount()
+    })
+
+    it.each(['ordinary', 'spark', 'parentless-excel'])('does not label %s bulk targets as Excel inheritors', async kind => {
+      const selectedAccounts = [1, 2].map(id => ({ id, platform: 'openai', type: 'oauth',
+        ...(kind === 'spark' ? { parent_account_id: 10, upstream_protocol: 'default', quota_dimension: 'spark' } : kind === 'parentless-excel' ? { upstream_protocol: 'excel', quota_dimension: 'global' } : {}) }))
+      const wrapper = mountModal({ accountIds: [1, 2], selectedAccounts, selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+      await flushPromises()
+      expect(wrapper.find('[data-testid="excel-temp-unsched-inheritance"]').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('admin.accounts.tempUnschedulable.excelClearHint')
+      wrapper.unmount()
+    })
+
+    it('retains the rule draft behind the bulk modification mask and only submits it when checked', async () => {
+      const wrapper = mountExcel()
+      const fields = wrapper.getComponent(TempUnschedRulesFields)
+      expect(wrapper.get('[data-testid="excel-temp-unsched-inheritance"]').text()).toBe('admin.accounts.tempUnschedulable.excelInheritanceHint')
+      const toggle = wrapper.get<HTMLButtonElement>('[data-testid="temp-unsched-toggle"]')
+      expect(toggle.element.matches(':disabled')).toBe(true)
+      toggle.element.click()
+      await nextTick()
+      expect(fields.props('enabled')).toBe(false)
+      expect(fields.emitted('update:enabled')).toBeUndefined()
+
+      await wrapper.get('#bulk-edit-temp-unsched-enabled').setValue(true)
+      expect(toggle.element.matches(':disabled')).toBe(false)
+      await toggle.trigger('click')
+      await wrapper.get('[data-testid="temp-unsched-add"]').trigger('click')
+      expect(wrapper.get<HTMLInputElement>('[data-testid="temp-unsched-duration-0"]').element.value).toBe('30')
+      await wrapper.get('[data-testid="temp-unsched-error-code-0"]').setValue('429,503')
+      await wrapper.get('[data-testid="temp-unsched-duration-0"]').setValue(45)
+      await wrapper.get('[data-testid="temp-unsched-scope-account-0"]').setValue(true)
+      await wrapper.get('[data-testid="temp-unsched-keywords-0"]').setValue('quota; exceeded')
+      await wrapper.get('[data-testid="temp-unsched-description-0"]').setValue('bulk rule')
+      const draft = fields.props('modelValue')
+
+      await wrapper.get('#bulk-edit-temp-unsched-enabled').setValue(false)
+      expect(fields.props('enabled')).toBe(true)
+      expect(fields.props('modelValue')).toEqual(draft)
+      expect(fields.findAll('button, input').every(control => control.element.matches(':disabled'))).toBe(true)
+      wrapper.get<HTMLInputElement>('[data-testid="temp-unsched-scope-model-0"]').element.closest('label')!.click()
+      await nextTick()
+      expect(wrapper.get<HTMLInputElement>('[data-testid="temp-unsched-scope-account-0"]').element.checked).toBe(true)
+      expect(fields.props('modelValue')).toEqual(draft)
+      await wrapper.get('#bulk-edit-status-enabled').setValue(true)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(getLastBulkUpdatePayload()).toEqual({ status: 'active' })
+
+      await wrapper.get('#bulk-edit-temp-unsched-enabled').setValue(true)
+      expect(fields.props('modelValue')).toEqual(draft)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(getLastBulkUpdatePayload()).toEqual({
+        status: 'active',
+        credentials: {
+          temp_unschedulable_enabled: true,
+          temp_unschedulable_rules: [429, 503].map(error_code => ({
+            error_code,
+            duration_minutes: 45,
+            keywords: ['quota', 'exceeded'],
+            description: 'bulk rule',
+            scope: 'account'
+          }))
+        }
+      })
+      wrapper.unmount()
+    })
+
+    it.each(['429,503', '429,', '429,nope'])('validates multi-code bulk input %s per row', async codes => {
+      const wrapper = mountExcel()
+      await wrapper.get('#bulk-edit-temp-unsched-enabled').setValue(true)
+      await wrapper.get('[data-testid="temp-unsched-toggle"]').trigger('click')
+      await wrapper.get('[data-testid="temp-unsched-preset-transport"]').trigger('click')
+      await wrapper.get('[data-testid="temp-unsched-preset-rateLimit"]').trigger('click')
+      await wrapper.get('[data-testid="temp-unsched-error-code-1"]').setValue(codes)
+      await wrapper.get('[data-testid="temp-unsched-keywords-1"]').setValue('')
+      await wrapper.get('[data-testid="temp-unsched-scope-account-1"]').setValue(true)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      if (codes === '429,503') {
+        const rules = getLastBulkUpdatePayload().credentials.temp_unschedulable_rules
+        expect(rules.map((rule: any) => rule.error_code)).toEqual([0, 429, 503])
+        expect(rules.slice(1)).toEqual([429, 503].map(error_code => expect.objectContaining({ error_code, keywords: [], scope: 'account', duration_minutes: 10 })))
+      } else {
+        expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+        expect(showError).toHaveBeenCalledWith('admin.accounts.tempUnschedulable.rulesInvalid')
+      }
+      wrapper.unmount()
+    })
+
+    it('rejects invalid rules and preserves explicit zero scheduling values', async () => {
+      const wrapper = mountExcel()
+      await wrapper.get('#bulk-edit-temp-unsched-enabled').setValue(true)
+      await wrapper.get('[data-testid="temp-unsched-toggle"]').trigger('click')
+      await wrapper.get('[data-testid="temp-unsched-add"]').trigger('click')
+      await wrapper.get('[data-testid="temp-unsched-error-code-0"]').setValue('99')
+      await wrapper.get('[data-testid="temp-unsched-duration-0"]').setValue(0)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+      expect(showError).toHaveBeenCalledWith('admin.accounts.tempUnschedulable.rulesInvalid')
+      await wrapper.get('#bulk-edit-temp-unsched-enabled').setValue(false)
+      expect(wrapper.get('#bulk-edit-concurrency').attributes('min')).toBe('0')
+      for (const field of ['concurrency', 'rate-multiplier', 'load-factor']) {
+        await wrapper.get(`#bulk-edit-${field}-enabled`).setValue(true)
+        await wrapper.get(`#bulk-edit-${field}`).setValue(0)
+      }
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(getLastBulkUpdatePayload()).toEqual({ concurrency: 0, rate_multiplier: 0, load_factor: 0 })
+      wrapper.unmount()
+    })
+
+    it.each(['oauth', 'web', 'spark'])('uses the capability intersection with %s and discards the old draft', async kind => {
+      const wrapper = mountExcel()
+      await wrapper.get('#bulk-edit-excel-fast-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-temp-unsched-enabled').setValue(true)
+      await wrapper.setProps({ selectedAccounts: [excel(1), { id: 2, platform: 'openai', type: kind === 'web' ? 'web' : 'oauth', ...(kind === 'spark' ? { parent_account_id: 10, upstream_protocol: 'default', quota_dimension: 'spark' } : {}) }] } as any)
+      expect(wrapper.find('#bulk-edit-excel-fast-enabled').exists()).toBe(false)
+      expect(wrapper.find('#bulk-edit-openai-compact-section').exists()).toBe(false)
+      expect(wrapper.find('#bulk-edit-openai-long-context-billing-enabled').exists()).toBe(false)
+      expect(wrapper.find('#bulk-edit-temp-unsched-enabled').exists()).toBe(kind !== 'spark')
+      expect(wrapper.get('#bulk-edit-concurrency').attributes('min')).toBe('1')
+      await wrapper.get('#bulk-edit-groups-enabled').setValue(true)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(getLastBulkUpdatePayload()).toEqual({ group_ids: [] })
+      wrapper.unmount()
+    })
+
+    it.each(['ACCOUNT_BULK_CAPABILITY_MISMATCH', 'ACCOUNT_NOT_FOUND', 'SPARK_SHADOW_EXTRA_INHERITED', 'SPARK_SHADOW_NO_CREDENTIALS', 'SPARK_SHADOW_PROXY_INHERITED', 'OPENAI_BULK_TARGET_INVALID'])('uses filtered preview capabilities and refreshes after %s', async reason => {
+      const filters = { platform: 'openai' }
+      const target = { mode: 'filtered', filters, previewCount: 100, selectedPlatforms: ['openai'], selectedTypes: ['oauth'], capabilities: getAccountEditCapabilities([excel(1)]) }
+      const wrapper = mountModal({ accountIds: [], selectedAccounts: [], target })
+      await wrapper.get('#bulk-edit-excel-fast-enabled').setValue(true)
+      vi.mocked(adminAPI.accounts.bulkUpdate).mockRejectedValueOnce({ reason })
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith({ filters, credentials: { excel_fast_billing: null } })
+      expect(wrapper.emitted('refreshCapabilities')).toHaveLength(1)
+      expect(wrapper.find('#bulk-edit-excel-fast-enabled').exists()).toBe(false)
+      await wrapper.setProps({ target: { ...target, capabilities: getAccountEditCapabilities([excel(1), { id: 2, platform: 'openai', type: 'oauth' }]) } } as any)
+      await wrapper.get('#bulk-edit-status-enabled').setValue(true)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenLastCalledWith({ filters, status: 'active' })
+      wrapper.unmount()
+    })
+
+    it('cancels a submission when targets change during asynchronous preflight', async () => {
+      let resolveRisk!: (value: any) => void
+      vi.mocked(adminAPI.accounts.checkMixedChannelRisk).mockImplementationOnce(() => new Promise(resolve => { resolveRisk = resolve }))
+      const wrapper = mountModal({ selectedPlatforms: ['anthropic'], selectedAccounts: [1, 2].map(id => ({ id, platform: 'anthropic', type: 'oauth' })) })
+      await wrapper.get('#bulk-edit-groups-enabled').setValue(true)
+      wrapper.getComponent({ name: 'GroupSelector' }).vm.$emit('update:modelValue', [9])
+      await wrapper.get('form').trigger('submit')
+      await wrapper.setProps({ accountIds: [3, 4] })
+      resolveRisk({ has_risk: false })
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+  })
+
+  describe('Excel independent proxy', () => {
+    const excel = (id: number) => ({ id, platform: 'openai', type: 'oauth', parent_account_id: 10, upstream_protocol: 'excel', quota_dimension: 'global' })
+    const proxies = [{ id: 9, name: 'pool', protocol: 'pool' }, { id: 11, name: 'fixed', protocol: 'http' }]
+
+    it.each(['excel', 'mixed'])('updates every %s target in one request and leaves unchecked proxies unchanged', async mode => {
+      const wrapper = mountModal({ selectedAccounts: [mode === 'mixed' ? { id: 1, platform: 'openai', type: 'oauth' } : excel(1), excel(2)],
+        selectedPlatforms: ['openai'], selectedTypes: ['oauth'], proxies })
+      await flushPromises()
+      expect(wrapper.get('#bulk-edit-proxy-enabled').element.matches(':disabled')).toBe(false)
+      await wrapper.get('#bulk-edit-priority-enabled').setValue(true)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], { priority: 1 })
+      vi.mocked(adminAPI.accounts.bulkUpdate).mockClear()
+      await wrapper.get('#bulk-edit-proxy-enabled').setValue(true)
+      await wrapper.get('[data-testid="bulk-proxy-selector"]').setValue('9')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], { priority: 1, proxy_id: 9, proxy_pool_config: { count: 1, concurrency: 0 } })
+      await wrapper.get('[data-testid="bulk-edit-proxy-pool-count"]').setValue(0)
+      await wrapper.get('[data-testid="bulk-edit-proxy-pool-concurrency"]').setValue(256)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(getLastBulkUpdatePayload()).toEqual({ priority: 1, proxy_id: 9, proxy_pool_config: { count: 0, concurrency: 256 } })
+      for (const target of ['11', '']) {
+        await wrapper.get('[data-testid="bulk-proxy-selector"]').setValue(target)
+        await wrapper.get('form').trigger('submit')
+        await flushPromises()
+        expect(getLastBulkUpdatePayload()).toEqual({ priority: 1, proxy_id: Number(target), proxy_pool_config: { count: 0, concurrency: 0 } })
+      }
+      await wrapper.get('#bulk-edit-proxy-enabled').setValue(false)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(getLastBulkUpdatePayload()).toEqual({ priority: 1 })
+      wrapper.unmount()
+    })
+
+    it.each(['spark', 'unknown', 'missing', 'filtered', 'invalid'])('strips a stale proxy draft for %s targets without dropping targets', async mode => {
+      const wrapper = mountModal({ selectedAccounts: [excel(1), excel(2)], selectedPlatforms: ['openai'], selectedTypes: ['oauth'], proxies })
+      await flushPromises()
+      await wrapper.get('#bulk-edit-proxy-enabled').setValue(true)
+      await wrapper.get('[data-testid="bulk-proxy-selector"]').setValue('9')
+      await wrapper.get('#bulk-edit-priority-enabled').setValue(true)
+      const filters = { platform: 'openai', type: 'oauth' }
+      await wrapper.setProps(mode === 'filtered' ? { target: { mode: 'filtered', filters, selectedPlatforms: ['openai'], selectedTypes: ['oauth'] } } as any
+        : { selectedAccounts: mode === 'missing' ? [excel(1)] : [excel(1), { ...excel(2),
+          ...(mode === 'invalid' ? { type: 'apikey' } : mode === 'spark' ? { quota_dimension: 'spark' } : { upstream_protocol: undefined }) }] } as any)
+      expect(wrapper.get('#bulk-edit-proxy-enabled').element.matches(':disabled')).toBe(true)
+      expect(wrapper.get<HTMLInputElement>('#bulk-edit-priority-enabled').element.checked).toBe(false)
+      await wrapper.get('#bulk-edit-priority-enabled').setValue(true)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+      if (mode === 'filtered') expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith({ filters, priority: 1 })
+      else expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], { priority: 1 })
+      wrapper.unmount()
+    })
+
+    it('retains the selected ID without clearing config if the proxy list disappears', async () => {
+      const wrapper = mountModal({ selectedAccounts: [excel(1), excel(2)], selectedPlatforms: ['openai'], selectedTypes: ['oauth'], proxies })
+      await flushPromises()
+      await wrapper.get('#bulk-edit-proxy-enabled').setValue(true)
+      await wrapper.get('[data-testid="bulk-proxy-selector"]').setValue('9')
+      await wrapper.setProps({ proxies: [] })
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], { proxy_id: 9 })
+      wrapper.unmount()
+    })
+  })
+
+  it('excludes Excel inherited fields from mixed selection while keeping routing groups editable', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'], selectedTypes: ['oauth'],
+      selectedAccounts: [
+        { id: 1, platform: 'openai', type: 'oauth' },
+        { id: 2, platform: 'openai', type: 'oauth', parent_account_id: 1, upstream_protocol: 'excel' }
+      ]
+    })
+    await flushPromises()
+    expect(wrapper.get('#bulk-edit-proxy-enabled').attributes('disabled')).toBeUndefined()
+    for (const field of ['concurrency', 'load-factor', 'rate-multiplier']) {
+      expect(wrapper.get(`#bulk-edit-${field}-enabled`).attributes('disabled')).toBeUndefined()
+    }
+    expect(wrapper.get('#bulk-edit-base-url-enabled').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('#bulk-edit-priority-enabled').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('#bulk-edit-openai-compact-section').exists()).toBe(false)
+    expect(wrapper.find('#bulk-edit-openai-long-context-billing-enabled').exists()).toBe(false)
+    expect(wrapper.get('#bulk-edit-model-restriction-enabled').element.matches(':disabled')).toBe(false)
+    expect(wrapper.get('#bulk-edit-header-override-enabled').element.matches(':disabled')).toBe(false)
+    await wrapper.get('#bulk-edit-priority-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-priority').setValue(7)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], { priority: 7 })
+    wrapper.unmount()
+  })
+
+  it.each(['spark', 'excel'])('filters stale inherited fields while preserving writable credentials for %s shadows', async (kind) => {
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth'],
+      selectedAccounts: [1, 2].map(id => ({ id, platform: 'openai', type: 'oauth' })) })
+    await flushPromises()
+    for (const field of ['proxy', 'custom-error-codes', 'openai-passthrough', 'openai-compact-mode', 'model-restriction', 'openai-compact-model-mapping', 'header-override']) {
+      await wrapper.get(`#bulk-edit-${field}-enabled`).setValue(true)
+    }
+    if (kind === 'excel') {
+      for (const field of ['concurrency', 'load-factor', 'priority', 'rate-multiplier', 'openai-long-context-billing', 'base-url']) {
+        await wrapper.get(`#bulk-edit-${field}-enabled`).setValue(true)
+      }
+      await wrapper.get('#bulk-edit-base-url').setValue('invalid-url')
+      await wrapper.get('#bulk-edit-openai-passthrough-toggle').trigger('click')
+    }
+    await wrapper.get('#bulk-edit-header-override-body > button').trigger('click')
+    wrapper.getComponent({ name: 'HeaderOverrideEditor' }).vm.$emit('update:rows', [{ name: 'X-Shadow', value: 'own' }])
+    await wrapper.setProps({ selectedAccounts: [1, 2].map(id => ({
+      id, platform: 'openai', type: 'oauth', parent_account_id: 10,
+      upstream_protocol: kind === 'excel' ? 'excel' as const : undefined
+    })) })
+    await wrapper.get('#bulk-edit-groups-enabled').setValue(true)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(getLastBulkUpdatePayload()).toEqual({ group_ids: [] })
+    if (kind === 'excel') {
+      for (const selector of ['#bulk-edit-openai-compact-section', '#bulk-edit-openai-long-context-billing-enabled', '[data-testid="bulk-shadow-extra-settings"]']) {
+        expect(wrapper.find(selector).exists()).toBe(false)
+      }
+    }
+    wrapper.unmount()
+  })
+
+  describe.each(['spark', 'excel'])('%s shadow header overrides', (kind) => {
+    const shadow = (id: number) => ({
+      id, platform: 'openai', type: 'oauth', parent_account_id: 10,
+      upstream_protocol: kind === 'excel' ? 'excel' : undefined,
+      quota_dimension: kind === 'excel' ? 'global' : 'spark',
+      credentials: { access_token: 'parent-token', header_override_enabled: true, header_overrides: { 'x-old': 'old' } },
+      extra: { quota_limit: 100 }
+    })
+
+    it.each(['single', 'multiple', 'mixed', 'filtered'])('saves and disables independent headers for %s targets', async (mode) => {
+      const selectedAccounts = mode === 'single' ? [shadow(1)] : mode === 'mixed'
+        ? [{ id: 10, platform: 'openai', type: 'oauth' }, shadow(1)]
+        : [shadow(1), shadow(2)]
+      const ids = selectedAccounts.map(account => account.id)
+      const filters = { platform: 'openai', type: 'oauth', quota_dimension: shadow(1).quota_dimension }
+      const wrapper = mountModal({
+        accountIds: ids, selectedAccounts, selectedPlatforms: ['openai'], selectedTypes: ['oauth'],
+        ...(mode === 'filtered' ? { target: { mode, filters, selectedPlatforms: ['openai'], selectedTypes: ['oauth'], previewCount: 20 } } : {})
+      })
+      await flushPromises()
+      expect(wrapper.find('[data-testid="bulk-shadow-inheritance-hint"]').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('admin.accounts.shadowBulkInheritedHint')
+      expect(wrapper.get('#bulk-edit-header-override-enabled').element.matches(':disabled')).toBe(false)
+      expect(wrapper.get('#bulk-edit-proxy-enabled').element.matches(':disabled')).toBe(kind !== 'excel' || mode === 'filtered')
+      for (const selector of ['#bulk-edit-base-url-enabled', '#bulk-edit-custom-error-codes-enabled', '#bulk-edit-openai-passthrough-enabled', '#bulk-edit-openai-compact-mode-enabled']) {
+        if (selector === '#bulk-edit-openai-compact-mode-enabled' || (kind === 'excel' && (mode === 'single' || mode === 'multiple'))) expect(wrapper.find(selector).exists()).toBe(false)
+        else expect(wrapper.get(selector).element.matches(':disabled')).toBe(true)
+      }
+      const submit = async (updates: Record<string, unknown>) => {
+        vi.mocked(adminAPI.accounts.bulkUpdate).mockClear()
+        await wrapper.get('form').trigger('submit')
+        await flushPromises()
+        expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+        if (mode === 'filtered') {
+          expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith({ filters, ...updates })
+        } else {
+          expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith(ids, updates)
+        }
+      }
+
+      // An untouched override must not clear any selected account's settings.
+      await wrapper.get('#bulk-edit-groups-enabled').setValue(true)
+      await submit({ group_ids: [] })
+      await wrapper.get('#bulk-edit-groups-enabled').setValue(false)
+      await wrapper.get('#bulk-edit-header-override-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-header-override-body > button').trigger('click')
+      const editor = wrapper.getComponent({ name: 'HeaderOverrideEditor' })
+      expect(editor.props('rows')).toEqual([])
+      editor.vm.$emit('update:rows', [
+        { name: ' X-Shadow ', value: ' own-value ' },
+        { name: 'X-Custom-Header: Model-A ', value: ' state ' },
+        { name: 'X-Remove', value: '' }
+      ])
+      await wrapper.get('#bulk-edit-model-restriction-enabled').setValue(true)
+      wrapper.getComponent(ModelWhitelistSelector).vm.$emit('update:modelValue', ['shadow-model'])
+      const mappings = { model_mapping: { 'shadow-model': 'shadow-model' } }
+      await submit({ credentials: {
+        ...mappings, header_override_enabled: true,
+        header_overrides: { 'x-shadow': 'own-value', 'x-custom-header:Model-A': 'state', 'x-remove': '' }
+      } })
+      await wrapper.get('#bulk-edit-header-override-body > button').trigger('click')
+      await submit({ credentials: { ...mappings, header_override_enabled: false, header_overrides: {} } })
+      wrapper.unmount()
+    })
+
+    it.each([
+      { rows: [], error: 'bulkEmptyRows' },
+      { rows: [{ name: 'Invalid Header Name', value: 'value' }], error: 'invalidName' },
+      { rows: [{ name: 'Authorization', value: 'secret' }], error: 'blockedName' },
+      { rows: [{ name: 'X-Shadow', value: 'bad\r\nvalue' }], error: 'invalidValue' }
+    ])('rejects invalid bulk overrides: $error', async ({ rows, error }) => {
+      const wrapper = mountModal({
+        selectedAccounts: [shadow(1), shadow(2)], selectedPlatforms: ['openai'], selectedTypes: ['oauth']
+      })
+      await flushPromises()
+      await wrapper.get('#bulk-edit-header-override-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-header-override-body > button').trigger('click')
+      wrapper.getComponent({ name: 'HeaderOverrideEditor' }).vm.$emit('update:rows', rows)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+      expect(showError).toHaveBeenCalledWith(`admin.accounts.headerOverride.${error}`)
+      wrapper.unmount()
+    })
+  })
+
+  it.each([
+    { platforms: ['openai'], types: ['setup-token'] },
+    { platforms: ['openai', 'anthropic'], types: ['oauth'] },
+    { platforms: ['openai'], types: ['oauth', 'setup-token'] }
+  ])('drops header overrides after targets lose eligibility: $platforms / $types', async ({ platforms, types }) => {
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+    await flushPromises()
+    await wrapper.get('#bulk-edit-header-override-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-header-override-body > button').trigger('click')
+    wrapper.getComponent({ name: 'HeaderOverrideEditor' }).vm.$emit('update:rows', [{ name: 'X-Shadow', value: 'own' }])
+    await wrapper.setProps({ target: { mode: 'filtered', filters: {}, selectedPlatforms: platforms, selectedTypes: types } } as any)
+    expect(wrapper.find('#bulk-edit-header-override-enabled').exists()).toBe(false)
+    await wrapper.get('#bulk-edit-groups-enabled').setValue(true)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith({ filters: {}, group_ids: [] })
+    wrapper.unmount()
+  })
+
+  it('preserves Spark and ordinary account resource edits with an omitted protocol', async () => {
+    const wrapper = mountModal({ selectedAccounts: [
+      { id: 1, platform: 'openai', type: 'oauth' },
+      { id: 2, platform: 'openai', type: 'oauth', parent_account_id: 1 }
+    ] })
+    await flushPromises()
+    expect(wrapper.get('#bulk-edit-proxy-enabled').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('#bulk-edit-concurrency-enabled').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('#bulk-edit-rate-multiplier-enabled').attributes('disabled')).toBeUndefined()
+    await wrapper.get('#bulk-edit-concurrency-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-concurrency').setValue(5)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(getLastBulkUpdatePayload()).toEqual({ concurrency: 5 })
+    wrapper.unmount()
+  })
+
+  it.each(['mixed', 'filtered'])('ignores stale inherited settings after switching to %s targets', async (mode) => {
+    const parents = [1, 2].map(id => ({ id, platform: 'openai', type: 'oauth' }))
+    const wrapper = mountModal({ selectedAccounts: parents, selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+    await flushPromises()
+    for (const field of ['priority', 'openai-long-context-billing']) await wrapper.get(`#bulk-edit-${field}-enabled`).setValue(true)
+    await wrapper.setProps({ selectedAccounts: parents.map(account => account.id === 2 || mode === 'filtered'
+      ? { ...account, parent_account_id: 10, upstream_protocol: 'excel' as const } : account),
+      ...(mode === 'filtered' ? { target: { mode: 'filtered' as const, filters: { platform: 'openai' as const }, selectedPlatforms: ['openai'], selectedTypes: ['oauth'], previewCount: 10 } } : {}) })
+    expect(wrapper.get('#bulk-edit-proxy-enabled').element.matches(':disabled')).toBe(mode === 'filtered')
+    expect(wrapper.get('#bulk-edit-concurrency-enabled').attributes('disabled')).toBeUndefined()
+    await wrapper.get('#bulk-edit-priority-enabled').setValue(true)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const updates = { priority: 1 }
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    if (mode === 'filtered') expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith({ filters: { platform: 'openai' }, ...updates })
+    else expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], updates)
+    expect(showError).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('omits extra when State is never selected for update', async () => {
+    const wrapper = mountModal({ selectedAccounts: [1, 2].map(id => ({ id, platform: 'openai', type: 'oauth' })) })
+    await flushPromises()
+    await wrapper.get('#bulk-edit-status-enabled').setValue(true)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(getLastBulkUpdatePayload()).toEqual({ status: 'active' })
+    wrapper.unmount()
+  })
+
   it('批量选择代理池时提交每 IP 并发配置', async () => {
     const wrapper = mountModal({
       proxies: [{ id: 9, name: 'pool', protocol: 'pool' }]
@@ -1077,11 +1718,17 @@ describe('BulkEditAccountModal', () => {
     })
     unrestricted.unmount()
 
-    const mixed = mountModal({
-      selectedPlatforms: ['openai', 'anthropic'],
-      selectedTypes: ['apikey']
-    })
-    expect(mixed.find('#bulk-edit-openai-image-size-tiers-enabled').exists()).toBe(false)
+  it('未应用能力修改时保留账号原有能力字段', async () => {
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['apikey'] })
+    await wrapper.get('#bulk-edit-openai-endpoint-capabilities-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_generations"]').setValue(false)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_edits"]').setValue(false)
+    await wrapper.get('#bulk-edit-openai-endpoint-capabilities-enabled').setValue(false)
+    await wrapper.get('#bulk-edit-rate-multiplier-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(getLastBulkUpdatePayload().credentials ?? {}).not.toHaveProperty('openai_capabilities')
+    wrapper.unmount()
   })
 
   it('应用端点能力时明确提交四项默认端点', async () => {

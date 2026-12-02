@@ -36,6 +36,11 @@ import type {
   AccountPlatform,
   AccountType
 } from '@/types'
+import type {
+  OpenAIReferralRefreshResult,
+  OpenAIReferralSendResult
+} from '@/types/openaiReferrals'
+
 
 export interface BulkAccountFilters {
   platform?: string
@@ -1111,6 +1116,12 @@ export interface OpenAIRateLimitResetCredits {
   credits?: OpenAIRateLimitResetCreditDetail[]
 }
 
+export interface OpenAICodexCredits {
+  has_credits: boolean
+  unlimited: boolean
+  balance: string | null
+}
+
 export interface OpenAIQuotaUsage {
   user_id?: string
   account_id?: string
@@ -1119,14 +1130,9 @@ export interface OpenAIQuotaUsage {
   rate_limit?: OpenAIRateLimit | null
   additional_rate_limits?: OpenAIAdditionalRateLimit[]
   rate_limit_reset_credits?: OpenAIRateLimitResetCredits | null
-  credits?: OpenAICredits | null
+  credits?: OpenAICodexCredits | null
   fetched_at: number
-}
-
-export interface OpenAICredits {
-  has_credits: boolean
-  unlimited: boolean
-  balance: string | null
+  observed_at_unix_nano?: string
 }
 
 export interface OpenAIQuotaResetCredit {
@@ -1171,23 +1177,6 @@ export interface OpenAIQuotaRefreshResult extends OpenAIQuotaUsage {
 export async function refreshOpenAIQuota(id: number): Promise<OpenAIQuotaRefreshResult> {
   const { data } = await apiClient.post<OpenAIQuotaRefreshResult>(
     `/admin/openai/accounts/${id}/quota/refresh`
-  )
-  return data
-}
-
-export async function refreshOpenAIReferrals(id: number): Promise<OpenAIReferralRefreshResult> {
-  const { data } = await apiClient.post<OpenAIReferralRefreshResult>(
-    `/admin/openai/accounts/${id}/referrals/refresh`
-  )
-  return data
-}
-
-export async function sendOpenAIReferralInvite(
-  id: number,
-  input: { email: string; program_id: string; confirmed: boolean }
-): Promise<OpenAIReferralSendResult> {
-  const { data } = await apiClient.post<OpenAIReferralSendResult>(
-    `/admin/openai/accounts/${id}/referrals/invite`, input, { timeout: 90_000 }
   )
   return data
 }
@@ -1341,6 +1330,23 @@ export async function setOpenCodeGoUsageAutoRefresh(id: number, enabled: boolean
 
 export async function refreshOpenCodeGoUsage(id: number): Promise<OpenCodeGoUsageState> {
   const { data } = await apiClient.post<OpenCodeGoUsageState>(`/admin/accounts/${id}/opencode-go-usage/refresh`)
+  return data
+}
+
+export async function refreshOpenAIReferrals(id: number): Promise<OpenAIReferralRefreshResult> {
+  const { data } = await apiClient.post<OpenAIReferralRefreshResult>(`/admin/openai/accounts/${id}/referrals/refresh`)
+  return data
+}
+
+export async function sendOpenAIReferralInvite(
+  id: number,
+  payload: { email: string; program_id: string; confirmed: boolean }
+): Promise<OpenAIReferralSendResult> {
+  const { data } = await apiClient.post<OpenAIReferralSendResult>(
+    `/admin/openai/accounts/${id}/referrals/invite`,
+    payload,
+    { timeout: 90_000 }
+  )
   return data
 }
 

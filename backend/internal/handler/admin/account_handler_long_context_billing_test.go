@@ -142,7 +142,71 @@ func TestApplyOAuthCredentialsRejectsMalformedOpenAILongContextBillingBeforeMuta
 	require.Zero(t, stub.updateAccountExtraCalls)
 }
 
-func TestApplyOAuthCredentialsPreservesExistingNonAuthCredentials(t *testing.T) {
+type excelOAuthAdminStub struct {
+	*stubAdminService
+	accounts  map[int64]*service.Account
+	writtenID int64
+}
+
+func (s *excelOAuthAdminStub) GetAccount(_ context.Context, id int64) (*service.Account, error) {
+	return s.accounts[id], nil
+}
+func (s *excelOAuthAdminStub) GetAccountsByIDs(_ context.Context, ids []int64) ([]*service.Account, error) {
+	result := make([]*service.Account, 0, len(ids))
+	for _, id := range ids {
+		if a := s.accounts[id]; a != nil {
+			result = append(result, a)
+		}
+	}
+	return result, nil
+}
+func (s *excelOAuthAdminStub) UpdateAccount(ctx context.Context, id int64, input *service.UpdateAccountInput) (*service.Account, error) {
+	s.writtenID = id
+	return s.stubAdminService.UpdateAccount(ctx, id, input)
+}
+
+func (s *excelOAuthAdminStub) UpdateAccountAndClearError(ctx context.Context, id int64, input *service.UpdateAccountInput) (*service.Account, error) {
+	s.writtenID = id
+	return s.stubAdminService.UpdateAccountAndClearError(ctx, id, input)
+}
+func TestWebExcelApplyOAuthWritesParentAndReturnsShadow(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	parentID := int64(1)
+	stub := &excelOAuthAdminStub{stubAdminService: newStubAdminService(), accounts: map[int64]*service.Account{
+		1: {ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeWeb, Credentials: map[string]any{"model_mapping": map[string]any{"parent-model": "parent-target"}, "header_overrides": map[string]any{"x-parent": "parent-value"}, "header_override_enabled": true}},
+		2: {ID: 2, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, ParentAccountID: &parentID, UpstreamProtocol: service.UpstreamProtocolExcel, Credentials: map[string]any{"model_mapping": map[string]any{"shadow-model": "shadow-target"}}},
+	}}
+	handler := NewAccountHandler(stub, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.POST("/accounts/:id/apply-oauth-credentials", handler.ApplyOAuthCredentials)
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/accounts/2/apply-oauth-credentials", bytes.NewBufferString(`{"type":"oauth","credentials":{"access_token":"new-token","refresh_token":"new-refresh","model_mapping":{"shadow-model":"shadow-target"},"header_override_enabled":false,"header_overrides":{"x-shadow":"shadow-value"},"temp_unschedulable_enabled":true},"extra":{"email":"new@example.com","proxy_pool_config":{"count":99},"openai_long_context_billing_enabled":true}}`))
+	request.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.Equal(t, int64(1), stub.writtenID)
+	require.Equal(t, service.AccountTypeWeb, stub.updatedAccounts[0].Type)
+	var body struct {
+		Data struct {
+			ID   int64  `json:"id"`
+			Type string `json:"type"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
+	require.Equal(t, int64(2), body.Data.ID)
+	require.Equal(t, service.AccountTypeOAuth, body.Data.Type)
+	input := stub.updatedAccounts[0]
+	require.Equal(t, "new-token", input.Credentials["access_token"])
+	require.Equal(t, "new-refresh", input.Credentials["refresh_token"])
+	for _, key := range []string{"model_mapping", "header_overrides", "header_override_enabled"} {
+		require.Equal(t, stub.accounts[1].Credentials[key], input.Credentials[key])
+	}
+	require.NotContains(t, input.Credentials, "temp_unschedulable_enabled")
+	require.Equal(t, map[string]any{"email": "new@example.com"}, input.Extra)
+	require.Equal(t, map[string]any{"model_mapping": map[string]any{"shadow-model": "shadow-target"}}, stub.accounts[2].Credentials)
+}
+
+func TestApplyOAuthCredentialsUsesAtomicServiceUpdateAndOpenAISessionReplacement(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	stub := newStubAdminService()
 	stub.getAccountResult = &service.Account{

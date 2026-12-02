@@ -912,7 +912,6 @@ export interface SystemSettings {
   payment_visible_method_alipay_enabled?: boolean;
   payment_visible_method_wxpay_enabled?: boolean;
   openai_low_upstream_rate_priority_enabled?: boolean;
-  /** null means OAuth accounts use their individual account rates. */
   openai_oauth_scheduling_rate_multiplier?: number | null;
   openai_advanced_scheduler_enabled?: boolean;
   openai_advanced_scheduler_sticky_weighted_enabled?: boolean;
@@ -980,9 +979,12 @@ export interface SystemSettings {
 
 export interface OpenAIModelRouterBlockSettings {
   enabled: boolean;
+  rules: { request_model: string; response_model: string; cooldown_minutes: number }[];
 }
 
 export interface OpenAISettings {
+  /** Computed request-side Web image catalog, exposed only by GET. */
+  readonly openai_web_image_model_ids?: string[];
   enable_openai_stream_rectifier: boolean;
   enable_openai_stream_response_header_rectifier: boolean;
   enable_openai_stream_first_token_rectifier: boolean;
@@ -1276,6 +1278,7 @@ export interface UpdateSettingsRequest {
   openai_codex_client_version?: string;
   openai_codex_version_auto_sync_enabled?: boolean;
   claude_code_client_version?: string;
+  claude_code_client_version_synced?: string;
   claude_code_version_auto_sync_enabled?: boolean;
   // codex_cli_only 加固
   min_codex_version?: string;
@@ -1323,7 +1326,6 @@ export interface UpdateSettingsRequest {
   payment_visible_method_alipay_enabled?: boolean;
   payment_visible_method_wxpay_enabled?: boolean;
   openai_low_upstream_rate_priority_enabled?: boolean;
-  /** Omit to preserve the override; null clears it; zero is an explicit rate. */
   openai_oauth_scheduling_rate_multiplier?: number | null;
   openai_advanced_scheduler_enabled?: boolean;
   openai_advanced_scheduler_sticky_weighted_enabled?: boolean;

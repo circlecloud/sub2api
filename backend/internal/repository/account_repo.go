@@ -62,6 +62,10 @@ var schedulerNeutralExtraKeyPrefixes = []string{
 	"codex_5h_",
 	"codex_7d_",
 	"codex_reset_credit_",
+	// 292 门票是纯运行态凭据：它不在 filterSchedulerExtra 的投影白名单里，
+	// 因此 bucket 重建事件永远搬不动门票状态，续期时开事务+发 outbox 是白干。
+	// 归为观测型后仍会同步单账号快照（见 UpdateExtra），不丢任何新鲜度。
+	"codex_turn_ticket:",
 	"passive_usage_",
 	"upstream_billing_probe",
 	"upstream_billing_rate_sync",
@@ -822,7 +826,8 @@ func lockAndMergeAccountProbeExtra(
 			extra -> 'opencode_go_usage_snapshot',
 			extra -> 'grok_observed_models',
 			extra -> 'upstream_model_metadata',
-			extra -> 'upstream_billing_group_sync_enabled'
+			extra -> 'upstream_billing_group_sync_enabled',
+			extra
 		FROM accounts
 		WHERE id = $1 AND deleted_at IS NULL
 		FOR NO KEY UPDATE
@@ -854,6 +859,7 @@ func lockAndMergeAccountProbeExtra(
 		currentOpenCodeSnapshot        []byte
 		currentGrokObservedModels      []byte
 		currentUpstreamModelMetadata   []byte
+		currentPolicyExtra             []byte
 	)
 	if err := rows.Scan(
 		&identityUnchanged,
@@ -871,6 +877,7 @@ func lockAndMergeAccountProbeExtra(
 		&currentGrokObservedModels,
 		&currentUpstreamModelMetadata,
 		&currentGroupSyncEnabled,
+		&currentPolicyExtra,
 	); err != nil {
 		return nil, err
 	}
@@ -878,7 +885,15 @@ func lockAndMergeAccountProbeExtra(
 		return nil, err
 	}
 
+	// Persist account metadata while preserving concurrent managed updates.
 	extra := copyJSONMap(normalizeJSONMap(account.Extra))
+	var currentExtra map[string]any
+	if len(currentPolicyExtra) > 0 {
+		if err := json.Unmarshal(currentPolicyExtra, &currentExtra); err != nil {
+			return nil, err
+		}
+	}
+	extra = preserveIntelligenceCooldownExtra(currentExtra, extra)
 	for _, key := range []string{
 		service.UpstreamBillingProbeEnabledExtraKey,
 		service.UpstreamBillingRateSyncEnabledExtraKey,
@@ -2939,6 +2954,8 @@ func (r *accountRepository) SetRateLimitedIfUnchanged(
 	return true, nil
 }
 
+// SetModelRateLimit keeps an active model-router policy authoritative across
+// concurrent ordinary cooldown writes, and never shortens its deadline.
 func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, scope string, resetAt time.Time, reason ...string) error {
 	if scope == "" {
 		return nil
@@ -2965,7 +2982,12 @@ func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, sco
 			extra = jsonb_set(
 				jsonb_set(COALESCE(extra, '{}'::jsonb), '{model_rate_limits}'::text[], COALESCE(extra->'model_rate_limits', '{}'::jsonb), true),
 				ARRAY['model_rate_limits', $1]::text[],
-				$2::jsonb,
+				(CASE WHEN ($4 OR (extra->'model_rate_limits'->$1->>'reason' = $5 AND NULLIF(extra->'model_rate_limits'->$1->>'rate_limit_reset_at', '')::timestamptz > NOW()))
+					AND NULLIF(extra->'model_rate_limits'->$1->>'rate_limit_reset_at', '')::timestamptz > ($2::jsonb->>'rate_limit_reset_at')::timestamptz
+					THEN $2::jsonb || jsonb_build_object('rate_limit_reset_at', extra->'model_rate_limits'->$1->>'rate_limit_reset_at')
+					ELSE $2::jsonb END)
+				|| CASE WHEN extra->'model_rate_limits'->$1->>'reason' = $5 AND NULLIF(extra->'model_rate_limits'->$1->>'rate_limit_reset_at', '')::timestamptz > NOW()
+					THEN jsonb_build_object('reason', $5::text) ELSE '{}'::jsonb END,
 				true
 			),
 			updated_at = NOW()

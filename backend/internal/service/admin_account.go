@@ -273,7 +273,7 @@ func (s *adminServiceImpl) DuplicateAccount(ctx context.Context, id int64, actor
 		)
 	}
 
-	credentials, err := cloneAccountJSONMap(source.Credentials)
+	credentials, err := cloneAccountJSONMap(FilterLegacyHeaderOverrideCredentials(source.Credentials))
 	if err != nil {
 		return nil, fmt.Errorf("clone account credentials: %w", err)
 	}
@@ -437,6 +437,9 @@ func ResolveOpenAIAccountCreateName(platform, name string, credentials, extra ma
 func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]any) (*Account, error) {
 	if input.Platform == PlatformTypeSafe && input.Type != AccountTypeAPIKey {
 		return nil, errors.New("typesafe accounts only support apikey credentials")
+	}
+	if err := ValidateOpenAIImagesEditsTextAsImageAccount(&Account{Platform: input.Platform, Type: input.Type, Credentials: input.Credentials, Extra: accountExtra}); err != nil {
+		return nil, err
 	}
 	// Probe/session state is system-managed. Only explicit account settings can enable it.
 	delete(accountExtra, UpstreamBillingProbeEnabledExtraKey)
@@ -662,6 +665,9 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 }
 
 func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *UpdateAccountInput) (*Account, error) {
+	if err := NormalizeHeaderOverrideCredentials(input.Credentials); err != nil {
+		return nil, err
+	}
 	account, err := s.accountRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
@@ -669,7 +675,113 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if account.Platform == PlatformTypeSafe && input.Type != "" && input.Type != AccountTypeAPIKey {
 		return nil, errors.New("typesafe accounts only support apikey credentials")
 	}
-	var normalizedExtra map[string]any
+	if account.IsCredentialShadow() && ((input.Extra != nil && !isAllowedExcelShadowExtra(account, input.Extra)) || (input.ProxyPoolConfig != nil && !isExcelProxyEditable(account))) {
+		return nil, infraerrors.Newf(http.StatusBadRequest, "SPARK_SHADOW_EXTRA_INHERITED",
+			"spark shadow account %d extra and proxy pool config are inherited from its parent", account.ID)
+	}
+	requestedIntelligenceExtra := maps.Clone(input.Extra)
+	if err := validateIntelligenceAccountPolicyPatch(requestedIntelligenceExtra); err != nil {
+		return nil, err
+	}
+	previousEndpointCredentials := maps.Clone(account.Credentials)
+	targetType := account.Type
+	if input.Type != "" {
+		targetType = input.Type
+	}
+	if err := validateOpenAISiwcCredentialEdit(account, account.Platform, targetType, input.Credentials, input.ReplaceCredentials); err != nil {
+		return nil, err
+	}
+	modeExtra := account.Extra
+	if input.Extra != nil {
+		modeExtra = input.Extra
+	}
+	if err := ValidateAntigravityRequestMode(account.Platform, targetType, modeExtra); err != nil {
+		return nil, err
+	}
+	targetIsFireFly := targetType == AccountTypeFireFly
+	if targetIsFireFly && input.Credentials["auth_mode"] == FireFlyAuthModeAdobe && !account.IsFireFlyAdobe() {
+		return nil, infraerrors.BadRequest("FIREFLY_AUTH_MODE_IMMUTABLE", "Firefly authentication mode is immutable")
+	}
+	var fireFlyExpected *Account
+	replaceAdobeCookie := false
+	if account.Type == AccountTypeFireFly {
+		if targetType != account.Type {
+			return nil, infraerrors.BadRequest("FIREFLY_AUTH_MODE_IMMUTABLE", "Firefly authentication mode is immutable")
+		}
+		mode := account.GetCredential("auth_mode")
+		if mode == "" {
+			mode = FireFlyAuthModeAnonymous
+		}
+		if incoming, ok := input.Credentials["auth_mode"]; ok && incoming != mode {
+			return nil, infraerrors.BadRequest("FIREFLY_AUTH_MODE_IMMUTABLE", "Firefly authentication mode is immutable")
+		}
+	}
+	if account.IsFireFlyAdobe() {
+		snapshot := *account
+		snapshot.Credentials = maps.Clone(account.Credentials)
+		fireFlyExpected = &snapshot
+		detached := *account
+		detached.Credentials = maps.Clone(account.Credentials)
+		detached.Extra = maps.Clone(account.Extra)
+		account = &detached
+		if input.Credentials != nil {
+			for key := range input.Credentials {
+				if key != "auth_mode" && key != "cookie_header" {
+					return nil, fireFlyCredentialsInvalidError()
+				}
+			}
+			if cookie, exists := input.Credentials["cookie_header"]; exists {
+				raw, ok := cookie.(string)
+				if !ok {
+					return nil, ErrFireFlyAdobeInvalidCookie
+				}
+				normalized, e := NormalizeFireFlyCookie(raw)
+				if e != nil {
+					return nil, e
+				}
+				input.Credentials = map[string]any{"auth_mode": FireFlyAuthModeAdobe, "cookie_header": normalized}
+				replaceAdobeCookie = true
+			} else {
+				input.Credentials = nil
+			}
+		}
+	}
+	if targetIsFireFly {
+		if account.Platform != PlatformOpenAI {
+			return nil, infraerrors.BadRequest("FIREFLY_PLATFORM_UNSUPPORTED", "firefly accounts require openai platform")
+		}
+		if input.Credentials != nil || account.Type != AccountTypeFireFly {
+			credentials, normalizeErr := NormalizeFireFlyAccountCredentials(input.Credentials, true)
+			if normalizeErr != nil {
+				return nil, normalizeErr
+			}
+			input.Credentials = credentials
+		}
+	}
+	previousProxyPoolBindingID := account.ProxyPoolBindingAccountID()
+	previousProxyID := int64(0)
+	if account.ProxyID != nil {
+		previousProxyID = *account.ProxyID
+	}
+	previousProxyPoolCfg, previousProxyPoolConfigured := account.GetProxyPoolConfig()
+	requestedTextAsImageExtra := maps.Clone(input.Extra)
+	if input.ProxyPoolConfig != nil && input.Extra == nil && !isExcelProxyEditable(account) {
+		input.Extra = maps.Clone(account.Extra)
+		if input.Extra == nil {
+			input.Extra = make(map[string]any)
+		}
+	}
+	var (
+		normalizedExtra map[string]any
+		proxyPoolCfg    *AccountProxyPoolConfig
+	)
+	if isExcelProxyEditable(account) && input.ProxyPoolConfig != nil {
+		proxyPoolCfg = input.ProxyPoolConfig
+		normalizedExtra, err = MergeAccountProxyPoolConfig(account.Extra, proxyPoolCfg)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if input.Extra != nil {
 		normalizedExtra, err = normalizeOpenAILongContextBillingUpdateExtra(account, input)
 		if err != nil {
@@ -721,6 +833,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 				"cannot change account type while it has a spark shadow; delete the shadow first")
 		}
 	}
+	account.Credentials = FilterLegacyHeaderOverrideCredentials(account.Credentials)
 	wasOveragesEnabled := account.IsOveragesEnabled()
 
 	if input.Name != "" {
@@ -838,6 +951,12 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if input.Extra == nil {
 		account.Extra = prepareCodexFingerprintExtraForUpdate(account, account.Extra)
 	}
+	if err := validateSeedreamAccountCredentials(account, input.Credentials, previousEndpointCredentials); err != nil {
+		return nil, err
+	}
+	if err := normalizeImagesEditsTextAsImageUpdate(account, requestedTextAsImageExtra); err != nil {
+		return nil, err
+	}
 	if groupSyncUpdate != nil && *groupSyncUpdate {
 		if requestedProbeEnabledUpdate != nil && !*requestedProbeEnabledUpdate {
 			return nil, ErrUpstreamBillingGroupSyncRequiresProbe
@@ -888,6 +1007,26 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 		account.Proxy = nil // 清除关联对象，防止 GORM Save 时根据 Proxy.ID 覆盖 ProxyID
 	}
+	if proxyPoolCfg == nil {
+		if cfg, configured := account.GetProxyPoolConfig(); configured {
+			proxyPoolCfg = &cfg
+		}
+	}
+	var selectedProxy *Proxy
+	if account.ProxyID != nil && *account.ProxyID > 0 {
+		if account.Proxy != nil && account.Proxy.ID == *account.ProxyID {
+			selectedProxy = account.Proxy
+		} else if s.proxyRepo != nil {
+			selectedProxy, err = s.proxyRepo.GetByID(ctx, *account.ProxyID)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := ValidateAccountProxyPoolCombination(proxyPoolCfg, selectedProxy); err != nil {
+		return nil, err
+	}
+	account.Proxy = selectedProxy
 	if !reflect.DeepEqual(previousProbeIdentity, upstreamBillingProbeIdentity(account)) && account.Extra != nil {
 		delete(account.Extra, UpstreamBillingProbeExtraKey)
 		if !isUpstreamBillingProbeAccount(account) {
@@ -980,6 +1119,36 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 	}
 
+	if fireFlyExpected != nil {
+		if !replaceAdobeCookie {
+			account.Credentials = maps.Clone(fireFlyExpected.Credentials)
+		}
+		if replaceAdobeCookie {
+			credentials, e := s.fireFlyAdobeAuth.ValidateCookie(ctx, account.GetCredential("cookie_header"), selectedProxy)
+			if e != nil {
+				return nil, e
+			}
+			account.Credentials = credentials
+		}
+		repo, ok := s.accountRepo.(FireFlyAdobeAccountUpdateRepository)
+		if !ok {
+			return nil, ErrFireFlyAdobeConfiguration
+		}
+		applied, e := repo.UpdateFireFlyAccountIfUnchanged(ctx, fireFlyExpected, account, input.GroupIDs)
+		if e != nil {
+			return nil, e
+		}
+		if !applied {
+			return nil, ErrFireFlyAdobeConflict
+		}
+		if s.proxyResolver != nil && input.ProxyID != nil {
+			s.proxyResolver.ClearAccountProxyPoolAssignment(ctx, previousProxyPoolBindingID)
+		}
+		if replaceAdobeCookie || !sameFireFlyProxy(fireFlyExpected.ProxyID, account.ProxyID) {
+			s.fireFlyAdobeAuth.InvalidateAccount(id)
+		}
+		return s.accountRepo.GetByID(ctx, id)
+	}
 	billingSettingsAppliedAtomically := false
 	updater := s.accountBillingRepo
 	if updater == nil {
@@ -1029,6 +1198,22 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			return nil, err
 		}
 	}
+	currentProxyPoolCfg, currentProxyPoolConfigured := account.GetProxyPoolConfig()
+	proxyPoolConfigChanged := previousProxyPoolConfigured != currentProxyPoolConfigured ||
+		(previousProxyPoolConfigured && currentProxyPoolConfigured && previousProxyPoolCfg != currentProxyPoolCfg)
+	currentProxyID := int64(0)
+	if account.ProxyID != nil {
+		currentProxyID = *account.ProxyID
+	}
+	if proxyPoolConfigChanged && !account.IsCredentialShadow() {
+		if err := s.propagateProxyPoolConfigToShadows(ctx, id, currentProxyPoolCfg, currentProxyPoolConfigured); err != nil {
+			return nil, err
+		}
+	}
+	proxyPoolAssignmentChanged := input.ProxyPoolConfig != nil || proxyPoolConfigChanged || previousProxyID != currentProxyID
+	if s.proxyResolver != nil && proxyPoolAssignmentChanged {
+		s.proxyResolver.ClearAccountProxyPoolAssignment(ctx, previousProxyPoolBindingID)
+	}
 
 	// 绑定分组
 	if input.GroupIDs != nil {
@@ -1045,6 +1230,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	updated, err := s.accountRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if proxyPoolAssignmentChanged {
+		s.ensureAccountProxyPoolAssignmentBestEffort(ctx, "update", updated)
 	}
 	return updated, nil
 }
@@ -1373,6 +1561,22 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	if input == nil {
 		return nil, errors.New("input is required")
 	}
+	if err := ValidateAccountProxyPoolConfig(input.ProxyPoolConfig); err != nil {
+		return nil, err
+	}
+	if input.ProxyPoolConfig != nil {
+		if input.Extra == nil {
+			input.Extra = make(map[string]any)
+		}
+		if input.ProxyPoolConfig.Count == 0 {
+			input.Extra[AccountProxyPoolConfigExtraKey] = nil
+		} else {
+			input.Extra[AccountProxyPoolConfigExtraKey] = map[string]any{
+				"count":       input.ProxyPoolConfig.Count,
+				"concurrency": input.ProxyPoolConfig.Concurrency,
+			}
+		}
+	}
 
 	// Managed probe/session state may only enter through dedicated typed endpoints.
 	input.Extra = sanitizedCodexFingerprintExtraUpdates(input.Extra)
@@ -1479,6 +1683,17 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 			targetsByID[account.ID] = account
 		}
 	}
+	if hasTextAsImageUpdate {
+		for _, id := range input.AccountIDs {
+			account := targetsByID[id]
+			if account == nil {
+				return nil, ErrAccountNotFound
+			}
+			if err := ValidateOpenAIImagesEditsTextAsImageExtra(account.Platform, account.Type, input.Extra); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if openAISettings.any() {
 		inheritedCount, err := validateBulkOpenAISettingsTargets(input, openAISettings, targetsByID)
 		if err != nil {
@@ -1518,6 +1733,9 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 				continue
 			}
 			hasFireFlyTarget = true
+			if acc.IsFireFlyAdobe() || input.Credentials["auth_mode"] == FireFlyAuthModeAdobe {
+				return nil, fireFlyCredentialsInvalidError()
+			}
 			if acc.Platform != PlatformOpenAI {
 				return nil, infraerrors.BadRequest("FIREFLY_PLATFORM_UNSUPPORTED", "firefly accounts require openai platform")
 			}
@@ -1542,8 +1760,37 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		for _, acc := range cachedTargets {
 			if acc != nil && acc.IsCredentialShadow() {
 				return nil, infraerrors.Newf(http.StatusBadRequest, "SPARK_SHADOW_PROXY_INHERITED",
-					"spark shadow account %d proxy is inherited from its parent and cannot be set in bulk; manage it on the parent account", acc.ID)
+					"shadow account %d proxy is inherited from its parent", acc.ID)
 			}
+		}
+	}
+	var bulkProxy *Proxy
+	if input.ProxyID != nil && *input.ProxyID > 0 && s.proxyRepo != nil {
+		bulkProxy, err = s.proxyRepo.GetByID(ctx, *input.ProxyID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, acc := range cachedTargets {
+		if acc == nil {
+			continue
+		}
+		if acc.IsBasispointsExcelShadow() && input.ProxyID != nil && *input.ProxyID > 0 && bulkProxy == nil {
+			return nil, infraerrors.BadRequest("PROXY_NOT_FOUND", "selected proxy is unavailable")
+		}
+		cfg := input.ProxyPoolConfig
+		if cfg == nil {
+			if existing, configured := acc.GetProxyPoolConfig(); configured {
+				copied := existing
+				cfg = &copied
+			}
+		}
+		proxy := acc.Proxy
+		if input.ProxyID != nil {
+			proxy = bulkProxy
+		}
+		if err := ValidateAccountProxyPoolCombination(cfg, proxy); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1637,6 +1884,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		ReplaceCredentials:         replaceFireFlyCredentials,
 		Extra:                      input.Extra,
 		ProbeEnabled:               input.ProbeEnabled,
+		SkipExtraForShadows:        shadowLongContextOnly,
 		EnsureCodexFingerprintSeed: ShouldEnsureCodexFingerprintSeedForExtraUpdates(input.Extra),
 	}
 	if input.ProbeEnabled != nil {
@@ -1694,9 +1942,100 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		repoUpdates.AutoPauseOnExpired = input.AutoPauseOnExpired
 	}
 
-	// Run bulk update for column/jsonb fields first.
-	if _, err := s.accountRepo.BulkUpdate(ctx, input.AccountIDs, repoUpdates); err != nil {
-		return nil, err
+	// Validate every final JSONB merge before any write. Split only targets whose
+	// inherited opt-in must be cleared; eligible targets retain keep semantics.
+	var textAsImageCleanupIDs, unchangedTextAsImageIDs []int64
+	finalAccounts := make(map[int64]*Account)
+	for _, id := range input.AccountIDs {
+		account := targetsByID[id]
+		if account == nil {
+			if intelligencePolicySelected {
+				return nil, errors.New("intelligence policy updates require every selected account to exist")
+			}
+			unchangedTextAsImageIDs = append(unchangedTextAsImageIDs, id)
+			continue
+		}
+		finalAccount := *account
+		finalAccount.Credentials = maps.Clone(account.Credentials)
+		if finalAccount.Credentials == nil || repoUpdates.ReplaceCredentials {
+			finalAccount.Credentials = make(map[string]any)
+		}
+		maps.Copy(finalAccount.Credentials, repoUpdates.Credentials)
+		finalAccount.Extra = maps.Clone(account.Extra)
+		if finalAccount.Extra == nil {
+			finalAccount.Extra = make(map[string]any)
+		}
+		maps.Copy(finalAccount.Extra, repoUpdates.Extra)
+		if intelligencePolicySelected {
+			finalAccount.Extra, err = normalizeIntelligenceAccountPolicyExtra(account, finalAccount.Extra, callerExtra)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if repoUpdates.ProxyID != nil {
+			finalAccount.ProxyID = repoUpdates.ProxyID
+			if *repoUpdates.ProxyID == 0 {
+				finalAccount.ProxyID = nil
+			}
+		}
+		if repoUpdates.Status != nil {
+			finalAccount.Status = *repoUpdates.Status
+		}
+		finalAccounts[id] = &finalAccount
+		if err := validateSeedreamAccountCredentials(&finalAccount, input.Credentials); err != nil {
+			return nil, err
+		}
+		if err := normalizeImagesEditsTextAsImageUpdate(&finalAccount, input.Extra); err != nil {
+			return nil, err
+		}
+		if enabled, _ := account.Extra[openAIImagesEditsTextAsImageKey].(bool); enabled && !finalAccount.SupportsOpenAIImagesEditsTextAsImage() {
+			textAsImageCleanupIDs = append(textAsImageCleanupIDs, id)
+		} else {
+			unchangedTextAsImageIDs = append(unchangedTextAsImageIDs, id)
+		}
+	}
+	// Account-specific intelligence policies are validated before persistence.
+	applyBulkUpdates := func(ids []int64, updates AccountBulkUpdate) error {
+		if !intelligencePolicySelected {
+			_, err := s.accountRepo.BulkUpdate(ctx, ids, updates)
+			return err
+		}
+		for _, id := range ids {
+			personal := updates
+			personal.Extra = maps.Clone(updates.Extra)
+			if personal.Extra == nil {
+				personal.Extra = make(map[string]any)
+			}
+			if account := finalAccounts[id]; account != nil {
+				if intelligencePolicySelected {
+					for _, key := range []string{IntelligenceDetectionLMDetectorConfigExtraKey} {
+						if _, selected := callerExtra[key]; selected {
+							personal.Extra[key] = account.Extra[key]
+						}
+					}
+				}
+			}
+			if _, err := s.accountRepo.BulkUpdate(ctx, []int64{id}, personal); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if len(unchangedTextAsImageIDs) > 0 {
+		if err := applyBulkUpdates(unchangedTextAsImageIDs, repoUpdates); err != nil {
+			return nil, err
+		}
+	}
+	if len(textAsImageCleanupIDs) > 0 {
+		cleanupUpdates := repoUpdates
+		cleanupUpdates.Extra = maps.Clone(repoUpdates.Extra)
+		if cleanupUpdates.Extra == nil {
+			cleanupUpdates.Extra = make(map[string]any)
+		}
+		cleanupUpdates.Extra[openAIImagesEditsTextAsImageKey] = false
+		if err := applyBulkUpdates(textAsImageCleanupIDs, cleanupUpdates); err != nil {
+			return nil, err
+		}
 	}
 
 	// 将 proxy 变更传播到每个目标账号的 spark 影子账号
@@ -1709,6 +2048,32 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 			if err := s.propagateProxyToShadows(ctx, accountID, effectiveProxyID); err != nil {
 				return nil, err
 			}
+		}
+	}
+	if input.ProxyPoolConfig != nil {
+		configured := input.ProxyPoolConfig.Count > 0
+		for _, accountID := range input.AccountIDs {
+			if err := s.propagateProxyPoolConfigToShadows(ctx, accountID, *input.ProxyPoolConfig, configured); err != nil {
+				return nil, err
+			}
+		}
+	}
+	proxyPoolAssignmentChanged := input.ProxyID != nil || input.ProxyPoolConfig != nil
+	if s.proxyResolver != nil && proxyPoolAssignmentChanged {
+		clearedBindingIDs := make(map[int64]struct{}, len(cachedTargets))
+		for _, account := range cachedTargets {
+			if account == nil {
+				continue
+			}
+			bindingAccountID := account.ProxyPoolBindingAccountID()
+			if bindingAccountID == 0 {
+				continue
+			}
+			if _, cleared := clearedBindingIDs[bindingAccountID]; cleared {
+				continue
+			}
+			s.proxyResolver.ClearAccountProxyPoolAssignment(ctx, bindingAccountID)
+			clearedBindingIDs[bindingAccountID] = struct{}{}
 		}
 	}
 
@@ -1726,16 +2091,20 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		}
 	}
 
-		if input.GroupIDs != nil {
-			if err := s.accountRepo.BindGroups(ctx, accountID, *input.GroupIDs); err != nil {
-				entry.Success = false
-				entry.Error = err.Error()
-				result.Failed++
-				result.FailedIDs = append(result.FailedIDs, accountID)
-				result.Results = append(result.Results, entry)
-				continue
+	if s.proxyResolver != nil && proxyPoolAssignmentChanged {
+		updatedAccounts, getErr := s.accountRepo.GetByIDs(ctx, input.AccountIDs)
+		if getErr != nil {
+			slog.Warn("admin account proxy pool assignment reload failed",
+				"operation", "bulk_update",
+				"account_ids", input.AccountIDs,
+				"error", getErr,
+			)
+		} else {
+			for _, account := range updatedAccounts {
+				s.ensureAccountProxyPoolAssignmentBestEffort(ctx, "bulk_update", account)
 			}
 		}
+	}
 
 	// Build per-account result entries after successful writes.
 	for _, accountID := range input.AccountIDs {

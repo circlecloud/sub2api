@@ -1,17 +1,22 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"strings"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 
+	"github.com/tidwall/gjson"
 	"golang.org/x/net/http/httpguts"
 )
 
 // 请求头覆写（header override）：对 Anthropic / OpenAI / Kimi / Zhipu / DeepSeek
-// 平台的 api_key 账号，以及 Grok 平台的 api_key / oauth 账号生效。
+// 平台的 api_key 账号，以及 OpenAI / Grok 平台的 oauth 账号生效。
 // 管理员在账号上配置一组 header name -> value，转发到上游前用配置值覆盖同名请求头
 // （匹配不区分大小写）；value 为空的条目视为"未填写"，不参与覆盖。
 const (
@@ -57,8 +62,8 @@ var headerOverrideBlockedNames = map[string]struct{}{
 	"sec-websocket-accept":     {},
 	"session_id":               {},
 	"conversation_id":          {},
-	"x-codex-turn-state":       {},
 	"x-codex-turn-metadata":    {},
+	"x-codex-turn-state":       {},
 	"chatgpt-account-id":       {},
 	"x-claude-code-session-id": {},
 	"x-client-request-id":      {},
@@ -71,17 +76,17 @@ func isHeaderOverrideBlockedName(lowerName string) bool {
 }
 
 // IsHeaderOverrideEligible 报告账号类型是否支持请求头覆写。
-// Anthropic / OpenAI / Kimi / Zhipu / DeepSeek 仅开放 api_key 账号；
-// Grok 额外开放 oauth 账号——
+// Anthropic / Kimi / Zhipu / DeepSeek 等仅开放 api_key 账号；
+// OpenAI / Grok 额外开放 oauth 账号——
 // 订阅流量改发自定义转发地址时，通常需要补充中间层要求的准入头。
 func (a *Account) IsHeaderOverrideEligible() bool {
 	if a == nil {
 		return false
 	}
 	switch {
-	case a.Platform == PlatformAnthropic, a.Platform == PlatformOpenAI, IsMultiProtocolAPIKeyProvider(a.Platform):
+	case a.Platform == PlatformAnthropic, IsMultiProtocolAPIKeyProvider(a.Platform):
 		return a.Type == AccountTypeAPIKey
-	case a.Platform == PlatformGrok:
+	case a.Platform == PlatformGrok, a.Platform == PlatformOpenAI:
 		return a.Type == AccountTypeAPIKey || a.Type == AccountTypeOAuth
 	default:
 		return false
@@ -97,7 +102,7 @@ func (a *Account) IsHeaderOverrideEnabled() bool {
 	return ok && enabled
 }
 
-// GetHeaderOverrides 返回生效的请求头覆写表（key 统一小写）。
+// GetHeaderOverrides 返回生效的请求头覆写表（仅 header 部分小写，模型后缀保留大小写）。
 // 未启用、不符合平台/类型条件或配置为空时返回 nil。
 // 空 value 的条目（模板占位）与非法/禁止的 header 名会被跳过。
 // 结果带热路径缓存（同 GetModelMapping 先例）：同一 credentials 映射在
@@ -163,11 +168,49 @@ func resolveHeaderOverrides(raw map[string]string) map[string]string {
 	return result
 }
 
+// headerOverrideBodyModel 从最终发送的 JSON 或 multipart payload 读取精确模型名。
+// 无模型的控制请求返回空串，仅应用裸键；不回退到客户端模型或计费模型。
+func headerOverrideBodyModel(body []byte, contentTypes ...string) string {
+	if len(contentTypes) > 0 {
+		mediaType, params, _ := mime.ParseMediaType(contentTypes[0])
+		if mediaType == "multipart/form-data" {
+			reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+			for {
+				part, err := reader.NextPart()
+				if err != nil {
+					return ""
+				}
+				if part.FormName() == "model" && part.FileName() == "" {
+					value, err := io.ReadAll(io.LimitReader(part, 8193))
+					if err != nil || len(value) > 8192 {
+						return ""
+					}
+					return string(value)
+				}
+			}
+		}
+	}
+	model := gjson.GetBytes(body, "model")
+	if model.Type != gjson.String {
+		return ""
+	}
+	return model.String()
+}
+
 // HeaderOverrideValue 返回指定 header（小写名）的生效覆写值。
 // 供转发链路在 header 写入前感知覆写结果（如 anthropic-beta 需要参与 body 净化）。
 // 含变量的覆写值在此视为未覆写：它的最终值逐请求变化，不能当静态值参与 body 净化。
-func (a *Account) HeaderOverrideValue(lowerName string) (string, bool) {
-	value, ok := a.GetHeaderOverrides()[lowerName]
+func (a *Account) HeaderOverrideValue(lowerName string, models ...string) (string, bool) {
+	overrides := a.GetHeaderOverrides()
+	if len(models) > 0 && models[0] != "" {
+		if value, ok := overrides[lowerName+":"+models[0]]; ok {
+			if headerOverrideHasVariable(value) {
+				return "", false
+			}
+			return value, true
+		}
+	}
+	value, ok := overrides[lowerName]
 	if !ok || headerOverrideHasVariable(value) {
 		return "", false
 	}
@@ -182,7 +225,8 @@ func (a *Account) HeaderOverrideValue(lowerName string) (string, bool) {
 // 覆写值含变量（{{user_id}} 等）时用 ctx 中的入站请求身份替换；规则见
 // account_header_override_vars.go：非 api_key 账号、或变量取不到值时，该请求头
 // 整条不发送（既有同名头照样删除，客户端无法伪造上报头）。
-func (a *Account) ApplyHeaderOverrides(ctx context.Context, h http.Header) {
+// 可选模型必须来自最终出站载荷；未提供模型时仅应用裸键。
+func (a *Account) ApplyHeaderOverrides(ctx context.Context, h http.Header, models ...string) {
 	if h == nil {
 		return
 	}
@@ -190,10 +234,7 @@ func (a *Account) ApplyHeaderOverrides(ctx context.Context, h http.Header) {
 	if len(overrides) == 0 {
 		return
 	}
-	// 覆写名两两不同（大小写不敏感）且各自只操作同名键，应用顺序不影响结果。
-	// 全量 EqualFold 扫描兜底删除任意 casing 的既有键：透传链路可能保留客户端
-	// 原始 casing，非 canonical/wire casing 的键 deleteHeaderAllForms 覆盖不到。
-	for name, value := range overrides {
+	apply := func(name, value string) {
 		for existing := range h {
 			if strings.EqualFold(existing, name) {
 				delete(h, existing)
@@ -201,17 +242,78 @@ func (a *Account) ApplyHeaderOverrides(ctx context.Context, h http.Header) {
 		}
 		if headerOverrideHasVariable(value) {
 			if !a.supportsHeaderOverrideVariables() {
-				continue
+				return
 			}
 			expanded, loggable, ok := expandHeaderOverrideTemplate(ctx, value)
 			if !ok {
-				continue
+				return
 			}
 			value = expanded
 			headerOverrideScopeFromContext(ctx).record(a.ID, name, loggable)
 		}
 		h[resolveWireCasing(name)] = []string{value}
 	}
+	// 裸键提供默认值；精确模型条目优先，且绝不把后缀发给上游。
+	for name, value := range overrides {
+		if strings.Contains(name, ":") {
+			continue
+		}
+		if len(models) > 0 && models[0] != "" {
+			if _, ok := overrides[name+":"+models[0]]; ok {
+				// 仅记录最终生效的变量头，避免被模型条目替代的默认值进入身份日志。
+				continue
+			}
+		}
+		apply(name, value)
+	}
+	if len(models) == 0 || models[0] == "" {
+		return
+	}
+	for key, value := range overrides {
+		name, model, scoped := strings.Cut(key, ":")
+		if scoped && model == models[0] {
+			apply(name, value)
+		}
+	}
+}
+
+// FilterLegacyHeaderOverrideCredentials projects stored credentials without obsolete
+// turn-state overrides. It leaves the source maps and every other header intact.
+func FilterLegacyHeaderOverrideCredentials(credentials map[string]any) map[string]any {
+	if credentials == nil {
+		return nil
+	}
+	filtered := make(map[string]any)
+	switch entries := credentials[credKeyHeaderOverrides].(type) {
+	case map[string]any:
+		for name, value := range entries {
+			header, _, _ := strings.Cut(strings.TrimSpace(name), ":")
+			if !strings.EqualFold(strings.TrimSpace(header), "x-codex-turn-state") {
+				filtered[name] = value
+			}
+		}
+		if len(filtered) == len(entries) {
+			return credentials
+		}
+	case map[string]string:
+		for name, value := range entries {
+			header, _, _ := strings.Cut(strings.TrimSpace(name), ":")
+			if !strings.EqualFold(strings.TrimSpace(header), "x-codex-turn-state") {
+				filtered[name] = value
+			}
+		}
+		if len(filtered) == len(entries) {
+			return credentials
+		}
+	default:
+		return credentials
+	}
+	out := make(map[string]any, len(credentials))
+	for key, value := range credentials {
+		out[key] = value
+	}
+	out[credKeyHeaderOverrides] = filtered
+	return out
 }
 
 // NormalizeHeaderOverrideCredentials 校验并原地规范化 credentials 中的请求头覆写字段。
@@ -284,10 +386,15 @@ func NormalizeHeaderOverrideCredentials(credentials map[string]any) error {
 // 与应用路径（resolveHeaderOverrides，err → 跳过）共用同一套规则，避免两处校验漂移。
 // 名和值均为空表示空占位行，返回 ("", "", nil)；空 value 的具名条目合法（模板占位）。
 func normalizeHeaderOverrideEntry(name, value string) (string, string, error) {
-	lowerName := strings.ToLower(strings.TrimSpace(name))
+	header, model, scoped := strings.Cut(strings.TrimSpace(name), ":")
+	lowerName := strings.ToLower(strings.TrimSpace(header))
+	model = strings.TrimSpace(model)
+	if scoped && model == "" {
+		return "", "", infraerrors.New(http.StatusBadRequest, "INVALID_HEADER_OVERRIDE", "header model suffix must not be empty")
+	}
 	value = strings.TrimSpace(value)
 	if lowerName == "" {
-		if value == "" {
+		if value == "" && !scoped {
 			return "", "", nil
 		}
 		return "", "", infraerrors.New(http.StatusBadRequest, "INVALID_HEADER_OVERRIDE",
@@ -312,6 +419,9 @@ func normalizeHeaderOverrideEntry(name, value string) (string, string, error) {
 	if !httpguts.ValidHeaderFieldValue(value) {
 		return "", "", infraerrors.Newf(http.StatusBadRequest, "INVALID_HEADER_OVERRIDE",
 			"header %q has an invalid value", lowerName)
+	}
+	if scoped {
+		lowerName += ":" + model
 	}
 	return lowerName, value, nil
 }

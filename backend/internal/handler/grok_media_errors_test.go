@@ -179,7 +179,9 @@ func (*grokMediaValidationSettingsRepo) SetMultiple(context.Context, map[string]
 func enableGrokMediaValidationTestScheduler(t *testing.T) {
 	t.Helper()
 	settings := service.NewSettingService(&grokMediaValidationSettingsRepo{}, nil)
-	require.NoError(t, settings.UpdateSettings(context.Background(), &service.SystemSettings{OpenAIAdvancedSchedulerEnabled: true}))
+	require.NoError(t, settings.UpdateSettings(context.Background(), &service.SystemSettings{
+		OpenAIAdvancedSchedulerEnabled: true,
+	}))
 	t.Cleanup(func() {
 		require.NoError(t, settings.UpdateSettings(context.Background(), &service.SystemSettings{}))
 	})

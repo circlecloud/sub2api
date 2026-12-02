@@ -1350,6 +1350,10 @@ func TestOpenAIGatewayService_Forward_WSv2_TurnStateAndMetadataReplayOnReconnect
 		headersCh <- cloneHeader(r.Header)
 
 		respHeader := http.Header{}
+		respHeader.Set("x-codex-primary-used-percent", "12")
+		respHeader.Set("x-codex-secondary-used-percent", "34")
+		respHeader.Set("x-codex-primary-window-minutes", "300")
+		respHeader.Set("x-codex-secondary-window-minutes", "10080")
 		if idx == 1 {
 			respHeader.Set("x-codex-turn-state", "turn_state_first")
 		}
@@ -1430,6 +1434,8 @@ func TestOpenAIGatewayService_Forward_WSv2_TurnStateAndMetadataReplayOnReconnect
 	result1, err := svc.Forward(context.Background(), c1, account, reqBody)
 	require.NoError(t, err)
 	require.NotNil(t, result1)
+	require.Equal(t, "12", result1.ResponseHeaders.Get("x-codex-primary-used-percent"))
+	require.Equal(t, "34", result1.ResponseHeaders.Get("x-codex-secondary-used-percent"))
 
 	// 会话级状态按执行作用域取键（显式 session_id 也在其中），不再是原会话哈希。
 	sessionHash, _ := resolveOpenAIWSExecutionScope(c1, reqBody, getAPIKeyIDFromContext(c1))
@@ -1452,6 +1458,8 @@ func TestOpenAIGatewayService_Forward_WSv2_TurnStateAndMetadataReplayOnReconnect
 	result2, err := svc.Forward(context.Background(), c2, account, reqBody)
 	require.NoError(t, err)
 	require.NotNil(t, result2)
+	require.Equal(t, "12", result2.ResponseHeaders.Get("x-codex-primary-used-percent"))
+	require.Equal(t, "34", result2.ResponseHeaders.Get("x-codex-secondary-used-percent"))
 
 	firstHandshakeHeaders := <-headersCh
 	secondHandshakeHeaders := <-headersCh

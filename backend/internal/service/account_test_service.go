@@ -50,12 +50,24 @@ const (
 
 // TestEvent represents a SSE event for account testing
 type TestEvent struct {
-	Type     string `json:"type"`
-	Text     string `json:"text,omitempty"`
-	Model    string `json:"model,omitempty"`
-	Status   string `json:"status,omitempty"`
-	Code     string `json:"code,omitempty"`
-	ImageURL string `json:"image_url,omitempty"`
+	UpstreamStatusCode         int     `json:"upstream_status_code,omitempty"`
+	UpstreamResponseReceived   *bool   `json:"upstream_response_received,omitempty"`
+	ErrorResponseBody          *string `json:"error_response_body,omitempty"`
+	ErrorResponseBodyTruncated bool    `json:"error_response_body_truncated,omitempty"`
+	ErrorResponseBodyLimit     int64   `json:"error_response_body_limit,omitempty"`
+	RequestedModel             string  `json:"requested_model,omitempty"`
+	UpstreamModel              string  `json:"upstream_model,omitempty"`
+	UpstreamResponseModel      string  `json:"upstream_response_model,omitempty"`
+	UpstreamModelMismatch      *bool   `json:"upstream_model_mismatch,omitempty"`
+	Type                       string  `json:"type"`
+	Text                       string  `json:"text,omitempty"`
+	Model                      string  `json:"model,omitempty"`
+	Status                     string  `json:"status,omitempty"`
+	Code                       string  `json:"code,omitempty"`
+	ImageURL                   string  `json:"image_url,omitempty"`
+	ImageRole                  string  `json:"image_role,omitempty"`
+	ImagePairID                string  `json:"image_pair_id,omitempty"`
+	ByteSize                   int64   `json:"byte_size,omitempty"`
 	// AudioURL / VideoURL are data: or https URLs for in-browser media players.
 	AudioURL string `json:"audio_url,omitempty"`
 	VideoURL string `json:"video_url,omitempty"`
@@ -424,8 +436,11 @@ func createTestPayload(modelID string, opts ...AccountTestOptions) (map[string]a
 // modelID is optional - if empty, defaults to claude.DefaultTestModel
 // mode is optional - "compact" routes OpenAI accounts to the /responses/compact probe path
 // opts is optional media (image/audio data URLs for real generation / STT).
-func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int64, modelID string, prompt string, mode string, opts ...AccountTestOptions) error {
+func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int64, modelID string, prompt string, mode string, opts ...AccountTestOptions) (resultErr error) {
 	initAccountTestLogger(c, accountID, modelID, mode)
+	s.initAccountTestDiagnostics(c)
+	audit := &accountTestModelAudit{requested: strings.TrimSpace(modelID)}
+	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), accountTestModelAuditKey{}, audit))
 	ctx := c.Request.Context()
 	testOpts := firstAccountTestOptions(opts)
 
@@ -815,7 +830,7 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 	}
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
-	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header, headerOverrideBodyModel(payloadBytes))
 
 	// Get proxy URL
 	proxyURL, err := ResolveAccountProxyURL(ctx, s.proxyResolver, account, req.URL.String())
@@ -823,7 +838,7 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve proxy: %s", err.Error()))
 	}
 
-	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+	resp, err := s.accountTestHTTPUpstream().DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 	if err != nil {
 		return s.sendAccountTestRequestError(c, fmt.Sprintf("Request failed: %s", err.Error()))
 	}
@@ -895,7 +910,7 @@ func (s *AccountTestService) testClaudeVertexServiceAccountConnection(c *gin.Con
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve proxy: %s", err.Error()))
 	}
 
-	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+	resp, err := s.accountTestHTTPUpstream().DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 	if err != nil {
 		return s.sendAccountTestRequestError(c, fmt.Sprintf("Request failed: %s", err.Error()))
 	}
@@ -1223,7 +1238,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	}
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
-	credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
+	credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header, headerOverrideBodyModel(payloadBytes))
 
 	proxyURL, err := s.prepareOpenAIAccountTestRequest(req, account)
 	if err != nil {
@@ -1304,8 +1319,10 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		return s.sendErrorAndEnd(c, accountTestHTTPError("API returned", resp.StatusCode, body))
 	}
 
-	// Process SSE stream
-	return s.processOpenAIStream(c, resp.Body)
+	if err := s.processOpenAIStream(c, resp.Body); err != nil {
+		return err
+	}
+	return nil
 }
 
 // testGrokAccountConnection routes Grok admin connectivity tests by explicit mode first,
@@ -1475,7 +1492,7 @@ func (s *AccountTestService) prepareGrokTestSSE(c *gin.Context) {
 	c.Writer.Flush()
 }
 
-func (s *AccountTestService) applyGrokTestRequestHeaders(req *http.Request, account *Account, authToken string, accept string) {
+func (s *AccountTestService) applyGrokTestRequestHeaders(req *http.Request, account *Account, authToken string, accept string, models ...string) {
 	req.Header.Set("Content-Type", "application/json")
 	if accept != "" {
 		req.Header.Set("Accept", accept)
@@ -1487,7 +1504,7 @@ func (s *AccountTestService) applyGrokTestRequestHeaders(req *http.Request, acco
 	if account.IsGrokOAuth() && req.URL != nil && isGrokCLIProxyTarget(req.URL.String()) {
 		applyGrokCLIHeaders(req.Header)
 	}
-	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header, models...)
 }
 
 func (s *AccountTestService) observeGrokTestResponse(ctx context.Context, account *Account, resp *http.Response) {
@@ -1614,7 +1631,7 @@ func (s *AccountTestService) testGrokResponsesConnection(c *gin.Context, ctx con
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Failed to create Grok request")
 	}
-	s.applyGrokTestRequestHeaders(req, account, authToken, "application/json, text/event-stream")
+	s.applyGrokTestRequestHeaders(req, account, authToken, "application/json, text/event-stream", headerOverrideBodyModel(payloadBytes))
 
 	resp, err := s.accountTestHTTPUpstream().Do(req, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
@@ -1689,7 +1706,7 @@ func (s *AccountTestService) testGrokImageGeneration(c *gin.Context, ctx context
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Failed to create Grok image request")
 	}
-	s.applyGrokTestRequestHeaders(req, account, authToken, "application/json")
+	s.applyGrokTestRequestHeaders(req, account, authToken, "application/json", headerOverrideBodyModel(payloadBytes))
 	req.ContentLength = int64(len(payloadBytes))
 	req.GetBody = func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(payloadBytes)), nil
@@ -1705,7 +1722,7 @@ func (s *AccountTestService) testGrokImageGeneration(c *gin.Context, ctx context
 			if err != nil {
 				return s.sendErrorAndEnd(c, "Failed to create Grok image retry request")
 			}
-			s.applyGrokTestRequestHeaders(req, account, authToken, "application/json")
+			s.applyGrokTestRequestHeaders(req, account, authToken, "application/json", headerOverrideBodyModel(payloadBytes))
 			req.ContentLength = int64(len(payloadBytes))
 		}
 		resp, doErr = s.accountTestHTTPUpstream().Do(req, proxyURL, account.ID, account.Concurrency)
@@ -1770,6 +1787,10 @@ func (s *AccountTestService) testGrokVideoGeneration(c *gin.Context, ctx context
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid Grok media base URL: %s", err.Error()))
 	}
+	proxyURL, err := s.grokTestProxyURL(ctx, account, apiURL)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve proxy: %s", err.Error()))
+	}
 
 	s.prepareGrokTestSSE(c)
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: modelID})
@@ -1797,7 +1818,7 @@ func (s *AccountTestService) testGrokVideoGeneration(c *gin.Context, ctx context
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Failed to create Grok video request")
 	}
-	s.applyGrokTestRequestHeaders(req, account, authToken, "application/json")
+	s.applyGrokTestRequestHeaders(req, account, authToken, "application/json", headerOverrideBodyModel(payloadBytes))
 
 	resp, err := s.accountTestHTTPUpstream().Do(req, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
@@ -2057,8 +2078,8 @@ func (s *AccountTestService) testGrokTTS(c *gin.Context, ctx context.Context, ac
 		if err != nil {
 			return s.sendErrorAndEnd(c, "Failed to create Grok TTS request")
 		}
-		s.applyGrokTestRequestHeaders(req, account, authToken, "audio/*, application/json, */*")
-		resp, err := s.httpUpstream.Do(req, s.grokTestProxyURL(account), account.ID, account.Concurrency)
+		s.applyGrokTestRequestHeaders(req, account, authToken, "audio/*, application/json, */*", headerOverrideBodyModel(payloadBytes))
+		resp, err := s.accountTestHTTPUpstream().Do(req, proxyURL, account.ID, account.Concurrency)
 		if err != nil {
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Grok TTS failed: %s", err.Error()))
 		}
@@ -2151,7 +2172,7 @@ func (s *AccountTestService) testGrokSTT(c *gin.Context, ctx context.Context, ac
 	if account.IsGrokOAuth() {
 		applyGrokCLIHeaders(req.Header)
 	}
-	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header, headerOverrideBodyModel(bodyBuf.Bytes(), w.FormDataContentType()))
 
 	resp, err := s.accountTestHTTPUpstream().Do(req, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
@@ -2525,7 +2546,7 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	applyOpenCodeUpstreamUserAgent(account, apiURL, req.Header)
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
-	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header, headerOverrideBodyModel(payloadBytes))
 	applyOpenCodeSessionHeader(c, account, apiURL, req.Header, payloadBytes)
 
 	proxyURL, err := ResolveAccountProxyURL(ctx, s.proxyResolver, account, req.URL.String())
@@ -2533,7 +2554,7 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve proxy: %s", err.Error()))
 	}
 
-	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+	resp, err := s.accountTestHTTPUpstream().DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 	if err != nil {
 		return s.sendAccountTestRequestError(c, fmt.Sprintf("Chat Completions API (/v1/chat/completions) request failed: %s", err.Error()))
 	}
@@ -2659,11 +2680,11 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 	}
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
-	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header, headerOverrideBodyModel(payloadBytes))
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := s.prepareOpenAIAccountTestRequest(req, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to prepare account test: %s", err.Error()))
 	}
 
 	resp, err := s.doOpenAIAccountTestUpstream(req, proxyURL, account, true)
@@ -2830,7 +2851,7 @@ func (s *AccountTestService) testGeminiAccountConnection(c *gin.Context, account
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve proxy: %s", err.Error()))
 	}
 
-	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+	resp, err := s.accountTestHTTPUpstream().DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 	if err != nil {
 		return s.sendAccountTestRequestError(c, fmt.Sprintf("Request failed: %s", err.Error()))
 	}
@@ -3344,30 +3365,40 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader) error {
 	reader := bufio.NewReader(body)
 	seenCompleted := false
-
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			if err == io.EOF {
-				if seenCompleted {
-					s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
-					return nil
-				}
-				return s.sendErrorAndEnd(c, "Stream ended before response.completed")
+	consume := func(frame openAICompatSSEFrame) error {
+		payload := []byte(openAICompatPayloadWithEventType(frame.Data, frame.EventType))
+		if strings.TrimSpace(frame.Data) == "[DONE]" {
+			return nil
+		}
+		if !gjson.ValidBytes(payload) {
+			return s.sendErrorAndEnd(c, "invalid_response")
+		}
+		completed, reason := accountTestResponseTerminal(payload)
+		if reason != "" {
+			message := accountTestSafeErrors[reason]
+			if detail := frame.Data; detail != "" {
+				message += ": " + detail
 			}
-			return s.sendErrorAndEnd(c, fmt.Sprintf("Stream read error: %s", err.Error()))
+			return s.sendAccountTestError(c, reason, message)
 		}
-
-		line = strings.TrimSpace(line)
-		if line == "" || !sseDataPrefix.MatchString(line) {
-			continue
+		seenCompleted = seenCompleted || completed
+		textParts.consume(gjson.ParseBytes(payload), func(text string) { s.sendEvent(c, TestEvent{Type: "content", Text: text}) })
+		return nil
+	}
+	for {
+		line, readErr := reader.ReadString('\n')
+		if bounded.N == 0 {
+			return s.sendErrorAndEnd(c, fmt.Sprintf("Upstream response exceeded account test read limit (%d bytes)", limit))
 		}
-
-		jsonStr := sseDataPrefix.ReplaceAllString(line, "")
-		if jsonStr == "[DONE]" {
-			if seenCompleted {
-				s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
-				return nil
+		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+		if frame, ready := parser.AddLine(line); ready {
+			if err := consume(frame); err != nil {
+				return err
+			}
+		}
+		if readErr != nil {
+			if readErr != io.EOF {
+				return s.sendErrorAndEnd(c, fmt.Sprintf("Stream read error: %s", readErr))
 			}
 			break
 		}
@@ -4554,7 +4585,9 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 
 	var resp *http.Response
 	if s.tlsFPProfileService == nil {
+		resp, err = s.accountTestHTTPUpstream().DoWithTLS(req, proxyURL, account.ID, account.Concurrency, nil)
 	} else {
+		resp, err = s.accountTestHTTPUpstream().DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 	}
 	if err != nil {
 		return s.sendAccountTestRequestError(c, fmt.Sprintf("Request failed: %s", err.Error()))
@@ -5045,6 +5078,7 @@ func withAccountTestModelAudit(c *gin.Context, event TestEvent) TestEvent {
 
 // sendEvent sends a SSE event to the client
 func (s *AccountTestService) sendEvent(c *gin.Context, event TestEvent) {
+	event = withAccountTestModelAudit(c, event)
 	if event.Type == "test_complete" || (event.Type == "error" && event.Error == "") {
 		if previous, ok := c.Get(accountTestLastErrorKey); ok {
 			failure := previous.(TestEvent)
@@ -5061,6 +5095,9 @@ func (s *AccountTestService) sendEvent(c *gin.Context, event TestEvent) {
 	}
 	event = withAccountTestDiagnostics(c, event)
 	event = withAccountTestAttachmentPrivacy(c, event)
+	if event.Type == "error" {
+		c.Set(accountTestLastErrorKey, event)
+	}
 	if event.Type == "test_complete" {
 		if suppress, ok := c.Get(accountTestSuppressCompletionContextKey); ok {
 			if suppressCompletion, _ := suppress.(bool); suppressCompletion {
@@ -5070,7 +5107,7 @@ func (s *AccountTestService) sendEvent(c *gin.Context, event TestEvent) {
 	}
 	eventJSON, _ := json.Marshal(event)
 	if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", eventJSON); err != nil {
-		log.Printf("failed to write SSE event: %v", err)
+		log.Printf("failed to write SSE event")
 		return
 	}
 	c.Writer.Flush()

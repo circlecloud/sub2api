@@ -82,7 +82,7 @@ export function applyAntigravityProjectID(
   }
 }
 
-// ========== 请求头覆写（API-key 平台 + grok 的 api_key/oauth 账号） ==========
+// ========== 请求头覆写（API-key 平台 + OpenAI/Grok OAuth 账号） ==========
 
 export const HEADER_OVERRIDE_ENABLED_CREDENTIAL_KEY = 'header_override_enabled'
 export const HEADER_OVERRIDES_CREDENTIAL_KEY = 'header_overrides'
@@ -94,10 +94,10 @@ export interface HeaderOverrideRow {
 
 /** 请求头覆写资格（与后端 IsHeaderOverrideEligible 保持一致） */
 export function isHeaderOverrideCapable(platform: string, type: string): boolean {
-  if (platform === 'anthropic' || platform === 'openai' || isMultiProtocolApiKeyPlatform(platform)) {
+  if (platform === 'anthropic' || isMultiProtocolApiKeyPlatform(platform)) {
     return type === 'apikey'
   }
-  if (platform === 'grok') {
+  if (platform === 'grok' || platform === 'openai') {
     return type === 'apikey' || type === 'oauth'
   }
   return false
@@ -140,8 +140,11 @@ const HEADER_OVERRIDE_BLOCKED_NAMES = new Set([
 /** RFC 7230 token：合法的 HTTP header 名称字符集 */
 const HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
 
-function isValidHeaderOverrideName(name: string): boolean {
-  return HEADER_NAME_PATTERN.test(name)
+function splitHeaderOverrideKey(key: string): { header: string; model: string | null; key: string } {
+  const separator = key.indexOf(':')
+  const header = (separator < 0 ? key : key.slice(0, separator)).trim().toLowerCase()
+  const model = separator < 0 ? null : key.slice(separator + 1).trim()
+  return { header, model, key: model === null ? header : `${header}:${model}` }
 }
 
 /** 与后端 maxHeaderOverride* 常量保持一致 */
@@ -243,11 +246,12 @@ export function getHeaderOverrideRowErrors(
     const name = row.name.trim()
     const value = row.value.trim()
     if (!name) return value ? 'invalidName' : null
-    if (!isValidHeaderOverrideName(name) || name.length > HEADER_OVERRIDE_MAX_NAME_LENGTH) {
+    const parsed = splitHeaderOverrideKey(name)
+    if (!HEADER_NAME_PATTERN.test(parsed.header) || parsed.header.length > HEADER_OVERRIDE_MAX_NAME_LENGTH || parsed.model === '') {
       return 'invalidName'
     }
-    const lower = name.toLowerCase()
-    if (HEADER_OVERRIDE_BLOCKED_NAMES.has(lower)) return 'blockedName'
+    const lower = parsed.key
+    if (HEADER_OVERRIDE_BLOCKED_NAMES.has(parsed.header)) return 'blockedName'
     if (seen.has(lower)) return 'duplicateName'
     seen.add(lower)
     if (
@@ -280,18 +284,28 @@ export function validateHeaderOverrideRows(
 export function buildHeaderOverridesObject(rows: HeaderOverrideRow[]): Record<string, string> {
   const result: Record<string, string> = {}
   for (const row of rows) {
-    const name = row.name.trim().toLowerCase()
+    const name = splitHeaderOverrideKey(row.name).key
     if (!name) continue
     result[name] = row.value.trim()
   }
   return result
 }
 
+/** 旧凭据迁移只过滤受保护的 State 头，保留其他覆写及凭据。 */
+export function filterLegacyStateHeaderOverrides<T extends Record<string, unknown>>(credentials: T): T {
+  const overrides = credentials[HEADER_OVERRIDES_CREDENTIAL_KEY]
+  if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) return credentials
+  const entries = Object.entries(overrides)
+  const retained = entries.filter(([name]) => splitHeaderOverrideKey(name).header !== 'x-codex-turn-state')
+  if (retained.length === entries.length) return credentials
+  return { ...credentials, [HEADER_OVERRIDES_CREDENTIAL_KEY]: Object.fromEntries(retained) }
+}
+
 /** credentials 存储对象 → 行数组（按名称排序保证稳定展示） */
 export function splitHeaderOverridesObject(record: unknown): HeaderOverrideRow[] {
   if (!record || typeof record !== 'object' || Array.isArray(record)) return []
   return Object.entries(record as Record<string, unknown>)
-    .filter(([, value]) => typeof value === 'string')
+    .filter(([name, value]) => typeof value === 'string' && splitHeaderOverrideKey(name).header !== 'x-codex-turn-state')
     .map(([name, value]) => ({ name, value: value as string }))
     .sort((a, b) => a.name.localeCompare(b.name))
 }

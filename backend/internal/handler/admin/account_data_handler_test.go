@@ -478,6 +478,22 @@ func TestImportDataAcceptsOpenAIWebAndFireFlyAccounts(t *testing.T) {
 	require.Empty(t, adminSvc.createdAccounts[1].Credentials)
 	require.NotNil(t, adminSvc.createdAccounts[1].ProxyID)
 }
+
+func TestAdminAccountContractsRejectUnsupportedType(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	unsupportedType := "openai-login"
+	for _, request := range []any{&CreateAccountRequest{}, &UpdateAccountRequest{}} {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/admin/accounts", bytes.NewBufferString(`{"name":"fixture","platform":"openai","type":"`+unsupportedType+`","credentials":{"access_token":"fixture"}}`))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		require.Error(t, ctx.ShouldBindJSON(request))
+	}
+	require.Error(t, validateDataAccount(DataAccount{Name: "fixture", Platform: service.PlatformOpenAI, Type: unsupportedType, Credentials: map[string]any{"access_token": "fixture"}}))
+	_, err := resolveCodexImportAccountType(CodexSessionImportRequest{Type: unsupportedType})
+	require.Error(t, err)
+	require.False(t, isOpenAICodexCredentialAccount(&service.Account{Platform: service.PlatformOpenAI, Type: unsupportedType}))
+}
+
 func TestImportDataReusesProxyAndSkipsDefaultGroup(t *testing.T) {
 	router, adminSvc := setupAccountDataRouter()
 
@@ -535,4 +551,26 @@ func TestImportDataReusesProxyAndSkipsDefaultGroup(t *testing.T) {
 	require.Len(t, adminSvc.createdProxies, 0)
 	require.Len(t, adminSvc.createdAccounts, 1)
 	require.True(t, adminSvc.createdAccounts[0].SkipDefaultGroupBind)
+}
+
+func TestExportDataExcludesCodexTicketMaterial(t *testing.T) {
+	router, adminSvc := setupAccountDataRouter()
+	extra := map[string]any{
+		"codex_turn_ticket:gpt-6-astra": map[string]any{"state": "private-ticket-blob", "length": 292},
+		"codex_harvest_proxy_url":       "http://user:legacy-proxy-secret@proxy.example.com:8080",
+		"ordinary":                      "retained",
+	}
+	adminSvc.accounts = []service.Account{{ID: 21, Name: "account", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Credentials: map[string]any{"access_token": "backup-token"}, Extra: extra}}
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/data?include_proxies=false", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	var resp dataResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Len(t, resp.Data.Accounts, 1)
+	require.Equal(t, map[string]any{"ordinary": "retained"}, resp.Data.Accounts[0].Extra)
+	require.Equal(t, "backup-token", resp.Data.Accounts[0].Credentials["access_token"])
+	require.NotContains(t, rec.Body.String(), "private-ticket-blob")
+	require.NotContains(t, rec.Body.String(), "legacy-proxy-secret")
+	require.Contains(t, extra, "codex_turn_ticket:gpt-6-astra")
+	require.Contains(t, extra, "codex_harvest_proxy_url")
 }

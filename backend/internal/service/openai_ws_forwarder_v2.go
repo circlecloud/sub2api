@@ -670,6 +670,7 @@ readLoop:
 		if account.Platform == PlatformOpenAI {
 			routerModel, _ := payload["model"].(string)
 			if blocked := checkOpenAIModelRouterPayload(routerSnapshot, routerModel, message, true, lease.HandshakeHeader("x-request-id")); blocked != nil {
+				confirmRouterBlock(blocked)
 				lease.MarkBroken()
 				return nil, blocked
 			}

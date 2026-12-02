@@ -61,6 +61,7 @@ func TestBuildCodexImportCredentialsKeepsAgentIdentityShapeForWebTarget(t *testi
 	require.NotContains(t, credentials, "session")
 	require.NotContains(t, credentials, "login_method")
 }
+
 func TestBuildCodexAgentIdentityKeysUseChatGPTAccountOnly(t *testing.T) {
 	keys := buildCodexAgentIdentityKeys("team-a")
 	require.Equal(t, []string{"account:team-a"}, keys)
@@ -135,6 +136,7 @@ func TestImportCodexSessionsMergesAgentIdentityRuntimesForSameTeam(t *testing.T)
 	require.Len(t, svc.updatedAccounts, 1)
 	require.Equal(t, "runtime-b", svc.updatedAccounts[0].input.Credentials["agent_runtime_id"])
 	require.Equal(t, "task-b", svc.updatedAccounts[0].input.Credentials["task_id"])
+	require.Equal(t, service.OpenAICredentialModeAgentIdentity, svc.updatedAccounts[0].input.OpenAICredentialMode)
 }
 
 func buildAgentIdentityImportValue(t *testing.T, runtimeID, accountID, userID, taskID string) map[string]any {

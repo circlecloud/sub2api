@@ -1767,6 +1767,45 @@ describe('admin/account/ReAuthAccountModal', () => {
     expect(flow.attributes('data-allow-multiple')).toBe('false')
   })
 
+  it.each([
+    ['emit-validate-refresh-token', 'new-access', 'new-refresh'],
+    ['emit-validate-mobile-refresh-token', 'new-access', 'mobile-refresh'],
+    ['emit-exchange-code', 'code-access', 'code-refresh']
+  ])('Excel shadow %s submits fresh authentication without its routing credentials', async (action, accessToken, refreshToken) => {
+    const parentCredentials = { model_mapping: { parent: 'parent-model' }, header_overrides: { 'X-Parent': 'parent' }, access_token: 'parent-old' }
+    const originalParentRouting = structuredClone(parentCredentials)
+    const shadow = { ...makeOpenAIOAuthAccount(), id: 143, parent_account_id: 43, upstream_protocol: 'excel', credentials: {
+      model_mapping: { shadow: 'shadow-model' }, header_overrides: { 'X-Shadow': 'shadow' }, access_token: 'shadow-old', refresh_token: 'shadow-old-refresh'
+    } }
+    const originalShadowCredentials = structuredClone(shadow.credentials)
+    applyOAuthCredentialsMock.mockImplementation(async (_id, payload) => {
+      Object.assign(parentCredentials, payload.credentials)
+      return shadow
+    })
+    const wrapper = mountModal(shadow)
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('admin.accounts.excelSharedResourceHint')
+    if (action === 'emit-exchange-code') {
+      openAIOAuthState.sessionId.value = 'shadow-auth-session'
+      openAIOAuthState.oauthState.value = 'shadow-auth-state'
+      ;(wrapper.getComponent(OAuthAuthorizationFlowStub).vm as any).setManualCallback('shadow-code', 'shadow-auth-state')
+    }
+    await wrapper.get(`[data-testid="${action}"]`).trigger('click')
+    await flushPromises()
+    expect(applyOAuthCredentialsMock).toHaveBeenCalledTimes(1)
+    const [id, payload] = applyOAuthCredentialsMock.mock.calls[0]
+    expect(id).toBe(143)
+    expect(payload.type).toBe('oauth')
+    expect(payload.credentials).toMatchObject({ access_token: accessToken, refresh_token: refreshToken })
+    expect(payload.credentials).not.toHaveProperty('model_mapping')
+    expect(payload.credentials).not.toHaveProperty('header_overrides')
+    expect(parentCredentials.model_mapping).toEqual(originalParentRouting.model_mapping)
+    expect(parentCredentials.header_overrides).toEqual(originalParentRouting.header_overrides)
+    expect(shadow.credentials).toEqual(originalShadowCredentials)
+    expect(wrapper.emitted('reauthorized')?.[0]?.[0]).toEqual(shadow)
+    wrapper.unmount()
+  })
+
   it('reauthorizes an existing OpenAI OAuth account with refresh token input', async () => {
     applyOAuthCredentialsMock.mockResolvedValue({ id: 43, name: 'OpenAI OAuth', type: 'oauth' })
     const wrapper = mountModal(makeOpenAIOAuthAccount())

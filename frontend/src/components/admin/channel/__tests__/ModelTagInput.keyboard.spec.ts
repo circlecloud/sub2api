@@ -40,6 +40,13 @@ describe('model tag keyboard navigation', () => {
     expect(wrapper.emitted('update:models')).toEqual([[['new-model']]])
   })
 
+  it('keeps existing tags when Backspace edits pending text', async () => {
+    const wrapper = mount(ModelTagInput, { props: { models: ['existing'] } })
+    await wrapper.get('input').setValue('pending')
+    await wrapper.get('input').trigger('keydown', { key: 'Backspace' })
+    expect(wrapper.emitted('update:models')).toBeUndefined()
+  })
+
   it.each([false, true])('allows leaving an empty input with Tab (shift: %s)', (shift) => {
     const wrapper = mount(ModelTagInput, { props: { models: ['gpt-4o'] } })
     expect(pressTab(wrapper.get('input').element, shift).defaultPrevented).toBe(false)

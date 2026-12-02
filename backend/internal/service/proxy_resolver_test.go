@@ -14,6 +14,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestProxyPoolAssignmentOrdinaryCandidatesKeepGeoSeparate(t *testing.T) {
+	pool := &Proxy{ID: 22, Protocol: ProxyProtocolPool, PoolCandidateEnabled: true}
+	source := &proxyResolverCandidateSource{members: []ProxyPoolMember{{ID: 1, ProxyID: 22}}}
+	geo := &adminAccountProxyPoolGeoCache{err: errors.New("geo unavailable")}
+	s := NewProxyPoolAssignmentService(&proxyResolverMemberRepoStub{}, newAdminAccountProxyPoolCache()).WithCandidateSource(source).WithMemberGeoCache(geo)
+	members, err := s.assignmentCandidates(t.Context(), pool, time.Now(), ProxyPoolAssignmentCandidateQuery{Limit: 1})
+	require.NoError(t, err)
+	require.Len(t, members, 1)
+	require.Empty(t, members[0].ExitIP)
+	require.Zero(t, geo.requestedPoolID)
+}
+
 func resolveProxyResolverURL(resolver *ProxyResolver, ctx context.Context, account *Account, targetURL string) (string, error) {
 	resolved, err := resolver.Resolve(ctx, ResolveProxyInput{
 		Proxy:      account.Proxy,
@@ -66,6 +78,18 @@ func (r *proxyResolverMemberRepoStub) ListAvailableMembers(ctx context.Context, 
 	return out, nil
 }
 
+func (r *proxyResolverMemberRepoStub) ListMembersByProxyID(ctx context.Context, poolID int64) ([]ProxyPoolMember, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
+	var members []ProxyPoolMember
+	for _, member := range r.members {
+		if member.ProxyID == poolID && member.DeletedAt == nil {
+			members = append(members, member)
+		}
+	}
+	return members, nil
+}
 
 func (r *proxyResolverMemberRepoStub) RecordProxyPoolMemberFailure(ctx context.Context, input ProxyPoolMemberFailureInput) (ProxyPoolMemberFailureResult, error) {
 	if r.failureError != nil {
@@ -659,6 +683,18 @@ func TestProxyResolverAutoDisableOnFailureIgnoresNonSwitchStatus(t *testing.T) {
 	resolver.ReportUpstreamStatusForTarget(account, "https://api.openai.com/v1/responses", http.StatusInternalServerError)
 
 	require.Empty(t, repo.failures)
+}
+
+func TestProxyResolverSuccessPersistenceFailureKeepsCandidateIsolation(t *testing.T) {
+	repo := &proxyResolverMemberRepoStub{successError: errors.New("health write failed")}
+	resolver := NewProxyResolver(repo)
+	candidates := NewProxyPoolCandidateService(&proxyPoolCandidateRepoStub{}, &proxyPoolCandidateProberStub{})
+	resolver.candidates = candidates
+	until := time.Now().Add(time.Hour)
+	candidates.ReportMemberFailure(9, 7, until)
+	resolver.recordProxyPoolMemberSuccess(t.Context(), 9, 7)
+	require.Equal(t, until, candidates.stateFor(9).disabledUntil[7])
+	require.Empty(t, repo.successes)
 }
 
 func TestProxyResolverReportAccountSuccessRecordsSuccess(t *testing.T) {

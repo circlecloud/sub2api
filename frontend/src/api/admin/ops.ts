@@ -7,6 +7,7 @@
 import { apiClient, buildGatewayUrl } from '../client'
 import type { PaginatedResponse } from '@/types'
 
+
 export type OpsQueryMode = 'auto' | 'raw' | 'preagg'
 
 export interface OpsRequestOptions {
@@ -21,6 +22,7 @@ export type OpsUpstreamErrorEvent = {
   upstream_status_code?: number
   upstream_request_id?: string
   kind?: string
+  stage?: string
   message?: string
   detail?: string
   /** 本次尝试实际发给上游的身份上报请求头（请求头覆写变量生成），键为小写头名 */
@@ -1039,6 +1041,7 @@ export interface OpsErrorLog {
   upstream_model?: string
   request_type?: number | null
   user_agent?: string
+  upstream_errors?: string
 
 }
 

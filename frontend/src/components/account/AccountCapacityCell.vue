@@ -39,14 +39,9 @@
 
     <AccountIntelligenceStatus v-if="showIntelligence" :account-id="account.id" :status="account.intelligence_status" :snapshot-scope="snapshotScope" @terminal="(id, updated, scope, previous) => emit('intelligence-terminal', id, updated, scope, previous)" @terminal-pending="(id, scope, previous) => emit('intelligence-terminal-pending', id, scope, previous)" @open-test="(requestModel, round, upstream, initialSnapshot) => initialSnapshot ? emit('test-intelligence', account, requestModel, round, upstream, initialSnapshot) : emit('test-intelligence', account, requestModel, round, upstream)" @refresh="emit('refresh-intelligence', $event)" />
 
-    <!-- 5h窗口费用限制 -->
-    <CapacityBadge v-if="showWindowCost" :color-class="windowCostClass" :tooltip="windowCostTooltip" :current="'$' + formatCost(currentWindowCost)" :max="'$' + formatCost(account.window_cost_limit)">
-      <svg class="h-2.5 w-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M12 6v12m-3-2.818l.879.659c1.171.879 3.07.879 4.242 0 1.172-.879 1.172-2.303 0-3.182C13.536 12.219 12.768 12 12 12c-.725 0-1.45-.22-2.003-.659-1.106-.879-1.106-2.303 0-3.182s2.9-.879 4.006 0l.415.33M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-      </svg>
-    </CapacityBadge>
 
     <!-- 会话数量限制 -->
+
     <CapacityBadge v-if="showSessionLimit" :color-class="sessionLimitClass" :tooltip="sessionLimitTooltip" :current="activeSessions" :max="account.max_sessions!">
       <svg class="h-2.5 w-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
         <path stroke-linecap="round" stroke-linejoin="round" d="M15 19.128a9.38 9.38 0 002.625.372 9.337 9.337 0 004.121-.952 4.125 4.125 0 00-7.533-2.493M15 19.128v-.003c0-1.113-.285-2.16-.786-3.07M15 19.128v.106A12.318 12.318 0 018.624 21c-2.331 0-4.512-.645-6.374-1.766l-.001-.109a6.375 6.375 0 0111.964-3.07M12 6.375a3.375 3.375 0 11-6.75 0 3.375 3.375 0 016.75 0zm8.25 2.25a2.625 2.625 0 11-5.25 0 2.625 2.625 0 015.25 0z" />
@@ -65,7 +60,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { useAppStore } from '@/stores/app'
+import { getById, getCapacity, type AccountCapacitySnapshot } from '@/api/admin/accounts'
 import { useI18n } from 'vue-i18n'
 import type { Account, IntelligenceResult, IntelligenceTaskSnapshot, ProxyPoolConcurrencySlot } from '@/types'
 import CapacityBadge from '@/components/account/CapacityBadge.vue'
@@ -73,8 +70,75 @@ import QuotaBadge from '@/components/account/QuotaBadge.vue'
 
 const props = defineProps<{
   account: Account
+  snapshotScope?: number
 }>()
-
+const emit = defineEmits<{
+  'test-intelligence': [account: Account, requestModel: string, round?: IntelligenceResult, upstream?: string, initialSnapshot?: IntelligenceTaskSnapshot]
+  'refresh-intelligence': [accountId: number]
+  'intelligence-terminal': [accountId: number, account: Account | undefined, scope: number | undefined, previous: Account['intelligence_status']]
+  'intelligence-terminal-pending': [accountId: number, scope: number | undefined, previous: Account['intelligence_status']]
+  'merge-capacity': [accountId: number, snapshot: AccountCapacitySnapshot, scope: number | undefined]
+  'merge-intelligence': [accountId: number, status: Account['intelligence_status'], scope: number | undefined, previous: Account['intelligence_status']]
+}>()
+// Capacity visibility follows the row identity; Excel's shared Web credentials
+// do not turn its OAuth shadow row into a Web account.
+const showIntelligence = computed(() => isIntelligenceEligible(props.account))
+const appStore = useAppStore()
+let generation = 0
+const capacityRefreshing = ref(false)
+let capacityController: AbortController | undefined
+async function refreshCapacity() {
+  if (capacityRefreshing.value) return
+  capacityRefreshing.value = true
+  capacityController?.abort()
+  const controller = new AbortController()
+  capacityController = controller
+  const request = generation
+  const accountId = props.account.id
+  const scope = props.snapshotScope
+  const proxyVersion = JSON.stringify([props.account.proxy_id, props.account.proxy_pool_config])
+  const current = () => request === generation && !controller.signal.aborted && props.account.id === accountId && props.snapshotScope === scope &&
+    JSON.stringify([props.account.proxy_id, props.account.proxy_pool_config]) === proxyVersion
+  // Refresh the independent data sources owned by the capacity column.
+  // Each result is committed separately so one failure never erases another
+  // source's last successful estimate.
+  const runtime = Promise.resolve(getCapacity(accountId, controller.signal))
+    .then(snapshot => {
+      if (current()) emit('merge-capacity', accountId, snapshot, scope)
+    })
+    .catch(error => {
+      if (current()) console.error('Failed to refresh account capacity:', error)
+    })
+  const previous = props.account.intelligence_status
+  const intelligence = showIntelligence.value && hasVisibleIntelligenceStatus(previous)
+    ? getById(accountId, controller.signal)
+      .then(account => {
+        if (current() && props.account.intelligence_status === previous) {
+          emit('merge-intelligence', accountId, account.intelligence_status, scope, previous)
+        }
+      })
+      .catch(() => {
+        if (current()) appStore.showError(t('admin.accounts.intelligence.refreshFailed'))
+      })
+    : Promise.resolve()
+  try {
+    await Promise.allSettled([runtime, intelligence])
+  } finally {
+    if (current()) {
+      capacityRefreshing.value = false
+      capacityController = undefined
+    }
+  }
+}
+function disposeCapacity() {
+  capacityController?.abort()
+  capacityController = undefined
+  ++generation
+  capacityRefreshing.value = false
+}
+onBeforeUnmount(disposeCapacity)
+watch([() => props.account.id, () => props.snapshotScope, () => props.account.proxy_id,
+  () => JSON.stringify(props.account.proxy_pool_config)], disposeCapacity, { flush: 'sync' })
 const { t } = useI18n()
 
 // ====== 并发 ======
@@ -133,35 +197,6 @@ const isAnthropicOAuthOrSetupToken = computed(() =>
   props.account.platform === 'anthropic' &&
   (props.account.type === 'oauth' || props.account.type === 'setup-token')
 )
-
-const showWindowCost = computed(() =>
-  isAnthropicOAuthOrSetupToken.value &&
-  props.account.window_cost_limit != null &&
-  props.account.window_cost_limit > 0
-)
-
-const currentWindowCost = computed(() => props.account.current_window_cost ?? 0)
-
-const windowCostClass = computed(() => {
-  if (!showWindowCost.value) return ''
-  const current = currentWindowCost.value
-  const limit = props.account.window_cost_limit || 0
-  const reserve = props.account.window_cost_sticky_reserve || 10
-  if (current >= limit + reserve) return 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400'
-  if (current >= limit) return 'bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400'
-  if (current >= limit * 0.8) return 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400'
-  return 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400'
-})
-
-const windowCostTooltip = computed(() => {
-  if (!showWindowCost.value) return ''
-  const current = currentWindowCost.value
-  const limit = props.account.window_cost_limit || 0
-  const reserve = props.account.window_cost_sticky_reserve || 10
-  if (current >= limit + reserve) return t('admin.accounts.capacity.windowCost.blocked')
-  if (current >= limit) return t('admin.accounts.capacity.windowCost.stickyOnly')
-  return t('admin.accounts.capacity.windowCost.normal')
-})
 
 // ====== 会话限制 ======
 const showSessionLimit = computed(() =>
@@ -238,22 +273,4 @@ const rpmTooltip = computed(() => {
   }
 })
 
-// 格式化费用显示
-const formatCost = (value: number | null | undefined) => {
-  if (value === null || value === undefined) return '0'
-  return value.toFixed(2)
-}
-
-// ====== 配额 ======
-const isQuotaEligible = computed(() => supportsAccountQuota(props.account.type))
-
-const showDailyQuota = computed(() =>
-  isQuotaEligible.value && props.account.quota_daily_limit != null && props.account.quota_daily_limit > 0
-)
-const showWeeklyQuota = computed(() =>
-  isQuotaEligible.value && props.account.quota_weekly_limit != null && props.account.quota_weekly_limit > 0
-)
-const showTotalQuota = computed(() =>
-  isQuotaEligible.value && props.account.quota_limit != null && props.account.quota_limit > 0
-)
 </script>

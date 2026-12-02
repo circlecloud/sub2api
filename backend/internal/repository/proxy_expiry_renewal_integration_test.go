@@ -3,8 +3,11 @@
 package repository
 
 import (
-	"github.com/Wei-Shaw/sub2api/internal/service"
+	"database/sql"
+	"encoding/json"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 type expiryAccountSnapshot struct {
@@ -13,6 +16,48 @@ type expiryAccountSnapshot struct {
 	updatedAt   time.Time
 	extra       string
 	outboxCount int64
+}
+
+func (s *ProxyExpirySuite) accountExpirySnapshot(accountID int64) expiryAccountSnapshot {
+	s.T().Helper()
+	var snapshot expiryAccountSnapshot
+	s.Require().NoError(scanSingleRow(s.ctx, s.tx, `
+		SELECT proxy_id, proxy_fallback_origin_id, updated_at, extra::text
+		FROM accounts WHERE id=$1`, []any{accountID},
+		&snapshot.proxyID, &snapshot.originID, &snapshot.updatedAt, &snapshot.extra))
+	s.Require().NoError(scanSingleRow(s.ctx, s.tx, `SELECT COUNT(*) FROM scheduler_outbox`, nil, &snapshot.outboxCount))
+	return snapshot
+}
+
+func (s *ProxyExpirySuite) mkExpiryProbeAccount(proxyID int64) int64 {
+	s.T().Helper()
+	accountID := s.mkAccountWithProxy(proxyID)
+	extra, err := json.Marshal(map[string]any{
+		service.UpstreamBillingProbeEnabledExtraKey: true,
+		service.UpstreamBillingProbeExtraKey: map[string]any{
+			"status": service.UpstreamBillingProbeStatusOK,
+		},
+		"preserve": "account metadata",
+	})
+	s.Require().NoError(err)
+	// A distinct timestamp detects an accidental UPDATE even within a transaction,
+	// where NOW() otherwise equals the account creation timestamp.
+	updatedAt := time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC)
+	_, err = s.tx.ExecContext(s.ctx, `
+		UPDATE accounts SET type=$2, extra=$3::jsonb, updated_at=$4 WHERE id=$1`,
+		accountID, service.AccountTypeAPIKey, string(extra), updatedAt)
+	s.Require().NoError(err)
+	return accountID
+}
+
+func (s *ProxyExpirySuite) requireExpiryAccountUnchanged(accountID int64, before expiryAccountSnapshot) {
+	s.T().Helper()
+	after := s.accountExpirySnapshot(accountID)
+	s.Equal(before.proxyID, after.proxyID, "zero-row expiry must preserve account binding")
+	s.Equal(before.originID, after.originID, "zero-row expiry must preserve fallback origin")
+	s.True(before.updatedAt.Equal(after.updatedAt), "zero-row expiry must preserve account updated_at")
+	s.Equal(before.extra, after.extra, "zero-row expiry must preserve probe snapshot and all extra fields")
+	s.Equal(before.outboxCount, after.outboxCount, "zero-row expiry must not publish account changes")
 }
 
 // Reproduce the ordering deterministically without sleeps: scan snapshot,
@@ -80,7 +125,23 @@ func (s *ProxyExpirySuite) TestSweep_SkipsChangedSnapshot() {
 					s.requireExpiryAccountUnchanged(account, before)
 				})
 			}
-			account := s.mkAccountWithProxy(source)
+		})
+	}
+}
+
+func (s *ProxyExpirySuite) TestSweep_ExpiryTimeBoundaryAndNullBackup() {
+	for _, tc := range []struct {
+		name  string
+		delta time.Duration
+	}{
+		{"before expiry", -time.Microsecond},
+		{"at expiry", 0},
+		{"after expiry", time.Microsecond},
+	} {
+		s.Run(tc.name, func() {
+			expiresAt := time.Now().UTC().Truncate(time.Microsecond)
+			source := s.mkProxy("boundary-source", service.FallbackModeDirect, &expiresAt, nil)
+			account := s.mkExpiryProbeAccount(source)
 			snapshot, err := s.repo.GetByID(s.ctx, source)
 			s.Require().NoError(err)
 			s.Require().NotNil(snapshot.ExpiresAt)
@@ -91,14 +152,23 @@ func (s *ProxyExpirySuite) TestSweep_SkipsChangedSnapshot() {
 			s.Require().NoError(err)
 			got, err := s.repo.GetByID(s.ctx, source)
 			s.Require().NoError(err)
-			s.Equal(updated.Status, got.Status)
-			s.Equal(&source, s.accountProxyID(account))
-			var origin *int64
-			s.Require().NoError(scanSingleRow(s.ctx, s.tx, `SELECT proxy_fallback_origin_id FROM accounts WHERE id=$1`, []any{account}, &origin))
-			s.Nil(origin)
-			var eventsAfter int64
-			s.Require().NoError(scanSingleRow(s.ctx, s.tx, `SELECT COUNT(*) FROM scheduler_outbox`, nil, &eventsAfter))
-			s.Equal(eventsBefore, eventsAfter, "stale sweep must not publish account changes")
+			if tc.delta < 0 {
+				s.Empty(changed)
+				s.Equal(service.StatusActive, got.Status)
+				s.requireExpiryAccountUnchanged(account, before)
+				return
+			}
+			s.Equal([]int64{account}, changed, "matching NULL backup IDs must allow expiry at the inclusive boundary")
+			s.Equal(service.StatusExpired, got.Status)
+			s.True(snapshot.UpdatedAt.Equal(got.UpdatedAt), "availability changes must preserve identity version")
+			after := s.accountExpirySnapshot(account)
+			s.False(after.proxyID.Valid)
+			s.Equal(sql.NullInt64{Int64: source, Valid: true}, after.originID)
+			s.False(before.updatedAt.Equal(after.updatedAt))
+			var extra map[string]any
+			s.Require().NoError(json.Unmarshal([]byte(after.extra), &extra))
+			s.NotContains(extra, service.UpstreamBillingProbeExtraKey)
+			s.Equal("account metadata", extra["preserve"])
 		})
 	}
 }

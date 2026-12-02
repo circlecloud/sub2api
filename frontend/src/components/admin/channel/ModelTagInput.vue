@@ -6,10 +6,12 @@
         v-for="(model, idx) in models"
         :key="idx"
         class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-sm"
-        :class="getPlatformTagClass(props.platform || '')"
+        :class="tagClass?.(model) ?? (disabledModels?.includes(model) ? 'bg-gray-100 text-gray-400 dark:bg-dark-700' : getPlatformTagClass(props.platform || ''))"
       >
         {{ model }}
+        <slot name="actions" :model="model" />
         <button
+          v-if="!readonly"
           type="button"
           @click="removeModel(idx)"
           class="ml-0.5 rounded-full p-0.5 hover:bg-primary-200 dark:hover:bg-primary-800"
@@ -18,6 +20,8 @@
         </button>
       </span>
       <input
+        v-if="!readonly"
+        :id="inputId"
         ref="inputRef"
         v-model="inputValue"
         type="text"
@@ -76,6 +80,10 @@ const { t } = useI18n()
 
 const props = defineProps<{
   models: string[]
+  readonly?: boolean
+  disabledModels?: string[]
+  tagClass?: (model: string) => string
+  maxModels?: number
   placeholder?: string
   platform?: string
   suggestedModels?: string[]
@@ -107,7 +115,7 @@ function addModel() {
   const val = inputValue.value.trim()
   if (!val) return
   if (!props.models.includes(val)) {
-    emit('update:models', [...props.models, val])
+    emit('update:models', [...props.models, val].slice(0, props.maxModels))
   }
   inputValue.value = ''
 }
@@ -165,7 +173,7 @@ function handlePaste(e: ClipboardEvent) {
   const items = text.split(/[,\n;]+/).map(s => s.trim()).filter(Boolean)
   if (items.length === 0) return
   const unique = [...new Set([...props.models, ...items])]
-  emit('update:models', unique)
+  emit('update:models', unique.slice(0, props.maxModels))
   inputValue.value = ''
 }
 </script>

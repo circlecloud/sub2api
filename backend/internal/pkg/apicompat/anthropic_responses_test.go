@@ -546,6 +546,79 @@ func TestResponsesToAnthropic_EmptyOutput(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// Streaming: AnthropicEventToResponsesEvents tests
+// ---------------------------------------------------------------------------
+
+func assertResponsesEventJSONContainsOutputIndexZero(t *testing.T, evt ResponsesStreamEvent) {
+	t.Helper()
+	data, err := json.Marshal(evt)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"output_index":0`)
+}
+
+func TestAnthropicEventToResponses_ToolUseOutputItemMatchesTerminalOutput(t *testing.T) {
+	state := NewAnthropicEventToResponsesState()
+	state.Model = "claude-sonnet-4.5"
+
+	events := AnthropicEventToResponsesEvents(&AnthropicStreamEvent{
+		Type: "message_start",
+		Message: &AnthropicResponse{
+			ID:    "msg_tool",
+			Type:  "message",
+			Role:  "assistant",
+			Model: "claude-sonnet-4.5",
+		},
+	}, state)
+	require.Len(t, events, 1)
+	assert.Equal(t, "response.created", events[0].Type)
+
+	events = AnthropicEventToResponsesEvents(&AnthropicStreamEvent{
+		Type: "content_block_start",
+		ContentBlock: &AnthropicContentBlock{
+			Type: "tool_use",
+			ID:   "tooluse_123",
+			Name: "Bash",
+		},
+	}, state)
+	require.Len(t, events, 1)
+	assert.Equal(t, "response.output_item.added", events[0].Type)
+	require.NotNil(t, events[0].Item)
+	assert.Equal(t, "tooluse_123", events[0].Item.CallID)
+	assert.Equal(t, "Bash", events[0].Item.Name)
+	assertResponsesEventJSONContainsOutputIndexZero(t, events[0])
+
+	events = AnthropicEventToResponsesEvents(&AnthropicStreamEvent{
+		Type:  "content_block_delta",
+		Delta: &AnthropicDelta{Type: "input_json_delta", PartialJSON: `{"command":"df -h"}`},
+	}, state)
+	require.Len(t, events, 1)
+	assert.Equal(t, "response.function_call_arguments.delta", events[0].Type)
+	assertResponsesEventJSONContainsOutputIndexZero(t, events[0])
+
+	events = AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "content_block_stop"}, state)
+	require.Len(t, events, 2)
+	assert.Equal(t, "response.function_call_arguments.done", events[0].Type)
+	assert.JSONEq(t, `{"command":"df -h"}`, events[0].Arguments)
+	assertResponsesEventJSONContainsOutputIndexZero(t, events[0])
+	assert.Equal(t, "response.output_item.done", events[1].Type)
+	require.NotNil(t, events[1].Item)
+	assert.Equal(t, "function_call", events[1].Item.Type)
+	assert.Equal(t, "tooluse_123", events[1].Item.CallID)
+	assert.Equal(t, "Bash", events[1].Item.Name)
+	assert.JSONEq(t, `{"command":"df -h"}`, events[1].Item.Arguments)
+	assertResponsesEventJSONContainsOutputIndexZero(t, events[1])
+	doneItem := *events[1].Item
+
+	// response.completed keeps the complete output required by Responses clients.
+	events = AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "message_stop"}, state)
+	require.Len(t, events, 1)
+	assert.Equal(t, "response.completed", events[0].Type)
+	require.NotNil(t, events[0].Response)
+	require.Len(t, events[0].Response.Output, 1)
+	assert.Equal(t, doneItem, events[0].Response.Output[0])
+}
+
+// ---------------------------------------------------------------------------
 // Streaming: ResponsesEventToAnthropicEvents tests
 // ---------------------------------------------------------------------------
 

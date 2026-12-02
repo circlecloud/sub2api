@@ -1896,8 +1896,6 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 	headers := make(http.Header)
 	if useAPIKeyUpstream {
 		headers.Set("Authorization", "Bearer "+authToken)
-		// 清单按请求头分桶缓存并跨用户共享：不携带用户身份。
-		credAccount.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(ctx), headers)
 	} else {
 		authHeaders, authErr := s.buildOpenAIAuthenticationHeaders(ctx, credAccount, authToken)
 		if authErr != nil {
@@ -1927,6 +1925,9 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 		headerVersion = identity.version
 	}
 	headers.Set("Version", headerVersion)
+	// 模型清单请求没有最终模型，仅应用账号裸键配置。
+	// 清单按请求头分桶缓存并跨用户共享：不携带用户身份。
+	credAccount.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(ctx), headers)
 
 	proxyURL, err := ResolveAccountProxyURL(ctx, s.proxyResolver, account, requestURL.String())
 	if err != nil {

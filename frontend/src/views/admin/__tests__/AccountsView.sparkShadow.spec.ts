@@ -56,6 +56,10 @@ vi.mock('@/api/admin', () => ({
   }
 }))
 
+vi.mock('@/api/admin/settings', () => ({
+  getOpenAISettings: async () => ({  }),
+}))
+
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({ showError, showSuccess, showInfo: vi.fn() })
 }))

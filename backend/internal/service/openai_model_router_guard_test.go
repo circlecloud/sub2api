@@ -64,6 +64,11 @@ func TestModelRouterTransportFailureCancelsRequest(t *testing.T) {
 	}
 }
 
+func TestModelRouterErrorsBypassTransportPenalty(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+	err := &ModelRouterBlockedError{RequestModel: "a", ResponseModel: "b"}
+	require.Same(t, err, svc.handleOpenAIUpstreamTransportError(context.Background(), nil, nil, err, false))
+}
 
 func TestModelRouterPayloadInactiveSnapshot(t *testing.T) {
 	for _, snapshot := range []*ModelRouterBlockSnapshot{nil, {}} {

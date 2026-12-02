@@ -447,12 +447,32 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 	return out
 }
 
+// FilterLegacyAccountStateExtra projects retired State metadata out of account
+// responses and portable exports while preserving unrelated extra values.
+func FilterLegacyAccountStateExtra(extra map[string]any) map[string]any {
+	if extra == nil {
+		return nil
+	}
+	filtered := make(map[string]any, len(extra))
+	for key, value := range extra {
+		if strings.HasPrefix(key, "codex_turn_ticket:") {
+			continue
+		}
+		switch key {
+		case "codex_harvest_proxy_url", "turn_state_pool_config", "turn_state_pool_generation", "turn_state_pool_upgrades", "turn_state_pool_reset_models", "turn_state_pool_mirror":
+			continue
+		}
+		filtered[key] = value
+	}
+	return filtered
+}
+
 func redactAccountManagedExtra(extra map[string]any) map[string]any {
 	if extra == nil {
 		return nil
 	}
 	redacted := make(map[string]any, len(extra))
-	for key, value := range extra {
+	for key, value := range FilterLegacyAccountStateExtra(extra) {
 		switch key {
 		case service.OllamaCloudUsageSessionExtraKey,
 			service.OllamaCloudUsageAutoRefreshExtraKey,

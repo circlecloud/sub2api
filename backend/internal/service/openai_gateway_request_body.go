@@ -1019,6 +1019,7 @@ func (s *OpenAIGatewayService) replaceModelInResponseBody(body []byte, fromModel
 	if fromModel == "" || toModel == "" || fromModel == toModel || !gjson.ValidBytes(body) {
 		return body
 	}
+	// Upstream aliases still belong to the public mapping; only rewrite the root string.
 	if m := gjson.GetBytes(body, "model"); m.Type == gjson.String {
 		newBody, err := sjson.SetBytes(body, "model", toModel)
 		if err != nil {
@@ -1561,8 +1562,10 @@ func normalizeOpenAIOAuthResponsesCompatibilityBody(body []byte) ([]byte, bool, 
 	return replaceOpenAIRawInput(normalized, input, items), true, nil
 }
 
+// normalizeGPT6ResponsesSampling applies GPT-6 Sol/Luna and GPT-6.1 Sol sampling
+// compatibility using the mapped model, since the body can contain a public alias.
 func normalizeGPT6ResponsesSampling(body []byte, model string) ([]byte, bool, error) {
-	if (!openai.IsGPT6SolOrLunaModelSpelling(model) && !openai.IsGPT61SolModelSpelling(model) && openai.GPT62ModelID(model) == "") || gjson.GetBytes(body, "reasoning.effort").String() == "none" {
+	if len(body) == 0 || (!openai.IsGPT6SolOrLunaModelSpelling(model) && !openai.IsGPT61SolModelSpelling(model) && openai.GPT62ModelID(model) == "") || gjson.GetBytes(body, "reasoning.effort").String() == "none" {
 		return body, false, nil
 	}
 	out := body
@@ -1595,34 +1598,36 @@ func normalizeGPT6ResponsesSampling(body []byte, model string) ([]byte, bool, er
 	return out, changed, nil
 }
 
-func normalizeOpenAIResponsesReasoningMode(body []byte, model string) ([]byte, bool, error) {
+func normalizeOpenAIResponsesReasoningMode(body []byte, mappedModel ...string) ([]byte, bool, error) {
 	if len(body) == 0 {
 		return body, false, nil
 	}
-	// GPT-6 treats reasoning.mode and reasoning.effort as independent
-	// official fields. Preserve both verbatim; earlier models retain the
-	// established mode stripping and pro-to-max compatibility behavior.
-	if model == "" {
-		model = gjson.GetBytes(body, "model").String()
+	model := strings.TrimSpace(gjson.GetBytes(body, "model").String())
+	if len(mappedModel) > 0 && strings.TrimSpace(mappedModel[0]) != "" {
+		model = strings.TrimSpace(mappedModel[0])
 	}
+	updated, samplingChanged, err := normalizeGPT6ResponsesSampling(body, model)
+	if err != nil {
+		return body, false, err
+	}
+	// GPT-6 reasoning.mode and reasoning.effort are independent parameters;
+	// preserve both while still applying the Sol/Luna sampling compatibility.
 	if isOpenAIGPT6Model(model) {
-		return normalizeGPT6ResponsesSampling(body, model)
+		return updated, samplingChanged, nil
 	}
-	mode := gjson.GetBytes(body, "reasoning.mode")
+	mode := gjson.GetBytes(updated, "reasoning.mode")
 	if !mode.Exists() || mode.Type != gjson.String {
-		return body, false, nil
+		return updated, samplingChanged, nil
 	}
-	updated := body
-	effort := gjson.GetBytes(body, "reasoning.effort")
+	effort := gjson.GetBytes(updated, "reasoning.effort")
 	if (!effort.Exists() || effort.Type == gjson.Null || strings.TrimSpace(effort.String()) == "") &&
 		strings.EqualFold(strings.TrimSpace(mode.String()), "pro") {
-		var err error
 		updated, err = sjson.SetBytes(updated, "reasoning.effort", "max")
 		if err != nil {
 			return body, false, fmt.Errorf("set reasoning effort for mode=pro: %w", err)
 		}
 	}
-	updated, err := sjson.DeleteBytes(updated, "reasoning.mode")
+	updated, err = sjson.DeleteBytes(updated, "reasoning.mode")
 	if err != nil {
 		return body, false, fmt.Errorf("delete unsupported reasoning.mode: %w", err)
 	}

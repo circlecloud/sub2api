@@ -5983,6 +5983,7 @@ const normalizeConcurrency = () => {
 }
 
 const handleSubmit = async () => {
+
   if (!props.account) return
   const accountID = props.account.id
 
@@ -6368,6 +6369,16 @@ const handleSubmit = async () => {
       const newCredentials: Record<string, unknown> = { ...currentCredentials }
       if (props.account.platform === 'openai') {
         applyOpenAIModelMappingCredentials(newCredentials)
+        if (headerOverrideCapable.value) {
+          if (headerOverrideEnabled.value) {
+            const headerError = validateHeaderOverrideRows(headerOverrideRows.value)
+            if (headerError) {
+              appStore.showError(t(`admin.accounts.headerOverride.${headerError}`))
+              return
+            }
+          }
+          applyHeaderOverride(newCredentials, headerOverrideEnabled.value, headerOverrideRows.value, 'edit')
+        }
       } else {
         const modelMapping = buildModelRestrictionMapping()
         if (modelMapping) {
@@ -6836,6 +6847,7 @@ const handleSubmit = async () => {
       }
       updatePayload.extra = newExtra
     }
+
 
     const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {
       await submitUpdateAccount(accountID, updatePayload)

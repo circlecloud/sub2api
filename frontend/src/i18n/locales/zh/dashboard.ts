@@ -427,6 +427,7 @@ export default {
     preparingExport: '正在准备导出...',
     model: '模型',
     requestedModel: '请求',
+    modelAuditUnknown: '未知',
     upstreamModel: '上游',
     responseModel: '实际响应模型',
 	  sentUpstreamModel: '发往上游',

@@ -29,6 +29,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -989,6 +990,12 @@ func (h *AccountHandler) List(c *gin.Context) {
 		_ = g.Wait()
 	}
 
+	// One Redis batch supplies compatibility summaries for the entire page.
+	statusAccounts := make([]*service.Account, len(accounts))
+	for i := range accounts {
+		statusAccounts[i] = &accounts[i]
+	}
+	intelligenceStatuses := service.BuildIntelligenceStatuses(c.Request.Context(), h.settingService, h.intelligenceStore, statusAccounts)
 	// Build response with concurrency info
 	result := make([]AccountWithConcurrency, len(accounts))
 	for i := range accounts {

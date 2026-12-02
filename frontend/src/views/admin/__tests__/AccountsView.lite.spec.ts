@@ -3,6 +3,16 @@ import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 
 import AccountsView from '../AccountsView.vue'
+import { getCapacity, refreshOpenAIQuota, resetOpenAIQuota } from '@/api/admin/accounts'
+import OpenAIQuotaResetCell from '@/components/account/OpenAIQuotaResetCell.vue'
+import OpenAIReferralCell from '@/components/account/OpenAIReferralCell.vue'
+import AccountUsageCell from '@/components/account/AccountUsageCell.vue'
+import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import { getOpenAISettings } from '@/api/admin/settings'
+vi.mock('@/api/admin/accounts', async () => ({ ...await vi.importActual('@/api/admin/accounts'), getById: (...args: unknown[]) => getById(...args), getCapacity: vi.fn(), refreshOpenAIQuota: vi.fn(), resetOpenAIQuota: vi.fn() }))
+vi.mock('@/api/admin/settings', async () => ({ ...await vi.importActual('@/api/admin/settings'), getOpenAISettings: vi.fn() }))
+import AccountCapacityCell from '@/components/account/AccountCapacityCell.vue'
+import Pagination from '@/components/common/Pagination.vue'
 import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
 
 const {
@@ -76,6 +86,7 @@ const DataTableStub = defineComponent({
     <div>
       <template v-if="!loading"><div v-for="row in data" :key="row.id" :data-account-name="row.name">
         <slot name="cell-name" :row="row" :value="row.name" />
+        <slot name="cell-capacity" :row="row" />
         <slot name="cell-groups" :row="row" />
         <slot name="cell-usage" :row="row" />
         <slot name="cell-actions" :row="row" />
@@ -111,14 +122,14 @@ const AccountStatsModalStub = defineComponent({
   template: '<div data-test="stats-account">{{ show ? account?.name : "" }}</div>'
 })
 
-function mountView(stubActionMenu = true, realUsageCell = false) {
+function mountView(stubActionMenu = true, stubCapacity = true, stubUsage = true, stubTable = true) {
   return mount(AccountsView, {
     attachTo: document.body,
     global: {
       stubs: {
         AppLayout: { template: '<div><slot /></div>' },
         TablePageLayout: { template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>' },
-        DataTable: DataTableStub,
+        DataTable: stubTable ? DataTableStub : false,
         AccountTableActions: { template: `<div><button data-test="manual-refresh" @click="$emit('refresh')">refresh</button><button data-test="open-create" @click="$emit('create')">create</button><slot name="after" /></div>` },
         AccountTableFilters: true,
         AccountBulkActionsBar: true,
@@ -138,13 +149,15 @@ function mountView(stubActionMenu = true, realUsageCell = false) {
         EditAccountModal: EditAccountModalStub,
         BulkEditAccountModal: true,
         PlatformTypeBadge: true,
-        AccountCapacityCell: true,
+        AccountCapacityCell: stubCapacity,
+        TotpStepUpDialog: true,
         AccountStatusIndicator: true,
         AccountTodayStatsCell: true,
         AccountGroupsCell: AccountGroupsCellStub,
-        AccountUsageCell: !realUsageCell,
+        AccountGroupsEditModal: AccountGroupsEditModalStub,
+        AccountUsageCell: stubUsage,
         UpstreamBillingRateCell: true,
-        HelpTooltip: true,
+        HelpTooltip: stubTable,
         Icon: true,
         Teleport: stubActionMenu
       }
@@ -177,6 +190,7 @@ const fullAccount = {
 describe('admin AccountsView lite account list', () => {
   beforeEach(() => {
     localStorage.clear()
+    vi.mocked(getOpenAISettings).mockReset().mockResolvedValue({   } as Awaited<ReturnType<typeof getOpenAISettings>>)
     listAccounts.mockReset().mockResolvedValue({ items: [listRow], total: 1, page: 1, page_size: 20, pages: 1 })
     listWithEtag.mockReset().mockResolvedValue({ notModified: true, etag: 'compact-etag', data: null })
     getById.mockReset().mockResolvedValue(fullAccount)
@@ -324,7 +338,8 @@ describe('admin AccountsView lite account list', () => {
     localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
     const account = { ...listRow, platform, type }
     listAccounts.mockResolvedValue({ items: [account], total: 1, page: 1, page_size: 20, pages: 1 })
-    const wrapper = mountView(true, true)
+    getBatchUsage.mockResolvedValue({ usage: { '42': { five_hour: { utilization: 21 }, seven_day: { utilization: 31 } } }, errors: {} })
+    const wrapper = mountView(true, true, false)
     await flushPromises()
     await vi.advanceTimersByTimeAsync(1)
     await flushPromises()
@@ -404,6 +419,204 @@ describe('admin AccountsView lite account list', () => {
     } finally { wrapper.unmount() }
   })
 
+  it('renders changed and zero capacity snapshots through the real table', async () => {
+    const row = { ...listRow, platform: 'anthropic', max_sessions: 10, base_rpm: 60,
+      current_concurrency: 2, active_sessions: 3, current_rpm: 12 }
+    listAccounts.mockResolvedValue({ items: [row], total: 1 })
+    const wrapper = mountView(true, false, true, false)
+    try {
+      await flushPromises()
+      const cell = wrapper.getComponent(AccountCapacityCell)
+      const badgeValues = () => cell.findAll('.font-mono').map(node => node.text())
+      expect(badgeValues()).toEqual(['2', '2', '3', '10', '12', '60'])
+      const element = cell.element
+      vi.mocked(getCapacity).mockResolvedValue({ current_concurrency: 1, active_sessions: 4, current_rpm: 25 })
+      await cell.get('[data-testid="capacity-refresh"]').trigger('click')
+      await flushPromises()
+      expect(badgeValues()).toEqual(['1', '2', '4', '10', '25', '60'])
+      vi.mocked(getCapacity).mockResolvedValue({ current_concurrency: 0, active_sessions: 0, current_rpm: 0, proxy_pool_assignment: null })
+      await cell.get('[data-testid="capacity-refresh"]').trigger('click')
+      await flushPromises()
+      expect(badgeValues()).toEqual(['0', '2', '0', '10', '0', '60'])
+      expect(cell.element).toBe(element)
+      expect(listAccounts).toHaveBeenCalledTimes(1)
+    } finally { wrapper.unmount() }
+  })
+
+  it('refreshes proxy snapshots through the real table', async () => {
+    const assignment = (current: number) => ({
+      desired_count: 1, assigned_count: 1, available_count: 1, effective_concurrency: 3, status: 'ready',
+      proxy_concurrency_slots: [{ member_id: 9, current_concurrency: current, max_concurrency: 3, address: '192.0.2.9' }]
+    })
+    listAccounts.mockResolvedValue({ items: [{ ...listRow, current_concurrency: 2, proxy_pool_assignment: assignment(2) }], total: 1 })
+    const wrapper = mountView(true, false, true, false)
+    try {
+      await flushPromises()
+      const cell = wrapper.getComponent(AccountCapacityCell)
+      const element = cell.element
+      const proxyValues = () => cell.get('[data-testid="proxy-concurrency-slots"]').findAll('.font-mono').map(node => node.text())
+      expect(proxyValues()).toEqual(['2', '3'])
+      vi.mocked(getCapacity).mockResolvedValue({ current_concurrency: 0, proxy_pool_assignment: assignment(0) })
+      await cell.get('[data-testid="capacity-refresh"]').trigger('click')
+      await flushPromises()
+      expect(proxyValues()).toEqual(['0', '3'])
+      expect(vi.mocked(getCapacity).mock.calls.at(-1)![1]!.aborted).toBe(false)
+      await flushPromises()
+      vi.mocked(getCapacity).mockResolvedValue({ current_concurrency: 1, proxy_pool_assignment: null })
+      await cell.get('[data-testid="capacity-refresh"]').trigger('click')
+      await flushPromises()
+      expect(cell.find('[data-testid="proxy-concurrency-slots"]').exists()).toBe(false)
+      expect(cell.element).toBe(element)
+      expect(listAccounts).toHaveBeenCalledTimes(1)
+      expect(listWithEtag).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([true, false])('keeps clicked capacity over an older list response, sessions included=%s', async includeSessions => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    const row = { ...listRow, platform: 'anthropic', base_rpm: 60, max_sessions: 10,
+      current_rpm: 12, current_concurrency: 2, active_sessions: 3 }
+    const sibling = { ...row, id: 43 }
+    listAccounts.mockResolvedValue({ items: [row, sibling], total: 2 })
+    let finishList!: (value: unknown) => void
+    listWithEtag.mockImplementationOnce(() => new Promise(resolve => { finishList = resolve }))
+    const wrapper = mountView(true, false, true, false)
+    try {
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(6000)
+      expect(listWithEtag).toHaveBeenCalledTimes(1)
+      const cells = wrapper.findAllComponents(AccountCapacityCell)
+      const cell = cells[0]!
+      const element = cell.element
+      const values = () => cell.findAll('.font-mono').map(node => node.text())
+      vi.mocked(getCapacity).mockResolvedValue({ current_concurrency: 0, current_rpm: 25,
+        ...(includeSessions ? { active_sessions: 0 } : {}) })
+      await cell.get('[data-testid="capacity-refresh"]').trigger('click')
+      await flushPromises()
+      expect(values()).toEqual(['0', '2', includeSessions ? '0' : '3', '10', '25', '60'])
+      // A second partial response must retain fields committed by the first.
+      vi.mocked(getCapacity).mockResolvedValue({ current_rpm: 0 })
+      await cell.get('[data-testid="capacity-refresh"]').trigger('click')
+      await flushPromises()
+      const nextRow = { ...row, active_sessions: 8, updated_at: '2026-09-30T00:00:00Z',
+        name: 'updated metadata', extra: { unrelated_usage: 7 } }
+      const nextSibling = { ...sibling, current_concurrency: 1, current_rpm: 31, active_sessions: 9 }
+      finishList({ notModified: false, data: { items: [nextRow, nextSibling], total: 2 } })
+      await flushPromises()
+      expect(values()).toEqual(['0', '2', includeSessions ? '0' : '8', '10', '0', '60'])
+      expect(cell.props('account').name).toBe('updated metadata')
+      expect(cell.props('account').extra).toEqual({ unrelated_usage: 7 })
+      expect(cells[1]!.findAll('.font-mono').map(node => node.text())).toEqual(['1', '2', '9', '10', '31', '60'])
+      // Protection belongs to the old request only, not to future polling.
+      listWithEtag.mockResolvedValue({ notModified: false, data: { items: [nextRow, nextSibling], total: 2 } })
+      await vi.advanceTimersByTimeAsync(6000)
+      await flushPromises()
+      expect(values()).toEqual(['2', '2', '8', '10', '12', '60'])
+      expect(cell.element).toBe(element)
+    } finally { wrapper.unmount() }
+  })
+
+  it.each(['omitted', 'null', 'zero'] as const)('merges %s proxy capacity independently of an older list response', async result => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    const assignment = (current: number) => ({ desired_count: 1, assigned_count: 1, available_count: 1,
+      effective_concurrency: 3, status: 'ready', proxy_concurrency_slots: [{ member_id: 9, current_concurrency: current, max_concurrency: 3 }] })
+    const row = { ...listRow, current_concurrency: 2, proxy_pool_assignment: assignment(2) }
+    listAccounts.mockResolvedValue({ items: [row], total: 1 })
+    let finishList!: (value: unknown) => void
+    listWithEtag.mockImplementationOnce(() => new Promise(resolve => { finishList = resolve }))
+    const wrapper = mountView(true, false, true, false)
+    try {
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(6000)
+      const cell = wrapper.getComponent(AccountCapacityCell)
+      vi.mocked(getCapacity).mockResolvedValue({ current_concurrency: 0,
+        ...(result === 'omitted' ? {} : { proxy_pool_assignment: result === 'null' ? null : assignment(0) }) })
+      await cell.get('[data-testid="capacity-refresh"]').trigger('click')
+      await flushPromises()
+      finishList({ notModified: false, data: { items: [{ ...row, proxy_pool_assignment: assignment(1) }], total: 1 } })
+      await flushPromises()
+      expect(cell.get('[data-testid="account-concurrency-row"]').find('.font-mono').text()).toBe('0')
+      const slots = cell.find('[data-testid="proxy-concurrency-slots"]')
+      if (result === 'null') expect(slots.exists()).toBe(false)
+      else expect(slots.findAll('.font-mono').map(node => node.text())).toEqual([result === 'zero' ? '0' : '1', '3'])
+    } finally { wrapper.unmount() }
+  })
+
+  it('discards an old ETag response after changing the page scope', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    listAccounts.mockResolvedValue({ items: [listRow], total: 40, pages: 2 })
+    let finishList!: (value: unknown) => void
+    listWithEtag.mockImplementationOnce(() => new Promise(resolve => { finishList = resolve }))
+    const wrapper = mountView(true, false, true, false)
+    try {
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(6000)
+      listAccounts.mockResolvedValue({ items: [{ ...listRow, id: 43, current_concurrency: 1 }], total: 40, pages: 2 })
+      wrapper.getComponent(Pagination).vm.$emit('update:page', 2)
+      await flushPromises()
+      const cell = wrapper.getComponent(AccountCapacityCell)
+      expect(cell.props('account').id).toBe(43)
+      finishList({ notModified: false, etag: 'old-page', data: { items: [listRow], total: 1, pages: 1 } })
+      await flushPromises()
+      expect(wrapper.getComponent(AccountCapacityCell).props('account').id).toBe(43)
+      expect(cell.get('[data-testid="account-concurrency-row"]').find('.font-mono').text()).toBe('1')
+      expect(wrapper.getComponent(Pagination).props('total')).toBe(40)
+      await vi.advanceTimersByTimeAsync(6000)
+      expect(listWithEtag).toHaveBeenLastCalledWith(2, 20, expect.anything(), { etag: null })
+    } finally { wrapper.unmount() }
+  })
+
+  it('renders RPM-only ETag changes without replacing the capacity component', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    const row = { ...listRow, platform: 'anthropic', base_rpm: 60, current_concurrency: 0,
+      proxy_pool_assignment: null, current_rpm: 12 }
+    listAccounts.mockResolvedValue({ items: [row], total: 1 })
+    const wrapper = mountView(true, false, true, false)
+    try {
+      await flushPromises()
+      const cell = wrapper.getComponent(AccountCapacityCell)
+      const element = cell.element
+      const rpm = () => cell.findAll('.font-mono').at(-2)!.text()
+      expect(rpm()).toBe('12')
+      for (const current_rpm of [25, 0]) {
+        listWithEtag.mockResolvedValue({ notModified: false, data: { items: [{ ...row, current_rpm }], total: 1 } })
+        await vi.advanceTimersByTimeAsync(6000)
+        await flushPromises()
+        expect(listWithEtag).toHaveBeenCalled()
+        expect(rpm()).toBe(String(current_rpm))
+        expect(cell.element).toBe(element)
+      }
+    } finally { wrapper.unmount() }
+  })
+
+  it('refreshes capacity and IP for only the clicked row', async () => {
+    listAccounts.mockResolvedValue({ items: [listRow, { ...listRow, id: 43 }], total: 2, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView(true, false)
+    try {
+      await flushPromises()
+      const listCalls = listAccounts.mock.calls.length
+      vi.mocked(getCapacity).mockResolvedValue({ current_concurrency: 1, proxy_pool_assignment: {
+        desired_count: 1, assigned_count: 1, available_count: 1, effective_concurrency: 3, status: 'ready',
+        proxy_concurrency_slots: [{ member_id: 9, current_concurrency: 2, max_concurrency: 3, address: '192.0.2.9' }]
+      } })
+      await wrapper.findAll('[data-testid="capacity-refresh"]')[0]!.trigger('click')
+      await flushPromises()
+      const cells = wrapper.findAllComponents(AccountCapacityCell)
+      expect(cells[0]!.props('account').current_concurrency).toBe(1)
+      expect(cells[0]!.props('account').proxy_pool_assignment?.proxy_concurrency_slots?.[0]?.address).toBe('192.0.2.9')
+      expect(cells[1]!.props('account').current_concurrency).toBeUndefined()
+      expect(listAccounts).toHaveBeenCalledTimes(listCalls)
+      expect(listWithEtag).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
   it('keeps lite=1 on the initial list request', async () => {
     const wrapper = mountView()
     await flushPromises()
