@@ -78,7 +78,8 @@ func TestHandleOpenAIUpstreamTransportError_DNSCooldownConfig(t *testing.T) {
 
 					var failover *UpstreamFailoverError
 					require.ErrorAs(t, retErr, &failover)
-					require.Equal(t, http.StatusBadGateway, failover.StatusCode)
+					require.Zero(t, failover.StatusCode, "transport failures have no upstream HTTP response")
+					require.Equal(t, http.StatusBadGateway, failover.ClientStatusCode)
 					require.JSONEq(t, `{"error":{"type":"upstream_error","message":"Upstream request failed"}}`, string(failover.ResponseBody))
 					require.False(t, rec.Flushed)
 					require.False(t, c.Writer.Written())

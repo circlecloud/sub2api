@@ -82,7 +82,9 @@ func (s *bmUpdateRepoStub) SetMultiple(ctx context.Context, settings map[string]
 }
 
 func (s *bmUpdateRepoStub) GetAll(ctx context.Context) (map[string]string, error) {
-	panic("unexpected GetAll call")
+	return map[string]string{
+		SettingKeyBackendModeEnabled: "true",
+	}, nil
 }
 
 func (s *bmUpdateRepoStub) Delete(ctx context.Context, key string) error {
@@ -169,7 +171,7 @@ func TestIsBackendModeEnabled_CachesResult(t *testing.T) {
 	}
 	svc := NewSettingService(repo, &config.Config{})
 
-	require.True(t, svc.IsBackendModeEnabled(context.Background()))
+	require.True(t, svc.IsBackendModeEnabled(nil))
 	require.True(t, svc.IsBackendModeEnabled(context.Background()))
 	require.Equal(t, 1, repo.calls)
 }

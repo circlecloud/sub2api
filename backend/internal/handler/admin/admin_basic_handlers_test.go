@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -69,6 +71,46 @@ func setupAdminRouter() (*gin.Engine, *stubAdminService) {
 	return router, adminSvc
 }
 
+func TestUserHandlerList_PassesSortParamsAndFilterFlags(t *testing.T) {
+	router, adminSvc := setupAdminRouter()
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/users?page=1&page_size=20&sort_by=balance&sort_order=asc&include_subscriptions=false", nil)
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "balance", adminSvc.lastUserListSortBy)
+	require.Equal(t, "asc", adminSvc.lastUserListSortOrder)
+	require.NotNil(t, adminSvc.lastUserListFilters.IncludeSubscriptions)
+	require.False(t, *adminSvc.lastUserListFilters.IncludeSubscriptions)
+}
+
+type failingUpdateBalanceAdminService struct {
+	*stubAdminService
+	err error
+}
+
+func (f *failingUpdateBalanceAdminService) UpdateUserBalance(_ context.Context, _ int64, _ float64, _ string, _ string) (*service.User, error) {
+	return nil, f.err
+}
+
+func TestUserHandler_UpdateBalance_NegativeBalanceReturnsBadRequest(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	userHandler := NewUserHandler(&failingUpdateBalanceAdminService{
+		stubAdminService: newStubAdminService(),
+		err:              infraerrors.BadRequest("BALANCE_NEGATIVE", "balance cannot be negative, current balance: 105.97, requested operation would result in: -0.06"),
+	}, nil, nil, nil, nil, nil, nil)
+	router.POST("/api/v1/admin/users/:id/balance", userHandler.UpdateBalance)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/users/261/balance", bytes.NewBufferString(`{"balance":106.03,"operation":"subtract"}`))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), "BALANCE_NEGATIVE")
+	require.Contains(t, rec.Body.String(), "balance cannot be negative")
+}
 
 func TestUserHandlerEndpoints(t *testing.T) {
 	router, _ := setupAdminRouter()
@@ -265,6 +307,24 @@ func TestGroupHandlerEndpoints(t *testing.T) {
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/admin/groups/2/api-keys", nil)
 	router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code)
+}
+
+func TestProxyHandlerUpdateDirectAcceptsMissingHostAndPort(t *testing.T) {
+	router, adminSvc := setupAdminRouter()
+
+	body, _ := json.Marshal(map[string]any{"name": "direct", "protocol": "direct"})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/proxies/4", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	adminSvc.mu.Lock()
+	defer adminSvc.mu.Unlock()
+	require.Len(t, adminSvc.updatedProxies, 1)
+	require.Equal(t, "direct", adminSvc.updatedProxies[0].Protocol)
+	require.Empty(t, adminSvc.updatedProxies[0].Host)
+	require.Zero(t, adminSvc.updatedProxies[0].Port)
 }
 
 func TestProxyHandlerUpdateAcceptsBackupProxy(t *testing.T) {

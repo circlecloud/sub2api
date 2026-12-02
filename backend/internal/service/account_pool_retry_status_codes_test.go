@@ -9,6 +9,51 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestIgnoresOpenAITransientSchedulingState(t *testing.T) {
+	tests := []struct {
+		name     string
+		account  *Account
+		expected bool
+	}{
+		{name: "nil", account: nil, expected: false},
+		{
+			name: "openai api key pool without temp rules",
+			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{
+				"pool_mode": true,
+			}},
+			expected: true,
+		},
+		{
+			name: "explicit temp rules opt out of protection",
+			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{
+				"pool_mode":                  true,
+				"temp_unschedulable_enabled": true,
+			}},
+			expected: false,
+		},
+		{
+			name: "openai oauth is not covered",
+			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{
+				"pool_mode": true,
+			}},
+			expected: false,
+		},
+		{
+			name: "other platform is not covered",
+			account: &Account{Platform: PlatformGrok, Type: AccountTypeAPIKey, Credentials: map[string]any{
+				"pool_mode": true,
+			}},
+			expected: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.expected, tt.account.IgnoresOpenAITransientSchedulingState())
+		})
+	}
+}
+
 func TestGetPoolModeRetryStatusCodes(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -47,13 +92,13 @@ func TestGetPoolModeRetryStatusCodes(t *testing.T) {
 			expected: []int{},
 		},
 		{
-			name: "float64_values_from_json_are_normalized",
+			name: "float64_values_from_json_are_normalized_including_transport_zero",
 			account: &Account{
 				Credentials: map[string]any{
-					"pool_mode_retry_status_codes": []any{float64(429), float64(401), float64(403)},
+					"pool_mode_retry_status_codes": []any{float64(429), float64(0), float64(401), float64(403)},
 				},
 			},
-			expected: []int{401, 403, 429},
+			expected: []int{0, 401, 403, 429},
 		},
 		{
 			name: "json_number_values_supported",
@@ -146,6 +191,14 @@ func TestIsPoolModeRetryableStatus_Account(t *testing.T) {
 			expected:   true,
 		},
 		{
+			name: "unconfigured_uses_default_transport_zero_false",
+			account: &Account{
+				Credentials: map[string]any{"pool_mode": true},
+			},
+			statusCode: 0,
+			expected:   false,
+		},
+		{
 			name: "unconfigured_uses_default_502_false",
 			account: &Account{
 				Credentials: map[string]any{"pool_mode": true},
@@ -162,6 +215,16 @@ func TestIsPoolModeRetryableStatus_Account(t *testing.T) {
 			},
 			statusCode: 401,
 			expected:   false,
+		},
+		{
+			name: "configured_list_adds_transport_zero",
+			account: &Account{
+				Credentials: map[string]any{
+					"pool_mode_retry_status_codes": []any{float64(0), float64(502), float64(503)},
+				},
+			},
+			statusCode: 0,
+			expected:   true,
 		},
 		{
 			name: "configured_list_overrides_default_502_added",

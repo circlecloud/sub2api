@@ -2,8 +2,64 @@ package service
 
 import (
 	"context"
+	"log/slog"
+	"sync"
 	"time"
 )
+
+// SessionLimitOwnershipCache is optional: legacy caches admit sessions but cannot
+// safely compensate failed requests. Only a newly inserted session gets a token;
+// any subsequent registration or refresh must atomically invalidate that token.
+type SessionLimitOwnershipCache interface {
+	RegisterSessionOwned(context.Context, int64, string, int, time.Duration) (bool, string, error)
+	ReleaseSessionOwned(context.Context, int64, string, string) error
+}
+
+type sessionRegistrationKey struct {
+	accountID int64
+	sessionID string
+}
+
+type sessionRegistrationContextKey struct{}
+
+// SessionRegistrations tracks only registrations made by this request, including
+// selection failures before an account is returned to the handler.
+type SessionRegistrations struct {
+	mu     sync.Mutex
+	tokens map[sessionRegistrationKey]string
+}
+
+func WithSessionRegistrations(ctx context.Context) (context.Context, *SessionRegistrations) {
+	r := &SessionRegistrations{tokens: make(map[sessionRegistrationKey]string)}
+	return context.WithValue(ctx, sessionRegistrationContextKey{}, r), r
+}
+
+func (r *SessionRegistrations) Keep(accountID int64, sessionID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.tokens, sessionRegistrationKey{accountID, sessionID})
+}
+
+// Release uses a detached, bounded context because clients may already be gone.
+func (r *SessionRegistrations) Release(s *GatewayService) {
+	cache, ok := s.sessionLimitCache.(SessionLimitOwnershipCache)
+	if !ok {
+		return
+	}
+	// Drain under the lock, but never hold it across Redis calls. A later
+	// registration belongs to the next cleanup, not this detached batch.
+	r.mu.Lock()
+	tokens := r.tokens
+	r.tokens = make(map[sessionRegistrationKey]string)
+	r.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for key, token := range tokens {
+		if err := cache.ReleaseSessionOwned(ctx, key.accountID, key.sessionID, token); err != nil {
+			slog.Debug("session_limit.release_failed", "account_id", key.accountID, "error", err)
+		}
+	}
+}
 
 // SessionLimitCache 管理账号级别的活跃会话跟踪
 // 用于 Anthropic OAuth/SetupToken 账号的会话数量限制

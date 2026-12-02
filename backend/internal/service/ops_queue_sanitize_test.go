@@ -7,7 +7,7 @@ import (
 
 func TestSanitizeOpsUpstreamErrorsForQueueBoundsAndRedacts(t *testing.T) {
 	entry := &OpsInsertErrorLogInput{}
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 32; i++ {
 		proxyID := int64(i + 1)
 		entry.UpstreamErrors = append(entry.UpstreamErrors, &OpsUpstreamErrorEvent{
 			ProxyID:              &proxyID,
@@ -45,8 +45,8 @@ func TestSanitizeOpsUpstreamErrorsForQueueBoundsAndRedacts(t *testing.T) {
 		if len(event.Platform) > 32 || len(event.AccountName) > 128 || len(event.UpstreamURL) > 2048 || len(event.Message) > 2048 {
 			t.Fatalf("event fields were not bounded: %+v", event)
 		}
-		if i < 4 && (len(event.UpstreamURL) > opsUpstreamErrorsOlderURLMaxLen || len(event.Message) > opsUpstreamErrorsOlderMessageMaxLen) {
-			t.Fatalf("older event %d kept a full-size url/message: url=%d message=%d", i, len(event.UpstreamURL), len(event.Message))
+		if i < 16 && (len(event.UpstreamURL) > 512 || len(event.Message) > 512) {
+			t.Fatalf("older event %d exceeded queue text bounds: url=%d message=%d", i, len(event.UpstreamURL), len(event.Message))
 		}
 		if event.DroppedEarlierAttempts != 0 {
 			t.Fatalf("event %d reported dropped attempts without any drop: %d", i, event.DroppedEarlierAttempts)
@@ -65,7 +65,7 @@ func TestSanitizeOpsUpstreamErrorsForQueueBoundsAndRedacts(t *testing.T) {
 
 func TestSanitizeOpsUpstreamErrorsForQueueHardBoundsEventCount(t *testing.T) {
 	entry := &OpsInsertErrorLogInput{}
-	total := opsUpstreamErrorsMaxEvents + 40
+	total := 256 + 40
 	for i := 0; i < total; i++ {
 		entry.UpstreamErrors = append(entry.UpstreamErrors, &OpsUpstreamErrorEvent{
 			AtUnixMs:           int64(i + 1),
@@ -81,14 +81,14 @@ func TestSanitizeOpsUpstreamErrorsForQueueHardBoundsEventCount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != opsUpstreamErrorsMaxEvents {
-		t.Fatalf("event count = %d, want %d", len(events), opsUpstreamErrorsMaxEvents)
+	if len(events) != 256 {
+		t.Fatalf("event count = %d, want %d", len(events), 256)
 	}
 	// Newest attempts win; the oldest retained one carries the drop count.
 	if events[len(events)-1].AtUnixMs != int64(total) {
 		t.Fatalf("newest event lost: at=%d want %d", events[len(events)-1].AtUnixMs, total)
 	}
-	if events[0].AtUnixMs != int64(total-opsUpstreamErrorsMaxEvents+1) {
+	if events[0].AtUnixMs != int64(total-256+1) {
 		t.Fatalf("oldest retained at=%d", events[0].AtUnixMs)
 	}
 	if events[0].DroppedEarlierAttempts != 40 {
@@ -104,7 +104,7 @@ func TestSanitizeOpsUpstreamErrorsForQueueHardBoundsSerializedBytes(t *testing.T
 	// Every bounded field at its cap: the 16 newest attempts weigh ~20KB each
 	// (8KB body + 8KB detail + 2KB url + 2KB message), older ones ~2KB. At the
 	// count cap that is well past the byte budget, so bytes must win here.
-	const total = opsUpstreamErrorsMaxEvents
+	const total = 256
 	for i := 0; i < total; i++ {
 		entry.UpstreamErrors = append(entry.UpstreamErrors, &OpsUpstreamErrorEvent{
 			AtUnixMs:           int64(i + 1),
@@ -130,8 +130,8 @@ func TestSanitizeOpsUpstreamErrorsForQueueHardBoundsSerializedBytes(t *testing.T
 	}
 	// The newest event is always kept even when it alone exceeds the remaining
 	// budget, so allow one max-size event of slack.
-	if len(*entry.UpstreamErrorsJSON) > opsUpstreamErrorsQueueMaxBytes+24*1024 {
-		t.Fatalf("serialized upstream_errors = %d bytes, budget %d", len(*entry.UpstreamErrorsJSON), opsUpstreamErrorsQueueMaxBytes)
+	if len(*entry.UpstreamErrorsJSON) > 512*1024+24*1024 {
+		t.Fatalf("serialized upstream_errors = %d bytes, budget %d", len(*entry.UpstreamErrorsJSON), 512*1024)
 	}
 	events, err := ParseOpsUpstreamErrors(*entry.UpstreamErrorsJSON)
 	if err != nil {

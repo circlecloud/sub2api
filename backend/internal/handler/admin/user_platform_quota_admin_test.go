@@ -112,10 +112,19 @@ func TestUpdateUserPlatformQuotas_Success(t *testing.T) {
 	if len(repo.upsertCalls) != 1 {
 		t.Fatalf("UpsertForUser should be called once, got %d", len(repo.upsertCalls))
 	}
-	// upsert 记录数 = 请求体中至少配置了一档限额的平台数；三档全空的平台不落库，
-	// 由 UpsertForUser 的"不在列表里就软删"分支处理。
-	if repo.upsertCalls[0].userID != 42 || len(repo.upsertCalls[0].records) != 2 {
-		t.Errorf("unexpected upsert call: %+v", repo.upsertCalls[0])
+	// 仅至少配置了一档限额的平台落库；三档全空的平台由仓储软删。
+	// Upsert 保留已配置平台的请求体顺序及完整平台值。
+	expectedUpsertPlatforms := []string{
+		service.PlatformAnthropic,
+		service.PlatformOpenAI,
+	}
+	if repo.upsertCalls[0].userID != 42 || len(repo.upsertCalls[0].records) != len(expectedUpsertPlatforms) {
+		t.Fatalf("unexpected upsert call: %+v", repo.upsertCalls[0])
+	}
+	for i, platform := range expectedUpsertPlatforms {
+		if repo.upsertCalls[0].records[i].Platform != platform {
+			t.Errorf("upsert record %d platform = %q, want %q", i, repo.upsertCalls[0].records[i].Platform, platform)
+		}
 	}
 	for _, r := range repo.upsertCalls[0].records {
 		if r.Platform != "anthropic" && r.Platform != "openai" {

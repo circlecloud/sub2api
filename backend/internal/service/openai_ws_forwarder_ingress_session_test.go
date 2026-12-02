@@ -8,10 +8,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonvalidation"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -1124,6 +1126,8 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PassthroughBridg
 		payload         string
 		threshold       int64
 		wantRelayReject bool
+		wantCloseReason string
+		wantCloseCause  error
 	}{
 		{
 			name:      "small response create",
@@ -1145,16 +1149,24 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PassthroughBridg
 			payload:         `{"type":"response.create","padding":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"`,
 			threshold:       1,
 			wantRelayReject: true,
+			wantCloseReason: "invalid JSON payload",
+			wantCloseCause:  jsonvalidation.ErrInvalidJSON,
 		},
 		{
-			name:      "duplicate type",
-			payload:   `{"type":"response.create","type":"response.create","model":"gpt-5.1"}`,
-			threshold: 1,
+			name:            "duplicate type",
+			payload:         `{"type":"response.create","type":"response.create","model":"gpt-5.1"}`,
+			threshold:       1,
+			wantRelayReject: true,
+			wantCloseReason: `websocket request payload declares field "type" more than once`,
+			wantCloseCause:  errOpenAIWSConflictingRequestFields,
 		},
 		{
-			name:      "duplicate previous response id",
-			payload:   `{"type":"response.create","previous_response_id":null,"previous_response_id":null,"model":"gpt-5.1"}`,
-			threshold: 1,
+			name:            "duplicate previous response id",
+			payload:         `{"type":"response.create","previous_response_id":null,"previous_response_id":null,"model":"gpt-5.1"}`,
+			threshold:       1,
+			wantRelayReject: true,
+			wantCloseReason: `websocket request payload declares field "previous_response_id" more than once`,
+			wantCloseCause:  errOpenAIWSConflictingRequestFields,
 		},
 	}
 
@@ -1199,6 +1211,10 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PassthroughBridg
 			}
 
 			errCh := make(chan error, 1)
+			var afterTurns atomic.Int32
+			hooks := &OpenAIWSIngressHooks{AfterTurn: func(_ int, _ *OpenAIForwardResult, _ error) {
+				afterTurns.Add(1)
+			}}
 			wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				conn, err := coderws.Accept(w, r, nil)
 				if err != nil {
@@ -1214,7 +1230,12 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PassthroughBridg
 				rec := httptest.NewRecorder()
 				ginCtx, _ := gin.CreateTestContext(rec)
 				ginCtx.Request = r
-				errCh <- svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "sk-test", firstMessage, nil)
+				proxyErr := svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "sk-test", firstMessage, hooks)
+				var closeErr *OpenAIWSClientCloseError
+				if errors.As(proxyErr, &closeErr) {
+					_ = conn.Close(closeErr.StatusCode(), closeErr.Reason())
+				}
+				errCh <- proxyErr
 			}))
 			defer wsServer.Close()
 
@@ -1225,6 +1246,10 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PassthroughBridg
 			_, event, err := clientConn.Read(context.Background())
 			if tt.wantRelayReject {
 				require.Error(t, err)
+				var closeErr coderws.CloseError
+				require.ErrorAs(t, err, &closeErr)
+				require.Equal(t, coderws.StatusPolicyViolation, closeErr.Code)
+				require.Equal(t, tt.wantCloseReason, closeErr.Reason)
 			} else {
 				require.NoError(t, err)
 				require.Equal(t, "resp_duplicate_keys", gjson.GetBytes(event, "response.id").String())
@@ -1234,7 +1259,11 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PassthroughBridg
 			select {
 			case proxyErr := <-errCh:
 				if tt.wantRelayReject {
-					require.Error(t, proxyErr)
+					require.ErrorIs(t, proxyErr, tt.wantCloseCause)
+					var closeErr *OpenAIWSClientCloseError
+					require.ErrorAs(t, proxyErr, &closeErr)
+					require.Equal(t, coderws.StatusPolicyViolation, closeErr.StatusCode())
+					require.Equal(t, tt.wantCloseReason, closeErr.Reason())
 				} else if proxyErr != nil {
 					require.Contains(t, proxyErr.Error(), "StatusNormalClosure")
 				}
@@ -1245,6 +1274,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PassthroughBridg
 			if tt.wantRelayReject {
 				require.Zero(t, dialer.DialCount())
 				require.Empty(t, upstreamConn.writes)
+				require.Zero(t, afterTurns.Load(), "rejected first frame must not accept or settle a turn")
 			} else {
 				require.Equal(t, 1, dialer.DialCount())
 				require.Len(t, upstreamConn.writes, 1)
@@ -4204,9 +4234,9 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_RejectsDuplicate
 		var closeErr *OpenAIWSClientCloseError
 		require.ErrorAs(t, serverErr, &closeErr)
 		require.Equal(t, coderws.StatusPolicyViolation, closeErr.StatusCode())
-		require.Contains(t, closeErr.Reason(), `declares field "previous_response_id" more than once`)
+		require.Equal(t, `websocket request payload declares field "previous_response_id" more than once`, closeErr.Reason())
 	case <-time.After(5 * time.Second):
-		t.Fatal("等待 ingress websocket 结束超时")
+		t.Fatal("等待 ingress websocket 拒绝重复键超时")
 	}
 
 	require.Equal(t, 1, dialer.DialCount(), "被拒绝的帧不应触发恢复重连")

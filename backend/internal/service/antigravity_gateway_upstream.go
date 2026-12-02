@@ -334,6 +334,9 @@ func (s *AntigravityGatewayService) extractSSEUsage(line string, usage *ClaudeUs
 	if v, ok := u["output_tokens"].(float64); ok && int(v) > 0 {
 		usage.OutputTokens = int(v)
 	}
+	if v, ok := u["thinking_tokens"].(float64); ok && int(v) > 0 {
+		usage.ThinkingTokens = int(v)
+	}
 	if v, ok := u["cache_read_input_tokens"].(float64); ok && int(v) > 0 {
 		usage.CacheReadInputTokens = int(v)
 	}
@@ -353,6 +356,14 @@ func (s *AntigravityGatewayService) extractSSEUsage(line string, usage *ClaudeUs
 }
 
 // extractClaudeUsage 从非流式 Claude 响应提取 usage
+func claudeUsageNonNegativeInt(v float64) int {
+	iv := int(v)
+	if iv < 0 {
+		return 0
+	}
+	return iv
+}
+
 func (s *AntigravityGatewayService) extractClaudeUsage(body []byte) *ClaudeUsage {
 	usage := &ClaudeUsage{}
 	var resp map[string]any
@@ -361,25 +372,28 @@ func (s *AntigravityGatewayService) extractClaudeUsage(body []byte) *ClaudeUsage
 	}
 	if u, ok := resp["usage"].(map[string]any); ok {
 		if v, ok := u["input_tokens"].(float64); ok {
-			usage.InputTokens = int(v)
+			usage.InputTokens = claudeUsageNonNegativeInt(v)
 		}
 		if v, ok := u["output_tokens"].(float64); ok {
-			usage.OutputTokens = int(v)
+			usage.OutputTokens = claudeUsageNonNegativeInt(v)
+		}
+		if v, ok := u["thinking_tokens"].(float64); ok {
+			usage.ThinkingTokens = claudeUsageNonNegativeInt(v)
 		}
 		if v, ok := u["cache_read_input_tokens"].(float64); ok {
-			usage.CacheReadInputTokens = int(v)
+			usage.CacheReadInputTokens = claudeUsageNonNegativeInt(v)
 		}
 		if v, ok := u["cache_creation_input_tokens"].(float64); ok {
-			usage.CacheCreationInputTokens = int(v)
+			usage.CacheCreationInputTokens = claudeUsageNonNegativeInt(v)
 			usage.cacheCreationInputTokensPresent = true
 		}
 		// 解析嵌套的 cache_creation 对象中的 5m/1h 明细
 		if cc, ok := u["cache_creation"].(map[string]any); ok {
 			if v, ok := cc["ephemeral_5m_input_tokens"].(float64); ok {
-				usage.CacheCreation5mTokens = int(v)
+				usage.CacheCreation5mTokens = claudeUsageNonNegativeInt(v)
 			}
 			if v, ok := cc["ephemeral_1h_input_tokens"].(float64); ok {
-				usage.CacheCreation1hTokens = int(v)
+				usage.CacheCreation1hTokens = claudeUsageNonNegativeInt(v)
 			}
 		}
 	}

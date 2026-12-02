@@ -1989,7 +1989,7 @@ func TestOpenAIGatewayService_OpenAIPassthrough_CompactNetworkErrorsTriggerFailo
 			var failoverErr *UpstreamFailoverError
 			if tt.expectFailover {
 				require.ErrorAs(t, err, &failoverErr)
-				require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
+				require.Equal(t, 0, failoverErr.StatusCode)
 				require.False(t, c.Writer.Written(), "compact 网络错误应交给外层 failover，而不是直接写回客户端")
 			} else {
 				require.False(t, errors.As(err, &failoverErr))

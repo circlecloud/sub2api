@@ -16,6 +16,7 @@ func TestOpenAIRecordUsageInputsCarryQuotaPlatform(t *testing.T) {
 		"openai_chat_completions.go",
 		"openai_embeddings.go",
 		"openai_images.go",
+		"openai_responses_image.go",
 	}
 
 	for _, name := range files {

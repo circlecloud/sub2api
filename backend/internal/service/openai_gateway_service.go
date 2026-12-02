@@ -232,6 +232,8 @@ type OpenAIUsage struct {
 	CacheCreation30mInputTokens int `json:"cache_creation_30m_input_tokens,omitempty"`
 	CacheCreation12hInputTokens int `json:"cache_creation_12h_input_tokens,omitempty"`
 	CacheReadInputTokens        int `json:"cache_read_input_tokens,omitempty"`
+	TextInputTokens             int `json:"text_input_tokens,omitempty"`
+	TextOutputTokens            int `json:"text_output_tokens,omitempty"`
 	ImageOutputTokens           int `json:"image_output_tokens,omitempty"`
 
 	cacheCreationInputTokensPresent bool
@@ -303,7 +305,23 @@ type OpenAIForwardResult struct {
 	// SearchCount is Grok-native web_search / tool search call count (per 1k pricing).
 	SearchCount int
 	// AudioUsage carries Voice billing units when present.
-	AudioUsage *AudioUsage
+	AudioUsage             *AudioUsage
+	UpstreamUsage          *UpstreamUsageMetric
+	ContextUsagePercentage *float64
+	UpstreamError          bool // true when upstream returned an error event during streaming
+	// UpstreamErrorCause retains typed SIWC failures for result-only scheduling reports.
+	// It belongs to this result/turn and is never persisted or serialized.
+	UpstreamErrorCause error `json:"-"`
+	// BillableFailure marks a protocol-level failure whose upstream usage remains billable.
+	// It is runtime-only and must not be persisted as a database/ORM field.
+	BillableFailure             bool
+	ZeroCostSSESnapshot         *OpenAIZeroCostSSESnapshot
+	ResponsesFinalUsageCaptured bool
+	ExcelLocalUsageCaptured     bool
+	StreamCompleted             bool
+	StreamIncomplete            bool
+	ClientDisconnected          bool
+	StreamEndReason             OpenAIImageStreamEndReason
 
 	wsReplayInput                []json.RawMessage
 	wsReplayInputExists          bool
@@ -409,16 +427,22 @@ type accountWriteThrottle struct {
 	minInterval time.Duration
 	mu          sync.Mutex
 	lastByID    map[int64]time.Time
+	lastKeyByID map[int64]string
 }
 
 func newAccountWriteThrottle(minInterval time.Duration) *accountWriteThrottle {
 	return &accountWriteThrottle{
 		minInterval: minInterval,
 		lastByID:    make(map[int64]time.Time),
+		lastKeyByID: make(map[int64]string),
 	}
 }
 
 func (t *accountWriteThrottle) Allow(id int64, now time.Time) bool {
+	return t.AllowWithKey(id, now, "")
+}
+
+func (t *accountWriteThrottle) AllowWithKey(id int64, now time.Time, key string) bool {
 	if t == nil || id <= 0 || t.minInterval <= 0 {
 		return true
 	}
@@ -496,22 +520,27 @@ type OpenAIGatewayService struct {
 	openaiModelTransient           *openAIAccountModelTransientState
 	openaiProxyStreamCircuit       *openAIProxyStreamCircuit
 	openaiProxyStreamFailOpenLogAt atomic.Int64
+	openaiWarmPool                 *openAIAccountWarmPoolService
+	openAIStreamRectifierAdaptive  *openAIStreamRectifierAdaptiveController
 
-	openaiWSFallbackUntil               sync.Map // key: int64(accountID), value: time.Time
-	openaiAccountRuntimeBlockUntil      sync.Map // key: int64(accountID), value: time.Time
-	openaiAccountRuntimeBlockLocks      sync.Map // key: int64(accountID), value: *sync.Mutex
-	openaiAccountRuntimeBlockGeneration sync.Map // key: int64(accountID), value: uint64
-	openaiAccountRuntimeBlockSequence   atomic.Uint64
-	openaiOAuth429RetryStartedAt        sync.Map // key: int64(accountID), value: time.Time
-	grokCredentialMutationLocks         sync.Map // key: int64(accountID), value: *sync.Mutex
-	openaiOAuth429WindowStartUnixNano   atomic.Int64
-	openaiOAuth429WindowCount           atomic.Int64
-	openaiWSRetryMetrics                openAIWSRetryMetrics
-	responseHeaderFilter                *responseheaders.CompiledHeaderFilter
-	codexSnapshotThrottle               *accountWriteThrottle
-	openAIModelsCache                   openAIModelsCache
-	openaiCompatSessionResponses        sessionMemoryCache
-	openaiCompatAnthropicDigestSessions sessionMemoryCache
+	openaiWSFallbackUntil                sync.Map // key: int64(accountID), value: time.Time
+	openaiAccountRuntimeBlockUntil       sync.Map // key: int64(accountID), value: time.Time
+	openaiAccountRuntimeBlockLocks       sync.Map // key: int64(accountID), value: *sync.Mutex
+	openaiAccountRuntimeBlockGeneration  sync.Map // key: int64(accountID), value: uint64
+	openaiAccountRuntimeBlockSource      sync.Map // key: int64(accountID), value: openAIAccountRuntimeBlockSource
+	openaiAccountSchedulingClearSequence sync.Map // key: int64(accountID), value: uint64
+	openaiAccountRuntimeBlockSequence    atomic.Uint64
+	openaiOAuth429RetryStartedAt         sync.Map // key: int64(accountID), value: time.Time
+	grokCredentialMutationLocks          sync.Map // key: int64(accountID), value: *sync.Mutex
+	openaiOAuth429WindowStartUnixNano    atomic.Int64
+	openaiOAuth429WindowCount            atomic.Int64
+	openaiWSRetryMetrics                 openAIWSRetryMetrics
+	responseHeaderFilter                 *responseheaders.CompiledHeaderFilter
+	codexSnapshotThrottle                *accountWriteThrottle
+	openAIModelsCache                    openAIModelsCache
+	chatgptInitProbeThrottle             *accountWriteThrottle
+	openaiCompatSessionResponses         sessionMemoryCache
+	openaiCompatAnthropicDigestSessions  sessionMemoryCache
 	// openaiCodexTurnStateOrigins: 下游会话 seed → openAICodexTurnStateOrigin，
 	// 记录最近一次向该会话下发 x-codex-turn-state 的铸造账号，供出站守卫
 	// 剥离跨账号回带（openai_codex_turn_state.go）。
@@ -634,6 +663,16 @@ func (s *OpenAIGatewayService) ResolveAccountProxyURL(ctx context.Context, accou
 		return ResolveAccountProxyURL(ctx, nil, account, targetURL)
 	}
 	return ResolveAccountProxyURL(ctx, s.proxyResolver, account, targetURL)
+}
+
+func (s *OpenAIGatewayService) getChatGPTInitProbeThrottle() *accountWriteThrottle {
+	if s == nil {
+		return defaultOpenAICodexSnapshotPersistThrottle
+	}
+	if s.chatgptInitProbeThrottle == nil {
+		s.chatgptInitProbeThrottle = newAccountWriteThrottle(chatgptInitProbeMinInterval)
+	}
+	return s.chatgptInitProbeThrottle
 }
 
 // ResolveChannelMapping 解析渠道级模型映射（代理到 ChannelService）
@@ -952,6 +991,8 @@ func resolveOpenAIWSFallbackErrorResponse(err error) (statusCode int, errType st
 			upstreamMessage = "upstream authentication failed"
 		case "upstream_rate_limited":
 			upstreamMessage = "upstream rate limit exceeded, please retry later"
+		case "billing_limited":
+			upstreamMessage = "upstream billing limit reached"
 		default:
 			upstreamMessage = "Upstream request failed"
 		}
@@ -1319,8 +1360,6 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Acco
 		if !account.IsOpenAIOAuthLike() {
 			return "", "", fmt.Errorf("unsupported account type: %s", account.Type)
 		}
-		// OpenAI setup tokens are inference-only bearer credentials. They use the
-		// Codex OAuth forwarding protocol but have no refresh-token lifecycle.
 		accessToken := account.GetOpenAIAccessToken()
 		if accessToken == "" {
 			return "", "", errors.New("access_token not found in credentials")

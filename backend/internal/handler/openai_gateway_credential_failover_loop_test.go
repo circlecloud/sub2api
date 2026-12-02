@@ -312,14 +312,15 @@ func (r *grokCredentialHandlerRefresher) Refresh(ctx context.Context, _ *service
 
 type grokCredentialHandlerUpstream struct {
 	service.HTTPUpstream
-	mu            sync.Mutex
-	hits          []int64
-	requestURLs   []string
-	authorization []string
-	failAccountID int64
-	rateLimitIDs  map[int64]bool
-	failureStatus map[int64]int
-	cancelRequest context.CancelFunc
+	mu                 sync.Mutex
+	hits               []int64
+	requestURLs        []string
+	authorization      []string
+	failAccountID      int64
+	rateLimitIDs       map[int64]bool
+	rateLimitRemaining map[int64]int
+	failureStatus      map[int64]int
+	cancelRequest      context.CancelFunc
 }
 
 func (u *grokCredentialHandlerUpstream) Do(req *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
@@ -333,6 +334,10 @@ func (u *grokCredentialHandlerUpstream) Do(req *http.Request, _ string, accountI
 	u.authorization = append(u.authorization, req.Header.Get("Authorization"))
 	failAccountID := u.failAccountID
 	rateLimited := u.rateLimitIDs[accountID]
+	if u.rateLimitRemaining[accountID] > 0 {
+		rateLimited = true
+		u.rateLimitRemaining[accountID]--
+	}
 	failureStatus := u.failureStatus[accountID]
 	cancelRequest := u.cancelRequest
 	u.mu.Unlock()
@@ -667,6 +672,22 @@ func TestResponsesGrok429FailoverHandlesMixedStatuses(t *testing.T) {
 func TestGrokMedia429FailoverIsBounded(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
+	t.Run("account pool mode retries the same account without a proxy pool", func(t *testing.T) {
+		_, repo, upstream, router, cleanup := newGrokCredentialFailoverHandler(t, "pool_mode_first_429")
+		defer cleanup()
+		require.Nil(t, repo.accounts[0].Proxy)
+
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/openai/v1/videos/generations", bytes.NewBufferString(`{"model":"grok-imagine-video","prompt":"waves"}`))
+		req.Header.Set("Content-Type", "application/json")
+
+		router.ServeHTTP(recorder, req)
+
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		require.Equal(t, []int64{801, 801}, upstream.accountHits())
+		require.Empty(t, repo.rateLimitedAccountIDs())
+	})
+
 	t.Run("first 429 selects one healthy followup", func(t *testing.T) {
 		_, _, upstream, router, cleanup := newGrokCredentialFailoverHandler(t, "first_429")
 		defer cleanup()
@@ -805,8 +826,15 @@ func TestResponsesWebSocketCredentialFailoverLoop(t *testing.T) {
 		writeFirst(t, conn)
 
 		readCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_, _, err := conn.Read(readCtx)
+		_, payload, err := conn.Read(readCtx)
 		cancel()
+		require.NoError(t, err)
+		require.Contains(t, string(payload), service.GrokCredentialUnavailableClientMessage)
+		require.NotContains(t, strings.ToLower(string(payload)), "client_secret")
+
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, _, err = conn.Read(closeCtx)
+		closeCancel()
 		var closeErr coderws.CloseError
 		require.ErrorAs(t, err, &closeErr)
 		require.Contains(t, closeErr.Reason, service.GrokCredentialUnavailableClientMessage)
@@ -865,6 +893,15 @@ func newGrokCredentialFailoverHandler(t *testing.T, mode string) (*OpenAIGateway
 	if mode == "postmap_cancel" || mode == "first_402" || mode == "first_429" || mode == "all_429" || mode == "mixed_429_500" || mode == "mixed_500_429" || mode == "oauth_429_apikey_500" {
 		accounts[0].Credentials["expires_at"] = time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)
 	}
+	if mode == "pool_mode_first_429" {
+		accounts[0].Type = service.AccountTypeAPIKey
+		accounts[0].Credentials = map[string]any{
+			"api_key":                      "grok-pool-key",
+			"pool_mode":                    true,
+			"pool_mode_retry_count":        float64(1),
+			"pool_mode_retry_status_codes": []any{float64(http.StatusTooManyRequests)},
+		}
+	}
 	if mode == "all_429" || mode == "mixed_429_500" || mode == "mixed_500_429" || mode == "oauth_429_apikey_500" {
 		accounts = append(accounts, service.Account{
 			ID: 803, Name: "untried-healthy", Platform: service.PlatformGrok, Type: service.AccountTypeOAuth,
@@ -907,6 +944,8 @@ func newGrokCredentialFailoverHandler(t *testing.T, mode string) (*OpenAIGateway
 	switch mode {
 	case "first_402":
 		upstream.failAccountID = 801
+	case "pool_mode_first_429":
+		upstream.rateLimitRemaining = map[int64]int{801: 1}
 	case "first_429":
 		upstream.rateLimitIDs = map[int64]bool{801: true}
 	case "all_429":

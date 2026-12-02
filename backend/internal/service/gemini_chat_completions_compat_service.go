@@ -138,6 +138,10 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		}
 		requestIDHeader = idHeader
 
+		proxyURL, err := ResolveAccountProxyURL(ctx, s.proxyResolver, account, upstreamReq.URL.String())
+		if err != nil {
+			return nil, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", "resolve proxy: "+err.Error())
+		}
 		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || (errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded)) {

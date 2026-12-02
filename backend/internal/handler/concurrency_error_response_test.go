@@ -33,7 +33,7 @@ func TestConcurrencyErrorResponse(t *testing.T) {
 		},
 		{
 			name:        "full local wait queue has gateway code",
-			err:         &WaitQueueFullError{SlotType: "account"},
+			err:         &WaitQueueFullError{Scope: "account"},
 			slotType:    "account",
 			wantStatus:  http.StatusTooManyRequests,
 			wantType:    "rate_limit_error",
@@ -94,7 +94,7 @@ func TestGoogleConcurrencyError(t *testing.T) {
 		},
 		{
 			name:        "full wait queue is 429",
-			err:         &WaitQueueFullError{SlotType: "user"},
+			err:         &WaitQueueFullError{Scope: "user"},
 			wantStatus:  http.StatusTooManyRequests,
 			wantGStatus: "RESOURCE_EXHAUSTED",
 			wantMessage: "Too many pending requests, please retry later",

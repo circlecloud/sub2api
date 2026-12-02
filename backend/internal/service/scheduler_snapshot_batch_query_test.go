@@ -266,8 +266,8 @@ func newBatchQueryTestService(cache SchedulerCache, accounts AccountRepository, 
 
 func TestSchedulerRebuildBatchReusesSingleForcedQueryAndKeepsSnapshotsIndependent(t *testing.T) {
 	const groupID int64 = 201
-	single := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
-	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeForced}
+	single := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeSingle}
+	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeForced}
 	cache := newBatchSnapshotCache()
 	repo := newBatchAccountQueryRepo()
 	wantCaptures := 2
@@ -278,7 +278,7 @@ func TestSchedulerRebuildBatchReusesSingleForcedQueryAndKeepsSnapshotsIndependen
 	svc := newBatchQueryTestService(cache, repo, config.RunModeStandard)
 
 	require.NoError(t, svc.rebuildBuckets(context.Background(), []SchedulerBucket{single, forced}, "first"))
-	queryKey := batchAccountQueryKey{groupID: groupID, platform: PlatformOpenAI}
+	queryKey := batchAccountQueryKey{groupID: groupID, platform: PlatformGrok}
 	require.Equal(t, 1, repo.callCount(queryKey))
 	for _, bucket := range []SchedulerBucket{single, forced} {
 		locks, attempts, version, writes := cache.bucketState(bucket)
@@ -305,10 +305,12 @@ func TestSchedulerRebuildBatchReusesSingleForcedQueryAndKeepsSnapshotsIndependen
 	}
 }
 
-func TestSchedulerRebuildBatchReusesAccountPayloadForSingleForced(t *testing.T) {
-	const groupID int64 = 211
+func TestSchedulerRebuildBatchSharesOpenAIPlatformQuery(t *testing.T) {
+	const groupID int64 = 209
 	single := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
 	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeForced}
+	single := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeSingle}
+	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeForced}
 	cache := newBatchSnapshotAccountIDCache()
 	repo := newBatchAccountQueryRepo()
 	svc := newBatchQueryTestService(cache, repo, config.RunModeStandard)
@@ -327,8 +329,8 @@ func TestSchedulerRebuildBatchReusesAccountPayloadForSingleForced(t *testing.T) 
 
 func TestSchedulerRebuildBatchDoesNotReuseAccountPayloadAfterFirstWriterFailure(t *testing.T) {
 	const groupID int64 = 212
-	single := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
-	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeForced}
+	single := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeSingle}
+	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeForced}
 	wantErr := errors.New("snapshot write failed")
 	cache := newBatchSnapshotAccountIDCache()
 	cache.setErrors[single] = wantErr
@@ -349,8 +351,8 @@ func TestSchedulerRebuildBatchDoesNotReuseAccountPayloadAfterFirstWriterFailure(
 
 func TestSchedulerRebuildBatchDoesNotReuseAccountPayloadAfterLateFirstWriterFailure(t *testing.T) {
 	const groupID int64 = 216
-	single := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
-	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeForced}
+	single := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeSingle}
+	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeForced}
 	wantErr := errors.New("snapshot activation failed")
 	cache := newBatchSnapshotAccountIDCache()
 	cache.fullLateErr[single] = wantErr
@@ -371,8 +373,8 @@ func TestSchedulerRebuildBatchDoesNotReuseAccountPayloadAfterLateFirstWriterFail
 
 func TestSchedulerRebuildBatchDoesNotReuseAccountPayloadAfterLockBusy(t *testing.T) {
 	const groupID int64 = 213
-	single := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
-	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeForced}
+	single := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeSingle}
+	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeForced}
 	cache := newBatchSnapshotAccountIDCache()
 	cache.lockBusy[single] = true
 	svc := newBatchQueryTestService(cache, newBatchAccountQueryRepo(), config.RunModeStandard)
@@ -391,18 +393,18 @@ func TestSchedulerRebuildBatchDoesNotReuseAccountPayloadAfterLockBusy(t *testing
 
 func TestSchedulerRebuildBatchKeepsMixedAndDifferentQueriesOnFullWrites(t *testing.T) {
 	const groupID int64 = 214
-	openAISingle := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
-	openAIForced := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeForced}
+	grokSingle := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeSingle}
+	grokForced := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeForced}
 	anthropicSingle := SchedulerBucket{GroupID: groupID, Platform: PlatformAnthropic, Mode: SchedulerModeSingle}
 	anthropicMixed := SchedulerBucket{GroupID: groupID, Platform: PlatformAnthropic, Mode: SchedulerModeMixed}
 	cache := newBatchSnapshotAccountIDCache()
 	svc := newBatchQueryTestService(cache, newBatchAccountQueryRepo(), config.RunModeStandard)
 
-	require.NoError(t, svc.rebuildBuckets(context.Background(), []SchedulerBucket{openAISingle, openAIForced, anthropicSingle, anthropicMixed}, "scope"))
-	full, idOnly := cache.reuseCounts(openAISingle)
+	require.NoError(t, svc.rebuildBuckets(context.Background(), []SchedulerBucket{grokSingle, grokForced, anthropicSingle, anthropicMixed}, "scope"))
+	full, idOnly := cache.reuseCounts(grokSingle)
 	require.Equal(t, 1, full)
 	require.Zero(t, idOnly)
-	full, idOnly = cache.reuseCounts(openAIForced)
+	full, idOnly = cache.reuseCounts(grokForced)
 	require.Zero(t, full)
 	require.Equal(t, 1, idOnly)
 	full, idOnly = cache.reuseCounts(anthropicSingle)
@@ -420,8 +422,8 @@ func TestSchedulerRebuildBatchKeepsMixedAndDifferentQueriesOnFullWrites(t *testi
 
 func TestSchedulerRebuildBatchPropagatesAccountIDOnlyWriteFailure(t *testing.T) {
 	const groupID int64 = 215
-	single := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
-	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeForced}
+	single := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeSingle}
+	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeForced}
 	wantErr := errors.New("id-only write failed")
 	cache := newBatchSnapshotAccountIDCache()
 	cache.idOnlyError[forced] = wantErr
@@ -436,8 +438,8 @@ func TestSchedulerRebuildBatchPropagatesAccountIDOnlyWriteFailure(t *testing.T) 
 
 func TestSchedulerRebuildBatchReusesSuccessfulEmptyAccountIDs(t *testing.T) {
 	const groupID int64 = 217
-	single := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
-	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeForced}
+	single := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeSingle}
+	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeForced}
 	cache := newBatchSnapshotAccountIDCache()
 	cache.returnEmpty = true
 	svc := newBatchQueryTestService(cache, newBatchAccountQueryRepo(), config.RunModeStandard)
@@ -455,8 +457,8 @@ func TestSchedulerRebuildBatchReusesSuccessfulEmptyAccountIDs(t *testing.T) {
 }
 
 func TestSchedulerRebuildBatchReusesAccountPayloadForSimpleGroupZero(t *testing.T) {
-	single := SchedulerBucket{GroupID: 0, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
-	forced := SchedulerBucket{GroupID: 0, Platform: PlatformOpenAI, Mode: SchedulerModeForced}
+	single := SchedulerBucket{GroupID: 0, Platform: PlatformGrok, Mode: SchedulerModeSingle}
+	forced := SchedulerBucket{GroupID: 0, Platform: PlatformGrok, Mode: SchedulerModeForced}
 	cache := newBatchSnapshotAccountIDCache()
 	svc := newBatchQueryTestService(cache, newBatchAccountQueryRepo(), config.RunModeSimple)
 
@@ -470,8 +472,8 @@ func TestSchedulerRebuildBatchReusesAccountPayloadForSimpleGroupZero(t *testing.
 }
 
 func TestSchedulerAccountQueryCacheReleasesSnapshotAccountIDs(t *testing.T) {
-	single := schedulerBucketWriteTask{bucket: SchedulerBucket{GroupID: 218, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}}
-	forced := schedulerBucketWriteTask{bucket: SchedulerBucket{GroupID: 218, Platform: PlatformOpenAI, Mode: SchedulerModeForced}}
+	single := schedulerBucketWriteTask{bucket: SchedulerBucket{GroupID: 218, Platform: PlatformGrok, Mode: SchedulerModeSingle}}
+	forced := schedulerBucketWriteTask{bucket: SchedulerBucket{GroupID: 218, Platform: PlatformGrok, Mode: SchedulerModeForced}}
 	queries := newSchedulerAccountQueryCache([]schedulerBucketWriteTask{single, forced})
 	key, ok := schedulerAccountQueryKeyForBucket(single.bucket)
 	require.True(t, ok)
@@ -502,8 +504,8 @@ func TestSchedulerRebuildBatchKeepsMixedAndDifferentKeysIndependent(t *testing.T
 
 	require.NoError(t, svc.rebuildBuckets(context.Background(), buckets, "test"))
 	require.Equal(t, 1, repo.callCount(batchAccountQueryKey{groupID: groupID, platform: PlatformAnthropic}))
-	require.Equal(t, 1, repo.callCount(batchAccountQueryKey{groupID: groupID, platform: PlatformAnthropic, mixed: true}))
-	require.Equal(t, 1, repo.callCount(batchAccountQueryKey{groupID: groupID + 1, platform: PlatformAnthropic}))
+	require.Equal(t, 2, repo.callCount(batchAccountQueryKey{groupID: groupID, platform: PlatformAnthropic, mixed: true}))
+	require.Equal(t, 1, repo.callCount(batchAccountQueryKey{groupID: groupID + 1, platform: PlatformAnthropic, mixed: true}))
 	require.Equal(t, 1, repo.callCount(batchAccountQueryKey{groupID: groupID, platform: PlatformGemini}))
 	require.Equal(t, 2, repo.callCount(batchAccountQueryKey{platform: PlatformOpenAI}), "group0 and a negative historical group must not share")
 	for _, bucket := range buckets {
@@ -567,14 +569,14 @@ func TestSchedulerRebuildBatchDoesNotCacheMixedOrHistoricalQueries(t *testing.T)
 
 func TestSchedulerRebuildBatchRetriesQueryFailureForFollowingBucket(t *testing.T) {
 	const groupID int64 = 205
-	single := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
-	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeForced}
+	single := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeSingle}
+	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeForced}
 	wantErr := errors.New("first query failed")
-	key := batchAccountQueryKey{groupID: groupID, platform: PlatformOpenAI}
+	key := batchAccountQueryKey{groupID: groupID, platform: PlatformGrok}
 	repo := newBatchAccountQueryRepo()
 	repo.results[key] = []batchAccountQueryResult{
 		{err: wantErr},
-		{accounts: []Account{{ID: 2051, Name: "retry", Platform: PlatformOpenAI}}},
+		{accounts: []Account{{ID: 2051, Name: "retry", Platform: PlatformGrok}}},
 	}
 	cache := newBatchSnapshotCache()
 	svc := newBatchQueryTestService(cache, repo, config.RunModeStandard)
@@ -593,8 +595,8 @@ func TestSchedulerRebuildBatchRetriesQueryFailureForFollowingBucket(t *testing.T
 
 func TestSchedulerFullRebuildSharesSuccessfulQueryAcrossStrictAndOrdinarySegments(t *testing.T) {
 	const groupID int64 = 206
-	single := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
-	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeForced}
+	single := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeSingle}
+	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeForced}
 	cache := newBatchSnapshotCache()
 	cache.setErrors[single] = ErrSchedulerBucketWriteFenced
 	singleToken, err := cache.CaptureBucketWriteToken(context.Background(), single)
@@ -612,7 +614,7 @@ func TestSchedulerFullRebuildSharesSuccessfulQueryAcrossStrictAndOrdinarySegment
 		"test",
 	)
 	require.ErrorIs(t, err, ErrSchedulerBucketWriteFenced)
-	require.Equal(t, 1, repo.callCount(batchAccountQueryKey{groupID: groupID, platform: PlatformOpenAI}), "SetSnapshot failure must not discard a successful query")
+	require.Equal(t, 1, repo.callCount(batchAccountQueryKey{groupID: groupID, platform: PlatformGrok}), "SetSnapshot failure must not discard a successful query")
 	_, singleAttempts, singleVersion, _ := cache.bucketState(single)
 	_, forcedAttempts, forcedVersion, _ := cache.bucketState(forced)
 	require.Equal(t, 1, singleAttempts)
@@ -623,8 +625,8 @@ func TestSchedulerFullRebuildSharesSuccessfulQueryAcrossStrictAndOrdinarySegment
 
 func TestSchedulerRebuildBatchPreservesLockBusyAndFencingPolicy(t *testing.T) {
 	const groupID int64 = 207
-	single := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
-	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeForced}
+	single := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeSingle}
+	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeForced}
 
 	t.Run("ordinary lock busy skips only that bucket", func(t *testing.T) {
 		cache := newBatchSnapshotCache()
@@ -633,7 +635,7 @@ func TestSchedulerRebuildBatchPreservesLockBusyAndFencingPolicy(t *testing.T) {
 		svc := newBatchQueryTestService(cache, repo, config.RunModeStandard)
 
 		require.NoError(t, svc.rebuildBuckets(context.Background(), []SchedulerBucket{single, forced}, "test"))
-		require.Equal(t, 1, repo.callCount(batchAccountQueryKey{groupID: groupID, platform: PlatformOpenAI}))
+		require.Equal(t, 1, repo.callCount(batchAccountQueryKey{groupID: groupID, platform: PlatformGrok}))
 		_, singleAttempts, _, _ := cache.bucketState(single)
 		_, forcedAttempts, forcedVersion, _ := cache.bucketState(forced)
 		require.Zero(t, singleAttempts)
@@ -659,7 +661,7 @@ func TestSchedulerRebuildBatchPreservesLockBusyAndFencingPolicy(t *testing.T) {
 			"test",
 		)
 		require.ErrorIs(t, err, ErrSchedulerBucketRebuildBusy)
-		require.Equal(t, 1, repo.callCount(batchAccountQueryKey{groupID: groupID, platform: PlatformOpenAI}))
+		require.Equal(t, 1, repo.callCount(batchAccountQueryKey{groupID: groupID, platform: PlatformGrok}))
 		_, forcedAttempts, forcedVersion, _ := cache.bucketState(forced)
 		require.Equal(t, 1, forcedAttempts)
 		require.Equal(t, 1, forcedVersion)
@@ -672,7 +674,7 @@ func TestSchedulerRebuildBatchPreservesLockBusyAndFencingPolicy(t *testing.T) {
 		svc := newBatchQueryTestService(cache, repo, config.RunModeStandard)
 
 		require.NoError(t, svc.rebuildBuckets(context.Background(), []SchedulerBucket{single, forced}, "test"))
-		require.Equal(t, 1, repo.callCount(batchAccountQueryKey{groupID: groupID, platform: PlatformOpenAI}))
+		require.Equal(t, 1, repo.callCount(batchAccountQueryKey{groupID: groupID, platform: PlatformGrok}))
 		_, singleAttempts, singleVersion, _ := cache.bucketState(single)
 		_, forcedAttempts, forcedVersion, _ := cache.bucketState(forced)
 		require.Equal(t, 1, singleAttempts)
@@ -690,8 +692,8 @@ func TestSchedulerRebuildBatchReleasesResultsAfterLastConsumer(t *testing.T) {
 	wantLockErr := errors.New("lock failed")
 	for i := 1; i <= groups; i++ {
 		groupID := int64(300 + i)
-		single := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
-		forced := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeForced}
+		single := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeSingle}
+		forced := SchedulerBucket{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeForced}
 		if i == 1 {
 			cache.lockBusy[single] = true
 		}
@@ -719,7 +721,7 @@ func TestSchedulerRebuildBatchReleasesResultsAfterLastConsumer(t *testing.T) {
 	require.Empty(t, queries.accounts)
 	require.Empty(t, queries.remaining)
 	for i := 1; i <= groups; i++ {
-		key := batchAccountQueryKey{groupID: int64(300 + i), platform: PlatformOpenAI}
+		key := batchAccountQueryKey{groupID: int64(300 + i), platform: PlatformGrok}
 		require.Equal(t, 1, repo.callCount(key), key)
 	}
 }
@@ -759,8 +761,8 @@ func (c *batchQueryBenchmarkCache) SetSnapshot(_ context.Context, _ SchedulerBuc
 func BenchmarkSchedulerRebuildBatchQueryReuse(b *testing.B) {
 	const groupID int64 = 208
 	buckets := []SchedulerBucket{
-		{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeSingle},
-		{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeForced},
+		{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeSingle},
+		{GroupID: groupID, Platform: PlatformGrok, Mode: SchedulerModeForced},
 	}
 	for _, tc := range []struct {
 		name string

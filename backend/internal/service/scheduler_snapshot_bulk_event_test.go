@@ -88,13 +88,7 @@ func schedulerBucketsForTest(groupIDs []int64, platforms ...string) []SchedulerB
 	buckets := make([]SchedulerBucket, 0, len(groupIDs)*len(platforms)*3)
 	for _, platform := range platforms {
 		for _, groupID := range groupIDs {
-			buckets = append(buckets,
-				SchedulerBucket{GroupID: groupID, Platform: platform, Mode: SchedulerModeSingle},
-				SchedulerBucket{GroupID: groupID, Platform: platform, Mode: SchedulerModeForced},
-			)
-			if platform == PlatformAnthropic || platform == PlatformGemini {
-				buckets = append(buckets, SchedulerBucket{GroupID: groupID, Platform: platform, Mode: SchedulerModeMixed})
-			}
+			buckets = appendSchedulerSnapshotBucketsForPlatform(buckets, groupID, platform)
 		}
 	}
 	return buckets

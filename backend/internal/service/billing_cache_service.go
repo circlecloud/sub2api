@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -132,17 +133,22 @@ type BillingCacheService struct {
 
 // NewBillingCacheService 创建计费缓存服务
 func NewBillingCacheService(
-	cache BillingCache,
+	cache any,
 	userRepo UserRepository,
 	subRepo UserSubscriptionRepository,
 	apiKeyRepo APIKeyRepository,
 	userRPMCache UserRPMCache,
 	userGroupRateRepo UserGroupRateRepository,
 	cfg *config.Config,
-	userPlatformQuotaRepo UserPlatformQuotaRepository,
+	userPlatformQuotaRepos ...UserPlatformQuotaRepository,
 ) *BillingCacheService {
+	var userPlatformQuotaRepo UserPlatformQuotaRepository
+	if len(userPlatformQuotaRepos) > 0 {
+		userPlatformQuotaRepo = userPlatformQuotaRepos[0]
+	}
+	billingCache, _ := cache.(BillingCache)
 	svc := &BillingCacheService{
-		cache:                 cache,
+		cache:                 billingCache,
 		userRepo:              userRepo,
 		subRepo:               subRepo,
 		apiKeyRateLimitLoader: apiKeyRepo,
@@ -727,7 +733,15 @@ func (s *BillingCacheService) IncrementUserPlatformQuotaUsage(userID int64, plat
 	defer cancel()
 	ttl := time.Duration(s.cfg.Billing.UserPlatformQuotaCacheTTLSeconds) * time.Second
 	markDirty := s.cfg.Database.UserPlatformQuotaFlusherEnabled
-	if err := s.cache.IncrUserPlatformQuotaUsageCache(ctx, userID, platform, cost, ttl, markDirty); err != nil {
+	if dirtyIncrementer, ok := s.cache.(BillingCacheDirtyUserPlatformQuotaIncrementer); ok {
+		if err := dirtyIncrementer.IncrUserPlatformQuotaUsageCacheDirty(ctx, userID, platform, cost, ttl, markDirty); err != nil {
+			logger.LegacyPrintf("service.billing_cache",
+				"ALERT: incr user platform quota cache failed user=%d platform=%s cost=%f: %v",
+				userID, platform, cost, err)
+		}
+		return
+	}
+	if err := s.cache.IncrUserPlatformQuotaUsageCache(ctx, userID, platform, cost, ttl); err != nil {
 		logger.LegacyPrintf("service.billing_cache",
 			"ALERT: incr user platform quota cache failed user=%d platform=%s cost=%f: %v",
 			userID, platform, cost, err)
@@ -742,18 +756,20 @@ func (s *BillingCacheService) IncrementUserPlatformQuotaUsage(userID int64, plat
 // 余额模式：检查缓存余额 > 0
 // 订阅模式：检查缓存用量未超过限额（Group限额从参数传入）
 // platform 为请求的目标平台（如 "anthropic"），传空串 "" 时跳过 user × platform quota 检查。
-func (s *BillingCacheService) CheckBillingEligibility(ctx context.Context, user *User, apiKey *APIKey, group *Group, subscription *UserSubscription, platform string) error {
-	// 简易模式默认跳过所有计费检查. An explicit key-window opt-in keeps
-	// balance/subscription/platform checks bypassed while enforcing the three
-	// API-key monetary windows from the database source of truth.
+func (s *BillingCacheService) CheckBillingEligibility(ctx context.Context, user *User, apiKey *APIKey, group *Group, subscription *UserSubscription, platforms ...string) error {
+	platform := ""
+	if len(platforms) > 0 {
+		platform = platforms[0]
+	}
+	// 简易模式保留余额/订阅豁免；显式开启时仅检查数据库权威的 API Key 窗口。
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
 		if s.cfg.SimpleModeKeyRateLimitEnabled {
-			return s.checkSimpleModeAPIKeyRateLimits(ctx, apiKey)
+			return withBillingEligibilityMetadata(s.checkSimpleModeAPIKeyRateLimits(ctx, apiKey), user, apiKey, group)
 		}
 		return nil
 	}
 	if s.circuitBreaker != nil && !s.circuitBreaker.Allow() {
-		return ErrBillingServiceUnavailable
+		return withBillingEligibilityMetadata(ErrBillingServiceUnavailable, user, apiKey, group)
 	}
 
 	// 判断计费模式
@@ -779,13 +795,13 @@ func (s *BillingCacheService) CheckBillingEligibility(ctx context.Context, user 
 	// Check API Key rate limits (applies to both billing modes)
 	if apiKey != nil && apiKey.HasRateLimits() {
 		if err := s.checkAPIKeyRateLimits(ctx, apiKey); err != nil {
-			return err
+			return withBillingEligibilityMetadata(err, user, apiKey, group)
 		}
 	}
 
 	// RPM 限流：级联回落（Override → Group → User），放在最后以避免为注定失败的请求增加计数。
-	if err := s.checkRPM(ctx, user, group); err != nil {
-		return err
+	if err := s.checkCompositeSelectionRPM(ctx, user, apiKey, group); err != nil {
+		return withBillingEligibilityMetadata(err, user, apiKey, group)
 	}
 
 	return nil
@@ -1102,6 +1118,61 @@ func withSubscriptionNameMetadata(err *infraerrors.ApplicationError, group *Grou
 		metadata["group_name"] = name
 	}
 	return err.WithMetadata(metadata)
+}
+
+func withBillingEligibilityMetadata(err error, user *User, apiKey *APIKey, group *Group) error {
+	if err == nil {
+		return nil
+	}
+	var appErr *infraerrors.ApplicationError
+	if !errors.As(err, &appErr) || appErr == nil {
+		return err
+	}
+	metadata := copyBillingErrorMetadata(appErr.Metadata)
+	if apiKey != nil {
+		setBillingMetadataIfMissing(metadata, "api_key_id", strconv.FormatInt(apiKey.ID, 10))
+		if name := strings.TrimSpace(apiKey.Name); name != "" {
+			setBillingMetadataIfMissing(metadata, "api_key_name", name)
+		}
+	}
+	if user != nil {
+		setBillingMetadataIfMissing(metadata, "user_id", strconv.FormatInt(user.ID, 10))
+	} else if apiKey != nil && apiKey.UserID > 0 {
+		setBillingMetadataIfMissing(metadata, "user_id", strconv.FormatInt(apiKey.UserID, 10))
+	}
+	if group != nil {
+		setBillingMetadataIfMissing(metadata, "group_id", strconv.FormatInt(group.ID, 10))
+		if name := strings.TrimSpace(group.Name); name != "" {
+			setBillingMetadataIfMissing(metadata, "group_name", name)
+		}
+	} else if apiKey != nil && apiKey.GroupID != nil {
+		setBillingMetadataIfMissing(metadata, "group_id", strconv.FormatInt(*apiKey.GroupID, 10))
+	}
+	return appErr.WithMetadata(metadata)
+}
+
+func copyBillingErrorMetadata(input map[string]string) map[string]string {
+	out := make(map[string]string, len(input)+6)
+	for key, value := range input {
+		if strings.TrimSpace(key) == "" {
+			continue
+		}
+		out[key] = value
+	}
+	return out
+}
+
+func setBillingMetadataIfMissing(metadata map[string]string, key, value string) {
+	if metadata == nil {
+		return
+	}
+	if strings.TrimSpace(value) == "" {
+		return
+	}
+	if _, exists := metadata[key]; exists {
+		return
+	}
+	metadata[key] = value
 }
 
 type billingCircuitBreakerState int

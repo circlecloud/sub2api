@@ -68,11 +68,11 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 
 	// Claude Code 限制可能已将 groupID 解析为 fallback group，
 	// 渠道限制预检查必须使用解析后的分组。
-	if s.checkChannelPricingRestriction(ctx, groupID, requestedModel) {
+	if restrictionErr := s.channelPricingRestrictionError(ctx, groupID, requestedModel); restrictionErr != nil {
 		slog.Warn("channel pricing restriction blocked request",
 			"group_id", derefGroupID(groupID),
 			"model", requestedModel)
-		return nil, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", ErrNoAvailableAccounts, requestedModel)
+		return nil, restrictionErr
 	}
 
 	// anthropic/gemini 分组支持混合调度（包含启用了 mixed_scheduling 的 antigravity 账户）
@@ -121,11 +121,11 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 
 	// Claude Code 限制可能已将 groupID 解析为 fallback group，
 	// 渠道限制预检查必须使用解析后的分组。
-	if s.checkChannelPricingRestriction(ctx, groupID, requestedModel) {
+	if restrictionErr := s.channelPricingRestrictionError(ctx, groupID, requestedModel); restrictionErr != nil {
 		slog.Warn("channel pricing restriction blocked request",
 			"group_id", derefGroupID(groupID),
 			"model", requestedModel)
-		return nil, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", ErrNoAvailableAccounts, requestedModel)
+		return nil, restrictionErr
 	}
 
 	var stickyAccountID int64
@@ -225,7 +225,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		return nil, err
 	}
 	if len(accounts) == 0 {
-		return nil, ErrNoAvailableAccounts
+		return nil, newNoAvailableAccountsError(requestedModel, "schedulable_accounts=0")
 	}
 	ctx = s.withWindowCostPrefetch(ctx, accounts)
 	ctx = s.withRPMPrefetch(ctx, accounts)
@@ -296,7 +296,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			if !s.isGatewayAccountProfitEligible(ctx, account) {
 				continue
 			}
-			if !s.isAccountAllowedForPlatform(account, platform, useMixed) {
+			if !s.isAccountAllowedForPlatform(ctx, account, platform, useMixed) {
 				filteredPlatform++
 				continue
 			}
@@ -356,7 +356,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 
 						gatePass := s.isAccountSchedulableForSelection(stickyAccount) &&
 							s.isGatewayAccountProfitEligible(ctx, stickyAccount) &&
-							s.isAccountAllowedForPlatform(stickyAccount, platform, useMixed) &&
+							s.isAccountAllowedForPlatform(ctx, stickyAccount, platform, useMixed) &&
 							(requestedModel == "" || s.isModelSupportedByAccountWithContext(ctx, stickyAccount, requestedModel)) &&
 							!isChannelRestricted(stickyAccount) &&
 							s.isAccountSchedulableForModelSelection(ctx, stickyAccount, requestedModel) &&
@@ -540,7 +540,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				// 注意：不再检查 isAccountInGroup，因为 accountByID 已经从按分组过滤的
 				// accounts 列表构建，账号一定在分组内。而 scheduler snapshot 缓存
 				// 反序列化后 AccountGroups 字段为空，导致 isAccountInGroup 永远返回 false。
-				platformOK := s.isAccountAllowedForPlatform(account, platform, useMixed)
+				platformOK := s.isAccountAllowedForPlatform(ctx, account, platform, useMixed)
 				profitOK := s.isGatewayAccountProfitEligible(ctx, account)
 				modelSupported := requestedModel == "" || s.isModelSupportedByAccountWithContext(ctx, account, requestedModel)
 				channelOK := !isChannelRestricted(account)
@@ -665,7 +665,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		if !s.isGatewayAccountProfitEligible(ctx, acc) {
 			continue
 		}
-		if !s.isAccountAllowedForPlatform(acc, platform, useMixed) {
+		if !s.isAccountAllowedForPlatform(ctx, acc, platform, useMixed) {
 			continue
 		}
 		if requestedModel != "" && !s.isModelSupportedByAccountWithContext(ctx, acc, requestedModel) {
@@ -1012,16 +1012,21 @@ func (s *GatewayService) resolvePlatform(ctx context.Context, groupID *int64, gr
 }
 
 func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *int64, platform string, hasForcePlatform bool) ([]Account, bool, error) {
+	capability := AccountInterfaceCapabilityFromContext(ctx, defaultAccountInterfaceCapability(platform))
+	useMixed := (platform == PlatformAnthropic || platform == PlatformGemini) && !hasForcePlatform
 	if s.schedulerSnapshot != nil {
-		accounts, useMixed, err := s.schedulerSnapshot.ListSchedulableAccounts(ctx, groupID, platform, hasForcePlatform)
+		accounts, snapshotUseMixed, err := s.schedulerSnapshot.ListSchedulableAccountsForCapability(ctx, groupID, platform, hasForcePlatform, capability)
+		useMixed = snapshotUseMixed
 		if err == nil {
+			accounts = filterAccountsForInterface(accounts, platform, capability, useMixed)
 			accounts = s.filterAccountsBySchedulingThreshold(ctx, accounts)
-			if platform == PlatformGrok || strings.EqualFold(platform, PlatformGrok) {
+			if strings.EqualFold(platform, PlatformGrok) {
 				accounts = s.filterGrokFreeQuotaAccountsForGateway(ctx, accounts)
 			}
 			slog.Debug("account_scheduling_list_snapshot",
 				"group_id", derefGroupID(groupID),
 				"platform", platform,
+				"capability", string(capability),
 				"use_mixed", useMixed,
 				"count", len(accounts))
 			if slog.Default().Enabled(ctx, slog.LevelDebug) {
@@ -1038,11 +1043,14 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 		}
 		return accounts, useMixed, err
 	}
-	useMixed := (platform == PlatformAnthropic || platform == PlatformGemini) && !hasForcePlatform
-	if useMixed {
-		platforms := []string{platform, PlatformAntigravity}
-		var accounts []Account
-		var err error
+	platforms := AccountCandidatePlatformsForInterface(platform, capability, hasForcePlatform)
+	if len(platforms) == 0 && platform != "" {
+		platforms = []string{platform}
+	}
+
+	var accounts []Account
+	var err error
+	if len(platforms) > 1 {
 		if groupID != nil {
 			accounts, err = s.accountRepo.ListSchedulableByGroupIDAndPlatforms(ctx, *groupID, platforms)
 		} else if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
@@ -1050,62 +1058,37 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 		} else {
 			accounts, err = s.accountRepo.ListSchedulableUngroupedByPlatforms(ctx, platforms)
 		}
-		if err != nil {
-			slog.Debug("account_scheduling_list_failed",
-				"group_id", derefGroupID(groupID),
-				"platform", platform,
-				"error", err)
-			return nil, useMixed, err
-		}
-		filtered := make([]Account, 0, len(accounts))
-		for _, acc := range accounts {
-			if acc.Platform == PlatformAntigravity && !acc.IsMixedSchedulingEnabled() {
-				continue
-			}
-			filtered = append(filtered, acc)
-		}
-		slog.Debug("account_scheduling_list_mixed",
-			"group_id", derefGroupID(groupID),
-			"platform", platform,
-			"raw_count", len(accounts),
-			"filtered_count", len(filtered))
-		if slog.Default().Enabled(ctx, slog.LevelDebug) {
-			for _, acc := range filtered {
-				slog.Debug("account_scheduling_account_detail",
-					"account_id", acc.ID,
-					"name", acc.Name,
-					"platform", acc.Platform,
-					"type", acc.Type,
-					"status", acc.Status,
-					"tls_fingerprint", acc.IsTLSFingerprintEnabled())
-			}
-		}
-		return s.filterAccountsBySchedulingThreshold(ctx, filtered), useMixed, nil
-	}
-
-	var accounts []Account
-	var err error
-	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
-		accounts, err = s.accountRepo.ListSchedulableByPlatform(ctx, platform)
-	} else if groupID != nil {
-		accounts, err = s.accountRepo.ListSchedulableByGroupIDAndPlatform(ctx, *groupID, platform)
-		// 分组内无账号则返回空列表，由上层处理错误，不再回退到全平台查询
 	} else {
-		accounts, err = s.accountRepo.ListSchedulableUngroupedByPlatform(ctx, platform)
+		queryPlatform := platform
+		if len(platforms) == 1 {
+			queryPlatform = platforms[0]
+		}
+		if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+			accounts, err = s.accountRepo.ListSchedulableByPlatform(ctx, queryPlatform)
+		} else if groupID != nil {
+			accounts, err = s.accountRepo.ListSchedulableByGroupIDAndPlatform(ctx, *groupID, queryPlatform)
+			// 分组内无账号则返回空列表，由上层处理错误，不再回退到全平台查询
+		} else {
+			accounts, err = s.accountRepo.ListSchedulableUngroupedByPlatform(ctx, queryPlatform)
+		}
 	}
 	if err != nil {
 		slog.Debug("account_scheduling_list_failed",
 			"group_id", derefGroupID(groupID),
 			"platform", platform,
+			"capability", string(capability),
 			"error", err)
 		return nil, useMixed, err
 	}
-	slog.Debug("account_scheduling_list_single",
+	filtered := filterAccountsForInterface(accounts, platform, capability, useMixed)
+	slog.Debug("account_scheduling_list_compat",
 		"group_id", derefGroupID(groupID),
 		"platform", platform,
-		"count", len(accounts))
+		"capability", string(capability),
+		"raw_count", len(accounts),
+		"filtered_count", len(filtered))
 	if slog.Default().Enabled(ctx, slog.LevelDebug) {
-		for _, acc := range accounts {
+		for _, acc := range filtered {
 			slog.Debug("account_scheduling_account_detail",
 				"account_id", acc.ID,
 				"name", acc.Name,
@@ -1115,9 +1098,9 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 				"tls_fingerprint", acc.IsTLSFingerprintEnabled())
 		}
 	}
-	accounts = s.filterAccountsBySchedulingThreshold(ctx, accounts)
-	if platform == PlatformGrok || strings.EqualFold(platform, PlatformGrok) {
-		accounts = s.filterGrokFreeQuotaAccountsForGateway(ctx, accounts)
+	filtered = s.filterAccountsBySchedulingThreshold(ctx, filtered)
+	if strings.EqualFold(platform, PlatformGrok) {
+		filtered = s.filterGrokFreeQuotaAccountsForGateway(ctx, filtered)
 	}
 	return accounts, useMixed, nil
 }
@@ -1145,17 +1128,9 @@ func (s *GatewayService) isSingleAntigravityAccountGroup(ctx context.Context, gr
 	return len(accounts) == 1
 }
 
-func (s *GatewayService) isAccountAllowedForPlatform(account *Account, platform string, useMixed bool) bool {
-	if account == nil {
-		return false
-	}
-	if useMixed {
-		if account.Platform == platform {
-			return true
-		}
-		return account.Platform == PlatformAntigravity && account.IsMixedSchedulingEnabled()
-	}
-	return account.Platform == platform
+func (s *GatewayService) isAccountAllowedForPlatform(ctx context.Context, account *Account, platform string, useMixed bool) bool {
+	capability := AccountInterfaceCapabilityFromContext(ctx, defaultAccountInterfaceCapability(platform))
+	return AccountCanServeInterface(account, platform, capability, useMixed)
 }
 
 func (s *GatewayService) isAccountSchedulableForSelection(account *Account) bool {
@@ -1493,7 +1468,26 @@ func (s *GatewayService) checkAndRegisterSession(ctx context.Context, account *A
 
 	idleTimeout := time.Duration(account.GetSessionIdleTimeoutMinutes()) * time.Minute
 
-	allowed, err := s.sessionLimitCache.RegisterSession(ctx, account.ID, sessionID, maxSessions, idleTimeout)
+	var allowed bool
+	var err error
+	registrations, _ := ctx.Value(sessionRegistrationContextKey{}).(*SessionRegistrations)
+	if cache, ok := s.sessionLimitCache.(SessionLimitOwnershipCache); ok && registrations != nil {
+		var token string
+		allowed, token, err = cache.RegisterSessionOwned(ctx, account.ID, sessionID, maxSessions, idleTimeout)
+		if err == nil && allowed {
+			registrations.mu.Lock()
+			key := sessionRegistrationKey{account.ID, sessionID}
+			// A repeated registration invalidates the earlier token, even within
+			// the same request. Never infer ownership from IsSessionActive.
+			delete(registrations.tokens, key)
+			if token != "" {
+				registrations.tokens[key] = token
+			}
+			registrations.mu.Unlock()
+		}
+	} else {
+		allowed, err = s.sessionLimitCache.RegisterSession(ctx, account.ID, sessionID, maxSessions, idleTimeout)
+	}
 	if err != nil {
 		// 失败开放：缓存错误时允许通过
 		return true
@@ -1501,11 +1495,8 @@ func (s *GatewayService) checkAndRegisterSession(ctx context.Context, account *A
 	return allowed
 }
 
-// ReleaseAccountSession 立即释放会话槽（不等待空闲超时）
-// 供 handler 在请求最终失败（选号成功但转发失败/客户端中断）时调用：
-// 上游从未真正服务该会话，若继续占槽，max_sessions 受限的账号会被失败请求的
-// session hash 卡满整个空闲窗口，后续新会话全部被拒。
-// 适用条件与 checkAndRegisterSession 对齐；不适用账号为 no-op，幂等可安全重复调用。
+// ReleaseAccountSession 仅释放当前 context 持有的新增会话凭据。
+// 无凭据、旧缓存或已被其他注册复用的会话均不得删除。
 func (s *GatewayService) ReleaseAccountSession(ctx context.Context, account *Account, sessionID string) {
 	if s == nil || s.sessionLimitCache == nil || account == nil || sessionID == "" {
 		return
@@ -1516,7 +1507,20 @@ func (s *GatewayService) ReleaseAccountSession(ctx context.Context, account *Acc
 	if account.GetMaxSessions() <= 0 {
 		return
 	}
-	if err := s.sessionLimitCache.UnregisterSession(ctx, account.ID, sessionID); err != nil {
+	registrations, _ := ctx.Value(sessionRegistrationContextKey{}).(*SessionRegistrations)
+	cache, ok := s.sessionLimitCache.(SessionLimitOwnershipCache)
+	if !ok || registrations == nil {
+		return // No atomic registration credential: never delete a shared session.
+	}
+	registrations.mu.Lock()
+	key := sessionRegistrationKey{account.ID, sessionID}
+	token := registrations.tokens[key]
+	delete(registrations.tokens, key)
+	registrations.mu.Unlock()
+	if token == "" {
+		return
+	}
+	if err := cache.ReleaseSessionOwned(ctx, account.ID, sessionID, token); err != nil {
 		slog.Debug("session_limit.release_failed",
 			"account_id", account.ID,
 			"error", err)
@@ -2172,10 +2176,13 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 
 	if selected == nil {
 		stats := s.logDetailedSelectionFailure(ctx, groupID, sessionHash, requestedModel, platform, accounts, excludedIDs, false)
+		if stats.Total > 0 && stats.ChannelUpstreamRestricted == stats.Total {
+			return nil, newChannelModelRestrictionErrorFromContext(ctx, groupID, requestedModel, requestedModel)
+		}
 		if requestedModel != "" {
 			return nil, fmt.Errorf("%w supporting model: %s (%s)", ErrNoAvailableAccounts, requestedModel, summarizeSelectionFailureStats(stats))
 		}
-		return nil, ErrNoAvailableAccounts
+		return nil, newNoAvailableAccountsError(requestedModel, summarizeSelectionFailureStats(stats))
 	}
 
 	// 4. 建立粘性绑定
@@ -2439,10 +2446,13 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 
 	if selected == nil {
 		stats := s.logDetailedSelectionFailure(ctx, groupID, sessionHash, requestedModel, nativePlatform, accounts, excludedIDs, true)
+		if stats.Total > 0 && stats.ChannelUpstreamRestricted == stats.Total {
+			return nil, newChannelModelRestrictionErrorFromContext(ctx, groupID, requestedModel, requestedModel)
+		}
 		if requestedModel != "" {
 			return nil, fmt.Errorf("%w supporting model: %s (%s)", ErrNoAvailableAccounts, requestedModel, summarizeSelectionFailureStats(stats))
 		}
-		return nil, ErrNoAvailableAccounts
+		return nil, newNoAvailableAccountsError(requestedModel, summarizeSelectionFailureStats(stats))
 	}
 
 	// 4. 建立粘性绑定
@@ -2456,18 +2466,19 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 }
 
 type selectionFailureStats struct {
-	Total              int
-	Eligible           int
-	Excluded           int
-	Unschedulable      int
-	PlatformFiltered   int
-	ModelUnsupported   int
-	ModelRateLimited   int
-	ProfitThreshold    int
-	ProfitInvalidRate  int
-	SamplePlatformIDs  []int64
-	SampleMappingIDs   []int64
-	SampleRateLimitIDs []string
+	Total                     int
+	Eligible                  int
+	Excluded                  int
+	Unschedulable             int
+	PlatformFiltered          int
+	ModelUnsupported          int
+	ModelRateLimited          int
+	ChannelUpstreamRestricted int
+	ProfitThreshold           int
+	ProfitInvalidRate         int
+	SamplePlatformIDs         []int64
+	SampleMappingIDs          []int64
+	SampleRateLimitIDs        []string
 }
 
 type selectionFailureDiagnosis struct {
@@ -2485,10 +2496,10 @@ func (s *GatewayService) logDetailedSelectionFailure(
 	excludedIDs map[int64]struct{},
 	allowMixedScheduling bool,
 ) selectionFailureStats {
-	stats := s.collectSelectionFailureStats(ctx, accounts, requestedModel, platform, excludedIDs, allowMixedScheduling)
+	stats := s.collectSelectionFailureStats(ctx, groupID, accounts, requestedModel, platform, excludedIDs, allowMixedScheduling)
 	logger.LegacyPrintf(
 		"service.gateway",
-		"[SelectAccountDetailed] group_id=%v model=%s platform=%s session=%s total=%d eligible=%d excluded=%d unschedulable=%d platform_filtered=%d model_unsupported=%d model_rate_limited=%d profit_threshold=%d profit_invalid_account_rate=%d sample_platform_filtered=%v sample_model_unsupported=%v sample_model_rate_limited=%v",
+		"[SelectAccountDetailed] group_id=%v model=%s platform=%s session=%s total=%d eligible=%d excluded=%d unschedulable=%d platform_filtered=%d model_unsupported=%d model_rate_limited=%d channel_upstream_restricted=%d profit_threshold=%d profit_invalid_account_rate=%d sample_platform_filtered=%v sample_model_unsupported=%v sample_model_rate_limited=%v",
 		derefGroupID(groupID),
 		requestedModel,
 		platform,
@@ -2500,6 +2511,7 @@ func (s *GatewayService) logDetailedSelectionFailure(
 		stats.PlatformFiltered,
 		stats.ModelUnsupported,
 		stats.ModelRateLimited,
+		stats.ChannelUpstreamRestricted,
 		stats.ProfitThreshold,
 		stats.ProfitInvalidRate,
 		stats.SamplePlatformIDs,
@@ -2511,6 +2523,7 @@ func (s *GatewayService) logDetailedSelectionFailure(
 
 func (s *GatewayService) collectSelectionFailureStats(
 	ctx context.Context,
+	groupID *int64,
 	accounts []Account,
 	requestedModel string,
 	platform string,
@@ -2521,9 +2534,10 @@ func (s *GatewayService) collectSelectionFailureStats(
 		Total: len(accounts),
 	}
 
+	needsUpstreamCheck := s.needsUpstreamChannelRestrictionCheck(ctx, groupID)
 	for i := range accounts {
 		acc := &accounts[i]
-		diagnosis := s.diagnoseSelectionFailure(ctx, acc, requestedModel, platform, excludedIDs, allowMixedScheduling)
+		diagnosis := s.diagnoseSelectionFailure(ctx, groupID, needsUpstreamCheck, acc, requestedModel, platform, excludedIDs, allowMixedScheduling)
 		switch diagnosis.Category {
 		case "excluded":
 			stats.Excluded++
@@ -2539,6 +2553,8 @@ func (s *GatewayService) collectSelectionFailureStats(
 			stats.ModelRateLimited++
 			remaining := acc.GetRateLimitRemainingTimeWithContext(ctx, requestedModel).Truncate(time.Second)
 			stats.SampleRateLimitIDs = appendSelectionFailureRateSample(stats.SampleRateLimitIDs, acc.ID, remaining)
+		case "channel_upstream_restricted":
+			stats.ChannelUpstreamRestricted++
 		case openAIProfitFilterReasonThreshold:
 			stats.ProfitThreshold++
 		case openAIProfitFilterReasonInvalidAccountRate:
@@ -2553,6 +2569,8 @@ func (s *GatewayService) collectSelectionFailureStats(
 
 func (s *GatewayService) diagnoseSelectionFailure(
 	ctx context.Context,
+	groupID *int64,
+	needsUpstreamCheck bool,
 	acc *Account,
 	requestedModel string,
 	platform string,
@@ -2577,6 +2595,12 @@ func (s *GatewayService) diagnoseSelectionFailure(
 	if requestedModel != "" && !s.isModelSupportedByAccountWithContext(ctx, acc, requestedModel) {
 		return selectionFailureDiagnosis{
 			Category: "model_unsupported",
+			Detail:   fmt.Sprintf("model=%s", requestedModel),
+		}
+	}
+	if needsUpstreamCheck && groupID != nil && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, acc, requestedModel) {
+		return selectionFailureDiagnosis{
+			Category: "channel_upstream_restricted",
 			Detail:   fmt.Sprintf("model=%s", requestedModel),
 		}
 	}
@@ -2625,9 +2649,21 @@ func appendSelectionFailureRateSample(samples []string, accountID int64, remaini
 	return append(samples, fmt.Sprintf("%d(%s)", accountID, remaining))
 }
 
+func newNoAvailableAccountsError(requestedModel string, detail string) error {
+	prefix := "no available accounts"
+	if requestedModel = strings.TrimSpace(requestedModel); requestedModel != "" {
+		prefix = fmt.Sprintf("%s supporting model: %s", prefix, requestedModel)
+	}
+	detail = strings.TrimSpace(detail)
+	if detail != "" {
+		return fmt.Errorf("%s (%s): %w", prefix, detail, ErrNoAvailableAccounts)
+	}
+	return fmt.Errorf("%s: %w", prefix, ErrNoAvailableAccounts)
+}
+
 func summarizeSelectionFailureStats(stats selectionFailureStats) string {
 	return fmt.Sprintf(
-		"total=%d eligible=%d excluded=%d unschedulable=%d platform_filtered=%d model_unsupported=%d model_rate_limited=%d profit_threshold=%d profit_invalid_account_rate=%d",
+		"total=%d eligible=%d excluded=%d unschedulable=%d platform_filtered=%d model_unsupported=%d model_rate_limited=%d channel_upstream_restricted=%d profit_threshold=%d profit_invalid_account_rate=%d",
 		stats.Total,
 		stats.Eligible,
 		stats.Excluded,
@@ -2635,6 +2671,7 @@ func summarizeSelectionFailureStats(stats selectionFailureStats) string {
 		stats.PlatformFiltered,
 		stats.ModelUnsupported,
 		stats.ModelRateLimited,
+		stats.ChannelUpstreamRestricted,
 		stats.ProfitThreshold,
 		stats.ProfitInvalidRate,
 	)
@@ -2668,6 +2705,29 @@ func (s *GatewayService) isModelSupportedByAccountWithContext(ctx context.Contex
 		return true
 	}
 	return s.isModelSupportedByAccount(account, requestedModel)
+}
+
+func (s *GatewayService) isOpenAIModelListModelSupportedByAccount(ctx context.Context, account *Account, requestedModel string) bool {
+	requestedModel = strings.TrimSpace(requestedModel)
+	if requestedModel == "" {
+		return true
+	}
+	if !IsOpenAIModelListAccount(account) {
+		return false
+	}
+	if len(account.GetModelMapping()) > 0 {
+		return account.IsModelSupported(requestedModel)
+	}
+	var settingService *SettingService
+	if s != nil {
+		settingService = s.settingService
+	}
+	for _, modelID := range settingService.OpenAIModelIDsForAccount(ctx, account) {
+		if strings.TrimSpace(modelID) == requestedModel {
+			return true
+		}
+	}
+	return false
 }
 
 // isModelSupportedByAccount 根据账户平台检查模型支持（无 context，用于非 Antigravity 平台）

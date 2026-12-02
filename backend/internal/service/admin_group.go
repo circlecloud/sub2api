@@ -1464,15 +1464,21 @@ func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID i
 			} else {
 				return nil, ErrAPIKeyGroupRequired
 			}
+			groups, grants, err := s.loadAndValidateAdminRouteGroups(ctx, apiKey, []int64{fallbackGroupID})
+			if err != nil {
+				return nil, err
 			}
 			pendingGrants = grants
 			apiKey.GroupID = &fallbackGroupID
+			apiKey.Group = groups[0]
 			routeAfterUpdate = nil
 			routeShouldDisable = true
+			routeDisableFallback = fallbackGroupID
 		} else if billingGroupIDs != nil {
 			if len(*billingGroupIDs) == 0 {
 				return nil, ErrAPIKeyBillingGroupsRequired
 			}
+			routeGroupIDs, err := normalizeAdminAPIKeyRouteGroupIDs(cloneInt64Slice(*billingGroupIDs))
 			if err != nil {
 				return nil, err
 			}
@@ -1487,6 +1493,7 @@ func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID i
 			routeAfterUpdate = &APIKeyGroupRoute{APIKeyID: apiKey.ID, GroupIDs: routeGroupIDs}
 			routeShouldEnable = true
 		}
+	}
 
 	if groupID != nil && multiGroupRoutingEnabled == nil && billingGroupIDs == nil && currentRoute != nil {
 		if *groupID == 0 {
@@ -1540,10 +1547,13 @@ func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID i
 		}
 	}
 
-			// 失效认证缓存（在事务提交后执行）
-			if s.authCacheInvalidator != nil {
-				s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, apiKey.Key)
-			}
+	if routeShouldEnable {
+		apiKey.GroupRoute = routeAfterUpdate
+	} else if routeShouldDisable || routeShouldUnbind {
+		apiKey.GroupRoute = nil
+	} else if groupRouteRepo != nil {
+		apiKey.GroupRoute = currentRoute
+	}
 
 	opCtx := ctx
 	transactional := dbent.TxFromContext(ctx) != nil

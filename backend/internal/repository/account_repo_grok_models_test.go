@@ -150,6 +150,7 @@ func TestGrokCatalogCASUsesTransactionClientAndSkipsCache(t *testing.T) {
 	require.Empty(t, exec.execQueries)
 	require.Zero(t, cache.setAccounts)
 	require.Zero(t, cache.bucketOps)
+	require.Empty(t, cache.deletedAccountIDs)
 	mock.ExpectRollback()
 	require.NoError(t, tx.Rollback())
 	require.NoError(t, mock.ExpectationsWereMet())
@@ -188,6 +189,7 @@ func TestGrokCatalogCASAppliesOnCallerTransactionNotBaseClient(t *testing.T) {
 	require.Empty(t, exec.execQueries)
 	require.Zero(t, cache.setAccounts)
 	require.Zero(t, cache.bucketOps)
+	require.Empty(t, cache.deletedAccountIDs)
 	require.NoError(t, baseMock.ExpectationsWereMet())
 	txMock.ExpectRollback()
 	require.NoError(t, tx.Rollback())
@@ -220,6 +222,7 @@ func TestGrokCatalogCASRefreshesSingleAccountOutsideTransaction(t *testing.T) {
 	require.True(t, applied)
 	require.Equal(t, 1, cache.setAccounts)
 	require.Zero(t, cache.bucketOps)
+	require.Empty(t, cache.deletedAccountIDs)
 	require.NotNil(t, cache.lastAccount)
 	require.Equal(t, "keep", cache.lastAccount.Extra["unrelated"])
 	require.NoError(t, mock.ExpectationsWereMet())
@@ -256,9 +259,10 @@ func (m grokCatalogQueryCapture) Match(expectedSQL, actualSQL string) error {
 }
 
 type grokCatalogCacheSpy struct {
-	setAccounts int
-	bucketOps   int
-	lastAccount *service.Account
+	setAccounts       int
+	bucketOps         int
+	lastAccount       *service.Account
+	deletedAccountIDs []int64
 }
 
 func (s *grokCatalogCacheSpy) GetSnapshot(context.Context, service.SchedulerBucket) ([]*service.Account, bool, error) {
@@ -305,7 +309,15 @@ func (s *grokCatalogCacheSpy) SetAccount(_ context.Context, account *service.Acc
 	return nil
 }
 
-func (s *grokCatalogCacheSpy) DeleteAccount(context.Context, int64) error { return nil }
+func (s *grokCatalogCacheSpy) DeleteAccount(_ context.Context, accountID int64) error {
+	s.deletedAccountIDs = append(s.deletedAccountIDs, accountID)
+	return nil
+}
+
+func (s *grokCatalogCacheSpy) DeleteAccounts(_ context.Context, accountIDs []int64) error {
+	s.deletedAccountIDs = append(s.deletedAccountIDs, accountIDs...)
+	return nil
+}
 
 func (s *grokCatalogCacheSpy) UpdateLastUsed(context.Context, map[int64]time.Time) error {
 	return nil

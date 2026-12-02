@@ -760,6 +760,8 @@ type AccountWaitPlan struct {
 	// AcquireProxySlot 在账号槽位获取后尝试获取同一请求的代理 IP 槽位。
 	// 返回 false 时调用方必须释放账号槽位并继续等待。
 	AcquireProxySlot func(context.Context) (bool, func(), error)
+	// DetachFromRequestContext 仅用于网关内部重试（如 rectifier 同账号重试）。
+	// 这类重试不应被首轮上游超时链路遗留的 request context cancel 直接打断。
 }
 
 func (p *AccountWaitPlan) EffectiveMaxWaiting() int {
@@ -1104,6 +1106,12 @@ func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
 	return !e.IsCredentialFailure() || e.Scope == GatewayFailureScopeAccount
 }
 
+func (e *UpstreamFailoverError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
 
 func (e *UpstreamFailoverError) ProxyPoolStatusCode() int {
 	if e == nil {
@@ -1139,8 +1147,8 @@ func (e *sseStreamErrorEventError) Error() string { return "have error in stream
 
 // TempUnscheduleRetryableError 对 RetryableOnSameAccount 类型的 failover 错误触发临时封禁。
 // 由 handler 层在同账号重试全部用尽、切换账号时调用。
-func (s *GatewayService) TempUnscheduleRetryableError(ctx context.Context, accountID int64, failoverErr *UpstreamFailoverError) {
-	if failoverErr == nil || !failoverErr.RetryableOnSameAccount {
+func (s *GatewayService) TempUnscheduleRetryableError(ctx context.Context, account *Account, failoverErr *UpstreamFailoverError) {
+	if account == nil || failoverErr == nil || !failoverErr.RetryableOnSameAccount || account.IgnoresOpenAITransientSchedulingState() {
 		return
 	}
 	// 请求级瞬时故障与账号健康无关：封禁只会把与故障无关的账号一并摘掉，
@@ -1151,9 +1159,9 @@ func (s *GatewayService) TempUnscheduleRetryableError(ctx context.Context, accou
 	// 根据状态码选择封禁策略
 	switch failoverErr.StatusCode {
 	case http.StatusBadRequest:
-		tempUnscheduleGoogleConfigError(ctx, s.accountRepo, accountID, "[handler]")
+		tempUnscheduleGoogleConfigError(ctx, s.accountRepo, account.ID, "[handler]")
 	case http.StatusBadGateway:
-		tempUnscheduleEmptyResponse(ctx, s.accountRepo, accountID, "[handler]")
+		tempUnscheduleEmptyResponse(ctx, s.accountRepo, account.ID, "[handler]")
 	}
 }
 

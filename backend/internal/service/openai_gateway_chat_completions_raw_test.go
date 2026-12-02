@@ -547,6 +547,56 @@ func TestForwardAsRawChatCompletions_ProxyPoolConfigured429SetsSameAccountRetry(
 	require.False(t, c.Writer.Written())
 }
 
+func TestForwardAsRawChatCompletions_NoProxyTempRuleStopsSameAccountRetry(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	body := []byte(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"retry me"}],"stream":false}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusBadGateway,
+		Header:     http.Header{"Content-Type": []string{"application/json"}, "x-request-id": []string{"rid_pool_mode_502_disabled"}},
+		Body:       io.NopCloser(strings.NewReader(`{"error":{"type":"server_error","message":"temporary retryable failure"}}`)),
+	}}
+	repo := &errorPolicyRepoStub{}
+	cfg := rawChatCompletionsTestConfig()
+	rateLimitService := NewRateLimitService(repo, nil, cfg, nil, nil)
+	svc := &OpenAIGatewayService{
+		cfg:              cfg,
+		httpUpstream:     upstream,
+		rateLimitService: rateLimitService,
+	}
+	rateLimitService.SetAccountRuntimeBlocker(svc)
+	account := rawChatCompletionsTestAccount()
+	account.Status = StatusActive
+	account.Schedulable = true
+	account.Credentials["pool_mode"] = true
+	account.Credentials["pool_mode_retry_status_codes"] = []any{float64(http.StatusBadGateway)}
+	account.Credentials["temp_unschedulable_enabled"] = true
+	account.Credentials["temp_unschedulable_rules"] = []any{
+		map[string]any{
+			"error_code":       float64(http.StatusBadGateway),
+			"keywords":         []any{"temporary retryable failure"},
+			"duration_minutes": float64(30),
+		},
+	}
+
+	result, err := svc.forwardAsRawChatCompletions(context.Background(), c, account, body, "")
+
+	require.Nil(t, result)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Nil(t, account.Proxy)
+	require.True(t, ShouldRetryFailoverOnSameAccount(account, http.StatusBadGateway))
+	require.False(t, failoverErr.RetryableOnSameAccount)
+	require.Len(t, repo.modelRateLimitCalls, 1)
+	require.Equal(t, "gpt-4o-mini", repo.modelRateLimitCalls[0].scope)
+	require.False(t, c.Writer.Written())
+}
+
 func TestForwardAsRawChatCompletions_SilentRefusalTriggersFailover(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

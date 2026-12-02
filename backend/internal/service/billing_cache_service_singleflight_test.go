@@ -79,7 +79,7 @@ func (s *billingCacheMissStub) DeleteUserPlatformQuotaCache(ctx context.Context,
 	return nil
 }
 
-func (s *billingCacheMissStub) IncrUserPlatformQuotaUsageCache(ctx context.Context, userID int64, platform string, cost float64, ttl time.Duration, markDirty bool) error {
+func (s *billingCacheMissStub) IncrUserPlatformQuotaUsageCache(ctx context.Context, userID int64, platform string, cost float64, ttl time.Duration) error {
 	return nil
 }
 

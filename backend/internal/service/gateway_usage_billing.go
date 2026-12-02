@@ -84,16 +84,6 @@ type postUsageBillingParams struct {
 	AccountRateMultiplier float64
 	APIKeyService         APIKeyQuotaUpdater
 	Platform              string // 来自 APIKey 关联 Group 的平台标识
-	// SimpleModeKeyRateLimitOnly opts the request into the simple-mode billing
-	// path that records only API-key 5h/1d/7d window usage. It must not trigger
-	// balance, subscription, account, platform, or lifetime-key-quota effects.
-	SimpleModeKeyRateLimitOnly bool
-}
-
-var ErrSimpleModeKeyRateLimitBillingUnavailable = errors.New("simple mode api key rate-limit billing unavailable")
-
-func simpleModeKeyRateLimitBillingEnabled(cfg *config.Config, apiKey *APIKey) bool {
-	return cfg != nil && cfg.RunMode == config.RunModeSimple && cfg.SimpleModeKeyRateLimitEnabled && apiKey != nil && apiKey.HasRateLimits()
 }
 
 // PlatformFromAPIKey 从 APIKey 关联的 Group 推导 platform 名称。
@@ -272,6 +262,19 @@ func StableGrokRealtimeBillingRequestID(sessionID string) string {
 	return "grok_realtime:" + sessionID
 }
 
+func resolveOpenAIUsageBillingRequestID(ctx context.Context, upstreamRequestID string, openAIWSMode bool) string {
+	if openAIWSMode {
+		if requestID := strings.TrimSpace(upstreamRequestID); requestID != "" {
+			return requestID
+		}
+		// ClientRequestID identifies the long-lived websocket connection, not an
+		// individual turn. Generate a fresh fallback instead of deduplicating
+		// unrelated turns under the connection-scoped ID.
+		return "generated:" + generateRequestID()
+	}
+	return resolveUsageBillingRequestID(ctx, upstreamRequestID)
+}
+
 func resolveUsageBillingPayloadFingerprint(ctx context.Context, requestPayloadHash string) string {
 	if payloadHash := strings.TrimSpace(requestPayloadHash); payloadHash != "" {
 		return payloadHash
@@ -319,14 +322,6 @@ func buildUsageBillingCommand(requestID string, usageLog *UsageLog, p *postUsage
 		}
 	}
 
-	if p.SimpleModeKeyRateLimitOnly {
-		if p.Cost.ActualCost > 0 && p.APIKey.HasRateLimits() {
-			cmd.APIKeyRateLimitCost = p.Cost.ActualCost
-		}
-		cmd.Normalize()
-		return cmd
-	}
-
 	// Record subscription / balance cost using ActualCost so the group (and any
 	// user-specific) rate multiplier consumes subscription quota at the expected
 	// speed. TotalCost remains the raw (pre-multiplier) value; downstream guards
@@ -354,27 +349,60 @@ func buildUsageBillingCommand(requestID string, usageLog *UsageLog, p *postUsage
 	return cmd
 }
 
-func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog, p *postUsageBillingParams, deps *billingDeps, repo UsageBillingRepository) (bool, error) {
-	if p == nil || deps == nil {
-		return false, nil
+// applySimpleModeRateLimitUsage records only opted-in key windows through the
+// same atomic, idempotent transaction as standard billing. No financial fallback
+// is safe here: a failed/missing ledger must remain retryable.
+func applySimpleModeRateLimitUsage(ctx context.Context, cfg *config.Config, usageLog *UsageLog, p *postUsageBillingParams, repo UsageBillingRepository) (*UsageBillingApplyResult, error) {
+	if cfg == nil || !cfg.SimpleModeKeyRateLimitEnabled || p == nil || p.APIKey == nil || !p.APIKey.HasRateLimits() || p.Cost == nil || p.Cost.ActualCost <= 0 {
+		return nil, nil
+	}
+	if repo == nil || usageLog == nil {
+		return nil, ErrBillingServiceUnavailable
+	}
+	cmd := buildUsageBillingCommand(usageLog.RequestID, usageLog, p)
+	if cmd == nil {
+		return nil, ErrBillingServiceUnavailable
+	}
+	cmd.SelectFundingSource = false
+	cmd.ActualCost = 0
+	cmd.BalanceCost = 0
+	cmd.SubscriptionCost = 0
+	cmd.APIKeyQuotaCost = 0
+	cmd.AccountQuotaCost = 0
+	cmd.APIKeyRateLimitCost = p.Cost.ActualCost
+	// Recompute the fingerprint from the window-only amounts before normalizing.
+	cmd.RequestFingerprint = ""
+	cmd.Normalize()
+	if cmd.RequestID == "" {
+		return nil, ErrUsageBillingRequestIDRequired
+	}
+	billingCtx, cancel := detachedBillingContext(ctx)
+	defer cancel()
+	result, err := repo.Apply(billingCtx, cmd)
+	if err != nil {
+		return nil, err
+	}
+	if result == nil {
+		return nil, ErrBillingServiceUnavailable
+	}
+	return result, nil
+}
+
+func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog, p *postUsageBillingParams, deps *billingDeps, repo UsageBillingRepository) (*UsageBillingApplyResult, bool, error) {
+	if p == nil || deps == nil || usageLog == nil {
+		return nil, false, ErrBillingServiceUnavailable
 	}
 
 	cmd := buildUsageBillingCommand(requestID, usageLog, p)
 	if cmd == nil || cmd.RequestID == "" || repo == nil {
-		if p.SimpleModeKeyRateLimitOnly {
-			return false, ErrSimpleModeKeyRateLimitBillingUnavailable
-		}
-		// The legacy path is only a fallback for standard billing. Simple mode
-		// must retain request-id deduplication and never bill other balances.
-		postUsageBilling(ctx, p, deps)
-		return true, nil
+		return nil, false, ErrBillingServiceUnavailable
 	}
 
 	applyCtx, cancelApply := detachedBillingContext(ctx)
 	result, err := repo.Apply(applyCtx, cmd)
 	cancelApply()
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 
 	if result == nil || !result.Applied {
@@ -393,25 +421,11 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 	}
 
 	finalizePostUsageBilling(billingCtx, p, deps, result)
-	return true, nil
+	return result, true, nil
 }
 
 func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, deps *billingDeps, result *UsageBillingApplyResult) {
 	if p == nil || p.Cost == nil || deps == nil {
-		return
-	}
-
-	if p.SimpleModeKeyRateLimitOnly {
-		// Simple-mode key windows are DB-authoritative during preflight. Clear
-		// any Redis snapshot after the committed increment as a best-effort aid
-		// when switching back to standard mode. Enforcement here never relies on
-		// successful cache invalidation.
-		if p.APIKey != nil && deps.billingCacheService != nil {
-			if err := deps.billingCacheService.InvalidateAPIKeyRateLimit(ctx, p.APIKey.ID); err != nil {
-				logger.LegacyPrintf("service.gateway", "Warning: invalidate simple-mode api key rate-limit cache failed for key %d: %v", p.APIKey.ID, err)
-			}
-		}
-		deps.deferredService.ScheduleLastUsedUpdate(p.Account.ID)
 		return
 	}
 
@@ -423,7 +437,7 @@ func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, de
 		syncBalanceCacheAfterDeduction(ctx, p, deps, result)
 	}
 
-	if p.Cost.ActualCost > 0 && p.APIKey != nil && p.APIKey.HasRateLimits() && deps.billingCacheService != nil {
+	if p.Cost.ActualCost > 0 && p.APIKey != nil && p.APIKey.HasRateLimits() {
 		deps.billingCacheService.QueueUpdateAPIKeyRateLimitUsage(p.APIKey.ID, p.Cost.ActualCost)
 	}
 
@@ -862,8 +876,10 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	simpleModeKeyRateLimitOnly := simpleModeKeyRateLimitBillingEnabled(s.cfg, apiKey)
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !simpleModeKeyRateLimitOnly {
 		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.gateway")
+		if billingErr != nil {
+			return billingErr
+		}
 		logger.LegacyPrintf("service.gateway", "[SIMPLE MODE] Usage recorded (not billed): user=%d, tokens=%d", usageLog.UserID, usageLog.TotalTokens())
-		s.deferredService.ScheduleLastUsedUpdate(account.ID)
 		return nil
 	}
 
@@ -878,18 +894,17 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		}
 	}
 	requestID := usageLog.RequestID
-	_, billingErr := applyUsageBilling(ctx, requestID, usageLog, &postUsageBillingParams{
-		Cost:                       cost,
-		User:                       user,
-		APIKey:                     apiKey,
-		Account:                    account,
-		Subscription:               subscription,
-		RequestPayloadHash:         resolveUsageBillingPayloadFingerprint(ctx, input.RequestPayloadHash),
-		IsSubscriptionBill:         isSubscriptionBilling && !simpleModeKeyRateLimitOnly,
-		AccountRateMultiplier:      accountRateMultiplier,
-		APIKeyService:              input.APIKeyService,
-		Platform:                   quotaPlatform,
-		SimpleModeKeyRateLimitOnly: simpleModeKeyRateLimitOnly,
+	_, applied, billingErr := applyUsageBilling(ctx, requestID, usageLog, &postUsageBillingParams{
+		Cost:                  cost,
+		User:                  user,
+		APIKey:                apiKey,
+		Account:               account,
+		Subscription:          subscription,
+		RequestPayloadHash:    resolveUsageBillingPayloadFingerprint(ctx, input.RequestPayloadHash),
+		IsSubscriptionBill:    isSubscriptionBilling,
+		AccountRateMultiplier: accountRateMultiplier,
+		APIKeyService:         input.APIKeyService,
+		Platform:              quotaPlatform,
 	}, s.billingDeps(), s.usageBillingRepo)
 
 	if billingErr != nil {
@@ -925,14 +940,11 @@ func (s *GatewayService) recordUsageMultipliers(ctx context.Context, apiKey *API
 
 // recordUsageBillingModel 按计费模型来源、composite 规则与无价兜底确定计费模型。
 func (s *GatewayService) recordUsageBillingModel(ctx context.Context, apiKey *APIKey, result *ForwardResult, fields ChannelUsageFields) string {
-	concreteBillingModel := forwardResultBillingModel(result.Model, result.UpstreamModel)
-	billingModel := concreteBillingModel
-	if fields.BillingModelSource == BillingModelSourceChannelMapped && fields.ChannelMappedModel != "" {
-		billingModel = fields.ChannelMappedModel
+	concreteBillingModel := strings.TrimSpace(result.UpstreamModel)
+	if concreteBillingModel == "" {
+		concreteBillingModel = strings.TrimSpace(result.Model)
 	}
-	if fields.BillingModelSource == BillingModelSourceRequested && fields.OriginalModel != "" {
-		billingModel = fields.OriginalModel
-	}
+	billingModel := resolveChannelUsageBillingModel(fields, result.Model, result.UpstreamModel, "")
 	// composite 分组的公开别名（如 all/claude）会经 OriginalModel/ChannelMappedModel
 	// 进入上面的来源覆盖：任意别名查无价会静默落 $0，含家族词的别名则被价格表的
 	// 家族模糊匹配错计（如 Opus 流量按 Sonnet 兜底价）。除非管理员为别名显式配置了

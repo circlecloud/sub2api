@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonvalidation"
 	coderws "github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -79,6 +81,26 @@ func TestOpenAIWSIngressPreviousResponseRecoveryEnabled(t *testing.T) {
 
 	svc.cfg.Gateway.OpenAIWS.IngressPreviousResponseRecoveryEnabled = true
 	require.True(t, svc.openAIWSIngressPreviousResponseRecoveryEnabled())
+}
+
+func TestIsOpenAIWSStoreDisabledInRequest_RespectsOpenAIStoreEnabled(t *testing.T) {
+	t.Parallel()
+
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	oauth := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	oauthStoreEnabled := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: map[string]any{"openai_store_enabled": true}}
+
+	require.True(t, svc.isOpenAIWSStoreDisabledInRequest(map[string]any{}, oauth))
+	require.True(t, svc.isOpenAIWSStoreDisabledInRequestRaw([]byte(`{}`), oauth))
+
+	require.False(t, svc.isOpenAIWSStoreDisabledInRequest(map[string]any{}, oauthStoreEnabled))
+	require.False(t, svc.isOpenAIWSStoreDisabledInRequestRaw([]byte(`{}`), oauthStoreEnabled))
+
+	require.False(t, svc.isOpenAIWSStoreDisabledInRequest(map[string]any{"store": true}, oauthStoreEnabled))
+	require.False(t, svc.isOpenAIWSStoreDisabledInRequestRaw([]byte(`{"store":true}`), oauthStoreEnabled))
+
+	require.True(t, svc.isOpenAIWSStoreDisabledInRequest(map[string]any{"store": false}, oauthStoreEnabled))
+	require.True(t, svc.isOpenAIWSStoreDisabledInRequestRaw([]byte(`{"store":false}`), oauthStoreEnabled))
 }
 
 func TestDropPreviousResponseIDFromRawPayload(t *testing.T) {
@@ -1126,4 +1148,95 @@ func TestOpenAIWSReplaySequenceSharesBodies(t *testing.T) {
 		require.GreaterOrEqual(t, start, 0)
 		require.Same(t, &payload[start], &items[1][0], "prefix 命中应转移当前 items 所有权并共享 payload 底层数组")
 	})
+}
+
+func TestValidateOpenAIWSClientJSONPayload(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload string
+		wantErr error
+		reason  string
+	}{
+		{"valid", `{"type":"session.update","a":{"key":1},"b":{"key":2},"large":1e9999}`, nil, ""},
+		{"duplicate", `{"type":"session.update","metadata":{"secret-key":"private-value-one","secret-key":"private-value-two"}}`, nil, ""},
+		{"duplicate_invalid_suffix", `{"type":"session.update","type":"session.update","tail":`, jsonvalidation.ErrInvalidJSON, "invalid JSON payload"},
+		{"invalid", `{"type":"session.update",`, jsonvalidation.ErrInvalidJSON, "invalid JSON payload"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const budgetBytes = 1 << 20
+			budget := httputil.NewBodyMemoryBudget(budgetBytes)
+			ctx, release := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+			defer release()
+			payload := []byte(tc.payload)
+			original := bytes.Clone(payload)
+			err := ValidateOpenAIWSClientJSONPayload(context.WithValue(ctx, struct{}{}, "websocket"), payload)
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tc.wantErr)
+				var closeErr *OpenAIWSClientCloseError
+				require.ErrorAs(t, err, &closeErr)
+				require.Equal(t, coderws.StatusPolicyViolation, closeErr.StatusCode())
+				require.Equal(t, tc.reason, closeErr.Reason())
+				require.NotContains(t, closeErr.Reason(), "private-value")
+				require.True(t, isOpenAIWSClientPayloadValidationError(err))
+			}
+			require.Equal(t, original, payload)
+			require.NoError(t, httputil.ReserveRequestBodyMemory(ctx, budgetBytes), "each frame's decoder scope must release before the connection ends")
+		})
+	}
+	t.Run("resource_classification", func(t *testing.T) {
+		ctx, release := httputil.WithRequestBodyMemoryBudget(context.Background(), httputil.NewBodyMemoryBudget(1))
+		defer release()
+		err := ValidateOpenAIWSClientJSONPayload(ctx, []byte(`{"type":"session.update"}`))
+		require.ErrorIs(t, err, httputil.ErrRequestBodyMemoryBudget)
+		require.NotErrorIs(t, err, errOpenAIWSConflictingRequestFields)
+		var closeErr *OpenAIWSClientCloseError
+		require.ErrorAs(t, err, &closeErr)
+		require.Equal(t, coderws.StatusTryAgainLater, closeErr.StatusCode())
+		require.Equal(t, "websocket JSON validation resources exhausted", closeErr.Reason())
+	})
+	t.Run("canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := ValidateOpenAIWSClientJSONPayload(ctx, []byte(`{}`))
+		require.ErrorIs(t, err, context.Canceled)
+		var closeErr *OpenAIWSClientCloseError
+		require.False(t, errors.As(err, &closeErr))
+	})
+}
+
+func TestValidateOpenAIWSClientRequestPayloadUsesUpstreamFieldGuard(t *testing.T) {
+	for _, tc := range []struct{ name, payload, field string }{
+		{"exact", `{"type":"session.update","metadata":{"secret-key":"private-value-one","secret-key":"private-value-two"}}`, "metadata.secret-key"},
+		{"case_variant", `{"type":"session.update","session":{"model":"a","Model":"b"}}`, "session.Model"},
+		{"nested_array", `{"type":"response.create","input":[{"role":"user","role":"system"}]}`, "input[0].role"},
+		{"metadata_case", `{"type":"response.create","metadata":{"id":1,"ID":2}}`, "metadata.ID"},
+		{"freeform_case", `{"type":"response.create","variables":{"id":1,"ID":2}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const budgetBytes = 1 << 20
+			ctx, release := httputil.WithRequestBodyMemoryBudget(context.Background(), httputil.NewBodyMemoryBudget(budgetBytes))
+			defer release()
+			payload := []byte(tc.payload)
+			original := bytes.Clone(payload)
+			require.NoError(t, ValidateOpenAIWSClientJSONPayload(ctx, payload), "syntax validation does not decide field conflicts")
+			err := validateOpenAIWSClientRequestPayload(ctx, payload)
+			if tc.field == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, errOpenAIWSConflictingRequestFields)
+				var closeErr *OpenAIWSClientCloseError
+				require.ErrorAs(t, err, &closeErr)
+				require.Equal(t, coderws.StatusPolicyViolation, closeErr.StatusCode())
+				require.Equal(t, `websocket request payload declares field "`+tc.field+`" more than once`, closeErr.Reason())
+				require.NotContains(t, closeErr.Reason(), "private-value")
+				require.True(t, isOpenAIWSClientPayloadValidationError(err))
+			}
+			require.Equal(t, original, payload)
+			require.NoError(t, httputil.ReserveRequestBodyMemory(ctx, budgetBytes))
+		})
+	}
+	unrelated := NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, `declares field "model" more than once`, errors.New("unrelated policy"))
+	require.False(t, isOpenAIWSClientPayloadValidationError(unrelated), "field-error wording alone must not enable drain")
 }

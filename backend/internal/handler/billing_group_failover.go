@@ -315,6 +315,10 @@ func tryAdvanceAPIKeyToNextBillingGroupValidated(c *gin.Context, apiKey **servic
 	if state := compositePlatformState(c); state != nil {
 		state.scope, state.pending = originalScope, originalPending
 	}
+	if state, _ := originalRequest.Context().Value(requestInflightReservationKey{}).(*requestInflightReservation); state != nil {
+		// 失败候选可能已归还旧 handler 引用，回滚路由时不能恢复已失效的句柄。
+		c.Request = c.Request.WithContext(service.WithInflightReservation(originalRequest.Context(), state.current))
+	}
 	return false
 }
 

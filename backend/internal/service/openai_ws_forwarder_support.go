@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	openaiwsv2 "github.com/Wei-Shaw/sub2api/internal/service/openai_ws_v2"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -198,7 +199,7 @@ func payloadAsJSONBytes(payload map[string]any) []byte {
 
 func isOpenAIWSTerminalEvent(eventType string) bool {
 	switch strings.TrimSpace(eventType) {
-	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
+	case "error", "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
 		return true
 	default:
 		return false
@@ -207,6 +208,8 @@ func isOpenAIWSTerminalEvent(eventType string) bool {
 
 func normalizeOpenAIWSTerminalEvent(eventType string) string {
 	switch strings.TrimSpace(eventType) {
+	case "error":
+		return "error"
 	case "response.completed":
 		return "response.completed"
 	case "response.done":
@@ -807,6 +810,16 @@ func classifyOpenAIWSErrorEventFromRaw(codeRaw, errTypeRaw, msgRaw string) (stri
 		return "invalid_encrypted_content", true
 	case "previous_response_not_found":
 		return "previous_response_not_found", true
+	case "token_invalidated", "invalid_api_key", "authentication_failed", "invalid_authentication", "unauthorized":
+		return "auth_failed", true
+	}
+	if strings.Contains(errType, "authentication") ||
+		(strings.Contains(msg, "token") && strings.Contains(msg, "invalidated")) ||
+		strings.Contains(msg, "authentication failed") ||
+		strings.Contains(msg, "invalid authentication") ||
+		strings.Contains(msg, "invalid api key") ||
+		strings.Contains(msg, "unauthorized") {
+		return "auth_failed", true
 	}
 	if isOpenAIWSRateLimitError(codeRaw, errTypeRaw, msgRaw) {
 		return "upstream_rate_limited", false

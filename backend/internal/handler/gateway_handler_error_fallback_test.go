@@ -220,3 +220,25 @@ func TestGatewayForwardErrorAlreadyCommunicated(t *testing.T) {
 		require.False(t, reported)
 	})
 }
+
+func TestGatewayHandleConcurrencyError_IncludesReason(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+
+	h := &GatewayHandler{}
+	h.handleConcurrencyError(c, &ConcurrencyError{SlotType: "account", IsTimeout: true}, "account", false)
+
+	require.Equal(t, http.StatusTooManyRequests, w.Code)
+
+	var parsed map[string]any
+	err := json.Unmarshal(w.Body.Bytes(), &parsed)
+	require.NoError(t, err)
+	assert.Equal(t, "error", parsed["type"])
+	errorObj, ok := parsed["error"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "rate_limit_error", errorObj["type"])
+	assert.Equal(t, "Concurrency limit exceeded for account, please retry later", errorObj["message"])
+	assert.Equal(t, "timeout waiting for account concurrency slot", errorObj["reason"])
+}

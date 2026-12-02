@@ -421,13 +421,13 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		upstreamReq, wireBody, err := s.buildUpstreamRequest(upstreamCtx, c, account, body, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 		releaseUpstreamCtx()
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("build upstream request: %w", err)
 		}
-		// 记录本次实际发送的 wire body；只有请求成功后才写回 ParsedRequest，避免 400 retry 基于已签名 CCH 再改写。
 		lastWireBody = wireBody
 		if !proxyResolved {
 			proxyURL, err = s.ResolveAccountProxyURL(ctx, account, upstreamReq.URL.String())
 			if err != nil {
+				return nil, fmt.Errorf("resolve proxy: %w", err)
 			}
 			proxyResolved = true
 		}
@@ -457,6 +457,10 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 					Message:            safeErr,
 				})
 				return nil, &UpstreamFailoverError{
+					StatusCode:                http.StatusBadGateway,
+					ResponseBody:              gatewayTransportFailoverBody,
+					RetryableOnSameAccount:    true,
+					ProxyPoolTransportFailure: true,
 				}
 			}
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{

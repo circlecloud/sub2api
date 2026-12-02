@@ -148,6 +148,9 @@ type ConcurrencyError struct {
 	IsTimeout bool
 }
 
+type WaitQueueFullError struct {
+	Scope string
+}
 func (e *ConcurrencyError) Error() string {
 	if e.IsTimeout {
 		return fmt.Sprintf("timeout waiting for %s concurrency slot", e.SlotType)
@@ -155,19 +158,45 @@ func (e *ConcurrencyError) Error() string {
 	return fmt.Sprintf("%s concurrency limit reached", e.SlotType)
 }
 
-type WaitQueueFullError struct {
-	SlotType string
+func concurrencyFailureReason(err error, slotType string) string {
+	if code := keyAdmissionErrorCode(err); code != "" {
+		return code
+	}
+	if err != nil {
+		if queueErr, ok := err.(*WaitQueueFullError); ok {
+			scope := strings.TrimSpace(queueErr.Scope)
+			if scope == "" {
+				scope = slotType
+			}
+			return waitQueueFullReason(scope)
+		}
+		if reason := strings.TrimSpace(err.Error()); reason != "" {
+			return reason
+		}
+	}
+	slotType = strings.TrimSpace(slotType)
+	if slotType == "" {
+		return "concurrency limit reached"
+	}
+	return fmt.Sprintf("%s concurrency limit reached", slotType)
 }
 
-func (e *WaitQueueFullError) Error() string {
-	return "Too many pending requests, please retry later"
+func waitQueueFullReason(scope string) string {
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		return "wait queue full"
+	}
+	return fmt.Sprintf("%s wait queue full", scope)
 }
+
+type QueueEventWriter func(c *gin.Context, streamStarted *bool, message string) bool
 
 // ConcurrencyHelper provides common concurrency slot management for gateway handlers
 type ConcurrencyHelper struct {
 	concurrencyService *service.ConcurrencyService
 	pingFormat         SSEPingFormat
 	pingInterval       time.Duration
+	queueEventWriter   QueueEventWriter
 }
 
 // NewConcurrencyHelper creates a new ConcurrencyHelper
@@ -318,6 +347,45 @@ func (h *ConcurrencyHelper) AcquireAccountSelectionPlanWithQueue(c *gin.Context,
 	releaseWait()
 	return releaseFunc, nil
 }
+
+// AcquireUserSlotWithQueue acquires a user concurrency slot using the bounded user wait queue.
+// It tries the user slot first; only requests that cannot immediately run enter the wait counter.
+func (h *ConcurrencyHelper) AcquireUserSlotWithQueue(c *gin.Context, userID int64, maxConcurrency int, isStream bool, streamStarted *bool) (func(), error) {
+	ctx := c.Request.Context()
+	releaseFunc, acquired, err := h.TryAcquireUserSlot(ctx, userID, maxConcurrency)
+	if err != nil {
+		return nil, err
+	}
+	if acquired {
+		return h.withAPIKeySlotFromGin(c, releaseFunc), nil
+	}
+
+	maxWait := service.CalculateMaxWait(maxConcurrency)
+	canWait, err := h.IncrementWaitCount(ctx, userID, maxWait)
+	if err != nil {
+		return nil, err
+	}
+	if !canWait {
+		return nil, &WaitQueueFullError{Scope: "user"}
+	}
+
+	waitCounted := true
+	releaseWait := func() {
+		if waitCounted {
+			h.DecrementWaitCount(ctx, userID)
+			waitCounted = false
+		}
+	}
+	defer releaseWait()
+
+	releaseFunc, err = h.waitForUserSlotQueued(c, userID, maxConcurrency, maxWait, isStream, streamStarted)
+	if err != nil {
+		return nil, err
+	}
+	releaseWait()
+	h.writeQueueClearEvent(c, isStream, streamStarted)
+	return h.withAPIKeySlotFromGin(c, releaseFunc), nil
+}
 // AcquireUserSlotWithWait acquires a user concurrency slot, waiting if necessary.
 // For streaming requests, sends ping events during the wait.
 // streamStarted is updated if streaming response has begun.
@@ -418,6 +486,151 @@ func (h *ConcurrencyHelper) waitForSlotWithPing(c *gin.Context, slotType string,
 	return h.waitForSlotWithPingTimeout(c, slotType, id, maxConcurrency, maxConcurrencyWait, isStream, streamStarted, false)
 }
 
+func (h *ConcurrencyHelper) waitForUserSlotQueued(c *gin.Context, userID int64, maxConcurrency int, maxWait int, isStream bool, streamStarted *bool) (func(), error) {
+	parentCtx := c.Request.Context()
+	ctx, cancel := context.WithTimeout(parentCtx, maxConcurrencyWait)
+	defer cancel()
+	needPing := isStream && h.pingFormat != "" && h.pingInterval > 0
+	needQueueEvent := isStream && h.queueEventWriter != nil
+
+	var flusher http.Flusher
+	if needPing {
+		var ok bool
+		flusher, ok = c.Writer.(http.Flusher)
+		if !ok {
+			return nil, fmt.Errorf("streaming not supported")
+		}
+	}
+
+	var tickCh <-chan time.Time
+	if (needPing || needQueueEvent) && h.pingInterval > 0 {
+		ticker := time.NewTicker(h.pingInterval)
+		defer ticker.Stop()
+		tickCh = ticker.C
+	}
+
+	queueState := &queueEventState{}
+	h.writeUserQueueEvent(c, userID, isStream, streamStarted, queueState)
+
+	backoff := initialBackoff
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			if parentErr := parentCtx.Err(); parentErr != nil {
+				return nil, parentErr
+			}
+			return nil, &ConcurrencyError{SlotType: "user", IsTimeout: true}
+		case <-tickCh:
+			if needQueueEvent {
+				h.writeUserQueueEvent(c, userID, isStream, streamStarted, queueState)
+
+			}
+			if needPing {
+				if streamStarted != nil && !*streamStarted {
+					c.Header("Content-Type", "text/event-stream")
+					c.Header("Cache-Control", "no-cache")
+					c.Header("Connection", "keep-alive")
+					c.Header("X-Accel-Buffering", "no")
+					*streamStarted = true
+				}
+				if _, err := fmt.Fprint(c.Writer, string(h.pingFormat)); err != nil {
+					return nil, err
+				}
+				flusher.Flush()
+			}
+		case <-timer.C:
+			h.writeUserQueueEvent(c, userID, isStream, streamStarted, queueState)
+			releaseFunc, acquired, err := h.TryAcquireUserSlot(ctx, userID, maxConcurrency)
+			if err != nil {
+				return nil, err
+			}
+			if acquired {
+				return releaseFunc, nil
+			}
+			backoff = nextBackoff(backoff)
+			timer.Reset(backoff)
+		}
+	}
+}
+
+type queueEventState struct {
+	position    int
+	lastMessage string
+}
+
+func (h *ConcurrencyHelper) writeUserQueueEvent(c *gin.Context, userID int64, isStream bool, streamStarted *bool, state *queueEventState) bool {
+	if h == nil || h.queueEventWriter == nil || h.concurrencyService == nil || !isStream {
+		return false
+	}
+	queueLength, err := h.concurrencyService.GetUserWaitingCount(c.Request.Context(), userID)
+	if err != nil {
+		queueLength = 0
+	}
+	message, changed := nextQueueMessage(state, "请求", queueLength)
+	if !changed || !h.queueEventWriter(c, streamStarted, message) {
+		return false
+	}
+	if state != nil {
+		state.lastMessage = message
+	}
+	return true
+}
+
+func (h *ConcurrencyHelper) writeAccountQueueEvent(c *gin.Context, slotType string, accountID int64, isStream bool, streamStarted *bool, state *queueEventState) bool {
+	if h == nil || h.queueEventWriter == nil || h.concurrencyService == nil || !isStream {
+		return false
+	}
+	queueLength, err := h.concurrencyService.GetAccountWaitingCount(c.Request.Context(), accountID)
+	if err != nil {
+		queueLength = 0
+	}
+	subject := "账号"
+	if slotType == "proxy_ip" {
+		subject = "代理 IP"
+	}
+	message, changed := nextQueueMessage(state, subject, queueLength)
+	if !changed || !h.queueEventWriter(c, streamStarted, message) {
+		return false
+	}
+	if state != nil {
+		state.lastMessage = message
+	}
+	return true
+}
+
+func nextQueueMessage(state *queueEventState, subject string, queueLength int) (string, bool) {
+	var queuePosition *int
+	if state != nil {
+		queuePosition = &state.position
+	}
+	position := updateQueuePosition(queuePosition, queueLength)
+	message := openAIQueueMessage(subject, position, queueLength)
+	return message, state == nil || message != state.lastMessage
+}
+
+func updateQueuePosition(queuePosition *int, queueLength int) int {
+	if queueLength < 0 {
+		queueLength = 0
+	}
+	if queuePosition == nil {
+		return queueLength
+	}
+	if *queuePosition <= 0 || queueLength < *queuePosition {
+		*queuePosition = queueLength
+	}
+	return *queuePosition
+}
+
+func (h *ConcurrencyHelper) writeQueueClearEvent(c *gin.Context, isStream bool, streamStarted *bool) {
+	if h == nil || h.queueEventWriter == nil || !isStream {
+		return
+	}
+	h.queueEventWriter(c, streamStarted, "")
+}
+
 // waitForSlotWithPingTimeout waits for a concurrency slot with a custom timeout.
 func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType string, id int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool, tryImmediate bool) (func(), error) {
 	return h.waitForSlotWithPingTimeoutAfterAcquire(c, slotType, id, maxConcurrency, timeout, isStream, streamStarted, tryImmediate, nil, nil)
@@ -494,6 +707,7 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeoutAfterAcquire(
 
 	// Determine if ping is needed (streaming + ping format defined)
 	needPing := isStream && h.pingFormat != "" && h.pingInterval > 0
+	needAccountQueueEvent := (slotType == "account" || slotType == "proxy_ip") && isStream && h.queueEventWriter != nil
 
 	var flusher http.Flusher
 	if needPing {
@@ -510,6 +724,12 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeoutAfterAcquire(
 		pingTicker := time.NewTicker(h.pingInterval)
 		defer pingTicker.Stop()
 		pingCh = pingTicker.C
+	}
+
+	accountQueueState := &queueEventState{}
+	accountQueueEventWritten := false
+	if needAccountQueueEvent {
+		accountQueueEventWritten = h.writeAccountQueueEvent(c, slotType, id, isStream, streamStarted, accountQueueState) || accountQueueEventWritten
 	}
 
 	backoff := initialBackoff
@@ -544,9 +764,15 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeoutAfterAcquire(
 			flusher.Flush()
 
 		case <-timer.C:
+			if needAccountQueueEvent {
+				accountQueueEventWritten = h.writeAccountQueueEvent(c, slotType, id, isStream, streamStarted, accountQueueState) || accountQueueEventWritten
+			}
 			// Try to acquire slot
 			result, err := acquireSlot()
 			if err != nil {
+				if accountQueueEventWritten && service.IsAccountWaitPlanInvalid(err) {
+					h.writeQueueClearEvent(c, isStream, streamStarted)
+				}
 				return nil, err
 			}
 

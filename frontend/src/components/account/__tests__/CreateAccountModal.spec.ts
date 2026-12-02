@@ -210,6 +210,25 @@ async function submitApiKeyAccount(
   return wrapper
 }
 
+async function submitAntigravityUpstreamAccount(disableUpstreamBillingProbe = false) {
+  const wrapper = mountModal()
+  await selectButtonByText(wrapper, 'Antigravity')
+  await selectButtonByText(wrapper, 'admin.accounts.types.antigravityApikey')
+  await wrapper.get('form#create-account-form input[type="text"]').setValue('antigravity relay')
+  const baseInput = wrapper
+    .findAll('input')
+    .find((candidate) => candidate.attributes('placeholder') === 'https://cloudcode-pa.googleapis.com')
+  expect(baseInput).toBeDefined()
+  await baseInput?.setValue('https://relay.example')
+  await wrapper.get('form#create-account-form input[type="password"]').setValue('sk-upstream')
+  if (disableUpstreamBillingProbe) {
+    await wrapper.get('[data-testid="upstream-billing-auto-probe-antigravity"]').trigger('click')
+  }
+  await wrapper.get('form#create-account-form').trigger('submit.prevent')
+  await flushPromises()
+  return wrapper
+}
+
 async function openCodexImportStep(toggleClicks = 0) {
   const wrapper = mountModal()
   await selectButtonByText(wrapper, 'OpenAI')
@@ -597,10 +616,57 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     )
   })
 
+  it('accepts transport status 0 in OpenAI pool retry status codes', async () => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('OpenAI pool account')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key')
+    await wrapper.get('[data-testid="pool-mode-toggle"]').trigger('click')
+    await wrapper.get('[data-testid="pool-mode-retry-status-codes"]').setValue('0,401,700,-1,nope,0')
+
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(createAccountMock).toHaveBeenCalledTimes(1)
+    expect(createAccountMock.mock.calls[0]?.[0]?.credentials?.pool_mode).toBe(true)
+    expect(createAccountMock.mock.calls[0]?.[0]?.credentials?.pool_mode_retry_status_codes).toEqual([
+      0,
+      401,
+    ])
+  })
+
+  it('creates an explicit transport status 0 temporary-unschedulable rule', async () => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('OpenAI transport rule')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key')
+    await wrapper.get('[data-testid="temp-unsched-toggle"]').trigger('click')
+    await selectButtonByText(wrapper, 'admin.accounts.tempUnschedulable.presets.transportLabel')
+
+    expect(
+      (wrapper.get('[data-testid="temp-unsched-error-code-0"]').element as HTMLInputElement).value
+    ).toBe('0')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(createAccountMock).toHaveBeenCalledTimes(1)
+    expect(createAccountMock.mock.calls[0]?.[0]?.credentials?.temp_unschedulable_enabled).toBe(true)
+    expect(
+      createAccountMock.mock.calls[0]?.[0]?.credentials?.temp_unschedulable_rules?.[0]
+    ).toMatchObject({
+      error_code: 0,
+      duration_minutes: 10,
+      scope: 'model',
+    })
+  })
+
   it('enables upstream billing probes by default for new OpenAI API key accounts', async () => {
     await submitApiKeyAccount('openai')
 
     expect(createAccountMock.mock.calls[0]?.[0]?.upstream_billing_probe_enabled).toBe(true)
+    expect(probeUpstreamBillingMock).toHaveBeenCalledWith(42)
   })
 
   it('waits for the initial upstream billing probe before refreshing the account list', async () => {
@@ -1036,14 +1102,15 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
 
     expect(createAccountMock).toHaveBeenCalledTimes(1)
     expect(createAccountMock.mock.calls[0]?.[0]?.extra?.openai_long_context_billing_enabled).toBeUndefined()
-    // 上游倍率探测已放宽到全部 API-key 平台：非 OpenAI 平台与 OpenAI 一致，默认开启。
     expect(createAccountMock.mock.calls[0]?.[0]?.upstream_billing_probe_enabled).toBe(true)
+    expect(probeUpstreamBillingMock).toHaveBeenCalledWith(42)
   })
 
   it('sends an explicit disabled state when the non-OpenAI create toggle is turned off', async () => {
     await submitApiKeyAccount('anthropic', false, true)
 
     expect(createAccountMock.mock.calls[0]?.[0]?.upstream_billing_probe_enabled).toBe(false)
+    expect(probeUpstreamBillingMock).not.toHaveBeenCalled()
   })
 
   it('preserves Antigravity account options for every refresh token imported', async () => {
@@ -1072,29 +1139,23 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     wrapper.unmount()
   })
 
-  it('antigravity upstream 创建默认携带上游倍率探测开关', async () => {
-    // antigravity upstream 走独立创建 helper，
-    // 也必须与其余 API-key 平台一样默认开启探测并传递开关。
-    const wrapper = mountModal()
-    await selectButtonByText(wrapper, 'Antigravity')
-    await selectButtonByText(wrapper, 'admin.accounts.types.antigravityApikey')
-    await wrapper.get('form#create-account-form input[type="text"]').setValue('antigravity relay')
-    const baseInput = wrapper
-      .findAll('input')
-      .find((candidate) => candidate.attributes('placeholder') === 'https://cloudcode-pa.googleapis.com')
-    expect(baseInput).toBeDefined()
-    await baseInput?.setValue('https://relay.example')
-    await wrapper.get('form#create-account-form input[type="password"]').setValue('sk-upstream')
-    await wrapper.get('form#create-account-form').trigger('submit.prevent')
-    await flushPromises()
+  it('enables upstream billing probes by default for Antigravity upstream API key accounts', async () => {
+    await submitAntigravityUpstreamAccount()
 
     expect(createAccountMock).toHaveBeenCalledTimes(1)
     const payload = createAccountMock.mock.calls[0]?.[0]
     expect(payload?.platform).toBe('antigravity')
     expect(payload?.type).toBe('apikey')
     expect(payload?.upstream_billing_probe_enabled).toBe(true)
-    // 创建成功后前端立即发起一次首探（与其他 apikey 平台一致）。
     expect(probeUpstreamBillingMock).toHaveBeenCalledWith(42)
+  })
+
+  it('disables upstream billing probes for Antigravity upstream API key accounts', async () => {
+    await submitAntigravityUpstreamAccount(true)
+
+    expect(createAccountMock).toHaveBeenCalledTimes(1)
+    expect(createAccountMock.mock.calls[0]?.[0]?.upstream_billing_probe_enabled).toBe(false)
+    expect(probeUpstreamBillingMock).not.toHaveBeenCalled()
   })
 
   it('leaves Codex session import billing ownership to the backend', async () => {

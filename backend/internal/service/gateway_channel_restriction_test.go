@@ -287,6 +287,41 @@ func TestIsUpstreamModelRestrictedByChannel_Restricted(t *testing.T) {
 		"upstream model claude-sonnet-4-6 NOT in pricing → restricted")
 }
 
+func TestSelectAccountWithLoadAwareness_UpstreamRestrictionReturnsReadableGroupModelError(t *testing.T) {
+	t.Parallel()
+
+	groupID := int64(10)
+	ch := Channel{
+		ID:                 1,
+		Status:             StatusActive,
+		GroupIDs:           []int64{groupID},
+		RestrictModels:     true,
+		BillingModelSource: BillingModelSourceUpstream,
+		ModelPricing: []ChannelModelPricing{
+			{Platform: PlatformAnthropic, Models: []string{"claude-opus-4-6"}},
+		},
+	}
+	channelSvc := newTestChannelService(makeStandardRepo(ch, map[int64]string{groupID: PlatformAnthropic}))
+	accountRepo := &mockAccountRepoForPlatform{
+		accounts: []Account{
+			{ID: 1, Platform: PlatformAntigravity, Priority: 1, Status: StatusActive, Schedulable: true, Extra: map[string]any{"mixed_scheduling": true}},
+		},
+		accountsByID: map[int64]*Account{},
+	}
+	for i := range accountRepo.accounts {
+		accountRepo.accountsByID[accountRepo.accounts[i].ID] = &accountRepo.accounts[i]
+	}
+	groupRepo := &mockGroupRepoForGateway{groups: map[int64]*Group{
+		groupID: {ID: groupID, Name: "restricted", Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true},
+	}}
+	svc := &GatewayService{accountRepo: accountRepo, groupRepo: groupRepo, channelService: channelSvc, cfg: testConfig()}
+
+	result, err := svc.SelectAccountWithLoadAwareness(context.Background(), &groupID, "", "claude-sonnet-4-6", nil, "", 0)
+	require.ErrorIs(t, err, ErrNoAvailableAccounts)
+	require.Nil(t, result)
+	require.Contains(t, err.Error(), "当前分组 restricted(10) 不支持 claude-sonnet-4-6 模型")
+}
+
 func TestIsUpstreamModelRestrictedByChannel_Allowed(t *testing.T) {
 	t.Parallel()
 	ch := Channel{

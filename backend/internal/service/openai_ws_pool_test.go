@@ -290,6 +290,7 @@ func TestOpenAIWSConnPool_AcquireQueueWaitMetrics(t *testing.T) {
 	accountID := int64(99)
 	account := &Account{ID: accountID, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
 	conn := newOpenAIWSConn("busy", accountID, &openAIWSFakeConn{}, nil)
+	conn.wsURL = "wss://example.com/v1/responses"
 	require.True(t, conn.tryAcquire()) // 占用连接，触发后续排队
 
 	ap := pool.ensureAccountPoolLocked(accountID)
@@ -1486,6 +1487,12 @@ func TestOpenAIWSConnLease_PingWithTimeout(t *testing.T) {
 	lease := &openAIWSConnLease{conn: conn}
 	require.NoError(t, lease.PingWithTimeout(50*time.Millisecond))
 
+	deadlineConn := newOpenAIWSConn("ping_deadline", 1, &openAIWSDeadlinePingConn{}, nil)
+	deadlineErr := (&openAIWSConnLease{conn: deadlineConn}).PingWithTimeout(50 * time.Millisecond)
+	require.ErrorIs(t, deadlineErr, context.DeadlineExceeded)
+	require.ErrorIs(t, deadlineErr, errOpenAIWSPreflightPingTimeout)
+	require.True(t, IsOpenAIWSTransportFailure(deadlineErr))
+
 	var nilLease *openAIWSConnLease
 	err := nilLease.PingWithTimeout(50 * time.Millisecond)
 	require.ErrorIs(t, err, errOpenAIWSConnClosed)
@@ -2456,6 +2463,14 @@ func (d *openAIWSAlwaysFailDialer) DialCount() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.dialCount
+}
+
+type openAIWSDeadlinePingConn struct {
+	openAIWSFakeConn
+}
+
+func (c *openAIWSDeadlinePingConn) Ping(context.Context) error {
+	return context.DeadlineExceeded
 }
 
 type openAIWSFakeConn struct {

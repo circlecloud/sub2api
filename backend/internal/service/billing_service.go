@@ -84,13 +84,20 @@ type BillingCache interface {
 	GetUserPlatformQuotaCache(ctx context.Context, userID int64, platform string) (*UserPlatformQuotaCacheEntry, bool, error)
 	SetUserPlatformQuotaCache(ctx context.Context, userID int64, platform string, entry *UserPlatformQuotaCacheEntry, ttl time.Duration) error
 	DeleteUserPlatformQuotaCache(ctx context.Context, userID int64, platform string) error
-	// IncrUserPlatformQuotaUsageCache 在缓存命中时累加用量；缓存未命中（key 不存在）静默返回 nil。
-	// markDirty=true 时将该 key 的 member 写入 Redis 脏集，供 flusher 批量回写 DB。
-	IncrUserPlatformQuotaUsageCache(ctx context.Context, userID int64, platform string, cost float64, ttl time.Duration, markDirty bool) error
+	IncrUserPlatformQuotaUsageCache(ctx context.Context, userID int64, platform string, cost float64, ttl time.Duration) error
 
 	// 脏集读写，供 flusher 使用。
 	PopDirtyUserPlatformQuotaKeys(ctx context.Context, n int) ([]UserPlatformQuotaKey, error)
 	ReaddDirtyUserPlatformQuotaKeys(ctx context.Context, keys []UserPlatformQuotaKey) error
+}
+
+type BillingCacheDirtyUserPlatformQuotaIncrementer interface {
+	// IncrUserPlatformQuotaUsageCacheDirty 在缓存命中时累加用量；缓存未命中（key 不存在）静默返回 nil。
+	// markDirty=true 时将该 key 的 member 写入 Redis 脏集，供 flusher 批量回写 DB。
+	IncrUserPlatformQuotaUsageCacheDirty(ctx context.Context, userID int64, platform string, cost float64, ttl time.Duration, markDirty bool) error
+}
+
+type BillingCacheBatchUserPlatformQuotaReader interface {
 	BatchGetUserPlatformQuotaCache(ctx context.Context, keys []UserPlatformQuotaKey) ([]*UserPlatformQuotaCacheEntry, error)
 }
 
@@ -348,6 +355,32 @@ func NewBillingService(cfg *config.Config, pricingService *PricingService) *Bill
 // initFallbackPricing 初始化硬编码回退价格（当动态价格不可用时使用）
 // 价格单位：USD per token（与LiteLLM格式一致）
 func (s *BillingService) initFallbackPricing() {
+	// Share the dedicated local cards with PricingService, including tier and cache rates.
+	for model, pricing := range map[string]*LiteLLMModelPricing{
+		"gpt-6-sol":       openAIGPT6SolFallbackPricing,
+		"gpt-6-luna":      openAIGPT6LunaFallbackPricing,
+		"claude-opus-5-5": claudeOpus55FallbackPricing,
+	} {
+		price5m := pricing.CacheCreationInputTokenCost
+		price1h := pricing.CacheCreationInputTokenCostAbove1hr
+		s.fallbackPrices[model] = &ModelPricing{
+			InputPricePerToken:                 pricing.InputCostPerToken,
+			InputPricePerTokenPriority:         pricing.InputCostPerTokenPriority,
+			OutputPricePerToken:                pricing.OutputCostPerToken,
+			OutputPricePerTokenPriority:        pricing.OutputCostPerTokenPriority,
+			CacheCreationPricePerToken:         price5m,
+			CacheCreationPriceExplicit:         openai.IsGPT6SolOrLunaModelSpelling(model),
+			CacheCreationPricePerTokenPriority: pricing.CacheCreationInputTokenCostPriority,
+			CacheReadPricePerToken:             pricing.CacheReadInputTokenCost,
+			CacheReadPricePerTokenPriority:     pricing.CacheReadInputTokenCostPriority,
+			CacheCreation5mPrice:               price5m,
+			CacheCreation1hPrice:               price1h,
+			SupportsCacheBreakdown:             price1h > 0 && price1h > price5m,
+			LongContextInputThreshold:          pricing.LongContextInputTokenThreshold,
+			LongContextInputMultiplier:         pricing.LongContextInputCostMultiplier,
+			LongContextOutputMultiplier:        pricing.LongContextOutputCostMultiplier,
+		}
+	}
 	// Claude 4.5 Opus
 	s.fallbackPrices["claude-opus-4.5"] = &ModelPricing{
 		InputPricePerToken:         5e-6,    // $5 per MTok
@@ -413,15 +446,6 @@ func (s *BillingService) initFallbackPricing() {
 	s.fallbackPrices["claude-opus-4.8"] = pricingWithPriorityMultiplier(s.fallbackPrices["claude-opus-4.7"], 2)
 	s.fallbackPrices["claude-opus-5"] = pricingWithPriorityMultiplier(s.fallbackPrices["claude-opus-4.8"], 2)
 
-	s.fallbackPrices["claude-opus-5-5"] = &ModelPricing{
-		InputPricePerToken:         4e-6,
-		OutputPricePerToken:        20e-6,
-		CacheCreationPricePerToken: 5e-6,
-		CacheReadPricePerToken:     0.2e-6,
-		CacheCreation5mPrice:       5e-6,
-		CacheCreation1hPrice:       8e-6,
-		SupportsCacheBreakdown:     true,
-	}
 	s.fallbackPrices["claude-sonnet-5-5"] = &ModelPricing{
 		InputPricePerToken:         2e-6,
 		OutputPricePerToken:        10e-6,
@@ -623,7 +647,7 @@ func (s *BillingService) initFallbackPricing() {
 		LongContextInputMultiplier:         2,
 		LongContextOutputMultiplier:        1.5,
 	}
-	// GPT-6 Sol/Luna official rates, 2026-09-22.
+	// GPT-6.2 Astra fallback pricing.
 	s.fallbackPrices["gpt-6.2-astra"] = &ModelPricing{
 		InputPricePerToken:                 8e-6,
 		InputPricePerTokenPriority:         16e-6,
@@ -638,6 +662,7 @@ func (s *BillingService) initFallbackPricing() {
 		LongContextInputMultiplier:         2,
 		LongContextOutputMultiplier:        1.5,
 	}
+	// GPT-6.1 Sol fallback pricing.
 	s.fallbackPrices["gpt-6.1-sol"] = &ModelPricing{
 		InputPricePerToken:                 2e-6,
 		InputPricePerTokenPriority:         4e-6,
@@ -655,34 +680,6 @@ func (s *BillingService) initFallbackPricing() {
 	// GPT-6.2 Sol shares the static token rates of 6.1 Sol. Request-specific
 	// tier policies are applied to a copy after resolving the model.
 	s.fallbackPrices["gpt-6.2-sol"] = s.fallbackPrices["gpt-6.1-sol"]
-	s.fallbackPrices["gpt-6-sol"] = &ModelPricing{
-		InputPricePerToken:                 2e-6,
-		InputPricePerTokenPriority:         4e-6,
-		OutputPricePerToken:                10e-6,
-		OutputPricePerTokenPriority:        20e-6,
-		CacheCreationPricePerToken:         2.5e-6,
-		CacheCreationPricePerTokenPriority: 5e-6,
-		CacheReadPricePerToken:             0.2e-6,
-		CacheReadPricePerTokenPriority:     0.4e-6,
-		CacheCreationPriceExplicit:         true,
-		LongContextInputThreshold:          272_000,
-		LongContextInputMultiplier:         2,
-		LongContextOutputMultiplier:        1.5,
-	}
-	s.fallbackPrices["gpt-6-luna"] = &ModelPricing{
-		InputPricePerToken:                 0.1e-6,
-		InputPricePerTokenPriority:         0.2e-6,
-		OutputPricePerToken:                0.5e-6,
-		OutputPricePerTokenPriority:        1e-6,
-		CacheCreationPricePerToken:         0.125e-6,
-		CacheCreationPricePerTokenPriority: 0.25e-6,
-		CacheReadPricePerToken:             0.01e-6,
-		CacheReadPricePerTokenPriority:     0.02e-6,
-		CacheCreationPriceExplicit:         true,
-		LongContextInputThreshold:          272_000,
-		LongContextInputMultiplier:         2,
-		LongContextOutputMultiplier:        1.5,
-	}
 	// OpenAI GPT-5.6 官方价格（USD/token）。缓存写入为输入价的 1.25 倍。
 	s.fallbackPrices["gpt-5.6-sol"] = &ModelPricing{
 		InputPricePerToken:                 5e-6,
@@ -1845,6 +1842,7 @@ func (s *BillingService) computeTokenBreakdown(
 	cacheCreationPrice := pricing.CacheCreationPricePerToken
 	cacheCreationPricing := pricing
 	cacheCreationMultiplier := 1.0
+	anthropicCacheCreationMultiplier := 1.0
 	tierMultiplier := 1.0
 
 	if usePriorityServiceTierPricing(serviceTier, pricing) {
@@ -1859,6 +1857,11 @@ func (s *BillingService) computeTokenBreakdown(
 		}
 		if pricing.CacheCreationPricePerTokenPriority > 0 {
 			cacheCreationPrice = pricing.CacheCreationPricePerTokenPriority
+			// Anthropic 5m/1h catalog prices need the selected cache-write tier ratio.
+			// OpenAI TTL prices are already tier-adjusted and must not consume it.
+			if pricing.SupportsCacheBreakdown && (pricing.CacheCreation5mPrice > 0 || pricing.CacheCreation1hPrice > 0) && pricing.CacheCreationPricePerToken > 0 {
+				anthropicCacheCreationMultiplier = cacheCreationPrice / pricing.CacheCreationPricePerToken
+			}
 		}
 		if pricing.CacheCreation12hPricePerToken != nil {
 			// Free short writes and free ordinary input have no usable catalog ratio.
@@ -1892,7 +1895,7 @@ func (s *BillingService) computeTokenBreakdown(
 		// 缓存创建（cache_write）也是输入侧操作，三档价格（标准 / 5m / 1h）
 		// 都通过 computeCacheCreationCost 直接读取 pricing.*，不会经过这里
 		// 的倍率修改，因此显式向下传一个倍率，避免长上下文场景下被漏乘。
-		cacheCreationMultiplier = longCtxInputMultiplier
+		cacheCreationMultiplier *= longCtxInputMultiplier
 	}
 
 	bd := &CostBreakdown{}
@@ -1934,7 +1937,7 @@ func (s *BillingService) computeTokenBreakdown(
 	}
 
 	// 缓存创建费用
-	bd.CacheCreationCost = s.computeCacheCreationCost(cacheCreationPricing, tokens, cacheCreationPrice, cacheCreationMultiplier)
+	bd.CacheCreationCost = s.computeCacheCreationCost(cacheCreationPricing, tokens, cacheCreationPrice, cacheCreationMultiplier, anthropicCacheCreationMultiplier)
 
 	bd.CacheReadCost = float64(tokens.CacheReadTokens) * cacheReadPrice
 	if imageCached := min(max(tokens.ImageCacheReadTokens, 0), max(tokens.CacheReadTokens, 0)); imageCached > 0 && pricing.ImageCacheReadPricePerToken > 0 {
@@ -1959,12 +1962,13 @@ func (s *BillingService) computeTokenBreakdown(
 }
 
 // computeCacheCreationCost handles OpenAI 30m/12h, Anthropic 5m/1h, or aggregate writes.
-// multiplier 用于长上下文等场景下的整体价格缩放（普通调用传 1.0 即可）。
-func (s *BillingService) computeCacheCreationCost(pricing *ModelPricing, tokens UsageTokens, price, multiplier float64) float64 {
+// multiplier 缩放所有分档的长上下文价格；anthropicMultiplier 只缩放 5m/1h 目录分档。
+func (s *BillingService) computeCacheCreationCost(pricing *ModelPricing, tokens UsageTokens, price, multiplier, anthropicMultiplier float64) float64 {
 	if cost, ok := openAICacheCreationTTLCost(tokens, price, pricing.CacheCreation12hPricePerToken); ok {
 		return cost * multiplier
 	}
 	if pricing.SupportsCacheBreakdown && (pricing.CacheCreation5mPrice > 0 || pricing.CacheCreation1hPrice > 0) {
+		multiplier *= anthropicMultiplier
 		cacheCreation5mTokens, cacheCreation1hTokens := allocateCacheCreationBillingTokens(tokens)
 		return float64(cacheCreation5mTokens)*pricing.CacheCreation5mPrice*multiplier +
 			float64(cacheCreation1hTokens)*pricing.CacheCreation1hPrice*multiplier

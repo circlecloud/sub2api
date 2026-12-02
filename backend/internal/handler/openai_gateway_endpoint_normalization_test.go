@@ -54,3 +54,43 @@ func TestOpenAIUpstreamEndpoint_ViaGetUpstreamEndpoint(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAIUpstreamEndpoint_UsesCanonicalActualEndpoint(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	tests := []struct {
+		name           string
+		actualEndpoint string
+		forwardResult  *service.OpenAIForwardResult
+		want           string
+	}{
+		{
+			name:           "actual endpoint overrides derived responses endpoint",
+			actualEndpoint: "  " + EndpointChatCompletions + "  ",
+			want:           EndpointChatCompletions,
+		},
+		{
+			name:           "forward result overrides stale actual endpoint",
+			actualEndpoint: EndpointResponses,
+			forwardResult: &service.OpenAIForwardResult{
+				UpstreamEndpoint: "  " + EndpointChatCompletions + "  ",
+			},
+			want: EndpointChatCompletions,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			service.SetActualOpenAIUpstreamEndpoint(c, tt.actualEndpoint)
+
+			account := &service.Account{
+				Platform: service.PlatformOpenAI,
+				Type:     service.AccountTypeOAuth,
+			}
+			require.Equal(t, tt.want, resolveOpenAIUpstreamEndpoint(c, account, tt.forwardResult))
+		})
+	}
+}

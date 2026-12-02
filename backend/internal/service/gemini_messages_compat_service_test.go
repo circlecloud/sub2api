@@ -19,15 +19,17 @@ import (
 )
 
 type geminiCompatHTTPUpstreamStub struct {
-	response *http.Response
-	err      error
-	calls    int
-	lastReq  *http.Request
+	response     *http.Response
+	err          error
+	calls        int
+	lastReq      *http.Request
+	lastProxyURL string
 }
 
 func (s *geminiCompatHTTPUpstreamStub) Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
 	s.calls++
 	s.lastReq = req
+	s.lastProxyURL = proxyURL
 	if s.err != nil {
 		return nil, s.err
 	}
@@ -1177,6 +1179,7 @@ func TestExtractGeminiUsage(t *testing.T) {
 			wantUsage: &ClaudeUsage{
 				InputTokens:          100,
 				OutputTokens:         70,
+				ThinkingTokens:       50,
 				CacheReadInputTokens: 0,
 			},
 		},
@@ -1187,6 +1190,7 @@ func TestExtractGeminiUsage(t *testing.T) {
 			wantUsage: &ClaudeUsage{
 				InputTokens:          70,
 				OutputTokens:         70,
+				ThinkingTokens:       50,
 				CacheReadInputTokens: 30,
 			},
 		},
@@ -1245,6 +1249,17 @@ func TestExtractGeminiUsage(t *testing.T) {
 				CacheReadInputTokens: 0,
 			},
 		},
+		{
+			name:    "cached 大于 prompt 且负 thoughts 不产生负 token",
+			input:   `{"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":-3,"cachedContentTokenCount":20,"thoughtsTokenCount":-5}}`,
+			wantNil: false,
+			wantUsage: &ClaudeUsage{
+				InputTokens:          0,
+				OutputTokens:         0,
+				ThinkingTokens:       0,
+				CacheReadInputTokens: 20,
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -1264,6 +1279,9 @@ func TestExtractGeminiUsage(t *testing.T) {
 			}
 			if got.OutputTokens != tt.wantUsage.OutputTokens {
 				t.Errorf("OutputTokens: 期望 %d，实际 %d", tt.wantUsage.OutputTokens, got.OutputTokens)
+			}
+			if got.ThinkingTokens != tt.wantUsage.ThinkingTokens {
+				t.Errorf("ThinkingTokens: 期望 %d，实际 %d", tt.wantUsage.ThinkingTokens, got.ThinkingTokens)
 			}
 			if got.CacheReadInputTokens != tt.wantUsage.CacheReadInputTokens {
 				t.Errorf("CacheReadInputTokens: 期望 %d，实际 %d", tt.wantUsage.CacheReadInputTokens, got.CacheReadInputTokens)

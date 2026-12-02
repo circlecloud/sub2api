@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -68,6 +69,128 @@ func TestClassifyOpenAIWSAcquireError(t *testing.T) {
 	})
 }
 
+func TestIsOpenAIWSTransportFailure(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "upstream tcp dial failure",
+			err:  &openAIWSDialError{StatusCode: 0, Err: errors.New("dial tcp 10.0.0.1:443: connect: connection refused")},
+			want: true,
+		},
+		{
+			name: "upstream read failure",
+			err:  wrapOpenAIWSIngressTurnError("read_upstream", errors.New("read tcp: connection reset by peer"), false),
+			want: true,
+		},
+		{
+			name: "wrapped client close transport failure",
+			err:  NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "upstream websocket connect timeout", errors.New("dial tcp 10.0.0.1:443: connect: connection refused")),
+			want: true,
+		},
+		{
+			name: "wrapped upstream connect deadline",
+			err:  NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "upstream websocket connect timeout", context.DeadlineExceeded),
+			want: true,
+		},
+		{
+			name: "wrapped upstream read deadline",
+			err:  NewOpenAIWSClientCloseError(coderws.StatusGoingAway, "upstream websocket read timeout; please reconnect", context.DeadlineExceeded),
+			want: true,
+		},
+		{
+			name: "dial deadline",
+			err:  &openAIWSDialError{StatusCode: 0, Err: context.DeadlineExceeded},
+			want: true,
+		},
+		{
+			name: "preflight ping deadline",
+			err:  errors.Join(errOpenAIWSPreflightPingTimeout, context.DeadlineExceeded),
+			want: true,
+		},
+		{
+			name: "preflight ping timeout wrapped in client close",
+			err: NewOpenAIWSClientCloseError(
+				coderws.StatusPolicyViolation,
+				"upstream continuation connection is unavailable; please restart the conversation",
+				errors.Join(errOpenAIWSPreflightPingTimeout, context.DeadlineExceeded),
+			),
+			want: true,
+		},
+		{
+			name: "proxy pool failover marker",
+			err:  &UpstreamFailoverError{ProxyPoolTransportFailure: true},
+			want: true,
+		},
+		{
+			name: "invalid client input",
+			err:  NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", errors.New("invalid json")),
+			want: false,
+		},
+		{
+			name: "strategy policy failure",
+			err:  NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "model switch requires reconnect", errors.New("unsupported model switch")),
+			want: false,
+		},
+		{
+			name: "client idle timeout",
+			err:  wrapOpenAIWSIngressTurnError("idle_timeout", NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "client websocket idle timeout", context.DeadlineExceeded), false),
+			want: false,
+		},
+		{
+			name: "plain acquire deadline",
+			err:  context.DeadlineExceeded,
+			want: false,
+		},
+		{
+			name: "acquire busy deadline close",
+			err:  NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "upstream websocket is busy, please retry later", context.DeadlineExceeded),
+			want: false,
+		},
+		{
+			name: "handshake 400",
+			err:  &openAIWSDialError{StatusCode: http.StatusBadRequest, Err: errors.New("bad handshake")},
+			want: false,
+		},
+		{
+			name: "handshake 401",
+			err:  &openAIWSDialError{StatusCode: http.StatusUnauthorized, Err: errors.New("bad handshake")},
+			want: false,
+		},
+		{
+			name: "handshake 403",
+			err:  &openAIWSDialError{StatusCode: http.StatusForbidden, Err: errors.New("bad handshake")},
+			want: false,
+		},
+		{
+			name: "lease lost",
+			err:  NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "websocket ingress capacity lease lost; please reconnect", ErrOpenAIWSIngressLeaseLost),
+			want: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, IsOpenAIWSTransportFailure(tt.err))
+		})
+	}
+}
+
+func TestOpenAIWSResponseBody(t *testing.T) {
+	failoverBody := []byte(`{"error":{"message":"failover body"}}`)
+	got := OpenAIWSResponseBody(fmt.Errorf("outer: %w", &UpstreamFailoverError{ResponseBody: failoverBody}))
+	require.Equal(t, failoverBody, got)
+	got[0] = 'x'
+	require.Equal(t, byte('{'), failoverBody[0], "diagnostic accessor must return an isolated copy")
+
+	dialBody := []byte(`{"error":{"message":"handshake rejected"}}`)
+	dialErr := &openAIWSDialError{StatusCode: http.StatusForbidden, ResponseBody: dialBody, Err: errors.New("bad handshake")}
+	wrappedClose := NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "upstream websocket authentication failed", dialErr)
+	require.Equal(t, dialBody, OpenAIWSResponseBody(wrappedClose))
+	require.Nil(t, OpenAIWSResponseBody(errors.New("no response body")))
+}
+
 func TestClassifyOpenAIWSDialError(t *testing.T) {
 	t.Run("handshake_not_finished", func(t *testing.T) {
 		err := &openAIWSDialError{
@@ -117,6 +240,10 @@ func TestClassifyOpenAIWSErrorEvent(t *testing.T) {
 	reason, recoverable = classifyOpenAIWSErrorEvent([]byte(`{"type":"error","error":{"code":"previous_response_not_found","message":"not found"}}`))
 	require.Equal(t, "previous_response_not_found", reason)
 	require.True(t, recoverable)
+
+	reason, recoverable = classifyOpenAIWSErrorEvent([]byte(`{"type":"error","error":{"type":"billing_hard_limit_reached","code":"payment_required","message":"billing hard limit reached"}}`))
+	require.Equal(t, "billing_limited", reason)
+	require.True(t, recoverable)
 }
 
 func TestClassifyOpenAIWSReconnectReason(t *testing.T) {
@@ -132,6 +259,7 @@ func TestClassifyOpenAIWSReconnectReason(t *testing.T) {
 func TestOpenAIWSErrorHTTPStatus(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, openAIWSErrorHTTPStatus([]byte(`{"type":"error","error":{"type":"invalid_request_error","code":"invalid_request","message":"invalid input"}}`)))
 	require.Equal(t, http.StatusUnauthorized, openAIWSErrorHTTPStatus([]byte(`{"type":"error","error":{"type":"authentication_error","code":"invalid_api_key","message":"auth failed"}}`)))
+	require.Equal(t, http.StatusPaymentRequired, openAIWSErrorHTTPStatus([]byte(`{"type":"error","error":{"type":"billing_hard_limit_reached","code":"payment_required","message":"billing hard limit reached"}}`)))
 	require.Equal(t, http.StatusForbidden, openAIWSErrorHTTPStatus([]byte(`{"type":"error","error":{"type":"permission_error","code":"forbidden","message":"forbidden"}}`)))
 	require.Equal(t, http.StatusTooManyRequests, openAIWSErrorHTTPStatus([]byte(`{"type":"error","error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"rate limited"}}`)))
 	require.Equal(t, http.StatusBadGateway, openAIWSErrorHTTPStatus([]byte(`{"type":"error","error":{"type":"server_error","code":"server_error","message":"server"}}`)))

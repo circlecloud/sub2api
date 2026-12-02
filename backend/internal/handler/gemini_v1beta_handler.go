@@ -866,12 +866,12 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	// For Gemini native API, do not send Claude-style ping frames.
 	geminiConcurrency := NewConcurrencyHelper(h.concurrencyHelper.concurrencyService, SSEPingFormatNone, 0)
 
-	// 1) user concurrency slot
+	// 1) user concurrency slot；Gemini 不发送 OpenAI queueEvent，但仍使用用户等待队列。
 	streamStarted := false
 	if h.errorPassthroughService != nil {
 		service.BindErrorPassthroughService(c, h.errorPassthroughService)
 	}
-	userReleaseFunc, err := geminiConcurrency.AcquireUserSlotWithWait(c, authSubject.UserID, authSubject.Concurrency, stream, &streamStarted)
+	userReleaseFunc, err := geminiConcurrency.AcquireGenerationUserSlotWithQueue(c, authSubject.UserID, authSubject.Concurrency, stream, &streamStarted)
 	if err != nil {
 		reqLog.Warn("gemini.user_slot_acquire_failed", zap.Error(err))
 		googleConcurrencyError(c, err, "user")
@@ -916,7 +916,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(modelName, body))
 	if err != nil {
 		reqLog.Info("gemini.inflight_reservation_rejected", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
+		status, code, message, retryAfter := billingErrorDetails(c.Request, err)
 		if retryAfter > 0 {
 			c.Header("Retry-After", strconv.Itoa(retryAfter))
 		}
@@ -1097,9 +1097,10 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				if p := effectiveAPIKeyPlatform(c, apiKey); p == service.PlatformAntigravity {
 					diagPlatform = service.PlatformAntigravity
 				}
-				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, modelName, modelName, diagPlatform)
-				if !cls.ModelNotFound {
-					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
+				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, modelName, reqModel, diagPlatform)
+				if cls.ModelNotFound {
+					googleError(c, cls.Status, cls.Message)
+					return
 				}
 				markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 				if clientMessage := accountSelectionClientMessage(err); clientMessage != "No available accounts" {
@@ -1180,7 +1181,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 					zap.Int64("account_id", account.ID),
 					zap.Int("max_waiting", selection.WaitPlan.MaxWaiting),
 				)
-				googleError(c, http.StatusTooManyRequests, "Too many pending requests, please retry later")
+				googleErrorWithReason(c, http.StatusTooManyRequests, "Too many pending requests, please retry later", waitQueueFullReason(waitScope))
 				return
 			}
 			if err == nil && canWait {
@@ -1243,6 +1244,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		accountReleaseFunc = wrapReleaseOnDone(c.Request.Context(), accountReleaseFunc)
 
 		// 5) forward (根据平台分流)
+		writerSizeBeforeForward := c.Writer.Size()
 		var result *service.ForwardResult
 		requestCtx := c.Request.Context()
 		if fs.SwitchCount > 0 {
@@ -1509,7 +1511,19 @@ func googleErrorWithMetadata(c *gin.Context, status int, message, reason string,
 // 沿用 concurrencyErrorResponse 的统一映射（客户端断开为 499）。
 func googleConcurrencyError(c *gin.Context, err error, slotType string) {
 	status, errType, code, message := concurrencyErrorResponse(err, slotType)
-	googleErrorWithType(c, status, errType, code, message)
+	service.SetOpsLocalErrorType(c, errType, code)
+	reason := concurrencyFailureReason(err, slotType)
+	var queueErr *WaitQueueFullError
+	if errors.As(err, &queueErr) {
+		reason = waitQueueFullReason(queueErr.Scope)
+	}
+	if c.Writer.Written() {
+		service.MarkOpsStreamError(c, errType, message, status)
+		c.SSEvent("error", gin.H{"error": gin.H{"code": status, "message": message, "status": googleapi.HTTPStatusToGoogleStatus(status), "reason": reason}})
+		c.Writer.Flush()
+		return
+	}
+	googleErrorWithReason(c, status, message, reason)
 }
 
 func writeUpstreamResponse(c *gin.Context, res *service.UpstreamHTTPResult) {

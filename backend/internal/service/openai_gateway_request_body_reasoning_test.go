@@ -376,7 +376,9 @@ func TestFilterOpenAIResponsesNoneReasoningEffortForAccount_APIKeyAutomaticPasst
 	got, err := filterOpenAIResponsesNoneReasoningEffortForAccount(account, body)
 
 	require.NoError(t, err)
-	require.JSONEq(t, string(body), string(got))
+	require.False(t, gjson.GetBytes(got, "reasoning.effort").Exists())
+	require.False(t, gjson.GetBytes(got, "reasoning").Exists())
+	require.JSONEq(t, `{"model":"qwen3.8-27b","input":"hi","max_output_tokens":20,"presence_penalty":1.5}`, string(got))
 }
 
 // Lite 工具迁移到 input[].additional_tools 后，仍应按有工具请求处理。

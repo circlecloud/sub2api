@@ -71,14 +71,30 @@ func TestOpsErrorLoggerMiddleware_GoogleServerErrorsNotTypedByStatus(t *testing.
 }
 
 func TestOpsErrorLoggerMiddleware_GoogleBillingErrorMatchesClaudeFormat(t *testing.T) {
-	entry := recordGoogleFormatOpsError(t, func(c *gin.Context) {
-		status, code, message, _ := billingErrorDetails(service.ErrInsufficientBalance)
-		googleErrorWithType(c, status, code, "", message)
-	})
-	require.Equal(t, "billing_error", entry.ErrorType)
-	require.Equal(t, "request", entry.ErrorPhase)
-	require.Equal(t, "client", entry.ErrorOwner)
-	require.True(t, entry.IsBusinessLimited)
+	for _, language := range []string{"zh-CN", "en"} {
+		t.Run(language, func(t *testing.T) {
+			entry := recordGoogleFormatOpsError(t, func(c *gin.Context) {
+				c.Request.Header.Set("Accept-Language", language)
+				writeGeminiCachedContentBillingError(c, service.ErrInsufficientBalance)
+			})
+			claudeEntry := recordGoogleFormatOpsError(t, func(c *gin.Context) {
+				c.Request.Header.Set("Accept-Language", language)
+				status, code, message, reason, metadata, _ := billingErrorDetailsWithMetadata(c.Request, service.ErrInsufficientBalance)
+				(&GatewayHandler{}).handleStreamingAwareErrorWithMetadata(c, status, code, message, reason, metadata, false)
+			})
+			require.Equal(t, "billing_error", entry.ErrorType)
+			require.Equal(t, "request", entry.ErrorPhase)
+			require.Equal(t, "client", entry.ErrorOwner)
+			require.True(t, entry.IsBusinessLimited)
+			require.Equal(t, http.StatusForbidden, entry.StatusCode)
+			require.Equal(t, claudeEntry.ErrorType, entry.ErrorType)
+			require.Equal(t, claudeEntry.ErrorPhase, entry.ErrorPhase)
+			require.Equal(t, claudeEntry.ErrorOwner, entry.ErrorOwner)
+			require.Equal(t, claudeEntry.ErrorSource, entry.ErrorSource)
+			require.Equal(t, claudeEntry.ErrorMessage, entry.ErrorMessage)
+			require.Equal(t, claudeEntry.IsBusinessLimited, entry.IsBusinessLimited)
+		})
+	}
 }
 
 func TestOpsErrorLoggerMiddleware_GoogleConcurrencyErrorClassifiedAsRequest(t *testing.T) {

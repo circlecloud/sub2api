@@ -1002,6 +1002,65 @@ describe('EditAccountModal', () => {
     })
   })
 
+  it('loads and preserves transport status 0 in OpenAI pool retry status codes', async () => {
+    const account = buildAccount()
+    account.credentials = {
+      ...account.credentials,
+      pool_mode: true,
+      pool_mode_retry_status_codes: [0, 429]
+    }
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+    const retryStatusCodes = wrapper.get('[data-testid="pool-mode-retry-status-codes"]')
+    expect((retryStatusCodes.element as HTMLInputElement).value).toBe('0, 429')
+
+    await retryStatusCodes.setValue('0, 403, 999, -1, 0')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.pool_mode).toBe(true)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.pool_mode_retry_status_codes).toEqual([
+      0,
+      403
+    ])
+  })
+
+  it('loads and preserves an explicit transport status 0 temporary-unschedulable rule', async () => {
+    const account = buildAccount()
+    account.credentials = {
+      ...account.credentials,
+      temp_unschedulable_enabled: true,
+      temp_unschedulable_rules: [
+        {
+          error_code: 0,
+          keywords: ['timeout', 'connection'],
+          duration_minutes: 10,
+          description: 'transport failure'
+        }
+      ]
+    }
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+    expect((wrapper.get('[data-testid="temp-unsched-error-code-0"]').element as HTMLInputElement).value).toBe('0')
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.temp_unschedulable_enabled).toBe(true)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.temp_unschedulable_rules?.[0]).toMatchObject({
+      error_code: 0,
+      duration_minutes: 10,
+    })
+  })
+
   it('preserves model mappings when editing the whitelist', async () => {
     const account = buildAccount()
     account.credentials.model_mapping = {

@@ -185,8 +185,9 @@ const (
 
 // Admin adjustment type constants
 const (
-	AdjustmentTypeAdminBalance     = domain.AdjustmentTypeAdminBalance     // 管理员调整余额
-	AdjustmentTypeAdminConcurrency = domain.AdjustmentTypeAdminConcurrency // 管理员调整并发数
+	AdjustmentTypeAdminBalance      = domain.AdjustmentTypeAdminBalance     // 管理员调整余额
+	AdjustmentTypeAdminConcurrency  = domain.AdjustmentTypeAdminConcurrency // 管理员调整并发数
+	AdjustmentTypeSystemConcurrency = "system_concurrency"                  // 系统订阅并发调整
 )
 
 // Group subscription type constants
@@ -856,3 +857,8 @@ const AdminAPIKeyPrefix = "admin-"
 // SettingKeyAllowUserViewErrorRequests controls whether end users can view
 // their own failed requests on the usage page. Default false (opt-in).
 const SettingKeyAllowUserViewErrorRequests = "allow_user_view_error_requests"
+
+// ConcretePlatformOrder 返回平台目录定义的复合分组回退与容量快照遍历顺序。
+func ConcretePlatformOrder() []string {
+	return domain.CompositePrecedencePlatformIDs()
+}

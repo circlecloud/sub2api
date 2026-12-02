@@ -2134,6 +2134,10 @@ func TestMatchingPlatforms(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			result := matchingPlatforms(tt.groupPlatform)
 			require.Equal(t, tt.want, result)
+			if tt.groupPlatform == PlatformComposite {
+				require.Equal(t, tt.want, ConcretePlatformOrder())
+				require.ElementsMatch(t, tt.want, AllowedQuotaPlatforms)
+			}
 		})
 	}
 }

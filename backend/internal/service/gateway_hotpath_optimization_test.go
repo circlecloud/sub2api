@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -118,6 +119,81 @@ type modelsListAccountRepoStub struct {
 	listAllCalls     atomic.Int64
 }
 
+type gatewayModelsSettingRepoStub struct {
+	values map[string]string
+	err    error
+
+	getMultipleCalls atomic.Int64
+	afterGetMultiple func(call int64, repo *gatewayModelsSettingRepoStub)
+}
+
+func (s *gatewayModelsSettingRepoStub) Get(ctx context.Context, key string) (*Setting, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	value, ok := s.values[key]
+	if !ok {
+		return nil, ErrSettingNotFound
+	}
+	return &Setting{Key: key, Value: value}, nil
+}
+
+func (s *gatewayModelsSettingRepoStub) GetValue(ctx context.Context, key string) (string, error) {
+	if s.err != nil {
+		return "", s.err
+	}
+	value, ok := s.values[key]
+	if !ok {
+		return "", ErrSettingNotFound
+	}
+	return value, nil
+}
+
+func (s *gatewayModelsSettingRepoStub) Set(ctx context.Context, key, value string) error {
+	if s.values == nil {
+		s.values = map[string]string{}
+	}
+	s.values[key] = value
+	return nil
+}
+
+func (s *gatewayModelsSettingRepoStub) GetMultiple(ctx context.Context, keys []string) (map[string]string, error) {
+	call := s.getMultipleCalls.Add(1)
+	out := make(map[string]string, len(keys))
+	for _, key := range keys {
+		if value, ok := s.values[key]; ok {
+			out[key] = value
+		}
+	}
+	if s.afterGetMultiple != nil {
+		s.afterGetMultiple(call, s)
+	}
+	return out, nil
+}
+
+func (s *gatewayModelsSettingRepoStub) SetMultiple(ctx context.Context, settings map[string]string) error {
+	if s.values == nil {
+		s.values = map[string]string{}
+	}
+	for key, value := range settings {
+		s.values[key] = value
+	}
+	return nil
+}
+
+func (s *gatewayModelsSettingRepoStub) GetAll(ctx context.Context) (map[string]string, error) {
+	out := make(map[string]string, len(s.values))
+	for key, value := range s.values {
+		out[key] = value
+	}
+	return out, nil
+}
+
+func (s *gatewayModelsSettingRepoStub) Delete(ctx context.Context, key string) error {
+	delete(s.values, key)
+	return nil
+}
+
 type stickyGatewayCacheHotpathStub struct {
 	GatewayCache
 
@@ -192,6 +268,23 @@ func (s *modelsListAccountRepoStub) ListSchedulable(ctx context.Context) ([]Acco
 	out := make([]Account, len(s.all))
 	copy(out, s.all)
 	return out, nil
+}
+
+func filterProjectionAccountsByPlatforms(accounts []Account, platforms []string) []Account {
+	allowed := make(map[string]struct{}, len(platforms))
+	for _, platform := range platforms {
+		allowed[platform] = struct{}{}
+	}
+	out := make([]Account, 0, len(accounts))
+	for _, account := range accounts {
+		if len(allowed) > 0 {
+			if _, ok := allowed[account.Platform]; !ok {
+				continue
+			}
+		}
+		out = append(out, account)
+	}
+	return out
 }
 
 func resetGatewayHotpathStatsForTest() {
@@ -656,6 +749,8 @@ func TestGetAvailableModels_ErrorAndGlobalListBranches(t *testing.T) {
 
 func TestGetAvailableModels_OpenAIPassthroughUsesDefaultFallback(t *testing.T) {
 	groupID := int64(10)
+	mixedModels := append([]string{"configured-model"}, openaipkg.DefaultModelIDs()...)
+	sort.Strings(mixedModels)
 
 	tests := []struct {
 		name     string
@@ -663,7 +758,7 @@ func TestGetAvailableModels_OpenAIPassthroughUsesDefaultFallback(t *testing.T) {
 		want     []string
 	}{
 		{
-			name: "passthrough only ignores stale mapping",
+			name: "passthrough contributes defaults independently of stale mapping",
 			accounts: []Account{
 				{
 					ID:          1,
@@ -672,12 +767,10 @@ func TestGetAvailableModels_OpenAIPassthroughUsesDefaultFallback(t *testing.T) {
 					Extra:       map[string]any{"openai_passthrough": true},
 				},
 			},
-			want: nil,
+			want: openaipkg.DefaultModelIDs(),
 		},
 		{
-			// The passthrough account serves the default set (its stale mapping is
-			// ignored), while the ordinary account's mapping still reaches the list.
-			name: "passthrough contributes defaults alongside ordinary account mapping",
+			name: "passthrough does not override ordinary account mapping",
 			accounts: []Account{
 				{
 					ID:          2,
@@ -691,7 +784,7 @@ func TestGetAvailableModels_OpenAIPassthroughUsesDefaultFallback(t *testing.T) {
 					Extra:       map[string]any{"openai_passthrough": true},
 				},
 			},
-			want: dedupeAndSortModelIDs(append([]string{"configured-model"}, openai.DefaultModelIDs()...)),
+			want: mixedModels,
 		},
 		{
 			name: "ordinary accounts preserve mapped whitelist",
@@ -717,7 +810,6 @@ func TestGetAvailableModels_OpenAIPassthroughUsesDefaultFallback(t *testing.T) {
 
 			got := svc.GetAvailableModels(context.Background(), &groupID, PlatformOpenAI)
 			require.Equal(t, tt.want, got)
-			require.NotContains(t, got, "stale-model", "passthrough mapping must never reach the public list")
 		})
 	}
 }
@@ -747,6 +839,38 @@ func TestGetAvailableModels_GlobalListPreservesMappedModelsWithOpenAIPassthrough
 	}
 
 	require.Equal(t, []string{"claude-mapped"}, svc.GetAvailableModels(context.Background(), &groupID, ""))
+}
+
+func TestGetAvailableModels_OpenAIOAuthWithoutMappingUsesCuratedDefaults(t *testing.T) {
+	resetGatewayHotpathStatsForTest()
+
+	groupID := int64(7)
+	repo := &modelsListAccountRepoStub{
+		byGroup: map[int64][]Account{
+			groupID: {
+				{
+					ID:       1,
+					Platform: PlatformOpenAI,
+					Type:     AccountTypeOAuth,
+				},
+				{
+					ID:          2,
+					Platform:    PlatformOpenAI,
+					Type:        AccountTypeOAuth,
+					Credentials: map[string]any{},
+				},
+			},
+		},
+	}
+	svc := &GatewayService{
+		accountRepo:        repo,
+		modelsListCache:    gocache.New(time.Minute, time.Minute),
+		modelsListCacheTTL: time.Minute,
+	}
+
+	models := svc.GetAvailableModels(context.Background(), &groupID, PlatformOpenAI)
+	require.Equal(t, defaultOpenAIModelListSettings().PaidModelIDs, models)
+	require.Equal(t, int64(1), repo.listByGroupCalls.Load())
 }
 
 func TestGetAvailableModels_FiltersChannelRestrictedModels(t *testing.T) {
@@ -797,6 +921,41 @@ func TestGetAvailableModels_FiltersChannelRestrictedModels(t *testing.T) {
 	models := svc.GetAvailableModels(context.Background(), &groupID, PlatformOpenAI)
 
 	require.Equal(t, []string{"gpt-4o"}, models)
+}
+
+func TestGetAvailableModels_OpenAIOAuthPassthroughContributesDefaultsWithExplicitMapping(t *testing.T) {
+	resetGatewayHotpathStatsForTest()
+
+	groupID := int64(8)
+	repo := &modelsListAccountRepoStub{
+		byGroup: map[int64][]Account{
+			groupID: {
+				{
+					ID:       1,
+					Platform: PlatformOpenAI,
+					Type:     AccountTypeOAuth,
+					Credentials: map[string]any{
+						"model_mapping": map[string]any{
+							"gpt-5.1": "gpt-5.1",
+						},
+					},
+					Extra: map[string]any{
+						"openai_passthrough": true,
+					},
+				},
+			},
+		},
+	}
+	svc := &GatewayService{
+		accountRepo:        repo,
+		modelsListCache:    gocache.New(time.Minute, time.Minute),
+		modelsListCacheTTL: time.Minute,
+	}
+
+	models := svc.GetAvailableModels(context.Background(), &groupID, PlatformOpenAI)
+	require.Equal(t, defaultOpenAIModelListSettings().PaidModelIDs, models)
+	require.NotContains(t, models, "gpt-5.1")
+	require.Equal(t, int64(1), repo.listByGroupCalls.Load())
 }
 
 func TestGatewayHotpathHelpers_CacheTTLAndStickyContext(t *testing.T) {

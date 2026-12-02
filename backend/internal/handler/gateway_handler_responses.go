@@ -196,7 +196,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, body))
 	if err != nil {
 		reqLog.Info("gateway.responses.inflight_reservation_rejected", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
+		status, code, message, retryAfter := billingErrorDetails(c.Request, err)
 		if retryAfter > 0 {
 			c.Header("Retry-After", strconv.Itoa(retryAfter))
 		}
@@ -519,6 +519,10 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 // responsesErrorResponse writes an error in OpenAI Responses API format.
 func (h *GatewayHandler) responsesErrorResponse(c *gin.Context, status int, code, message string) {
 	h.responsesErrorResponseWithReason(c, status, code, message, "")
+}
+
+func (h *GatewayHandler) responsesErrorResponseWithReason(c *gin.Context, status int, code, message, reason string) {
+	h.responsesErrorResponseWithMetadata(c, status, code, message, reason, nil)
 }
 
 func (h *GatewayHandler) responsesErrorResponseWithMetadata(c *gin.Context, status int, code, message, reason string, metadata gin.H) {

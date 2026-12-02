@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -12,10 +13,106 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type openAIWSSingleEffectAccountRepo struct {
+	AccountRepository
+	setErrorCalls       int
+	setRateLimitedCalls int
+	tempUnschedCalls    int
+}
+
+func (r *openAIWSSingleEffectAccountRepo) SetError(context.Context, int64, string) error {
+	r.setErrorCalls++
+	return nil
+}
+
+func (r *openAIWSSingleEffectAccountRepo) SetRateLimited(context.Context, int64, time.Time) error {
+	r.setRateLimitedCalls++
+	return nil
+}
+
+func (r *openAIWSSingleEffectAccountRepo) SetTempUnschedulable(context.Context, int64, time.Time, string) error {
+	r.tempUnschedCalls++
+	return nil
+}
+
+type openAIWSTransportFailDialer struct {
+	err error
+}
+
+func (d *openAIWSTransportFailDialer) Dial(context.Context, string, http.Header, string) (openAIWSClientConn, int, http.Header, error) {
+	return nil, 0, nil, d.err
+}
+
 // TestIsOpenAIWSTokenEvent_TerminalEventsExcluded 覆盖 isOpenAIWSTokenEvent 的回归用例。
 // 重点验证终止事件（response.completed / response.done）不再被当作 token event，
 // 否则当上游没有可识别的 delta 时，firstTokenMs 会被填到终止时刻，
 // 等于把"总耗时"误报为"首 token 延迟"（issue #2651）。
+func TestForwardOpenAIWSV2_PoolModeTransportStatusZeroRetriesSameAccount(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{}
+	pool := newOpenAIWSConnPool(cfg)
+	pool.setClientDialerForTest(&openAIWSTransportFailDialer{err: errors.New("dial tcp: connection refused")})
+	repo := &openAIWSSingleEffectAccountRepo{}
+	svc := &OpenAIGatewayService{cfg: cfg, accountRepo: repo, openaiWSPool: pool}
+	account := &Account{
+		ID:       9102,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":                      "sk-test",
+			"pool_mode":                    true,
+			"pool_mode_retry_status_codes": []any{float64(0)},
+		},
+	}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	agentTaskRecoveryTried := false
+
+	_, err := svc.forwardOpenAIWSV2(
+		context.Background(), c, account,
+		map[string]any{"model": "gpt-5.4", "input": "hello"},
+		"", "", "sk-test", "wss://example.com/v1/responses", "",
+		OpenAIWSProtocolDecision{Transport: OpenAIUpstreamTransportResponsesWebsocketV2},
+		false, false, "gpt-5.4", "gpt-5.4", false, time.Now(), 1, "", &agentTaskRecoveryTried,
+	)
+
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Equal(t, 0, failoverErr.StatusCode)
+	require.Equal(t, http.StatusBadGateway, failoverErr.ClientStatusCode)
+	require.True(t, failoverErr.RetryableOnSameAccount)
+	require.Zero(t, repo.tempUnschedCalls, "pool mode without temp rules must remain scheduling-state protected")
+}
+
+func TestIsOpenAIWSMeaningfulEvent_FiltersLifecycleAndAcceptsBusinessFrames(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		event   string
+		payload string
+		want    bool
+	}{
+		{name: "created", event: "response.created", payload: `{"type":"response.created"}`, want: false},
+		{name: "in_progress", event: "response.in_progress", payload: `{"type":"response.in_progress"}`, want: false},
+		{name: "container_added", event: "response.output_item.added", payload: `{"type":"response.output_item.added"}`, want: false},
+		{name: "empty_delta", event: "response.output_text.delta", payload: `{"type":"response.output_text.delta","delta":""}`, want: false},
+		{name: "text_delta", event: "response.output_text.delta", payload: `{"type":"response.output_text.delta","delta":"hello"}`, want: true},
+		{name: "tool_delta", event: "response.function_call_arguments.delta", payload: `{"type":"response.function_call_arguments.delta","delta":"{}"}`, want: true},
+		{name: "completed", event: "response.completed", payload: `{"type":"response.completed","response":{"status":"completed"}}`, want: true},
+		{name: "failed_without_error", event: "response.failed", payload: `{"type":"response.failed","response":{"status":"failed"}}`, want: true},
+		{name: "empty_error", event: "error", payload: `{"type":"error"}`, want: false},
+		{name: "business_error", event: "error", payload: `{"type":"error","error":{"message":"upstream failed"}}`, want: true},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, isOpenAIWSMeaningfulEvent(tc.event, []byte(tc.payload)))
+		})
+	}
+}
+
 func TestIsOpenAIWSTokenEvent_TerminalEventsExcluded(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -117,11 +214,12 @@ func TestOpenAIForwardResultSucceededForScheduling_TerminalEvents(t *testing.T) 
 		result   *OpenAIForwardResult
 		expected bool
 	}{
-		{name: "nil legacy result", result: nil, expected: true},
+		{name: "nil result is not a scheduling success", result: nil, expected: false},
 		{name: "non websocket zero value", result: &OpenAIForwardResult{}, expected: true},
 		{name: "websocket legacy empty terminal", result: &OpenAIForwardResult{OpenAIWSMode: true}, expected: true},
 		{name: "completed", result: &OpenAIForwardResult{OpenAIWSMode: true, UpstreamTerminalEvent: "response.completed"}, expected: true},
 		{name: "done", result: &OpenAIForwardResult{OpenAIWSMode: true, UpstreamTerminalEvent: "response.done"}, expected: true},
+		{name: "error", result: &OpenAIForwardResult{OpenAIWSMode: true, UpstreamTerminalEvent: "error"}, expected: false},
 		{name: "failed", result: &OpenAIForwardResult{OpenAIWSMode: true, UpstreamTerminalEvent: "response.failed"}, expected: false},
 		{name: "incomplete", result: &OpenAIForwardResult{OpenAIWSMode: true, UpstreamTerminalEvent: "response.incomplete"}, expected: false},
 		{name: "cancelled", result: &OpenAIForwardResult{OpenAIWSMode: true, UpstreamTerminalEvent: "response.cancelled"}, expected: false},
@@ -161,6 +259,57 @@ func TestOpenAIWSErrorEvent_ServerErrorRecordsModelTransient(t *testing.T) {
 	require.True(t, svc.isOpenAIAccountModelRuntimeBlocked(account, "gpt-5.5"))
 }
 
+func TestHandleOpenAIWSAccountUpstreamErrorOnce_DoesNotDoubleCountTransientFailure(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+	svc.rateLimitService = NewRateLimitService(transientCooldownAccountRepo{}, nil, &config.Config{}, nil, nil)
+	account := &Account{ID: 5204, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	payload := []byte(`{"type":"error","error":{"status_code":500,"code":"server_error","type":"server_error","message":"Internal error"}}`)
+
+	effect := svc.handleOpenAIWSErrorEventTransientFailure(context.Background(), account, "gpt-5.5", http.Header{}, payload)
+	require.True(t, effect.Handled)
+	require.False(t, effect.AccountStateChanged)
+	require.False(t, svc.isOpenAIAccountModelRuntimeBlocked(account, "gpt-5.5"))
+
+	effect = svc.handleOpenAIWSAccountUpstreamErrorOnce(effect, context.Background(), account, http.StatusInternalServerError, http.Header{}, payload, "gpt-5.5")
+	require.True(t, effect.Handled)
+	require.False(t, effect.AccountStateChanged)
+	require.False(t, svc.isOpenAIAccountModelRuntimeBlocked(account, "gpt-5.5"), "same WS error must not increment the model transient streak twice")
+}
+
+func TestPersistOpenAIWSRateLimitSignal_ReusesTransientErrorEffect(t *testing.T) {
+	repo := &openAIWSSingleEffectAccountRepo{}
+	svc := &OpenAIGatewayService{}
+	svc.rateLimitService = NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+	account := &Account{ID: 5206, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	payload := []byte(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"rate_limit_error","message":"rate limited"}}`)
+
+	effect := svc.handleOpenAIWSErrorEventTransientFailure(context.Background(), account, "gpt-5.5", http.Header{}, payload)
+	require.True(t, effect.Handled)
+	effect = svc.persistOpenAIWSRateLimitSignal(effect, context.Background(), account, http.Header{}, payload, "rate_limit_exceeded", "rate_limit_error", "rate limited")
+
+	require.True(t, effect.Handled)
+	require.False(t, effect.AccountStateChanged)
+	require.Equal(t, 1, repo.setRateLimitedCalls, "one rate-limit frame must persist its signal exactly once")
+	require.False(t, svc.isOpenAIAccountModelRuntimeBlocked(account, "gpt-5.5"), "a rate-limit frame must not also count as a model-scoped 503")
+}
+
+func TestHandleOpenAIWSAccountUpstreamErrorOnce_PreservesFirstAccountStateChange(t *testing.T) {
+	repo := &openAIWSSingleEffectAccountRepo{}
+	svc := &OpenAIGatewayService{}
+	svc.rateLimitService = NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+	account := &Account{ID: 5205, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	payload := []byte(`{"type":"error","error":{"code":"token_invalidated","type":"invalid_request_error","message":"token revoked"}}`)
+
+	effect := svc.handleOpenAIWSAccountUpstreamErrorOnce(openAIWSAccountUpstreamErrorEffect{}, context.Background(), account, http.StatusUnauthorized, http.Header{}, payload, "gpt-5.5")
+	require.True(t, effect.Handled)
+	require.True(t, effect.AccountStateChanged)
+	require.Equal(t, 1, repo.setErrorCalls)
+
+	effect = svc.handleOpenAIWSAccountUpstreamErrorOnce(effect, context.Background(), account, http.StatusUnauthorized, http.Header{}, payload, "gpt-5.5")
+	require.True(t, effect.AccountStateChanged)
+	require.Equal(t, 1, repo.setErrorCalls, "retry gate must carry the first state-change result without repeating account mutation")
+}
+
 func TestOpenAIWSPayloadTransientStatus_Explicit529IsNotModelTransient(t *testing.T) {
 	payload := []byte(`{"type":"response.failed","response":{"error":{"status_code":529,"code":"server_error","message":"overloaded"}}}`)
 
@@ -191,6 +340,7 @@ func TestOpenAIWSDial5xxRecordsModelTransient(t *testing.T) {
 // 若两者再次出现交集，则 issue #2651 描述的 latency 误报会重现。
 func TestIsOpenAIWSTokenEvent_DisjointWithTerminal(t *testing.T) {
 	terminalEvents := []string{
+		"error",
 		"response.completed",
 		"response.done",
 		"response.failed",

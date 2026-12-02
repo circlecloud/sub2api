@@ -836,7 +836,7 @@ func TestRelay_OnTurnComplete_UsesResponseCreateTimeAcrossPricingBoundary(t *tes
 	)
 
 	require.Nil(t, relayExit)
-	require.Equal(t, responseCreateAt, turn.StartedAt)
+	require.Equal(t, upstreamResponseAt, turn.StartedAt)
 }
 
 func TestRelay_OnTurnComplete_UsesExplicitFirstTurnStartedAt(t *testing.T) {
@@ -1069,13 +1069,63 @@ func TestRelay_UpstreamErrorEventPassthroughRaw(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	_, relayExit := Relay(ctx, clientConn, upstreamConn, firstPayload, RelayOptions{})
+	var turns []RelayTurnResult
+	result, relayExit := Relay(ctx, clientConn, upstreamConn, firstPayload, RelayOptions{
+		OnTurnComplete: func(turn RelayTurnResult) {
+			turns = append(turns, turn)
+		},
+	})
 	require.Nil(t, relayExit)
+	require.Equal(t, "error", result.TerminalEventType)
+	require.Nil(t, result.StreamFirstEventMs) // Fake FrameConn has no application-read observation.
+	require.Len(t, turns, 1)
+	require.Empty(t, turns[0].RequestID)
+	require.Equal(t, "error", turns[0].TerminalEventType)
+	require.Nil(t, turns[0].StreamFirstEventMs)
 
 	clientWrites := clientConn.Writes()
 	require.Len(t, clientWrites, 1)
 	require.Equal(t, coderws.MessageText, clientWrites[0].msgType)
 	require.Equal(t, errorEvent, clientWrites[0].payload)
+}
+
+func TestRelay_ResponseFailedWithoutIDStillCompletesTurn(t *testing.T) {
+	t.Parallel()
+
+	failedEvent := []byte(`{"type":"response.failed","response":{"status":"failed"}}`)
+	clientConn := newPassthroughTestFrameConn(nil, true)
+	upstreamConn := newPassthroughTestFrameConn([]passthroughTestFrame{
+		{msgType: coderws.MessageText, payload: failedEvent},
+	}, false)
+
+	var turns []RelayTurnResult
+	result, relayExit := Relay(context.Background(), clientConn, upstreamConn, []byte(`{"type":"response.create"}`), RelayOptions{
+		// Do not start the already-disconnected client reader until the terminal
+		// frame has been forwarded. Keep upstream open until Relay observes that
+		// client EOF, so the two EOFs cannot race to become the first exit.
+		StartClientAfterFirstDownstream: true,
+		BeforeRelayCancel: func(exit RelayExit) {
+			require.Equal(t, "read_client", exit.Stage)
+			require.NoError(t, upstreamConn.Close())
+		},
+		OnTurnComplete: func(turn RelayTurnResult) {
+			turns = append(turns, turn)
+		},
+	})
+
+	require.NotNil(t, relayExit)
+	require.Equal(t, "client_disconnected", relayExit.Stage)
+	require.ErrorIs(t, relayExit.Err, io.EOF)
+	require.False(t, relayExit.Graceful)
+	require.Equal(t, "response.failed", result.TerminalEventType)
+	require.Len(t, turns, 1)
+	require.Empty(t, turns[0].RequestID)
+	require.Equal(t, "response.failed", turns[0].TerminalEventType)
+
+	clientWrites := clientConn.Writes()
+	require.Len(t, clientWrites, 1)
+	require.Equal(t, coderws.MessageText, clientWrites[0].msgType)
+	require.Equal(t, failedEvent, clientWrites[0].payload)
 }
 
 func TestRelay_PreservesFirstMessageType(t *testing.T) {

@@ -62,24 +62,51 @@ type responsesFailedEvent struct {
 // 返回 false 表示 writer 不支持 Flusher，无法以 SSE 形式回报错误；
 // 此时 caller 也无法回退到 JSON（HTTP 200 已固化），通常意味着连接已经损坏，
 // 应当让请求处理函数 return，由上层关闭连接。
-func writeResponsesFailedSSE(c *gin.Context, errType, code, message string) bool {
+func writeResponsesFailedSSE(c *gin.Context, errType, message string) bool {
+	return writeResponsesFailedSSEWithCode(c, errType, "", message)
+}
+
+var responsesImageReasoningTokenCount = func(progressWriter *service.OpenAIResponsesImageProgressWriter) (int, error) {
+	return progressWriter.ReasoningTokenCount()
+}
+
+func writeResponsesFailedSSEWithCode(c *gin.Context, errType, code, message string) bool {
+	return writeResponsesFailedSSEWithDetails(c, errType, code, message, "", nil)
+}
+
+func writeResponsesFailedSSEWithDetails(c *gin.Context, errType, code, message, reason string, metadata gin.H) bool {
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
 		return false
 	}
 
+	if code = strings.TrimSpace(code); code == "" {
+		code = mapResponsesErrorCode(errType)
+	}
+
+	responseID := ""
+	var usage map[string]any
+	if responseID == "" {
+		responseID = synthesizeResponseID(c)
+	}
+
 	payload, err := json.Marshal(responsesFailedEvent{
-		Type: "response.failed",
+		Type:      "response.failed",
+		Retryable: retryable,
 		Response: responsesFailedBody{
-			ID:        synthesizeResponseID(c),
+			ID:        responseID,
 			Object:    "response",
 			CreatedAt: time.Now().Unix(),
 			Model:     requestModel(c),
 			Status:    "failed",
 			Output:    []any{},
+			Usage:     usage,
 			Error: responsesFailedError{
-				Code:    mapResponsesErrorCode(errType, code),
-				Message: message,
+				Type:     errorType,
+				Code:     code,
+				Message:  message,
+				Reason:   strings.TrimSpace(reason),
+				Metadata: metadata,
 			},
 		},
 	})
@@ -88,7 +115,16 @@ func writeResponsesFailedSSE(c *gin.Context, errType, code, message string) bool
 		return true
 	}
 
-	if _, err := fmt.Fprintf(c.Writer, "event: response.failed\ndata: %s\n\n", payload); err != nil {
+	c.Header("Content-Type", "text/event-stream")
+	c.Header("Cache-Control", "no-cache")
+	c.Header("Connection", "keep-alive")
+	c.Header("X-Accel-Buffering", "no")
+	frame := fmt.Sprintf("event: response.failed\ndata: %s\n\n", payload)
+	n, err := io.WriteString(c.Writer, frame)
+	if err == nil && n != len(frame) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
 		_ = c.Error(err)
 		return true
 	}
@@ -161,10 +197,7 @@ func requestModel(c *gin.Context) string {
 
 // mapResponsesErrorCode 把内部 errType 映射为 Responses 协议常见的 error.code。
 // 无明确映射时原样返回，保证至少可读。
-func mapResponsesErrorCode(errType, code string) string {
-	if code != "" {
-		return code
-	}
+func mapResponsesErrorCode(errType string) string {
 	switch errType {
 	case "rate_limit_error":
 		return "rate_limit_exceeded"

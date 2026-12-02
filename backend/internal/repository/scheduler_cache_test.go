@@ -84,6 +84,19 @@ func TestSchedulerMetadataAccountKeepsProArgonQuotaIsolation(t *testing.T) {
 	require.Zero(t, metadata.GetRateLimitRemainingTime("gemini-3.8-flash"))
 }
 
+func TestCompactOpenAISnapshotMeta_JSONRoundTrip(t *testing.T) {
+	meta := compactSnapshotMeta{
+		Encoding:   schedulerCompactSnapshotEncodingOpenAI,
+		ChunkCount: 3,
+		Count:      2048,
+	}
+	payload, err := json.Marshal(meta)
+	require.NoError(t, err)
+	var decoded compactSnapshotMeta
+	require.NoError(t, json.Unmarshal(payload, &decoded))
+	require.Equal(t, meta, decoded)
+}
+
 func TestSchedulerMetadataAccountProjectsUpstreamBillingProbe(t *testing.T) {
 	lastError := strings.Repeat("upstream diagnostic ", 512)
 	probe := map[string]any{

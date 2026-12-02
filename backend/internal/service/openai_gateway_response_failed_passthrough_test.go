@@ -320,3 +320,62 @@ func TestForwardAsAnthropic_ResponseFailed_ErrorCodeRuleMatchesViaSemanticStatus
 	respBody := rec.Body.String()
 	require.NotEmpty(t, gjson.Get(respBody, "error.message").String())
 }
+
+func TestOpenAICapacityShedModelRulePoolPolicy(t *testing.T) {
+	for _, tt := range []struct {
+		name              string
+		poolMode          bool
+		customErrorCodes  bool
+		allowedCodes      []int
+		persistenceErr    error
+		wantModelCooldown bool
+	}{
+		{name: "non_pool_default", wantModelCooldown: true},
+		{name: "pool_default", poolMode: true},
+		{name: "pool_custom_503", poolMode: true, customErrorCodes: true, allowedCodes: []int{http.StatusServiceUnavailable}, wantModelCooldown: true},
+		{name: "pool_custom_excludes_503", poolMode: true, customErrorCodes: true, allowedCodes: []int{http.StatusTooManyRequests}},
+		{name: "pool_custom_empty", poolMode: true, customErrorCodes: true, wantModelCooldown: true},
+		{name: "non_pool_custom_excludes_503", customErrorCodes: true, allowedCodes: []int{http.StatusTooManyRequests}},
+		{name: "non_pool_write_failure", persistenceErr: errors.New("write failed"), wantModelCooldown: true},
+		{name: "pool_custom_503_write_failure", poolMode: true, customErrorCodes: true, allowedCodes: []int{http.StatusServiceUnavailable}, persistenceErr: errors.New("write failed"), wantModelCooldown: true},
+	} {
+		for _, path := range []string{"http", "stream"} {
+			t.Run(tt.name+"/"+path, func(t *testing.T) {
+				account := openAICapacityShedModelRuleAccount(AccountTypeAPIKey)
+				account.Credentials["pool_mode"] = tt.poolMode
+				account.Credentials["custom_error_codes_enabled"] = tt.customErrorCodes
+				codes := make([]any, 0, len(tt.allowedCodes))
+				for _, code := range tt.allowedCodes {
+					codes = append(codes, float64(code))
+				}
+				account.Credentials["custom_error_codes"] = codes
+				repo := &modelNotFoundAccountRepoStub{modelRateLimitErr: tt.persistenceErr}
+				svc := &OpenAIGatewayService{rateLimitService: &RateLimitService{accountRepo: repo}}
+				if path == "http" {
+					handled := svc.handleOpenAIAccountUpstreamError(context.Background(), account,
+						http.StatusServiceUnavailable, http.Header{},
+						[]byte(`{"error":{"code":"server_is_overloaded","message":"overloaded"}}`), "gpt-6.1-sol")
+					require.Equal(t, tt.wantModelCooldown, handled)
+				} else {
+					payload := []byte(`{"type":"response.failed","response":{"error":{"code":"server_is_overloaded","message":"overloaded","status_code":503}}}`)
+					failover := svc.newOpenAIStreamFailoverErrorWithModel(nil, account, false, "req_capacity", payload, "overloaded", "gpt-6.1-sol")
+					require.Equal(t, !tt.wantModelCooldown, failover.RetryableOnSameAccount)
+					require.True(t, failover.RequestScopedTransient)
+					require.Equal(t, http.StatusServiceUnavailable, failover.StatusCode)
+					require.Equal(t, http.StatusServiceUnavailable, failover.ClientStatusCode)
+					require.Equal(t, "overloaded", failover.ClientMessage)
+					require.JSONEq(t, string(payload), string(failover.ResponseBody))
+				}
+				if tt.wantModelCooldown {
+					require.Len(t, repo.modelRateLimitCalls, 1)
+					require.Equal(t, "gpt-6.1-sol", repo.modelRateLimitCalls[0].scope)
+					require.Equal(t, TempUnschedScopeModel, gjson.Get(repo.modelRateLimitCalls[0].reason, "scope").String())
+				} else {
+					require.Empty(t, repo.modelRateLimitCalls)
+				}
+				require.Zero(t, repo.tempCalls)
+				require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+			})
+		}
+	}
+}

@@ -94,6 +94,39 @@ func (s *recoverTokenInvalidatorStub) InvalidateToken(ctx context.Context, accou
 	return s.err
 }
 
+func TestRateLimitService_ClearTempUnschedulable_ClearsAccountModelCacheAndRuntime(t *testing.T) {
+	repo := &rateLimitClearRepoStub{}
+	cache := &tempUnschedCacheRecorder{}
+	blocker := &runtimeBlockRecorder{}
+	svc := NewRateLimitService(repo, nil, &config.Config{}, nil, cache)
+	svc.SetAccountRuntimeBlocker(blocker)
+
+	err := svc.ClearTempUnschedulable(context.Background(), 41)
+	require.NoError(t, err)
+
+	require.Equal(t, 1, repo.clearTempUnschedCalls)
+	require.Equal(t, 1, repo.clearModelRateLimitCalls)
+	require.Equal(t, []int64{41}, cache.deletedIDs)
+	require.Equal(t, []int64{41}, blocker.clearedIDs)
+}
+
+func TestRateLimitService_ClearTempUnschedulable_ModelClearFailurePropagatesAfterSafeCleanup(t *testing.T) {
+	modelClearErr := errors.New("clear model rate limits failed")
+	repo := &rateLimitClearRepoStub{clearModelRateLimitErr: modelClearErr}
+	cache := &tempUnschedCacheRecorder{}
+	blocker := &runtimeBlockRecorder{}
+	svc := NewRateLimitService(repo, nil, &config.Config{}, nil, cache)
+	svc.SetAccountRuntimeBlocker(blocker)
+
+	err := svc.ClearTempUnschedulable(context.Background(), 42)
+	require.ErrorIs(t, err, modelClearErr)
+
+	require.Equal(t, 1, repo.clearTempUnschedCalls)
+	require.Equal(t, 1, repo.clearModelRateLimitCalls)
+	require.Equal(t, []int64{42}, cache.deletedIDs)
+	require.Equal(t, []int64{42}, blocker.clearedIDs)
+}
+
 func TestRateLimitService_ClearRateLimit_AlsoClearsTempUnschedulable(t *testing.T) {
 	repo := &rateLimitClearRepoStub{}
 	cache := &tempUnschedCacheRecorder{}

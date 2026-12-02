@@ -261,6 +261,15 @@ func (f fakeGoogleSubscriptionRepo) ResetMonthlyUsage(ctx context.Context, id in
 func (f fakeGoogleSubscriptionRepo) ActivatePendingWindows(ctx context.Context, id int64, start time.Time, daily, weekly, monthly bool) error {
 	return nil
 }
+func (f fakeGoogleSubscriptionRepo) ResetDailyUsagePending(ctx context.Context, id int64) error {
+	return nil
+}
+func (f fakeGoogleSubscriptionRepo) ResetWeeklyUsagePending(ctx context.Context, id int64) error {
+	return nil
+}
+func (f fakeGoogleSubscriptionRepo) ResetMonthlyUsagePending(ctx context.Context, id int64) error {
+	return nil
+}
 func (f fakeGoogleSubscriptionRepo) SetUsage(ctx context.Context, id int64, dailyUsageUSD, weeklyUsageUSD, monthlyUsageUSD float64) error {
 	return errors.New("not implemented")
 }
@@ -407,6 +416,252 @@ func TestApiKeyAuthWithSubscriptionGoogleSetsGroupContext(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 }
 
+func TestApiKeyAuthWithSubscriptionGoogle_RouteSkipsDisabledPrimaryAndSelectsBackup(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	primary := &service.Group{
+		ID:       101,
+		Name:     "primary-disabled",
+		Status:   service.StatusDisabled,
+		Platform: service.PlatformGemini,
+		Hydrated: true,
+	}
+	backup := &service.Group{
+		ID:       102,
+		Name:     "backup-active",
+		Status:   service.StatusActive,
+		Platform: service.PlatformGemini,
+		Hydrated: true,
+	}
+	user := &service.User{
+		ID:          8,
+		Role:        service.RoleUser,
+		Status:      service.StatusActive,
+		Balance:     10,
+		Concurrency: 3,
+	}
+	apiKey := &service.APIKey{
+		ID:      1010,
+		UserID:  user.ID,
+		GroupID: &primary.ID,
+		Key:     "google-route-backup",
+		Status:  service.StatusActive,
+		User:    user,
+		Group:   primary,
+		GroupRoute: &service.APIKeyGroupRoute{
+			APIKeyID: 1010,
+			GroupIDs: []int64{primary.ID, backup.ID},
+			Groups:   []*service.Group{primary, backup},
+		},
+	}
+
+	apiKeyService := newTestAPIKeyService(fakeAPIKeyRepo{
+		getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+			if key != apiKey.Key {
+				return nil, service.ErrAPIKeyNotFound
+			}
+			clone := *apiKey
+			return &clone, nil
+		},
+	})
+
+	r := gin.New()
+	r.Use(APIKeyAuthWithSubscriptionGoogle(apiKeyService, nil, &config.Config{RunMode: config.RunModeSimple}))
+	r.GET("/v1beta/test", func(c *gin.Context) {
+		selected, ok := c.Get(string(ContextKeyAPIKey))
+		require.True(t, ok)
+		selectedAPIKey, ok := selected.(*service.APIKey)
+		require.True(t, ok)
+		require.NotNil(t, selectedAPIKey.Group)
+		require.Equal(t, backup.ID, selectedAPIKey.Group.ID)
+		require.NotNil(t, selectedAPIKey.GroupID)
+		require.Equal(t, backup.ID, *selectedAPIKey.GroupID)
+
+		groupFromCtx, ok := c.Request.Context().Value(ctxkey.Group).(*service.Group)
+		require.True(t, ok)
+		require.NotNil(t, groupFromCtx)
+		require.Equal(t, backup.ID, groupFromCtx.ID)
+
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/v1beta/test", nil)
+	req.Header.Set("x-goog-api-key", apiKey.Key)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+}
+
+func TestApiKeyAuthWithSubscriptionGoogle_SimpleRouteDoesNotConsultSubscriptionState(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	limit := 1.0
+	primary := &service.Group{
+		ID:               111,
+		Name:             "primary-subscription",
+		Status:           service.StatusActive,
+		SubscriptionType: service.SubscriptionTypeSubscription,
+		DailyLimitUSD:    &limit,
+		Platform:         service.PlatformGemini,
+		Hydrated:         true,
+	}
+	backup := &service.Group{
+		ID:               112,
+		Name:             "backup-standard",
+		Status:           service.StatusActive,
+		SubscriptionType: service.SubscriptionTypeStandard,
+		Platform:         service.PlatformGemini,
+		Hydrated:         true,
+	}
+	user := &service.User{
+		ID:          18,
+		Role:        service.RoleUser,
+		Status:      service.StatusActive,
+		Balance:     0,
+		Concurrency: 3,
+	}
+	apiKey := &service.APIKey{
+		ID:      1110,
+		UserID:  user.ID,
+		GroupID: &primary.ID,
+		Key:     "google-simple-subscription-route",
+		Status:  service.StatusActive,
+		User:    user,
+		Group:   primary,
+		GroupRoute: &service.APIKeyGroupRoute{
+			APIKeyID: 1110,
+			GroupIDs: []int64{primary.ID, backup.ID},
+			Groups:   []*service.Group{primary, backup},
+		},
+	}
+
+	apiKeyService := newTestAPIKeyService(fakeAPIKeyRepo{
+		getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+			if key != apiKey.Key {
+				return nil, service.ErrAPIKeyNotFound
+			}
+			clone := *apiKey
+			return &clone, nil
+		},
+	})
+
+	subscriptionLookups := 0
+	now := time.Now()
+	exhaustedSubscription := &service.UserSubscription{
+		ID:                 1111,
+		UserID:             user.ID,
+		GroupID:            primary.ID,
+		Status:             service.SubscriptionStatusActive,
+		ExpiresAt:          now.Add(24 * time.Hour),
+		DailyWindowStart:   &now,
+		WeeklyWindowStart:  &now,
+		MonthlyWindowStart: &now,
+		DailyUsageUSD:      10,
+	}
+	cfg := &config.Config{RunMode: config.RunModeSimple}
+	subscriptionService := service.NewSubscriptionService(nil, fakeGoogleSubscriptionRepo{
+		getActive: func(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error) {
+			subscriptionLookups++
+			clone := *exhaustedSubscription
+			return &clone, nil
+		},
+	}, nil, nil, cfg)
+	t.Cleanup(subscriptionService.Stop)
+
+	r := gin.New()
+	r.Use(APIKeyAuthWithSubscriptionGoogle(apiKeyService, subscriptionService, cfg))
+	r.GET("/v1beta/test", func(c *gin.Context) {
+		selected, ok := c.Get(string(ContextKeyAPIKey))
+		require.True(t, ok)
+		selectedAPIKey, ok := selected.(*service.APIKey)
+		require.True(t, ok)
+		require.Equal(t, primary.ID, selectedAPIKey.Group.ID)
+		_, hasSubscription := c.Get(string(ContextKeySubscription))
+		require.False(t, hasSubscription)
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/v1beta/test", nil)
+	req.Header.Set("x-goog-api-key", apiKey.Key)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Zero(t, subscriptionLookups)
+}
+
+func TestApiKeyAuthWithSubscriptionGoogle_RouteSkipsRevokedExclusivePrimaryAndSelectsBackup(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	primary := &service.Group{
+		ID:          201,
+		Name:        "primary-exclusive",
+		Status:      service.StatusActive,
+		IsExclusive: true,
+		Platform:    service.PlatformGemini,
+		Hydrated:    true,
+	}
+	backup := &service.Group{
+		ID:       202,
+		Name:     "backup-public",
+		Status:   service.StatusActive,
+		Platform: service.PlatformGemini,
+		Hydrated: true,
+	}
+	user := &service.User{
+		ID:            9,
+		Role:          service.RoleUser,
+		Status:        service.StatusActive,
+		Balance:       10,
+		Concurrency:   3,
+		AllowedGroups: []int64{},
+	}
+	apiKey := &service.APIKey{
+		ID:      2020,
+		UserID:  user.ID,
+		GroupID: &primary.ID,
+		Key:     "google-route-revoked-exclusive",
+		Status:  service.StatusActive,
+		User:    user,
+		Group:   primary,
+		GroupRoute: &service.APIKeyGroupRoute{
+			APIKeyID: 2020,
+			GroupIDs: []int64{primary.ID, backup.ID},
+			Groups:   []*service.Group{primary, backup},
+		},
+	}
+
+	apiKeyService := newTestAPIKeyService(fakeAPIKeyRepo{
+		getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+			if key != apiKey.Key {
+				return nil, service.ErrAPIKeyNotFound
+			}
+			clone := *apiKey
+			return &clone, nil
+		},
+	})
+
+	r := gin.New()
+	r.Use(APIKeyAuthWithSubscriptionGoogle(apiKeyService, nil, &config.Config{RunMode: config.RunModeSimple}))
+	r.GET("/v1beta/test", func(c *gin.Context) {
+		selected, ok := c.Get(string(ContextKeyAPIKey))
+		require.True(t, ok)
+		selectedAPIKey, ok := selected.(*service.APIKey)
+		require.True(t, ok)
+		require.Equal(t, backup.ID, selectedAPIKey.Group.ID)
+		require.Equal(t, backup.ID, *selectedAPIKey.GroupID)
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/v1beta/test", nil)
+	req.Header.Set("x-goog-api-key", apiKey.Key)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+}
+
 func TestApiKeyAuthWithSubscriptionGoogle_QueryKeyAllowedOnV1Beta(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -466,6 +721,72 @@ func TestApiKeyAuthWithSubscriptionGoogle_InvalidKey(t *testing.T) {
 	require.Equal(t, "UNAUTHENTICATED", resp.Error.Status)
 	require.True(t, rejected)
 	require.Equal(t, IngressRejectInvalidAPIKey, rejectReason)
+}
+
+func TestApiKeyAuthWithSubscriptionGoogle_RejectsExclusiveGroupWhenUserNoLongerAllowed(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	group := &service.Group{
+		ID:          202,
+		Name:        "exclusive",
+		Status:      service.StatusActive,
+		IsExclusive: true,
+		Platform:    service.PlatformGemini,
+		Hydrated:    true,
+	}
+	user := &service.User{
+		ID:            7,
+		Role:          service.RoleUser,
+		Status:        service.StatusActive,
+		Balance:       10,
+		Concurrency:   3,
+		AllowedGroups: []int64{},
+	}
+	apiKey := &service.APIKey{
+		ID:      100,
+		UserID:  user.ID,
+		GroupID: &group.ID,
+		Key:     "google-exclusive-not-allowed",
+		Status:  service.StatusActive,
+		User:    user,
+		Group:   group,
+	}
+
+	r := gin.New()
+	var markedBusinessLimited bool
+	var businessLimitedReason string
+	r.Use(func(c *gin.Context) {
+		c.Next()
+		markedBusinessLimited = service.HasOpsClientBusinessLimited(c)
+		if v, ok := c.Get(service.OpsClientBusinessLimitedReasonKey); ok {
+			businessLimitedReason, _ = v.(string)
+		}
+	})
+	apiKeyService := newTestAPIKeyService(fakeAPIKeyRepo{
+		getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+			if key != apiKey.Key {
+				return nil, service.ErrAPIKeyNotFound
+			}
+			clone := *apiKey
+			return &clone, nil
+		},
+	})
+	r.Use(APIKeyAuthWithSubscriptionGoogle(apiKeyService, nil, &config.Config{RunMode: config.RunModeSimple}))
+	r.GET("/v1beta/test", func(c *gin.Context) { c.JSON(200, gin.H{"ok": true}) })
+
+	req := httptest.NewRequest(http.MethodGet, "/v1beta/test", nil)
+	req.Header.Set("x-goog-api-key", apiKey.Key)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusForbidden, rec.Code)
+	var resp googleErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, http.StatusForbidden, resp.Error.Code)
+	require.Equal(t, "API Key 所属专属分组不再允许当前用户使用", resp.Error.Message)
+	require.Equal(t, "PERMISSION_DENIED", resp.Error.Status)
+	require.True(t, markedBusinessLimited)
+	require.Equal(t, service.OpsClientBusinessLimitedReasonAPIKeyGroupUnavailable, businessLimitedReason)
 }
 
 func TestApiKeyAuthWithSubscriptionGoogle_MarksUnavailableGroupBusinessLimited(t *testing.T) {
@@ -636,6 +957,13 @@ func TestApiKeyAuthWithSubscriptionGoogle_BalanceBelowMinimumReserve(t *testing.
 	// 鉴权层保持历史语义：MinimumBalanceReserve 只用于 billing-cache 预检，
 	// 0 < balance < reserve 的用户不得在鉴权中间件被硬 403。
 	r := gin.New()
+	group := &service.Group{
+		ID:               1,
+		Name:             "gemini-standard",
+		Status:           service.StatusActive,
+		SubscriptionType: service.SubscriptionTypeStandard,
+		Platform:         service.PlatformGemini,
+	}
 	apiKeyService := newTestAPIKeyService(fakeAPIKeyRepo{
 		getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
 			return &service.APIKey{
@@ -669,6 +997,13 @@ func TestApiKeyAuthWithSubscriptionGoogle_RejectsExhaustedBalance(t *testing.T) 
 	gin.SetMode(gin.TestMode)
 
 	r := gin.New()
+	group := &service.Group{
+		ID:               1,
+		Name:             "gemini-standard",
+		Status:           service.StatusActive,
+		SubscriptionType: service.SubscriptionTypeStandard,
+		Platform:         service.PlatformGemini,
+	}
 	apiKeyService := newTestAPIKeyService(fakeAPIKeyRepo{
 		getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
 			return &service.APIKey{

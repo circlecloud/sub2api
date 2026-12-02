@@ -172,14 +172,53 @@ func (usage OpenAIUsage) billingUsageTokens() UsageTokens {
 	return tokens
 }
 
+type OpenAIRecordUsageResult struct {
+	UsageLog *UsageLog
+	Billing  *UsageBillingApplyResult
+}
+
 // RecordUsage records usage and deducts balance
 func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRecordUsageInput) error {
+	_, err := s.RecordUsageWithResult(ctx, input)
+	return err
+}
+
+// RecordUsageWithResult records usage and returns post-billing state needed by callers that must emit live updates.
+func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input *OpenAIRecordUsageInput) (*OpenAIRecordUsageResult, error) {
 	if input == nil {
-		return errors.New("openai usage input is nil")
+		return nil, errors.New("openai usage input is nil")
 	}
 	result := input.Result
 	if result == nil {
-		return errors.New("openai usage result is nil")
+		return nil, errors.New("openai usage result is nil")
+	}
+	if input.APIKey == nil {
+		return nil, errors.New("openai usage api key is nil")
+	}
+	if input.Account == nil {
+		return nil, errors.New("openai usage account is nil")
+	}
+	eligibilityRejected := input.Account.IsOpenAISiwc() && IsOpenAISiwcEligibilityError(result.UpstreamErrorCause)
+	if eligibilityRejected && !result.BillableFailure {
+		return nil, nil
+	}
+	forceImageCount := !result.webBackendTextImage && result.ImageCount > 0 && imageCountBillingApplies(input.APIKey, result.ImageEndpoint)
+	// Excel accepts measured terminal usage (including billable failures), or
+	// a locally counted blank completion after successful client delivery.
+	// Keep legacy internal callers and ordinary OpenAI recording unchanged.
+	if input.Account.IsBasispointsExcelShadow() && result.isExcelTextResult() && !result.HasExcelBillableUsage() {
+		return nil, errors.New("Excel response is missing measured usage")
+	}
+	if input.Account.IsBasispointsExcelShadow() && IsExcelImagesEndpoint(result.UpstreamEndpoint) && result.UpstreamError && !result.BillableFailure {
+		return nil, errors.New("Excel image failure has no settleable usage")
+	}
+	if input.Account.IsBasispointsExcelShadow() && IsExcelImagesEndpoint(result.UpstreamEndpoint) && !result.ResponsesFinalUsageCaptured && !s.excelImagesHaveCountPricing(ctx, result.UpstreamModel, input.APIKey, forceImageCount) {
+		return nil, errors.New("Excel image response is missing measured usage for token pricing")
+	}
+	if strings.TrimSpace(result.UpstreamModel) == "" {
+		if resolvedModel, ok := ResolvedUpstreamModelFromContext(ctx); ok {
+			result.UpstreamModel = resolvedModel
+		}
 	}
 	if s.rateLimitService != nil && input.Account != nil && input.Account.Platform == PlatformOpenAI {
 		s.rateLimitService.ResetOpenAI403Counter(ctx, input.Account.ID)
@@ -221,16 +260,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	videoMultiplier := resolveVideoRateMultiplier(apiKey, baseMultiplier)
 
 	var cost *CostBreakdown
-	billingModel := forwardResultBillingModel(result.Model, result.UpstreamModel)
-	if result.BillingModel != "" {
-		billingModel = strings.TrimSpace(result.BillingModel)
-	}
-	if input.BillingModelSource == BillingModelSourceChannelMapped && input.ChannelMappedModel != "" && input.ChannelMappedModel != input.OriginalModel {
-		billingModel = input.ChannelMappedModel
-	}
-	if input.BillingModelSource == BillingModelSourceRequested && input.OriginalModel != "" {
-		billingModel = input.OriginalModel
-	}
+	billingModel := resolveChannelUsageBillingModel(input.ChannelUsageFields, result.Model, result.UpstreamModel, result.BillingModel)
 	billingModels := usageBillingModelCandidates(
 		billingModel,
 		result.BillingModel,
@@ -240,6 +270,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		result.Model,
 	)
 	billingModels = s.filterCNProviderBillingModelCandidates(ctx, account, apiKey, billingModels)
+	if result.ImageCount == 0 && isOpenAIImageGenerationModel(result.Model) && !(apiKey.Group.IsImageTokenBillingEnabled() && result.BillableFailure && hasTrustedImageTokenUsage(result)) {
+		billingModels = preferTextBillingModelCandidates(billingModels)
+	}
 	serviceTier := ""
 	if result.ServiceTier != nil {
 		serviceTier = strings.TrimSpace(*result.ServiceTier)
@@ -262,8 +295,8 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		pricingAt,
 	)
 	if err != nil {
-		if !isUsagePricingUnavailableError(err) {
-			return err
+		if account.IsBasispointsExcelShadow() || (apiKey.Group.IsImageTokenBillingEnabled() && hasTrustedImageTokenUsage(result) && (result.ImageCount > 0 || result.BillableFailure)) || !isUsagePricingUnavailableError(err) {
+			return nil, err
 		}
 		logger.L().With(
 			zap.String("component", "service.openai_gateway"),
@@ -327,7 +360,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			pricingAt,
 		)
 		if standardErr != nil && !isUsagePricingUnavailableError(standardErr) {
-			return standardErr
+			return nil, standardErr
 		}
 		// Missing pricing already fell back to a zero-cost log above; keep that
 		// usage row instead of dropping it on the Standard re-evaluation.
@@ -345,13 +378,8 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 
 	// Create usage log
 	durationMs := int(result.Duration.Milliseconds())
-	accountRateMultiplier := account.BillingRateMultiplier()
-	requestID := resolveUsageBillingRequestID(ctx, result.RequestID)
-	if result.OpenAIWSMode {
-		if upstreamRequestID := strings.TrimSpace(result.RequestID); upstreamRequestID != "" {
-			requestID = upstreamRequestID
-		}
-	}
+	accountRateMultiplier := billingAccount.BillingRateMultiplier()
+	requestID := resolveOpenAIUsageBillingRequestID(ctx, result.RequestID, result.OpenAIWSMode)
 	// Async Grok video: always use the stable task id for dedup (status + content polls
 	// share one bill). Context-local client/local IDs would otherwise create a new row
 	// per poll if Redis claim is lost.
@@ -413,7 +441,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		CacheCreation30mTokens:   result.Usage.CacheCreation30mInputTokens,
 		CacheCreation12hTokens:   result.Usage.CacheCreation12hInputTokens,
 		CacheReadTokens:          result.Usage.CacheReadInputTokens,
-		ImageInputTokens:         result.Usage.ImageInputTokens,
+		TextInputTokens:          textInputTokens,
+		ImageInputTokens:         imageInputTokens,
+		TextOutputTokens:         textOutputTokens,
 		ImageOutputTokens:        result.Usage.ImageOutputTokens,
 		ImageCount:               result.ImageCount,
 		ImageSize:                optionalTrimmedStringPtr(result.ImageSize),
@@ -434,7 +464,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		usageLog.InputCost = cost.InputCost
 		usageLog.ImageInputCost = cost.ImageInputCost
 		usageLog.OutputCost = cost.OutputCost
-		usageLog.ImageOutputCost = cost.ImageOutputCost
+		if cost.BillingMode != string(BillingModeImage) {
+			usageLog.ImageOutputCost = cost.ImageOutputCost
+		}
 		usageLog.CacheCreationCost = cost.CacheCreationCost
 		usageLog.CacheReadCost = cost.CacheReadCost
 		usageLog.TotalCost = cost.TotalCost
@@ -502,13 +534,20 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			accountStatsLongContextPricingEnabled(longContextBillingGate) && !modelLongContextExempt, 1,
 		)
 	}
+	if account.Platform == PlatformKiro && result.CreditCost != nil && usageLog.AccountStatsCost == nil {
+		kiroCreditAccountCost := cost.TotalCost
+		usageLog.AccountStatsCost = &kiroCreditAccountCost
+	}
 
 	simpleModeKeyRateLimitOnly := simpleModeKeyRateLimitBillingEnabled(s.cfg, apiKey)
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !simpleModeKeyRateLimitOnly {
 		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
+		writeOpenAIZeroCostSSELog(result, usageLog, account, apiKey)
+		if billingErr != nil {
+			return nil, billingErr
+		}
 		logger.LegacyPrintf("service.openai_gateway", "[SIMPLE MODE] Usage recorded (not billed): user=%d, tokens=%d", usageLog.UserID, usageLog.TotalTokens())
-		s.deferredService.ScheduleLastUsedUpdate(account.ID)
-		return nil
+		return &OpenAIRecordUsageResult{UsageLog: usageLog, Billing: billingResult}, nil
 	}
 
 	// Async usage billing runs outside the original request context, so it
@@ -518,18 +557,17 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		quotaPlatform = PlatformFromAPIKey(apiKey)
 	}
 
-	_, billingErr := applyUsageBilling(ctx, requestID, usageLog, &postUsageBillingParams{
-		Cost:                       cost,
-		User:                       user,
-		APIKey:                     apiKey,
-		Account:                    account,
-		Subscription:               subscription,
-		RequestPayloadHash:         resolveUsageBillingPayloadFingerprint(ctx, input.RequestPayloadHash),
-		IsSubscriptionBill:         isSubscriptionBilling && !simpleModeKeyRateLimitOnly,
-		AccountRateMultiplier:      accountRateMultiplier,
-		APIKeyService:              input.APIKeyService,
-		Platform:                   quotaPlatform,
-		SimpleModeKeyRateLimitOnly: simpleModeKeyRateLimitOnly,
+	billingApplyResult, applied, billingErr := applyUsageBilling(ctx, requestID, usageLog, &postUsageBillingParams{
+		Cost:                  cost,
+		User:                  user,
+		APIKey:                apiKey,
+		Account:               billingAccount,
+		Subscription:          subscription,
+		RequestPayloadHash:    resolveUsageBillingPayloadFingerprint(ctx, input.RequestPayloadHash),
+		IsSubscriptionBill:    isSubscriptionBilling,
+		AccountRateMultiplier: accountRateMultiplier,
+		APIKeyService:         input.APIKeyService,
+		Platform:              quotaPlatform,
 	}, s.billingDeps(), s.usageBillingRepo)
 
 	if billingErr != nil {
@@ -539,7 +577,72 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	}
 	writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
 
-	return nil
+	return &OpenAIRecordUsageResult{UsageLog: usageLog, Billing: billingApplyResult}, nil
+}
+
+func adjustOpenAIInputBreakdownForCache(textInputTokens, imageInputTokens, actualInputTokens, cacheReadInputTokens, imageCacheRead int) (int, int) {
+	imageCached := min(max(imageCacheRead, 0), max(imageInputTokens, 0), max(cacheReadInputTokens, 0))
+	imageInputTokens -= imageCached
+	cacheReadInputTokens -= imageCached
+	if actualInputTokens < 0 {
+		actualInputTokens = 0
+	}
+	if textInputTokens == 0 && imageInputTokens == 0 {
+		return actualInputTokens, 0
+	}
+	text := textInputTokens
+	image := imageInputTokens
+	if cacheReadInputTokens > 0 {
+		deduct := cacheReadInputTokens
+		if deduct >= text {
+			deduct -= text
+			text = 0
+		} else {
+			text -= deduct
+			deduct = 0
+		}
+		if deduct > 0 {
+			if deduct >= image {
+				image = 0
+			} else {
+				image -= deduct
+			}
+		}
+	}
+	sum := text + image
+	if sum == actualInputTokens {
+		return text, image
+	}
+	if sum <= 0 {
+		return 0, 0
+	}
+	if sum > actualInputTokens {
+		over := sum - actualInputTokens
+		if image >= over {
+			image -= over
+		} else {
+			over -= image
+			image = 0
+			if text >= over {
+				text -= over
+			} else {
+				text = 0
+			}
+		}
+	}
+	return text, image
+}
+
+func normalizeOpenAITextOutputBreakdown(outputTokens, textOutputTokens, imageOutputTokens, thinkingTokens int) int {
+	if textOutputTokens == 0 && imageOutputTokens == 0 && thinkingTokens == 0 {
+		textOutputTokens = outputTokens
+	} else if textOutputTokens+imageOutputTokens+thinkingTokens != outputTokens {
+		textOutputTokens = outputTokens - imageOutputTokens - thinkingTokens
+		if textOutputTokens < 0 {
+			textOutputTokens = 0
+		}
+	}
+	return textOutputTokens
 }
 
 // hasIdentifiedOpenAIResponsePricing 判断上游自报的响应模型是否可以作为计费基准，
@@ -1084,6 +1187,51 @@ func codexResetAtRFC3339(base time.Time, resetAfterSeconds *int) *string {
 	}
 	resetAt := base.Add(time.Duration(sec) * time.Second).Format(time.RFC3339)
 	return &resetAt
+}
+
+func codexUsagePercentExhausted(value *float64) bool {
+	return value != nil && !math.IsNaN(*value) && !math.IsInf(*value, 0) && *value >= 100
+}
+
+
+
+
+
+func codexSnapshotUsageThrottleKey(snapshot *OpenAICodexUsageSnapshot) string {
+	if snapshot == nil {
+		return ""
+	}
+	var b strings.Builder
+	writeFloat := func(name string, value *float64) {
+		if value == nil {
+			return
+		}
+		b.WriteString(name)
+		b.WriteByte('=')
+		b.WriteString(strconv.FormatFloat(*value, 'g', -1, 64))
+		b.WriteByte(';')
+	}
+	writeInt := func(name string, value *int) {
+		if value == nil {
+			return
+		}
+		b.WriteString(name)
+		b.WriteByte('=')
+		b.WriteString(strconv.Itoa(*value))
+		b.WriteByte(';')
+	}
+	writeFloat("primary_used", snapshot.PrimaryUsedPercent)
+	writeInt("primary_window", snapshot.PrimaryWindowMinutes)
+	writeFloat("secondary_used", snapshot.SecondaryUsedPercent)
+	writeInt("secondary_window", snapshot.SecondaryWindowMinutes)
+	writeFloat("primary_over_secondary", snapshot.PrimaryOverSecondaryPercent)
+	if snapshot.PrimaryResetAt != nil {
+		b.WriteString("primary_reset=" + snapshot.PrimaryResetAt.UTC().Format(time.RFC3339Nano))
+	}
+	if snapshot.SecondaryResetAt != nil {
+		b.WriteString("secondary_reset=" + snapshot.SecondaryResetAt.UTC().Format(time.RFC3339Nano))
+	}
+	return b.String()
 }
 
 func buildCodexUsageExtraUpdates(snapshot *OpenAICodexUsageSnapshot, fallbackNow time.Time) map[string]any {

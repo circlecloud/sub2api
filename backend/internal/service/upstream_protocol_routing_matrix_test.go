@@ -213,7 +213,8 @@ func (o routingObservation) String() string {
 }
 
 func observeRouting(tc routingMatrixCase) (obs routingObservation) {
-	upstream := &httpUpstreamRecorder{err: errors.New("stop after capture")}
+	captureErr := errors.New("stop after capture")
+	upstream := &httpUpstreamRecorder{err: captureErr}
 	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
 	body := tc.body()
 	recorder := httptest.NewRecorder()
@@ -246,6 +247,22 @@ func observeRouting(tc routingMatrixCase) (obs routingObservation) {
 	err := tc.ingress.forward(svc, c, tc.account(), body)
 	if err != nil {
 		obs.Error = err.Error()
+		// The recorder never returns an HTTP response. Normalize only its exact
+		// transport failover contract to the historical golden representation.
+		if failover, ok := err.(*UpstreamFailoverError); ok && len(upstream.requests) > 0 {
+			wantTransport := &UpstreamFailoverError{
+				StatusCode:       0,
+				ClientStatusCode: http.StatusBadGateway,
+				ClientMessage:    "Upstream request failed",
+				ResponseBody:     []byte(`{"error":{"type":"upstream_error","message":"Upstream request failed"}}`),
+				Cause:            captureErr,
+			}
+			if failover.Cause == captureErr && errors.Is(failover, captureErr) && reflect.DeepEqual(failover, wantTransport) {
+				obs.Error = "upstream error: 502 (failover)"
+			} else {
+				obs.Error = fmt.Sprintf("unexpected capture transport contract: %+v", failover)
+			}
+		}
 	}
 	return obs
 }

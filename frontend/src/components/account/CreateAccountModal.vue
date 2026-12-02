@@ -2290,6 +2290,7 @@
             <button
               type="button"
               @click="poolModeEnabled = !poolModeEnabled"
+              data-testid="pool-mode-toggle"
               :class="[
                 'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
                 poolModeEnabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
@@ -2333,6 +2334,7 @@
             <input
               v-model="poolModeRetryStatusCodesInput"
               type="text"
+              data-testid="pool-mode-retry-status-codes"
               class="input"
               :placeholder="DEFAULT_POOL_MODE_RETRY_STATUS_CODES.join(', ')"
             />
@@ -2687,6 +2689,7 @@
           <button
             type="button"
             @click="tempUnschedEnabled = !tempUnschedEnabled"
+            data-testid="temp-unsched-toggle"
             :class="[
               'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
               tempUnschedEnabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
@@ -2771,6 +2774,9 @@
                     class="input"
                     :placeholder="t('admin.accounts.tempUnschedulable.errorCodePlaceholder')"
                   />
+                  <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                    {{ t('admin.accounts.tempUnschedulable.errorCodeHint') }}
+                  </p>
                 </div>
                 <div>
                   <label class="input-label">{{ t('admin.accounts.tempUnschedulable.durationMinutes') }}</label>
@@ -5024,7 +5030,7 @@ function parsePoolModeRetryStatusCodes(input: string): number[] {
     if (!trimmed) continue
     const n = Number(trimmed)
     if (!Number.isFinite(n) || !Number.isInteger(n)) continue
-    if (n < 100 || n > 599) continue
+    if (n !== 0 && (n < 100 || n > 599)) continue
     if (seen.has(n)) continue
     seen.add(n)
     out.push(n)
@@ -5373,6 +5379,16 @@ const tempUnschedScopeOptions = computed<Array<{ value: TempUnschedulableScope; 
 ])
 
 const tempUnschedPresets = computed(() => [
+  {
+    label: t('admin.accounts.tempUnschedulable.presets.transportLabel'),
+    rule: {
+      error_code: 0,
+      keywords: 'timeout, connection, tls, dns, proxy',
+      duration_minutes: 10,
+      description: t('admin.accounts.tempUnschedulable.presets.transportDesc'),
+      scope: 'model' as const
+    }
+  },
   {
     label: t('admin.accounts.tempUnschedulable.presets.overloadLabel'),
     rule: {

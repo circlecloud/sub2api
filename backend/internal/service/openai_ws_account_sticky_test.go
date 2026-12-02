@@ -19,6 +19,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_Hit(t *testing.T
 		Status:      StatusActive,
 		Schedulable: true,
 		Concurrency: 2,
+		GroupIDs:    []int64{groupID},
 		Extra: map[string]any{
 			"openai_apikey_responses_websockets_v2_enabled": true,
 		},
@@ -58,6 +59,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_QuotaAutoPausedM
 		Status:      StatusActive,
 		Schedulable: true,
 		Concurrency: 2,
+		GroupIDs:    []int64{groupID},
 		Extra: map[string]any{
 			"openai_apikey_responses_websockets_v2_enabled": true,
 			"codex_5h_used_percent":                         96.0,
@@ -177,6 +179,107 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_DBRuntimeRecheck
 	require.Zero(t, boundAccountID)
 }
 
+func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_FreshDBRejectsMovedAccount(t *testing.T) {
+	ctx := context.Background()
+	groupID := int64(26)
+	otherGroupID := int64(27)
+	staleAccount := &Account{
+		ID:          14,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		GroupIDs:    []int64{groupID},
+		Extra: map[string]any{
+			"openai_apikey_responses_websockets_v2_enabled": true,
+		},
+	}
+	dbAccount := *staleAccount
+	dbAccount.GroupIDs = []int64{otherGroupID}
+	cache := &stubGatewayCache{}
+	store := NewOpenAIWSStateStore(cache)
+	cfg := newOpenAIWSV2TestConfig()
+	snapshotCache := &openAISnapshotCacheStub{
+		accountsByID: map[int64]*Account{staleAccount.ID: staleAccount},
+	}
+	repo := stubOpenAIAccountRepo{accounts: []Account{dbAccount}}
+	svc := &OpenAIGatewayService{
+		accountRepo:        repo,
+		cache:              cache,
+		cfg:                cfg,
+		concurrencyService: NewConcurrencyService(stubConcurrencyCache{}),
+		openaiWSStateStore: store,
+		schedulerSnapshot:  NewSchedulerSnapshotService(snapshotCache, nil, repo, nil, cfg),
+	}
+
+	require.NoError(t, store.BindResponseAccount(ctx, groupID, "resp_prev_moved", dbAccount.ID, time.Hour))
+
+	selection, err := svc.SelectAccountByPreviousResponseID(ctx, &groupID, "resp_prev_moved", "gpt-5.1", nil, false)
+	require.NoError(t, err)
+	require.Nil(t, selection)
+	boundAccountID, getErr := store.GetResponseAccount(ctx, groupID, "resp_prev_moved")
+	require.NoError(t, getErr)
+	require.Equal(t, dbAccount.ID, boundAccountID, "group membership changes are transient and must preserve the response binding")
+}
+
+func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_SimpleModeKeepsGroupAgnosticSemantics(t *testing.T) {
+	ctx := context.Background()
+	groupID := int64(28)
+	otherGroupID := int64(29)
+	staleAccount := &Account{
+		ID:          15,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		GroupIDs:    []int64{groupID},
+		Credentials: map[string]any{"api_key": "snapshot-stale"},
+		Extra: map[string]any{
+			"openai_apikey_responses_websockets_v2_enabled": true,
+		},
+	}
+	dbAccount := *staleAccount
+	dbAccount.GroupIDs = []int64{otherGroupID}
+	dbAccount.Concurrency = 7
+	dbAccount.Credentials = map[string]any{"api_key": "db-fresh"}
+	cache := &stubGatewayCache{}
+	store := NewOpenAIWSStateStore(cache)
+	cfg := newOpenAIWSV2TestConfig()
+	cfg.RunMode = config.RunModeSimple
+	snapshotCache := &openAISnapshotCacheStub{
+		accountsByID: map[int64]*Account{staleAccount.ID: staleAccount},
+	}
+	repo := stubOpenAIAccountRepo{accounts: []Account{dbAccount}}
+	acquiredMaxConcurrency := 0
+	svc := &OpenAIGatewayService{
+		accountRepo: repo,
+		cache:       cache,
+		cfg:         cfg,
+		concurrencyService: NewConcurrencyService(stubConcurrencyCache{acquireAccountSlotFn: func(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
+			acquiredMaxConcurrency = maxConcurrency
+			return true, nil
+		}}),
+		openaiWSStateStore: store,
+		schedulerSnapshot:  NewSchedulerSnapshotService(snapshotCache, nil, repo, nil, cfg),
+	}
+
+	require.NoError(t, store.BindResponseAccount(ctx, groupID, "resp_prev_simple", dbAccount.ID, time.Hour))
+
+	selection, err := svc.SelectAccountByPreviousResponseID(ctx, &groupID, "resp_prev_simple", "gpt-5.1", nil, false)
+	require.NoError(t, err)
+	require.NotNil(t, selection)
+	require.NotNil(t, selection.Account)
+	require.Equal(t, dbAccount.ID, selection.Account.ID)
+	require.Equal(t, "db-fresh", selection.Account.GetOpenAIApiKey())
+	require.Equal(t, 7, selection.Account.Concurrency)
+	require.Equal(t, 7, acquiredMaxConcurrency)
+	if selection.ReleaseFunc != nil {
+		selection.ReleaseFunc()
+	}
+}
+
 func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_Excluded(t *testing.T) {
 	ctx := context.Background()
 	groupID := int64(23)
@@ -219,6 +322,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_APIKeyForceHTTPH
 		Status:      StatusActive,
 		Schedulable: true,
 		Concurrency: 1,
+		GroupIDs:    []int64{groupID},
 		Extra: map[string]any{
 			"openai_ws_force_http":            true,
 			"responses_websockets_v2_enabled": true,
@@ -291,6 +395,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_BusyKeepsSticky(
 			Schedulable: true,
 			Concurrency: 1,
 			Priority:    0,
+			GroupIDs:    []int64{groupID},
 			Extra: map[string]any{
 				"openai_apikey_responses_websockets_v2_enabled": true,
 			},
@@ -355,6 +460,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_CapabilityMismat
 		Status:      StatusActive,
 		Schedulable: true,
 		Concurrency: 1,
+		GroupIDs:    []int64{groupID},
 		Credentials: map[string]any{
 			"openai_capabilities": []any{"chat_completions"},
 		},

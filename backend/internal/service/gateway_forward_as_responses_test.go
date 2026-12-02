@@ -309,6 +309,8 @@ func TestHandleResponsesStreamingResponse_PreservesMessageStartCacheUsage(t *tes
 	require.Equal(t, 8, result.Usage.OutputTokens)
 	require.Equal(t, 11, result.Usage.CacheReadInputTokens)
 	require.Equal(t, 4, result.Usage.CacheCreationInputTokens)
+	require.Nil(t, result.StreamFirstEventMs)
+	require.Nil(t, result.FirstTokenMs)
 	require.Contains(t, rec.Body.String(), `response.completed`)
 }
 

@@ -156,3 +156,25 @@ func BenchmarkWrapReleaseOnDone(b *testing.B) {
 		release()
 	}
 }
+
+func TestConcurrencyFailureReason(t *testing.T) {
+	t.Run("returns raw internal error when available", func(t *testing.T) {
+		reason := concurrencyFailureReason(&ConcurrencyError{SlotType: "user", IsTimeout: true}, "user")
+		if reason != "timeout waiting for user concurrency slot" {
+			t.Fatalf("reason = %q, want timeout waiting for user concurrency slot", reason)
+		}
+	})
+
+	t.Run("falls back to generic slot message", func(t *testing.T) {
+		reason := concurrencyFailureReason(nil, "account")
+		if reason != "account concurrency limit reached" {
+			t.Fatalf("reason = %q, want account concurrency limit reached", reason)
+		}
+	})
+}
+
+func TestWaitQueueFullReason(t *testing.T) {
+	if reason := waitQueueFullReason("user"); reason != "user wait queue full" {
+		t.Fatalf("reason = %q, want user wait queue full", reason)
+	}
+}

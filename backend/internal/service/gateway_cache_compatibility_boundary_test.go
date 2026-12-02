@@ -267,7 +267,7 @@ func TestCacheCreationZeroAggregateBillingProjection(t *testing.T) {
 		cache5m, cache1h := normalizeCacheCreationBreakdown(tokens)
 		require.Equal(t, 20, cache5m)
 		require.Equal(t, 30, cache1h)
-		require.InDelta(t, 0.1, (&BillingService{}).computeCacheCreationCost(&ModelPricing{}, tokens, 0.002, 1), 1e-12)
+		require.InDelta(t, 0.1, (&BillingService{}).computeCacheCreationCost(&ModelPricing{}, tokens, 0.002, 1, 1), 1e-12)
 	}
 	require.Zero(t, claude.CacheCreationInputTokens)
 	require.Zero(t, openAI.CacheCreationInputTokens)

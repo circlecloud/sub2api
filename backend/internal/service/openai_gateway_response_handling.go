@@ -1312,15 +1312,14 @@ func (s *OpenAIGatewayService) parseSSEUsageBytesWithType(data []byte, eventType
 	if usage == nil || len(data) == 0 || bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
 		return
 	}
-	// Usage is absent from nearly every delta event. Avoid full JSON validation
-	// and four gjson path scans on that hot path while retaining progressive
-	// usage from compatible upstreams on any event type.
+	// Compatible upstreams may report usage before the terminal event. Avoid
+	// parsing unrelated hot-path events, but retain any explicit usage snapshot.
 	if !bytes.Contains(data, []byte(`"usage"`)) {
 		return
 	}
-	parsedUsage, ok := extractOpenAIUsageFromJSONBytes(data)
-	if !ok {
-		return
+	payloadEventType := strings.TrimSpace(gjson.GetBytes(data, "type").String())
+	if payloadEventType == "" {
+		payloadEventType = strings.TrimSpace(eventType)
 	}
 	if openAIStreamEventTypeIsTerminal(effectiveOpenAISSEEventType(data, eventType)) {
 		if !openAIUsageHasTokens(&parsedUsage) && openAIUsageHasTokens(usage) {
@@ -1434,12 +1433,11 @@ func logOpenAISuccessMissingUsage(ctx context.Context, c *gin.Context, account *
 
 func extractOpenAIUsageFromJSONBytes(body []byte) (OpenAIUsage, bool) {
 	if len(body) == 0 || !gjson.ValidBytes(body) {
-		return OpenAIUsage{}, false
+		return OpenAIUsage{}, false, false
 	}
-	// 部分 OpenAI 兼容上游（例如 Cline API）会将标准响应包在 data 字段中：
-	// {"data":{"choices": [...], "usage": {...}}, "success":true}。
-	// 按优先级先保留原有路径，再尝试兼容层 data 包装，
-	// 避免同步请求能正常返回但用量被静默记录为 0。
+	// 标准 usage 路径优先，兼容 response/data 包装路径作为 fallback；每条路径的
+	// image_gen tool usage 与对应响应一起解析，避免 detail-only 事件污染聚合用量。
+	root := gjson.ParseBytes(body)
 	candidates := []struct {
 		usagePath      string
 		imageUsagePath string
@@ -1450,12 +1448,11 @@ func extractOpenAIUsageFromJSONBytes(body []byte) (OpenAIUsage, bool) {
 		{usagePath: "data.response.usage", imageUsagePath: "data.response.tool_usage.image_gen"},
 	}
 	for _, candidate := range candidates {
-		if usage, ok := openAIUsageFromGJSON(gjson.GetBytes(body, candidate.usagePath)); ok {
-			mergeHostedImageGenToolUsage(gjson.GetBytes(body, candidate.imageUsagePath), &usage)
-			return usage, true
+		if usage, ok := openAIUsageFromGJSON(root.Get(candidate.imageUsagePath)); ok {
+			return usage, true, false
 		}
 	}
-	return OpenAIUsage{}, false
+	return OpenAIUsage{}, false, false
 }
 
 // openAIResponsesCompletedEventIsEmpty reports whether a response.completed /
@@ -1485,7 +1482,7 @@ func openAIResponsesCompletedEventIsEmpty(data []byte, usage *OpenAIUsage) bool 
 }
 
 func mergeHostedImageGenToolUsage(imageGen gjson.Result, usage *OpenAIUsage) {
-	if !imageGen.Exists() || !imageGen.IsObject() {
+	if usage == nil || !imageGen.Exists() || !imageGen.IsObject() {
 		return
 	}
 	if usage.ImageOutputTokens == 0 {
@@ -1608,9 +1605,9 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 	if !value.Exists() || !value.IsObject() {
 		return OpenAIUsage{}, false
 	}
-	inputTokens := value.Get("input_tokens").Int()
-	if inputTokens == 0 {
-		inputTokens = value.Get("prompt_tokens").Int()
+	usageValue := value
+	if nested := value.Get("usage"); nested.Exists() && nested.IsObject() {
+		usageValue = nested
 	}
 	outputTokens := value.Get("output_tokens").Int()
 	if outputTokens == 0 {
@@ -1618,10 +1615,10 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 	}
 	// xAI reports visible output separately from reasoning_tokens; OpenAI
 	// folds reasoning into completion/output. Use total_tokens to tell them apart.
-	reasoningTokens := max(int(firstPositiveGJSONInt(
-		value.Get("completion_tokens_details.reasoning_tokens"),
-		value.Get("output_tokens_details.reasoning_tokens"),
-	)), 0)
+	reasoningTokens := max(firstPositiveGJSONInt(
+		usageValue.Get("completion_tokens_details.reasoning_tokens"),
+		usageValue.Get("output_tokens_details.reasoning_tokens"),
+	), 0)
 	if reasoningTokens > 0 {
 		outputTokens = xai.IncludeIndependentReasoningTokens(
 			inputTokens, outputTokens, value.Get("total_tokens").Int(), int64(reasoningTokens),
@@ -1642,9 +1639,8 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 		value.Get("prompt_tokens_details.image_tokens"),
 	)
 	return OpenAIUsage{
-		InputTokens:                 int(inputTokens),
-		ImageInputTokens:            imageInputTokens,
-		OutputTokens:                int(outputTokens),
+		InputTokens:                 inputTokens,
+		OutputTokens:                outputTokens,
 		CacheCreationInputTokens:    cacheCreationTokens,
 		CacheCreation30mInputTokens: cache30m,
 		CacheCreation12hInputTokens: cache12h,

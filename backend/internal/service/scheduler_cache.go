@@ -45,18 +45,22 @@ func (l SchedulerGroupLifecycleLease) ValidFor(groupID int64) bool {
 }
 
 type SchedulerBucket struct {
-	GroupID  int64
-	Platform string
-	Mode     string
+	GroupID    int64
+	Platform   string
+	Mode       string
+	Capability AccountInterfaceCapability
 }
 
 func (b SchedulerBucket) String() string {
-	return fmt.Sprintf("%d:%s:%s", b.GroupID, b.Platform, b.Mode)
+	if b.Capability == "" {
+		return fmt.Sprintf("%d:%s:%s", b.GroupID, b.Platform, b.Mode)
+	}
+	return fmt.Sprintf("%d:%s:%s:%s", b.GroupID, b.Platform, b.Mode, b.Capability)
 }
 
 func ParseSchedulerBucket(raw string) (SchedulerBucket, bool) {
 	parts := strings.Split(raw, ":")
-	if len(parts) != 3 {
+	if len(parts) != 3 && len(parts) != 4 {
 		return SchedulerBucket{}, false
 	}
 	groupID, err := strconv.ParseInt(parts[0], 10, 64)
@@ -66,11 +70,25 @@ func ParseSchedulerBucket(raw string) (SchedulerBucket, bool) {
 	if parts[1] == "" || parts[2] == "" {
 		return SchedulerBucket{}, false
 	}
-	return SchedulerBucket{
+	bucket := SchedulerBucket{
 		GroupID:  groupID,
 		Platform: parts[1],
 		Mode:     parts[2],
-	}, true
+	}
+	if len(parts) == 4 {
+		if parts[3] == "" {
+			return SchedulerBucket{}, false
+		}
+		bucket.Capability = AccountInterfaceCapability(parts[3])
+	}
+	return bucket, true
+}
+
+func normalizeSchedulerBucketCapability(platform string, capability AccountInterfaceCapability) AccountInterfaceCapability {
+	if capability != "" {
+		return capability
+	}
+	return defaultAccountInterfaceCapability(platform)
 }
 
 // schedulerSnapshotValuesReader 由能直接返回账号值切片的 SchedulerCache 实现。
@@ -115,6 +133,8 @@ type SchedulerCache interface {
 	SetAccount(ctx context.Context, account *Account) error
 	// DeleteAccount 删除单账号快照。
 	DeleteAccount(ctx context.Context, accountID int64) error
+	// DeleteAccounts 批量删除账号快照。
+	DeleteAccounts(ctx context.Context, accountIDs []int64) error
 	// UpdateLastUsed 批量更新账号的最后使用时间。
 	UpdateLastUsed(ctx context.Context, updates map[int64]time.Time) error
 	// TryLockBucket 尝试获取分桶重建锁。

@@ -81,6 +81,178 @@ func TestReserveInflightBalance_UnpricedFailOpenByDefaultFailClosedOptIn(t *test
 	require.ErrorIs(t, err, service.ErrInsufficientBalance)
 }
 
+type inflightEstimatorFunc func(context.Context, *service.APIKey, service.InflightEstimateRequest) (float64, bool)
+
+func (f inflightEstimatorFunc) EstimateInflightReservation(ctx context.Context, key *service.APIKey, req service.InflightEstimateRequest) (float64, bool) {
+	return f(ctx, key, req)
+}
+
+func TestBillingGroupInflightReservation_SubscriptionToBalance(t *testing.T) {
+	for _, reject := range []bool{false, true} {
+		t.Run(map[bool]string{false: "reserve", true: "reject"}[reject], func(t *testing.T) {
+			cache := newHandlerInflightCache(1)
+			cfg := &config.Config{}
+			cfg.Billing.InflightReservation = config.InflightReservationConfig{Enabled: true, TTLSeconds: 60}
+			billing := service.NewBillingCacheService(cache, nil, nil, nil, nil, nil, cfg, nil)
+			t.Cleanup(billing.Stop)
+			first := &service.Group{ID: 1, Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeSubscription}
+			second := &service.Group{ID: 2, Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeStandard}
+			subscription := &service.UserSubscription{ID: 1, GroupID: first.ID}
+			key := &service.APIKey{User: &service.User{ID: 1}, Group: first, GroupID: &first.ID}
+			originalKey := key
+			c := newInflightTestGinContext()
+			selections := []*service.APIKeyGroupSelection{{Group: first, Subscription: subscription}, {Group: second, SortOrder: 1}}
+			c.Set(string(middleware2.ContextKeyBillingGroupCandidates), selections)
+			c.Set(string(middleware2.ContextKeyBillingGroupSelection), selections[0])
+			est := &countingEstimator{cost: 0.8, priced: true}
+			done, err := reserveInflightBalance(c, billing, est, key, subscription, tokenInflightEstimate("m", nil))
+			require.NoError(t, err)
+			defer done()
+			require.Equal(t, 0, est.calls)
+			require.Equal(t, 0, cache.count())
+			if reject {
+				held, err := billing.ReserveInflight(context.Background(), key.User, second, nil, 0.8)
+				require.NoError(t, err)
+				defer held.HandlerDone()
+			}
+			validated := false
+			switched := tryAdvanceAPIKeyToNextBillingGroupValidated(c, &key, &subscription, billingGroupTestUpstreamFailure(), false, false, func(next *service.APIKey, sub *service.UserSubscription) error {
+				validated = true
+				require.Same(t, second, next.Group)
+				require.Nil(t, sub)
+				return nil
+			})
+			require.True(t, validated)
+			require.Equal(t, !reject, switched)
+			require.Equal(t, 1, est.calls)
+			require.Equal(t, 1, cache.count())
+			if reject {
+				require.Same(t, originalKey, key)
+				require.Nil(t, service.InflightReservationFromContext(c.Request.Context()))
+			} else {
+				require.InDelta(t, 0.8, service.InflightReservationFromContext(c.Request.Context()).Amount(), 1e-9)
+				done()
+				require.Equal(t, 0, cache.count(), "initial subscription cleanup must release the later balance reservation")
+			}
+		})
+	}
+}
+
+func TestBillingGroupInflightReservation_BalanceSwitchLifecycle(t *testing.T) {
+	for _, target := range []string{"balance", "subscription", "free", "unpriced", "rejected"} {
+		t.Run(target, func(t *testing.T) {
+			cache := newHandlerInflightCache(10)
+			cfg := &config.Config{}
+			cfg.Billing.InflightReservation = config.InflightReservationConfig{Enabled: true, TTLSeconds: 60, FailClosedOnUnpriced: true}
+			billing := service.NewBillingCacheService(cache, nil, nil, nil, nil, nil, cfg, nil)
+			t.Cleanup(billing.Stop)
+			first := &service.Group{ID: 1, Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeStandard}
+			second := &service.Group{ID: 2, Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeStandard}
+			var nextSub *service.UserSubscription
+			if target == "subscription" {
+				second.SubscriptionType = service.SubscriptionTypeSubscription
+				nextSub = &service.UserSubscription{ID: 2, GroupID: second.ID}
+			}
+			key := &service.APIKey{User: &service.User{ID: 1}, Group: first, GroupID: &first.ID}
+			originalKey := key
+			var subscription *service.UserSubscription
+			c := newInflightTestGinContext()
+			selections := []*service.APIKeyGroupSelection{{Group: first}, {Group: second, Subscription: nextSub, SortOrder: 1}}
+			c.Set(string(middleware2.ContextKeyBillingGroupCandidates), selections)
+			c.Set(string(middleware2.ContextKeyBillingGroupSelection), selections[0])
+			req := tokenInflightEstimate("m", []byte(`{"max_tokens":17}`))
+			var estimatedGroups []int64
+			est := inflightEstimatorFunc(func(_ context.Context, key *service.APIKey, got service.InflightEstimateRequest) (float64, bool) {
+				require.Equal(t, req, got)
+				estimatedGroups = append(estimatedGroups, key.Group.ID)
+				if key.Group.ID == first.ID {
+					return 1, true
+				}
+				switch target {
+				case "free":
+					return 0, true
+				case "unpriced":
+					return 0, false
+				case "rejected":
+					return 10, true
+				default:
+					return 3, true
+				}
+			})
+			done, err := reserveInflightBalance(c, billing, est, key, nil, req)
+			require.NoError(t, err)
+			defer done()
+			oldCtx := c.Request.Context()
+			oldReservation := service.InflightReservationFromContext(oldCtx)
+			oldTask, oldAbandon := wrapUsageRecordTaskContext(oldCtx, func(context.Context) {
+				require.Same(t, oldReservation, service.InflightReservationFromContext(oldCtx))
+			})
+			defer oldAbandon()
+			switched := tryAdvanceAPIKeyToNextBillingGroupValidated(c, &key, &subscription, billingGroupTestUpstreamFailure(), false, false, nil)
+			require.Equal(t, target != "unpriced" && target != "rejected", switched)
+			if target == "subscription" {
+				require.Equal(t, []int64{1}, estimatedGroups)
+			} else {
+				require.Equal(t, []int64{1, 2}, estimatedGroups, "target group must be priced again")
+			}
+			current := service.InflightReservationFromContext(c.Request.Context())
+			if target == "balance" {
+				require.NotSame(t, oldReservation, current)
+				require.InDelta(t, 3, current.Amount(), 1e-9)
+				require.Equal(t, 2, cache.count(), "old worker keeps its own reservation")
+				newCtx := c.Request.Context()
+				newTask, abandon := wrapUsageRecordTaskContext(newCtx, func(context.Context) {
+					require.Same(t, current, service.InflightReservationFromContext(newCtx))
+				})
+				defer abandon()
+				done()
+				require.Equal(t, 2, cache.count())
+				newTask(context.Background())
+			} else {
+				require.Nil(t, current, "no-op and rejected targets must mask the old reservation")
+				if !switched {
+					require.Same(t, originalKey, key)
+				}
+				done()
+			}
+			require.Equal(t, 1, cache.count(), "handler cleanup must preserve the old worker reference")
+			oldTask(context.Background())
+			require.Equal(t, 0, cache.count())
+			done()
+		})
+	}
+}
+
+func TestBillingGroupInflightReservation_ReplacesHandlerReferenceBeforeReserve(t *testing.T) {
+	cache := newHandlerInflightCache(1)
+	cfg := &config.Config{}
+	cfg.Billing.InflightReservation = config.InflightReservationConfig{Enabled: true, TTLSeconds: 60}
+	billing := service.NewBillingCacheService(cache, nil, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(billing.Stop)
+	first := &service.Group{ID: 1, Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeStandard}
+	second := &service.Group{ID: 2, Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeStandard}
+	third := &service.Group{ID: 3, Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeStandard}
+	key := &service.APIKey{User: &service.User{ID: 1}, Group: first, GroupID: &first.ID}
+	c := newInflightTestGinContext()
+	selections := []*service.APIKeyGroupSelection{{Group: first}, {Group: second, SortOrder: 1}, {Group: third, SortOrder: 2}}
+	c.Set(string(middleware2.ContextKeyBillingGroupCandidates), selections)
+	c.Set(string(middleware2.ContextKeyBillingGroupSelection), selections[0])
+	est := &countingEstimator{cost: 0.8, priced: true}
+	// 自管 context 的 WebSocket 与 HTTP 共用同一个请求级生命周期。
+	ctx, done, err := reserveInflightBalanceCtx(c.Request.Context(), billing, est, key, nil, tokenInflightEstimate("m", nil))
+	require.NoError(t, err)
+	defer done()
+	c.Request = c.Request.WithContext(ctx)
+	for _, group := range []*service.Group{second, third} {
+		require.True(t, tryAdvanceAPIKeyToNextBillingGroupValidated(c, &key, nil, billingGroupTestUpstreamFailure(), false, false, nil))
+		require.Same(t, group, key.Group)
+		require.Equal(t, 1, cache.count(), "a previous handler-only reservation must not block its replacement")
+	}
+	require.Equal(t, 3, est.calls)
+	done()
+	require.Equal(t, 0, cache.count())
+}
+
 // handlerInflightCache 内存版余额缓存 + 在途预留（语义同 Redis Lua）。
 type handlerInflightCache struct {
 	service.BillingCache
@@ -194,11 +366,13 @@ func TestWebSearch_RejectsWhenInflightExceedsBalance(t *testing.T) {
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodPost, "/web_search", bytes.NewBufferString(`{"query":"sub2api"}`))
 	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request.Header.Set("Accept-Language", "en")
 	c.Set(string(middleware2.ContextKeyAPIKey), apiKey)
 
 	h.WebSearch(c)
 
-	require.NotEqual(t, http.StatusOK, w.Code)
+	require.Equal(t, http.StatusForbidden, w.Code)
+	require.Contains(t, w.Body.String(), `"type":"billing_error"`)
 	require.Contains(t, w.Body.String(), "balance")
 	require.Equal(t, 1, cache.count(), "rejected request must not leave a reservation behind")
 }

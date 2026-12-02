@@ -25,26 +25,39 @@ func newGatewayRoutesTestRouter(platform ...string) *gin.Engine {
 }
 
 func newGatewayRoutesTestRouterWithConfig(cfg *config.Config, platform ...string) *gin.Engine {
-	gin.SetMode(gin.TestMode)
-	router := gin.New()
-
 	groupPlatform := service.PlatformOpenAI
 	if len(platform) > 0 && platform[0] != "" {
 		groupPlatform = platform[0]
 	}
+	return newGatewayRoutesTestRouterWithPlatformAndConfig(groupPlatform, cfg)
+}
+
+func newGatewayRoutesTestRouterWithPlatform(platform string) *gin.Engine {
+	return newGatewayRoutesTestRouterWithPlatformAndConfig(platform, &config.Config{})
+}
+
+func newGatewayRoutesTestRouterWithPlatformAndConfig(platform string, cfg *config.Config) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	if platform == "" {
+		platform = service.PlatformOpenAI
+	}
+
 	RegisterGatewayRoutes(
 		router,
-		&handler.Handlers{
-			Gateway:       &handler.GatewayHandler{},
-			OpenAIGateway: &handler.OpenAIGatewayHandler{},
-			AsyncImage:    handler.NewAsyncImageHandler(nil, nil),
-		},
+		newGatewayRoutesTestHandlers(cfg),
 		servermiddleware.APIKeyAuthMiddleware(func(c *gin.Context) {
 			groupID := int64(1)
 			c.Set(string(servermiddleware.ContextKeyAPIKey), &service.APIKey{
+				ID:      1,
 				GroupID: &groupID,
-				Group:   &service.Group{Platform: groupPlatform},
+				Group:   &service.Group{ID: groupID, Platform: platform},
+				User:    &service.User{ID: 1, Concurrency: 1},
 			})
+			c.Set(string(servermiddleware.ContextKeyUser), servermiddleware.AuthSubject{UserID: 1, Concurrency: 1})
 			c.Next()
 		}),
 		nil,
@@ -56,6 +69,39 @@ func newGatewayRoutesTestRouterWithConfig(cfg *config.Config, platform ...string
 	)
 
 	return router
+}
+
+func newGatewayRoutesTestHandlers(cfg *config.Config) *handler.Handlers {
+	concurrencyService := service.NewConcurrencyService(gatewayRoutesConcurrencyCacheStub{})
+	billingCacheService := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg)
+	gatewayService := service.NewOpenAIGatewayService(
+		gatewayRoutesAccountRepoStub{},
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		cfg,
+		nil,
+		concurrencyService,
+		service.NewBillingService(cfg, nil),
+		nil,
+		billingCacheService,
+		nil,
+		&service.DeferredService{},
+		nil,
+		nil,
+		nil,
+		nil,
+	)
+	openAIGateway := handler.NewOpenAIGatewayHandler(gatewayService, nil, concurrencyService, billingCacheService, &service.APIKeyService{}, nil, nil, nil, nil, cfg)
+	return &handler.Handlers{
+		Gateway:       &handler.GatewayHandler{},
+		OpenAIGateway: openAIGateway,
+		AsyncImage:    handler.NewAsyncImageHandler(nil, openAIGateway),
+		BatchImage:    handler.NewBatchImageHandler(nil, nil, nil),
+	}
 }
 
 func TestGatewayRoutesOpenAIResponsesCompactPathIsRegistered(t *testing.T) {
@@ -358,7 +404,13 @@ func TestGatewayRoutesCompositeVideoGenerationAllowed(t *testing.T) {
 }
 
 func TestGatewayRoutesCompositeOpenAIOnlyEndpointsRequireOpenAITarget(t *testing.T) {
-	router := newGatewayRoutesTestRouter(service.PlatformComposite)
+	router := newGatewayRoutesTestRouterWithPlatformAndConfig(service.PlatformComposite, &config.Config{
+		RunMode: config.RunModeSimple,
+		Gateway: config.GatewayConfig{
+			MaxBodySize:     1024 * 1024,
+			TextMaxBodySize: 1024 * 1024,
+		},
+	})
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"gemini-2.5-pro","input":"hello"}`))
 	req.Header.Set("Content-Type", "application/json")
@@ -465,4 +517,259 @@ func TestGatewayRoutesOpenAICountTokensPathIsRegistered(t *testing.T) {
 
 	router.ServeHTTP(w, req)
 	require.NotEqual(t, http.StatusNotFound, w.Code)
+}
+
+func TestGatewayRoutesOpenAIImagesPathsDoNotRegisterOpenAIPrefix(t *testing.T) {
+	router := newGatewayRoutesTestRouter()
+
+	for _, path := range []string{
+		"/openai/v1/images/generations",
+		"/openai/v1/images/edits",
+	} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"gpt-image-2","prompt":"draw a cat"}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+
+		router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusNotFound, w.Code, "path=%s must remain unregistered", path)
+	}
+}
+
+func TestGatewayRoutesOpenAIFilesPathIsRegisteredWithoutOpenAIAlias(t *testing.T) {
+	router := newGatewayRoutesTestRouter()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/files", strings.NewReader("--x--\n"))
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=x")
+	w := httptest.NewRecorder()
+
+	router.ServeHTTP(w, req)
+	require.NotEqual(t, http.StatusNotFound, w.Code, "/v1/files should hit OpenAI files handler")
+
+	aliasReq := httptest.NewRequest(http.MethodPost, "/openai/v1/files", strings.NewReader("--x--\n"))
+	aliasReq.Header.Set("Content-Type", "multipart/form-data; boundary=x")
+	aliasW := httptest.NewRecorder()
+
+	router.ServeHTTP(aliasW, aliasReq)
+	require.Equal(t, http.StatusNotFound, aliasW.Code, "/openai/v1/files must remain unregistered")
+}
+
+func TestGatewayRoutesOpenAIFilesNonOpenAIGroupReturns404(t *testing.T) {
+	router := newGatewayRoutesTestRouterWithPlatform(service.PlatformAnthropic)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/files", strings.NewReader("--x--\n"))
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=x")
+	w := httptest.NewRecorder()
+
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Contains(t, w.Body.String(), "Files API is not supported for this platform")
+}
+
+func TestGatewayRoutesOpenAIFilesBypassesGlobalBodyLimit(t *testing.T) {
+	cfg := &config.Config{RunMode: config.RunModeSimple}
+	cfg.Gateway.MaxBodySize = 16
+	router := newGatewayRoutesTestRouterWithPlatformAndConfig(service.PlatformOpenAI, cfg)
+
+	body := "--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"knowledge.txt\"\r\n\r\nhello files\r\n--x--\r\n"
+	req := httptest.NewRequest(http.MethodPost, "/v1/files", strings.NewReader(body))
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=x")
+	w := httptest.NewRecorder()
+
+	router.ServeHTTP(w, req)
+	require.Equalf(t, http.StatusBadRequest, w.Code, "body=%s", w.Body.String())
+	require.Contains(t, w.Body.String(), "purpose")
+	require.NotContains(t, w.Body.String(), "Request body too large")
+}
+
+func TestGatewayRoutesOpenAIImagesStillUseGlobalBodyLimit(t *testing.T) {
+	cfg := &config.Config{RunMode: config.RunModeSimple}
+	cfg.Gateway.MaxBodySize = 16
+	router := newGatewayRoutesTestRouterWithPlatformAndConfig(service.PlatformOpenAI, cfg)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"gpt-image-2","prompt":"draw a cat"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+
+	router.ServeHTTP(w, req)
+	require.Equalf(t, http.StatusRequestEntityTooLarge, w.Code, "body=%s", w.Body.String())
+	require.Contains(t, w.Body.String(), "Request body too large")
+}
+
+type gatewayRoutesAccountRepoStub struct{}
+
+func (gatewayRoutesAccountRepoStub) Create(context.Context, *service.Account) error { return nil }
+func (gatewayRoutesAccountRepoStub) GetByID(context.Context, int64) (*service.Account, error) {
+	return nil, nil
+}
+func (gatewayRoutesAccountRepoStub) GetByIDs(context.Context, []int64) ([]*service.Account, error) {
+	return nil, nil
+}
+func (gatewayRoutesAccountRepoStub) ExistsByID(context.Context, int64) (bool, error) {
+	return false, nil
+}
+func (gatewayRoutesAccountRepoStub) GetByCRSAccountID(context.Context, string) (*service.Account, error) {
+	return nil, nil
+}
+func (gatewayRoutesAccountRepoStub) ListCRSAccountIDs(context.Context) (map[string]int64, error) {
+	return nil, nil
+}
+func (gatewayRoutesAccountRepoStub) FindByExtraField(context.Context, string, any) ([]service.Account, error) {
+	return nil, nil
+}
+func (gatewayRoutesAccountRepoStub) Update(context.Context, *service.Account) error { return nil }
+func (gatewayRoutesAccountRepoStub) Delete(context.Context, int64) error            { return nil }
+func (gatewayRoutesAccountRepoStub) List(context.Context, pagination.PaginationParams) ([]service.Account, *pagination.PaginationResult, error) {
+	return nil, nil, nil
+}
+func (gatewayRoutesAccountRepoStub) ListWithFilters(context.Context, pagination.PaginationParams, service.AccountListFilters) ([]service.Account, *pagination.PaginationResult, error) {
+	return nil, nil, nil
+}
+func (gatewayRoutesAccountRepoStub) ListAllWithFilters(context.Context, service.AccountListFilters) ([]service.Account, error) {
+	return nil, nil
+}
+func (gatewayRoutesAccountRepoStub) ListByGroup(context.Context, int64) ([]service.Account, error) {
+	return nil, nil
+}
+func (gatewayRoutesAccountRepoStub) ListActive(context.Context) ([]service.Account, error) {
+	return nil, nil
+}
+func (gatewayRoutesAccountRepoStub) ListOAuthRefreshCandidates(context.Context) ([]service.Account, error) {
+	return nil, nil
+}
+func (gatewayRoutesAccountRepoStub) ListByPlatform(context.Context, string) ([]service.Account, error) {
+	return nil, nil
+}
+func (gatewayRoutesAccountRepoStub) UpdateLastUsed(context.Context, int64) error { return nil }
+func (gatewayRoutesAccountRepoStub) BatchUpdateLastUsed(context.Context, map[int64]time.Time) error {
+	return nil
+}
+func (gatewayRoutesAccountRepoStub) SetError(context.Context, int64, string) error     { return nil }
+func (gatewayRoutesAccountRepoStub) ClearError(context.Context, int64) error           { return nil }
+func (gatewayRoutesAccountRepoStub) SetSchedulable(context.Context, int64, bool) error { return nil }
+func (gatewayRoutesAccountRepoStub) AutoPauseExpiredAccounts(context.Context, time.Time) (int64, error) {
+	return 0, nil
+}
+func (gatewayRoutesAccountRepoStub) BindGroups(context.Context, int64, []int64) error { return nil }
+func (gatewayRoutesAccountRepoStub) ListSchedulable(context.Context) ([]service.Account, error) {
+	return nil, nil
+}
+func (gatewayRoutesAccountRepoStub) ListSchedulableByGroupID(context.Context, int64) ([]service.Account, error) {
+	return nil, nil
+}
+func (gatewayRoutesAccountRepoStub) ListSchedulableByPlatform(context.Context, string) ([]service.Account, error) {
+	return nil, nil
+}
+func (gatewayRoutesAccountRepoStub) ListSchedulableByGroupIDAndPlatform(context.Context, int64, string) ([]service.Account, error) {
+	return nil, nil
+}
+func (gatewayRoutesAccountRepoStub) ListSchedulableByPlatforms(context.Context, []string) ([]service.Account, error) {
+	return nil, nil
+}
+func (gatewayRoutesAccountRepoStub) ListSchedulableByGroupIDAndPlatforms(context.Context, int64, []string) ([]service.Account, error) {
+	return nil, nil
+}
+func (gatewayRoutesAccountRepoStub) ListSchedulableUngroupedByPlatform(context.Context, string) ([]service.Account, error) {
+	return nil, nil
+}
+func (gatewayRoutesAccountRepoStub) ListSchedulableUngroupedByPlatforms(context.Context, []string) ([]service.Account, error) {
+	return nil, nil
+}
+func (gatewayRoutesAccountRepoStub) ListModelAvailabilityCandidates(context.Context, *int64, []string, bool) ([]service.Account, error) {
+	return nil, nil
+}
+func (gatewayRoutesAccountRepoStub) SetRateLimited(context.Context, int64, time.Time) error {
+	return nil
+}
+func (gatewayRoutesAccountRepoStub) SetModelRateLimit(context.Context, int64, string, time.Time, ...string) error {
+	return nil
+}
+func (gatewayRoutesAccountRepoStub) SetOverloaded(context.Context, int64, time.Time) error {
+	return nil
+}
+func (gatewayRoutesAccountRepoStub) SetTempUnschedulable(context.Context, int64, time.Time, string) error {
+	return nil
+}
+func (gatewayRoutesAccountRepoStub) ClearTempUnschedulable(context.Context, int64) error { return nil }
+func (gatewayRoutesAccountRepoStub) ClearRateLimit(context.Context, int64) error         { return nil }
+func (gatewayRoutesAccountRepoStub) ClearAntigravityQuotaScopes(context.Context, int64) error {
+	return nil
+}
+func (gatewayRoutesAccountRepoStub) ClearModelRateLimits(context.Context, int64) error { return nil }
+func (gatewayRoutesAccountRepoStub) ClearModelRateLimit(context.Context, int64, string) error {
+	return nil
+}
+func (gatewayRoutesAccountRepoStub) UpdateSessionWindow(context.Context, int64, *time.Time, *time.Time, string) error {
+	return nil
+}
+func (gatewayRoutesAccountRepoStub) UpdateSessionWindowEnd(context.Context, int64, time.Time) error {
+	return nil
+}
+func (gatewayRoutesAccountRepoStub) UpdateExtra(context.Context, int64, map[string]any) error {
+	return nil
+}
+func (gatewayRoutesAccountRepoStub) BulkUpdate(context.Context, []int64, service.AccountBulkUpdate) (int64, error) {
+	return 0, nil
+}
+func (gatewayRoutesAccountRepoStub) IncrementQuotaUsed(context.Context, int64, float64) error {
+	return nil
+}
+func (gatewayRoutesAccountRepoStub) ResetQuotaUsed(context.Context, int64) error { return nil }
+func (gatewayRoutesAccountRepoStub) ResetQuotaUsedAndClearRateLimitCooldown(context.Context, int64) error {
+	return nil
+}
+func (gatewayRoutesAccountRepoStub) RevertProxyFallback(context.Context, int64) error { return nil }
+
+type gatewayRoutesConcurrencyCacheStub struct{}
+
+func (gatewayRoutesConcurrencyCacheStub) AcquireAccountSlot(context.Context, int64, int, string) (bool, error) {
+	return true, nil
+}
+func (gatewayRoutesConcurrencyCacheStub) ReleaseAccountSlot(context.Context, int64, string) error {
+	return nil
+}
+func (gatewayRoutesConcurrencyCacheStub) GetAccountConcurrency(context.Context, int64) (int, error) {
+	return 0, nil
+}
+func (gatewayRoutesConcurrencyCacheStub) GetAccountConcurrencyBatch(context.Context, []int64) (map[int64]int, error) {
+	return nil, nil
+}
+func (gatewayRoutesConcurrencyCacheStub) IncrementAccountWaitCount(context.Context, int64, int) (bool, error) {
+	return true, nil
+}
+func (gatewayRoutesConcurrencyCacheStub) DecrementAccountWaitCount(context.Context, int64) error {
+	return nil
+}
+func (gatewayRoutesConcurrencyCacheStub) GetAccountWaitingCount(context.Context, int64) (int, error) {
+	return 0, nil
+}
+func (gatewayRoutesConcurrencyCacheStub) AcquireUserSlot(context.Context, int64, int, string) (bool, error) {
+	return true, nil
+}
+func (gatewayRoutesConcurrencyCacheStub) ReleaseUserSlot(context.Context, int64, string) error {
+	return nil
+}
+func (gatewayRoutesConcurrencyCacheStub) GetUserConcurrency(context.Context, int64) (int, error) {
+	return 0, nil
+}
+func (gatewayRoutesConcurrencyCacheStub) IncrementWaitCount(context.Context, int64, int) (bool, error) {
+	return true, nil
+}
+func (gatewayRoutesConcurrencyCacheStub) DecrementWaitCount(context.Context, int64) error { return nil }
+func (gatewayRoutesConcurrencyCacheStub) GetAccountsLoadBatch(context.Context, []service.AccountWithConcurrency) (map[int64]*service.AccountLoadInfo, error) {
+	return nil, nil
+}
+func (gatewayRoutesConcurrencyCacheStub) GetUsersLoadBatch(context.Context, []service.UserWithConcurrency) (map[int64]*service.UserLoadInfo, error) {
+	return nil, nil
+}
+func (gatewayRoutesConcurrencyCacheStub) CleanupExpiredActiveAccountSlots(context.Context) error {
+	return nil
+}
+func (gatewayRoutesConcurrencyCacheStub) CleanupExpiredAccountSlots(context.Context, int64) error {
+	return nil
+}
+func (gatewayRoutesConcurrencyCacheStub) CleanupExpiredAccountSlotKeys(context.Context) error {
+	return nil
+}
+func (gatewayRoutesConcurrencyCacheStub) CleanupStaleProcessSlots(context.Context, string) error {
+	return nil
 }

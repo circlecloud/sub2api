@@ -242,7 +242,7 @@ func TestAdvancedSchedulerSharesProbeBudgetWithFallbackDBRechecks(t *testing.T) 
 	selection, _, err := scheduler.tryAcquireOpenAISelectionOrderWithBudget(context.Background(), req, selectionOrder, budget)
 	require.NoError(t, err)
 	require.Nil(t, selection)
-	selection, _, _, _, err = scheduler.finishLoadBalanceSelectionFallback(
+	selection, _, _, _, _, err = scheduler.finishLoadBalanceSelectionFallback(
 		context.Background(), req, openAIAccountLoadSelectionAttempt{selectionOrder: selectionOrder}, budget, openAISelectionFilterStats{},
 	)
 

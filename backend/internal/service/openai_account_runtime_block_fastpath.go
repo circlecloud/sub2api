@@ -187,12 +187,22 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	if s.rateLimitService == nil {
 		return false
 	}
-	shouldDisable := s.rateLimitService.HandleUpstreamError(stateCtx, account, statusCode, headers, responseBody)
+	// This call-local proof cannot be supplied by another concurrent request.
+	var localRule openAILocalTempRuleNotification
+	stateCtx = context.WithValue(stateCtx, openAILocalTempRuleNotificationKey{}, &localRule)
+	outcome.shouldDisable = s.rateLimitService.HandleUpstreamError(stateCtx, account, statusCode, headers, responseBody)
 	tempModel := tempUnschedulableModel(stateCtx, nil)
 	modelTempMatched := tempModel != "" && tempUnschedRulesApply(account, statusCode, responseBody, tempModel) &&
 		len(matchTempUnschedulableRules(account, statusCode, responseBody)) > 0
-	if shouldDisable && !modelTempMatched {
-		s.BlockAccountScheduling(account, time.Time{}, "upstream_disable")
+	localRuleMatched := localRule.accountID == account.ID && !localRule.until.IsZero()
+	if !modelTempMatched && (outcome.shouldDisable || localRuleMatched) {
+		until, reason := time.Time{}, "upstream_disable"
+		if localRuleMatched {
+			// Repeat with the proven source/deadline, also covering an absent
+			// notifier or failed persistence without widening the shared block.
+			until, reason = localRule.until, openAIAccountRuntimeBlockLocalRuleReason
+		}
+		s.BlockAccountScheduling(account, until, reason)
 	}
 	// Pool-mode retryable upstream errors are already bounded by the request-local
 	// same-account retry budget. Recording the generic account+model transient
@@ -341,7 +351,7 @@ func openAIOAuth429SameAccountRetryDelay(headers http.Header, deadline time.Time
 }
 
 func (s *OpenAIGatewayService) BlockAccountScheduling(account *Account, until time.Time, reason string) {
-	if s == nil || !isOpenAIAccount(account) {
+	if s == nil || !isOpenAIAccount(account) || account.IgnoresOpenAITransientSchedulingState() {
 		return
 	}
 	mu := s.openAIAccountRuntimeBlockLock(account.ID)
@@ -402,13 +412,22 @@ func (s *OpenAIGatewayService) ClearAccountSchedulingBlock(accountID int64) {
 	mu := s.openAIAccountRuntimeBlockLock(accountID)
 	mu.Lock()
 	defer mu.Unlock()
+
+	// Lock order is always account runtime mutex -> model transient state mutex.
+	// Publish the clear sequence while holding the account mutex so a failure from
+	// a request selected before this clear cannot write model state after return.
+	clearSequence := s.openaiAccountRuntimeBlockSequence.Add(1)
 	s.openaiAccountRuntimeBlockUntil.Delete(accountID)
 	s.openaiOAuth429RetryStartedAt.Delete(accountID)
-	s.openaiAccountRuntimeBlockGeneration.Store(accountID, s.openaiAccountRuntimeBlockSequence.Add(1))
+	if state := s.getOpenAIAccountModelTransientState(); state != nil {
+		state.clearAccount(accountID)
+	}
+	s.openaiAccountSchedulingClearSequence.Store(accountID, clearSequence)
+	s.openaiAccountRuntimeBlockGeneration.Store(accountID, clearSequence)
 }
 
 func (s *OpenAIGatewayService) isOpenAIAccountRuntimeBlocked(account *Account) bool {
-	if s == nil || !isOpenAIAccount(account) {
+	if s == nil || !isOpenAIAccount(account) || account.IgnoresOpenAITransientSchedulingState() {
 		return false
 	}
 	mu := s.openAIAccountRuntimeBlockLock(account.ID)
@@ -462,10 +481,40 @@ func openAIAccountModelTransientModel(canonicalModel string) string {
 	return normalizeOpenAIAccountModelTransientModel(canonicalModel)
 }
 
+func snapshotOpenAIModelTransientRequestAccount(account *Account, requestSequence uint64) *Account {
+	if account == nil {
+		return nil
+	}
+	snapshot := *account
+	snapshot.openAIModelTransientRequestSequence = requestSequence
+	snapshot.openAIModelTransientRequestSequenceSet = true
+	return &snapshot
+}
+
+func snapshotOpenAIModelTransientRequestSelection(selection *AccountSelectionResult, requestSequence uint64) *AccountSelectionResult {
+	if selection != nil && selection.Account != nil {
+		selection.Account = snapshotOpenAIModelTransientRequestAccount(selection.Account, requestSequence)
+	}
+	return selection
+}
+
 func (s *OpenAIGatewayService) recordOpenAIAccountModelTransientFailure(account *Account, canonicalModel string, now time.Time) openAIAccountModelTransientDecision {
-	if s == nil || account == nil {
+	if s == nil || account == nil || account.IgnoresOpenAITransientSchedulingState() {
 		return openAIAccountModelTransientDecision{}
 	}
+	mu := s.openAIAccountRuntimeBlockLock(account.ID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	if account.openAIModelTransientRequestSequenceSet {
+		if value, ok := s.openaiAccountSchedulingClearSequence.Load(account.ID); ok {
+			if clearSequence, valid := value.(uint64); valid && clearSequence > account.openAIModelTransientRequestSequence {
+				return openAIAccountModelTransientDecision{}
+			}
+		}
+	}
+	// Keep the shared lock order consistent with ClearAccountSchedulingBlock:
+	// account runtime mutex first, then the model transient state mutex.
 	state := s.getOpenAIAccountModelTransientState()
 	if state == nil {
 		return openAIAccountModelTransientDecision{}
@@ -517,7 +566,7 @@ type openAIAccountRuntimeBlockSnapshot struct {
 }
 
 func (s *OpenAIGatewayService) peekOpenAIAccountRuntimeBlock(account *Account) openAIAccountRuntimeBlockSnapshot {
-	if s == nil || !isOpenAIAccount(account) {
+	if s == nil || !isOpenAIAccount(account) || account.IgnoresOpenAITransientSchedulingState() {
 		return openAIAccountRuntimeBlockSnapshot{}
 	}
 	mu := s.openAIAccountRuntimeBlockLock(account.ID)
@@ -571,16 +620,23 @@ func (s *OpenAIGatewayService) clearOpenAIAccountRuntimeBlockIfUnchanged(account
 // not caught up yet: empty cooldown fields drop the local account-level block.
 func (s *OpenAIGatewayService) isOpenAIAccountRequestRuntimeBlocked(account *Account, requestedModel string) bool {
 	if s == nil {
-		return false
+		return openAIAccountRequestRuntimeBlockNone
 	}
 	snapshot := s.peekOpenAIAccountRuntimeBlock(account)
 	if snapshot.blocked {
 		if accountPersistedSchedulingCooldownActive(account) {
-			return true
+			return openAIAccountRequestRuntimeBlockAccount
 		}
 		s.clearOpenAIAccountRuntimeBlockIfUnchanged(account.ID, snapshot)
 	}
-	return s.isOpenAIAccountModelRuntimeBlocked(account, requestedModel)
+	if s.isOpenAIAccountModelRuntimeBlocked(account, requestedModel) {
+		return openAIAccountRequestRuntimeBlockModel
+	}
+	return openAIAccountRequestRuntimeBlockNone
+}
+
+func (s *OpenAIGatewayService) isOpenAIAccountRequestRuntimeBlocked(account *Account, requestedModel string, requireCompact ...bool) bool {
+	return s.openAIAccountRequestRuntimeBlockReason(account, requestedModel, requireCompact...) != openAIAccountRequestRuntimeBlockNone
 }
 
 func (s *OpenAIGatewayService) recordOpenAIOAuth429() {

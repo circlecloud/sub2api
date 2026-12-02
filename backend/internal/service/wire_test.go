@@ -38,6 +38,53 @@ func TestProvideTimingWheelService_Success(t *testing.T) {
 	}
 	svc.Stop()
 }
+func TestProvideGroupCapacityService_WiresProviders(t *testing.T) {
+	t.Parallel()
+
+	accountRepo := &groupCapacityAccountRepoStub{}
+	groupRepo := &groupCapacityGroupRepoStub{}
+	snapshotAccountRepo := &groupCapacitySnapshotAccountRepoStub{}
+	snapshotGroupRepo := &groupCapacitySnapshotGroupRepoStub{}
+	concurrencyService := NewConcurrencyService(&stubConcurrencyCacheForTest{})
+	sessionCache := &groupCapacitySessionLimitCacheStub{}
+	rpmCache := &groupCapacityRPMCacheStub{}
+	projector := NewGroupCapacitySnapshotProjector()
+	snapshotProvider := newGroupCapacitySnapshotProviderService(snapshotAccountRepo, snapshotGroupRepo, projector, time.Minute)
+	runtimeProvider := NewGroupCapacityRuntimeProviderService(concurrencyService, sessionCache, rpmCache, time.Second, 8)
+
+	svc := ProvideGroupCapacityService(accountRepo, groupRepo, concurrencyService, sessionCache, rpmCache, snapshotProvider, runtimeProvider)
+	if svc == nil {
+		t.Fatalf("期望 svc 非空，但得到 nil")
+	}
+	if svc.snapshotProvider != snapshotProvider {
+		t.Fatalf("期望注入 snapshotProvider")
+	}
+	if svc.runtimeProvider != runtimeProvider {
+		t.Fatalf("期望注入 runtimeProvider")
+	}
+}
+
+func TestProvideSchedulerSnapshotService_WiresSnapshotObservers(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{}
+	accountRepo := &groupCapacityAccountRepoStub{}
+	opsRealtimeCache := &stubOpsRealtimeCache{}
+	groupCapacityProjector := NewGroupCapacitySnapshotProjector()
+
+	svc := ProvideSchedulerSnapshotService(nil, nil, accountRepo, nil, cfg, opsRealtimeCache, groupCapacityProjector)
+	if svc == nil {
+		t.Fatalf("期望 svc 非空，但得到 nil")
+	}
+	defer svc.Stop()
+	if len(svc.observers) != 2 {
+		t.Fatalf("期望注册 group capacity 与 ops realtime observers，实际 observer 数 %d", len(svc.observers))
+	}
+	if svc.observers[0] != groupCapacityProjector && svc.observers[1] != groupCapacityProjector {
+		t.Fatalf("期望注册 group capacity projector observer")
+	}
+}
+
 func TestProvideSubscriptionService_WiresConcurrencyDependencies(t *testing.T) {
 	t.Parallel()
 

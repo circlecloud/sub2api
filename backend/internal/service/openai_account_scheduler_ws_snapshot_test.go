@@ -47,7 +47,7 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_UsesWSPassthroughSnapsh
 		concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{}),
 	}
 
-	selection, decision, err := svc.SelectAccountWithScheduler(
+	selection, decision, err := svc.SelectAccountWithSchedulerForEndpoint(
 		ctx,
 		&groupID,
 		"",
@@ -55,7 +55,7 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_UsesWSPassthroughSnapsh
 		"gpt-5.1",
 		nil,
 		OpenAIUpstreamTransportResponsesWebsocketV2,
-		false,
+		OpenAIEndpointCapabilityResponsesWebSocket,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, selection)

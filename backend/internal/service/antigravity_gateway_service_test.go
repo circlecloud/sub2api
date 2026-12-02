@@ -1211,6 +1211,21 @@ func TestAntigravityGatewayService_ForwardGemini_SignatureRetryPropagatesFailove
 	require.Equal(t, "failover", events[1].Kind)
 }
 
+func TestExtractClaudeUsage_ClampsNegativeUsageTokens(t *testing.T) {
+	svc := &AntigravityGatewayService{}
+
+	usage := svc.extractClaudeUsage([]byte(`{"usage":{"input_tokens":-1,"output_tokens":-2,"thinking_tokens":-3,"cache_read_input_tokens":-4,"cache_creation_input_tokens":-5,"cache_creation":{"ephemeral_5m_input_tokens":-6,"ephemeral_1h_input_tokens":-7}}}`))
+
+	require.NotNil(t, usage)
+	require.Equal(t, 0, usage.InputTokens)
+	require.Equal(t, 0, usage.OutputTokens)
+	require.Equal(t, 0, usage.ThinkingTokens)
+	require.Equal(t, 0, usage.CacheReadInputTokens)
+	require.Equal(t, 0, usage.CacheCreationInputTokens)
+	require.Equal(t, 0, usage.CacheCreation5mTokens)
+	require.Equal(t, 0, usage.CacheCreation1hTokens)
+}
+
 // TestStreamUpstreamResponse_UsageAndFirstToken
 // 验证：usage 字段可被累积/覆盖更新，并且能记录首 token 时间
 func TestStreamUpstreamResponse_UsageAndFirstToken(t *testing.T) {

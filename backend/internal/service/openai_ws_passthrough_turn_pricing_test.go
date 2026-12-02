@@ -71,6 +71,7 @@ func TestPassthroughIngressFollowUpCallsBeforeTurnAfterBeforeRequest(t *testing.
 	var hooksMu sync.Mutex
 	var callbacks []string
 	afterTurnCalls := 0
+	afterTurnDone := make(chan struct{}, 2)
 	hooks := &OpenAIWSIngressHooks{
 		BeforeRequest: func(int, []byte, string) error {
 			hooksMu.Lock()
@@ -88,6 +89,10 @@ func TestPassthroughIngressFollowUpCallsBeforeTurnAfterBeforeRequest(t *testing.
 			hooksMu.Lock()
 			afterTurnCalls++
 			hooksMu.Unlock()
+			select {
+			case afterTurnDone <- struct{}{}:
+			default:
+			}
 		},
 	}
 
@@ -116,6 +121,17 @@ func TestPassthroughIngressFollowUpCallsBeforeTurnAfterBeforeRequest(t *testing.
 	event, err = readPassthroughLifecycleFrame(t, clientConn, 3*time.Second)
 	require.NoError(t, err)
 	require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String())
+
+	// Receiving the completed frame does not guarantee AfterTurn has finished.
+	callbackTimer := time.NewTimer(3 * time.Second)
+	defer callbackTimer.Stop()
+	for completed := 0; completed < 2; completed++ {
+		select {
+		case <-afterTurnDone:
+		case <-callbackTimer.C:
+			t.Fatalf("timed out waiting for AfterTurn callbacks: received %d of 2", completed)
+		}
+	}
 
 	hooksMu.Lock()
 	gotCallbacks := append([]string(nil), callbacks...)

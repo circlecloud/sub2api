@@ -675,21 +675,19 @@ func TestAdminService_DeleteGroup_Success_WithCacheInvalidation(t *testing.T) {
 	}, calls)
 }
 
-func TestAdminService_DeleteGroup_InvalidatesAuthCacheForBoundKeys(t *testing.T) {
+func TestAdminService_DeleteGroup_InvalidatesAuthCacheForBoundGroup(t *testing.T) {
 	repo := &groupRepoStub{}
-	apiKeyRepo := &deleteGroupAPIKeyRepoStub{keys: []string{"k1", "k2"}}
 	invalidator := &authCacheInvalidatorStub{}
 	svc := &adminServiceImpl{
 		groupRepo:            repo,
-		apiKeyRepo:           apiKeyRepo,
 		authCacheInvalidator: invalidator,
 	}
 
 	err := svc.DeleteGroup(context.Background(), 5)
 	require.NoError(t, err)
 	require.Equal(t, []int64{5}, repo.deleteCalls)
-	require.Equal(t, []int64{5}, apiKeyRepo.listGroupIDs)
-	require.Equal(t, []string{"k1", "k2"}, invalidator.keys)
+	require.Equal(t, []int64{5}, invalidator.groupIDs)
+	require.Empty(t, invalidator.keys)
 }
 
 func TestAdminService_DeleteGroup_NotFound(t *testing.T) {

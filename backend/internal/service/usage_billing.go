@@ -176,9 +176,10 @@ type SubscriptionUsageState struct {
 type UsageBillingApplyResult struct {
 	Applied              bool
 	APIKeyQuotaExhausted bool
-	NewBalance           *float64           // post-deduction balance (nil = no balance deduction)
-	BalanceOverdrafted   bool               // true when the sufficient-balance guard missed and debt was still recorded
-	QuotaState           *AccountQuotaState // post-increment quota state (nil = no quota increment)
+	NewBalance           *float64                // post-deduction balance (nil = no balance deduction)
+	BalanceOverdrafted   bool                    // true when the sufficient-balance guard missed and debt was still recorded
+	SubscriptionUsage    *SubscriptionUsageState // post-increment subscription usage (nil = no subscription increment)
+	QuotaState           *AccountQuotaState      // post-increment quota state (nil = no quota increment)
 }
 
 // BatchImageBalanceHoldCommand describes an idempotent balance hold operation.

@@ -592,6 +592,7 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			}
 		}
 	}
+
 	return snapshot
 }
 
@@ -655,6 +656,14 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 	s.compileAPIKeyIPRules(apiKey)
 	return apiKey
 }
+
+func int64Value(ptr *int64) int64 {
+	if ptr == nil {
+		return 0
+	}
+	return *ptr
+}
+
 func SetAPIKeyUserGroupRPMOverride(apiKey *APIKey, groupID int64) {
 	if apiKey == nil || apiKey.User == nil || groupID <= 0 || apiKey.GroupRoute == nil {
 		return

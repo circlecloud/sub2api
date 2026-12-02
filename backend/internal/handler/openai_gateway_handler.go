@@ -40,6 +40,7 @@ type OpenAIGatewayHandler struct {
 	compositeResolver          *service.CompositeRouteResolver
 	gatewayService             *service.OpenAIGatewayService
 	billingCacheService        *service.BillingCacheService
+	usageService               *service.UsageService
 	apiKeyService              *service.APIKeyService
 	usageRecordWorkerPool      *service.UsageRecordWorkerPool
 	errorPassthroughService    *service.ErrorPassthroughService
@@ -360,6 +361,7 @@ func NewOpenAIGatewayHandler(
 ) *OpenAIGatewayHandler {
 	var concurrencyService *service.ConcurrencyService
 	var billingCacheService *service.BillingCacheService
+	var usageService *service.UsageService
 	var apiKeyService *service.APIKeyService
 	var usageRecordWorkerPool *service.UsageRecordWorkerPool
 	var errorPassthroughService *service.ErrorPassthroughService
@@ -374,6 +376,8 @@ func NewOpenAIGatewayHandler(
 			concurrencyService = v
 		case *service.BillingCacheService:
 			billingCacheService = v
+		case *service.UsageService:
+			usageService = v
 		case *service.APIKeyService:
 			apiKeyService = v
 		case *service.UsageRecordWorkerPool:
@@ -681,7 +685,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, body))
 	if err != nil {
 		reqLog.Info("openai.inflight_reservation_rejected", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
+		status, code, message, retryAfter := billingErrorDetails(c.Request, err)
 		if retryAfter > 0 {
 			c.Header("Retry-After", strconv.Itoa(retryAfter))
 		}
@@ -1354,7 +1358,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	// 余额模式在途预留（与计费同口径估算；计费任务扣减余额缓存后才释放）。
 	inflightDone, inflightErr := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, body))
 	if inflightErr != nil {
-		status, code, message, retryAfter := billingErrorDetails(inflightErr)
+		status, code, message, retryAfter := billingErrorDetails(c.Request, inflightErr)
 		if retryAfter > 0 {
 			c.Header("Retry-After", strconv.Itoa(retryAfter))
 		}
@@ -2398,7 +2402,42 @@ func (h *OpenAIGatewayHandler) acquireResponsesAccountSlot(
 	streamStarted *bool,
 	reqLog *zap.Logger,
 ) (func(), openAISlotAcquireResult) {
-	return h.acquireOpenAIAccountSlot(c, groupID, sessionHash, selection, reqStream, streamStarted, reqLog, nil)
+	// 旧文本/媒体入口尚未统一实现 WaitPlan 失效后的 typed reselection。
+	// 对这些入口保留原有等待语义，避免出现“已释放但未写响应”的半成品扩展；
+	// Responses/Chat/Messages 等主路径走下方 detailed status，继续启用权威校验。
+	legacySelection := selection
+	if selection != nil && selection.WaitPlan != nil {
+		selectionCopy := *selection
+		waitPlanCopy := *selection.WaitPlan
+		waitPlanCopy.ValidateAccountForWait = nil
+		selectionCopy.WaitPlan = &waitPlanCopy
+		legacySelection = &selectionCopy
+	}
+	release, status, err := h.acquireResponsesAccountSlotWithDecisionOptions(
+		c,
+		groupID,
+		sessionHash,
+		legacySelection,
+		service.OpenAIAccountScheduleDecision{},
+		reqStream,
+		streamStarted,
+		reqLog,
+		openAIAccountSlotAcquireOptions{tryFastAcquireBeforeWait: true},
+	)
+	if status == openAIAccountSlotAcquireSucceeded {
+		if selection != nil && legacySelection != nil {
+			selection.Account = legacySelection.Account
+		}
+		return release, openAISlotAcquireOK
+	}
+	if errors.Is(err, errOpenAIAccountSlotProfitVetoed) {
+		return nil, openAISlotAcquireProfitVetoed
+	}
+	if status == openAIAccountSlotAcquireRetrySelection && errors.Is(err, service.ErrNoAvailableAccounts) {
+		// Legacy callers cannot reselect; preserve their terminal response contract.
+		h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts", *streamStarted || c.Writer.Written())
+	}
+	return nil, openAISlotAcquireFailed
 }
 
 type openAISlotErrorWriter func(status int, errType, code, message string)
@@ -2648,8 +2687,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "unsupported websocket message type")
 		return
 	}
-	if !gjson.ValidBytes(firstMessage) {
-		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "invalid JSON payload")
+	if err := service.ValidateOpenAIWSClientJSONPayload(ctx, firstMessage); err != nil {
+		closeOpenAIClientWSForError(wsConn, err, coderws.StatusPolicyViolation, "invalid JSON payload")
 		return
 	}
 	reqModel := strings.TrimSpace(gjson.GetBytes(firstMessage, "model").String())
@@ -2659,7 +2698,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	}
 	// 分组级模型白名单：首帧校验客户端模型，不通过则关闭连接并标记运维原因。
 	// 必须在合成路由解析和上游模型映射之前执行。
-	// 与 HTTP 准入一致：帧内重复 model 键/大小写变体可能被上游按末值绑定，
+	// 与 HTTP 准入一致：大小写变体和嵌套模型同样参与候选检查，
 	// 全部候选值逐一校验，任一未命中即拒绝。
 	firstModelCandidates := requestmodel.FromBodyCandidates("", "application/json", firstMessage)
 	if blocked := blockedModelAllowlistCandidate(apiKey.Group, firstModelCandidates); blocked != "" {
@@ -3986,6 +4025,12 @@ func (h *OpenAIGatewayHandler) acquireImageGenerationSlot(c *gin.Context, stream
 
 // handleConcurrencyError handles concurrency-related acquire errors.
 func (h *OpenAIGatewayHandler) handleConcurrencyError(c *gin.Context, err error, slotType string, streamStarted bool) {
+	var queueErr *WaitQueueFullError
+	if errors.As(err, &queueErr) {
+		h.handleStreamingAwareErrorDetails(c, http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode,
+			"Too many pending requests, please retry later", waitQueueFullReason(queueErr.Scope), nil, streamStarted, false)
+		return
+	}
 	status, errType, code, message := concurrencyErrorResponse(err, slotType)
 	h.handleStreamingAwareErrorWithCode(c, status, errType, code, message, streamStarted, false)
 }
@@ -4240,23 +4285,25 @@ func (h *OpenAIGatewayHandler) handleStreamingAwareErrorWithCode(
 			if err != nil {
 				payload = []byte(`{"error":{"type":"upstream_error","message":"Upstream request failed"}}`)
 			}
-			errorEvent := "event: error\ndata: " + string(payload) + "\n\n"
-			if _, err := fmt.Fprint(c.Writer, errorEvent); err != nil {
+			if err != nil {
 				_ = c.Error(err)
+				return
 			}
 			flusher.Flush()
 		}
 		return
 	}
 
-	// Normal case: return JSON response with proper status code
-	if code == "" {
-		h.errorResponse(c, status, errType, message)
-		return
+	// Normal case: return JSON response with proper status code.
+	errorObject := structuredErrorPayload(errType, message, reason, metadata)
+	if code != "" {
+		errorObject["code"] = code
 	}
-	c.JSON(status, gin.H{"error": gin.H{
-		"type": errType, "code": code, "message": message,
-	}})
+	applyExcelImageSafetyErrorFields(c, errorObject)
+	// A prepared SSE header does not commit the response; JSON errors must
+	// replace it when no stream output has started.
+	c.Header("Content-Type", "application/json; charset=utf-8")
+	c.JSON(status, withFailoverRetryableHint(gin.H{"error": errorObject}, metadata))
 }
 
 func (h *OpenAIGatewayHandler) ensureOpenAIStreamReadErrorResponse(c *gin.Context, err error, streamStarted bool) bool {
@@ -4396,15 +4443,12 @@ func (h *OpenAIGatewayHandler) errorResponse(c *gin.Context, status int, errType
 	// 提交的 SSE 流交错，必须降级为 response.failed 终止事件（#3887）。
 	if service.StopOpenAICompactSSEKeepaliveCommitted(c) {
 		service.MarkOpsStreamError(c, errType, message, status)
-		if writeResponsesFailedSSE(c, errType, "", message) {
+		if writeResponsesFailedSSE(c, errType, message) {
 			return
 		}
 	}
 	c.JSON(status, gin.H{
-		"error": gin.H{
-			"type":    errType,
-			"message": message,
-		},
+		"error": structuredErrorPayload(errType, message, reason, metadata),
 	})
 }
 
@@ -4729,7 +4773,7 @@ func (h *OpenAIGatewayHandler) rejectIfCyberSessionBlocked(c *gin.Context, apiKe
 	// 写 JSON（#3887）。
 	if service.StopOpenAICompactSSEKeepaliveCommitted(c) {
 		service.MarkOpsStreamError(c, "permission_error", cyberSessionBlockedClientMsg, http.StatusForbidden)
-		if writeResponsesFailedSSE(c, "permission_error", "", cyberSessionBlockedClientMsg) {
+		if writeResponsesFailedSSE(c, "permission_error", cyberSessionBlockedClientMsg) {
 			h.enqueueCyberSessionBlockedOpsEntry(c, apiKey, model, key)
 			return true
 		}

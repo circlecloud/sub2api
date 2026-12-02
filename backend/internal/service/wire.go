@@ -598,8 +598,13 @@ func ProvideSchedulerSnapshotService(
 	accountRepo AccountRepository,
 	groupRepo GroupRepository,
 	cfg *config.Config,
+	opsRealtimeCache OpsRealtimeCache,
+	groupCapacityProjector *GroupCapacitySnapshotProjector,
 ) *SchedulerSnapshotService {
 	svc := NewSchedulerSnapshotService(cache, outboxRepo, accountRepo, groupRepo, cfg)
+	if groupCapacityProjector != nil {
+		svc.RegisterObserver(groupCapacityProjector)
+	}
 	svc.Start()
 	return svc
 }
@@ -1155,6 +1160,34 @@ func ProvideAPIKeyService(
 	return svc
 }
 
+func ProvideGroupCapacitySnapshotProvider(accountRepo AccountRepository, groupRepo GroupRepository, projector *GroupCapacitySnapshotProjector) GroupCapacitySnapshotProvider {
+	return NewGroupCapacitySnapshotProviderService(accountRepo, groupRepo, projector, 0)
+}
+
+func ProvideGroupCapacityRuntimeProvider(concurrencyService *ConcurrencyService, sessionLimitCache SessionLimitCache, rpmCache RPMCache) GroupCapacityRuntimeProvider {
+	return NewGroupCapacityRuntimeProviderService(concurrencyService, sessionLimitCache, rpmCache, 0, 0)
+}
+
+func ProvideGroupCapacityService(
+	accountRepo AccountRepository,
+	groupRepo GroupRepository,
+	concurrencyService *ConcurrencyService,
+	sessionLimitCache SessionLimitCache,
+	rpmCache RPMCache,
+	snapshotProvider GroupCapacitySnapshotProvider,
+	runtimeProvider GroupCapacityRuntimeProvider,
+) *GroupCapacityService {
+	return NewGroupCapacityService(
+		accountRepo,
+		groupRepo,
+		concurrencyService,
+		sessionLimitCache,
+		rpmCache,
+		WithGroupCapacitySnapshotProvider(snapshotProvider),
+		WithGroupCapacityRuntimeProvider(runtimeProvider),
+	)
+}
+
 // ProviderSet is the Wire provider set for all services
 var ProviderSet = wire.NewSet(
 	// Core services
@@ -1285,7 +1318,10 @@ var ProviderSet = wire.NewSet(
 	ProvideIdempotencyCleanupService,
 	ProvideScheduledTestService,
 	ProvideScheduledTestRunnerService,
-	NewGroupCapacityService,
+	NewGroupCapacitySnapshotProjector,
+	ProvideGroupCapacitySnapshotProvider,
+	ProvideGroupCapacityRuntimeProvider,
+	ProvideGroupCapacityService,
 	NewChannelService,
 	wire.Bind(new(ChannelCacheInvalidator), new(*ChannelService)),
 	NewModelPricingResolver,

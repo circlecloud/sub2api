@@ -11,11 +11,13 @@ import (
 )
 
 type simpleModeRateLimitLoaderStub struct {
-	data *APIKeyRateLimitData
-	err  error
+	data  *APIKeyRateLimitData
+	err   error
+	calls int
 }
 
 func (s *simpleModeRateLimitLoaderStub) GetRateLimitData(context.Context, int64) (*APIKeyRateLimitData, error) {
+	s.calls++
 	return s.data, s.err
 }
 
@@ -62,6 +64,11 @@ func TestCheckBillingEligibilitySimpleModeKeyRateLimitsAreOptInAndDBAuthoritativ
 			data:    &APIKeyRateLimitData{Usage5h: 10, Window5hStart: simplePtrTime(now.Add(-RateLimitWindow5h - time.Minute))},
 		},
 		{
+			name:    "missing database result fails closed",
+			enabled: true,
+			wantErr: ErrBillingServiceUnavailable,
+		},
+		{
 			name:      "database failure fails closed",
 			enabled:   true,
 			loaderErr: errors.New("database unavailable"),
@@ -75,13 +82,16 @@ func TestCheckBillingEligibilitySimpleModeKeyRateLimitsAreOptInAndDBAuthoritativ
 				RunMode:                       config.RunModeSimple,
 				SimpleModeKeyRateLimitEnabled: tt.enabled,
 			}
-			svc := &BillingCacheService{
-				cfg:                   cfg,
-				apiKeyRateLimitLoader: &simpleModeRateLimitLoaderStub{data: tt.data, err: tt.loaderErr},
-			}
+			loader := &simpleModeRateLimitLoaderStub{data: tt.data, err: tt.loaderErr}
+			svc := &BillingCacheService{cfg: cfg, apiKeyRateLimitLoader: loader}
 			key := &APIKey{ID: 42, RateLimit5h: 10, RateLimit1d: 20, RateLimit7d: 30}
 
 			err := svc.CheckBillingEligibility(context.Background(), &User{ID: 7, Balance: 0}, key, nil, nil, "")
+			if tt.enabled {
+				require.Equal(t, 1, loader.calls)
+			} else {
+				require.Zero(t, loader.calls)
+			}
 			if tt.wantErr == nil {
 				require.NoError(t, err)
 				return
@@ -89,6 +99,37 @@ func TestCheckBillingEligibilitySimpleModeKeyRateLimitsAreOptInAndDBAuthoritativ
 			require.ErrorIs(t, err, tt.wantErr)
 		})
 	}
+}
+
+type simpleModeStaleRateLimitCache struct {
+	BillingCache
+	reads int
+}
+
+func (s *simpleModeStaleRateLimitCache) GetAPIKeyRateLimit(context.Context, int64) (*APIKeyRateLimitCacheData, error) {
+	s.reads++
+	return &APIKeyRateLimitCacheData{}, nil
+}
+
+func TestCheckBillingEligibilitySimpleModeIgnoresCacheAndRequiresLoader(t *testing.T) {
+	now := time.Now()
+	cache := &simpleModeStaleRateLimitCache{}
+	svc := &BillingCacheService{
+		cfg:   &config.Config{RunMode: config.RunModeSimple, SimpleModeKeyRateLimitEnabled: true},
+		cache: cache,
+		apiKeyRateLimitLoader: &simpleModeRateLimitLoaderStub{data: &APIKeyRateLimitData{
+			Usage5h: 10, Window5hStart: &now, Window1dStart: &now, Window7dStart: &now,
+		}},
+	}
+	key := &APIKey{ID: 42, RateLimit5h: 10}
+	require.ErrorIs(t, svc.CheckBillingEligibility(context.Background(), nil, key, nil, nil), ErrAPIKeyRateLimit5hExceeded)
+	require.Zero(t, cache.reads)
+	svc.apiKeyRateLimitLoader = nil
+	require.ErrorIs(t, svc.CheckBillingEligibility(context.Background(), nil, key, nil, nil), ErrBillingServiceUnavailable)
+	require.NoError(t, svc.CheckBillingEligibility(context.Background(), nil, nil, nil, nil))
+	require.NoError(t, svc.CheckBillingEligibility(context.Background(), nil, &APIKey{ID: 42}, nil, nil))
+	svc.cfg.SimpleModeKeyRateLimitEnabled = false
+	require.NoError(t, svc.CheckBillingEligibility(context.Background(), nil, key, nil, nil))
 }
 
 func simplePtrTime(t time.Time) *time.Time {

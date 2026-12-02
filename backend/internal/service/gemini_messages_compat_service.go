@@ -3150,8 +3150,9 @@ func extractGeminiUsage(data []byte) *ClaudeUsage {
 	cacheReadTokens := int(cached.Int())
 	return &ClaudeUsage{
 		InputTokens:          max(int(prompt.Int())-cacheReadTokens, 0),
-		OutputTokens:         int(cand.Int() + thoughts.Int()),
-		CacheReadInputTokens: cacheReadTokens,
+		OutputTokens:         max(0, int(cand.Int())) + max(0, int(thoughts.Int())),
+		ThinkingTokens:       max(0, int(thoughts.Int())),
+		CacheReadInputTokens: max(0, cacheReadTokens),
 		ImageOutputTokens:    int(imageTokens.Int()),
 	}
 }

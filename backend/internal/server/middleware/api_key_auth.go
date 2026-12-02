@@ -185,7 +185,11 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		// Async image task polling only reads data that already belongs to the
 		// authenticated key and must remain available after the completed
 		// generation consumes the key's remaining balance.
-		skipBilling := c.Request.URL.Path == "/v1/usage" || billingInfoRequest || isAsyncImageTaskRead(c.Request.Method, c.Request.URL.Path)
+		skipBilling := shouldSkipAPIKeyBilling(c) || billingInfoRequest || isAsyncImageTaskRead(c.Request.Method, c.Request.URL.Path)
+
+		// 先写入基础身份上下文。后续计费分组选择可能覆盖 API key/group，
+		// 但选择失败时 ops 错误日志仍需要用户/key/默认分组信息用于排查。
+		setAuthenticatedAPIKeyContext(c, apiKey)
 
 		// ── 4. SimpleMode → early return ─────────────────────────────
 
@@ -266,8 +270,10 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 				selectedAPIKey = ApplyAPIKeyBillingGroupSelection(c, apiKey, selection)
 				subscription = selection.Subscription
 			} else {
-				// 非订阅模式 或 订阅模式但 subscriptionService 未注入：回退到余额检查
-				if apiKeyBalanceBelowAuthThreshold(apiKey.User.Balance, cfg) {
+				c.Set(string(ContextKeyCurrentGroupUnavailableReason), selectErr.Error())
+				// 非订阅模式 或 订阅模式但 subscriptionService 未注入：回退到余额检查。
+				// 其他分组预览不可用仍放行，handler 会返回不可用原因。
+				if errors.Is(selectErr, service.ErrInsufficientBalance) && apiKeyBalanceBelowAuthThreshold(apiKey.User.Balance, cfg) {
 					AbortWithError(c, 403, "INSUFFICIENT_BALANCE", "Insufficient account balance")
 					return
 				}
@@ -644,6 +650,47 @@ func copyStringMap(input map[string]string) map[string]string {
 	return out
 }
 
+func withAPIKeyErrorMetadata(metadata map[string]string, apiKey *service.APIKey) map[string]string {
+	if apiKey == nil {
+		return metadata
+	}
+	if metadata == nil {
+		metadata = make(map[string]string, 6)
+	}
+	metadata["api_key_id"] = strconv.FormatInt(apiKey.ID, 10)
+	if name := strings.TrimSpace(apiKey.Name); name != "" {
+		metadata["api_key_name"] = name
+	}
+	if apiKey.User != nil {
+		metadata["user_id"] = strconv.FormatInt(apiKey.User.ID, 10)
+	} else if apiKey.UserID > 0 {
+		metadata["user_id"] = strconv.FormatInt(apiKey.UserID, 10)
+	}
+	if apiKey.GroupID != nil {
+		metadata["group_id"] = strconv.FormatInt(*apiKey.GroupID, 10)
+	} else if apiKey.Group != nil && apiKey.Group.ID > 0 {
+		metadata["group_id"] = strconv.FormatInt(apiKey.Group.ID, 10)
+	}
+	if apiKey.Group != nil {
+		if name := strings.TrimSpace(apiKey.Group.Name); name != "" {
+			metadata["group_name"] = name
+		}
+	}
+	return metadata
+}
+
+func setAuthenticatedAPIKeyContext(c *gin.Context, apiKey *service.APIKey) {
+	if c == nil || apiKey == nil || apiKey.User == nil {
+		return
+	}
+	c.Set(string(ContextKeyAPIKey), apiKey)
+	c.Set(string(ContextKeyUser), AuthSubject{
+		UserID:      apiKey.User.ID,
+		Concurrency: apiKey.User.Concurrency,
+	})
+	c.Set(string(ContextKeyUserRole), apiKey.User.Role)
+	setGroupContext(c, apiKey.Group)
+}
 
 func setGroupContext(c *gin.Context, group *service.Group) {
 	if !service.IsGroupContextValid(group) {
