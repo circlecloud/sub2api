@@ -5006,11 +5006,12 @@ const extraMultiProtocolPlatforms = computed(() =>
 const ACCOUNT_SCHEDULING_THRESHOLD_CREDENTIAL_KEY = 'account_scheduling_threshold'
 const createSchedulingThresholdOverrideEnabled = ref(false)
 const createSchedulingThresholdOverrideValue = ref(100)
-// handleSubmit 中走到通用 apikey 创建分支的条件：其余分支（OAuth 流程、Bedrock、
-// Antigravity upstream、service_account）都会先行返回，不会写入阈值。
+// handleSubmit 中走到通用 apikey 创建分支的条件：其余分支（OAuth 流程、Firefly、
+// Bedrock、Antigravity upstream、service_account）都会先行返回，不会写入阈值。
 const submitsViaGenericApiKeyPath = computed(
   () =>
     !isOAuthFlow.value &&
+    !isOpenAIFireFlyFlow.value &&
     !(form.platform === 'anthropic' && accountCategory.value === 'bedrock') &&
     !(form.platform === 'antigravity' && antigravityAccountType.value === 'upstream') &&
     !(
