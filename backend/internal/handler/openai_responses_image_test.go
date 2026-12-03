@@ -1422,6 +1422,7 @@ func TestOpenAIResponsesImage_FireFlySubmitTerminalPreservesHTTPMetadata(t *test
 		status      int
 		body        string
 		message     string
+		errorType   string
 		submitCalls int
 	}{
 		{
@@ -1429,6 +1430,7 @@ func TestOpenAIResponsesImage_FireFlySubmitTerminalPreservesHTTPMetadata(t *test
 			status:      http.StatusUnauthorized,
 			body:        `{"error":{"type":"authentication_error","code":"invalid_token","message":"Oauth token is not valid"}}`,
 			message:     "Oauth token is not valid",
+			errorType:   "upstream_error",
 			submitCalls: 1,
 		},
 		{
@@ -1436,6 +1438,7 @@ func TestOpenAIResponsesImage_FireFlySubmitTerminalPreservesHTTPMetadata(t *test
 			status:      http.StatusTooManyRequests,
 			body:        `{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"rate limited on submit"}}`,
 			message:     "rate limited on submit",
+			errorType:   "rate_limit_error",
 			submitCalls: 1,
 		},
 		{
@@ -1443,6 +1446,7 @@ func TestOpenAIResponsesImage_FireFlySubmitTerminalPreservesHTTPMetadata(t *test
 			status:      http.StatusServiceUnavailable,
 			body:        `{"error":{"type":"server_error","code":"service_unavailable","message":"generation temporarily unavailable"}}`,
 			message:     "HTTP 503: generation temporarily unavailable",
+			errorType:   "upstream_error",
 			submitCalls: 2,
 		},
 	}
@@ -1478,13 +1482,19 @@ func TestOpenAIResponsesImage_FireFlySubmitTerminalPreservesHTTPMetadata(t *test
 
 			h.Responses(c)
 
-			require.Equal(t, tc.status, w.Code, w.Body.String())
+			response := w.Result()
+			require.Equal(t, tc.status, response.StatusCode, w.Body.String())
 			require.True(t, json.Valid(w.Body.Bytes()), w.Body.String())
 			require.Equal(t, tc.message, gjson.Get(w.Body.String(), "error.message").String())
-			require.Equal(t, "17", w.Header().Get("Retry-After"))
-			require.Equal(t, "req-firefly-submit-"+tc.name, w.Header().Get("X-Request-Id"))
-			require.Empty(t, w.Header().Get("Set-Cookie"))
-			require.Empty(t, w.Header().Get("Authorization"))
+			require.Equal(t, tc.errorType, gjson.Get(w.Body.String(), "error.type").String())
+			if tc.status == http.StatusTooManyRequests {
+				require.Equal(t, []string{"17"}, response.Header.Values("Retry-After"))
+			} else {
+				require.NotContains(t, response.Header, "Retry-After")
+			}
+			require.Equal(t, "req-firefly-submit-"+tc.name, response.Header.Get("X-Request-Id"))
+			require.Empty(t, response.Header.Get("Set-Cookie"))
+			require.Empty(t, response.Header.Get("Authorization"))
 			require.Equal(t, tc.submitCalls, submitCalls)
 		})
 	}
