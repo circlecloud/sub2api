@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -432,29 +434,97 @@ func TestWebExcelQuotaSnapshotPreservesAbsoluteResetAt(t *testing.T) {
 }
 
 func TestWebExcelQuotaResetUsesRateLimitedParentToken(t *testing.T) {
-	parentID := int64(100)
-	resetAt := time.Now().Add(time.Hour)
-	parent := &Account{ID: parentID, Platform: PlatformOpenAI, Type: AccountTypeWeb, RateLimitResetAt: &resetAt, Credentials: map[string]any{"access_token": "parent-test-token", "chatgpt_account_id": "parent-workspace"}}
-	child := &Account{ID: 200, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, ParentAccountID: &parentID, UpstreamProtocol: UpstreamProtocolExcel}
-	repo := &stubQuotaAccountRepo{accounts: map[int64]*Account{100: parent, 200: child}}
-	tokens := &stubQuotaTokenCache{tokens: map[string]string{OpenAITokenCacheKey(parent): "parent-test-token"}}
-	called := false
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		called = true
-		require.Equal(t, http.MethodPost, r.Method)
-		require.Equal(t, "Bearer parent-test-token", r.Header.Get("Authorization"))
-		require.Equal(t, "parent-workspace", r.Header.Get("ChatGPT-Account-ID"))
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"code":"ok","windows_reset":1}`))
-	}))
-	defer server.Close()
-	svc := NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, tokens, nil), newQuotaRedirectingFactory(server), nil)
-	_, err := svc.ResetCredit(context.Background(), child.ID)
-	require.NoError(t, err)
-	require.True(t, called)
-	require.Empty(t, child.Credentials)
-	require.Equal(t, AccountTypeWeb, parent.Type)
-	require.Equal(t, &resetAt, parent.RateLimitResetAt)
+	cases := []struct {
+		name          string
+		creditsStatus int
+		creditsBody   string
+		creditID      string
+	}{
+		{
+			name:          "earliest available credit",
+			creditsStatus: http.StatusOK,
+			creditsBody: `{"available_count":2,"credits":[
+				{"id":"credit-late","expires_at":"2099-02-01T00:00:00Z","status":"available"},
+				{"id":"credit-spent","expires_at":"2099-01-01T00:00:00Z","status":"used"},
+				{"id":"credit-early","expires_at":"2099-01-02T00:00:00Z","status":"available"}]}`,
+			creditID: "credit-early",
+		},
+		{
+			name:          "credit lookup unavailable",
+			creditsStatus: http.StatusInternalServerError,
+			creditsBody:   `{"error":"credits unavailable"}`,
+		},
+	}
+	const query = http.MethodGet + " " + manualResetCreditsPath
+	const consume = http.MethodPost + " " + manualResetConsumePath
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parentID := int64(100)
+			resetAt := time.Now().Add(time.Hour)
+			parent := &Account{ID: parentID, Platform: PlatformOpenAI, Type: AccountTypeWeb, RateLimitResetAt: &resetAt, Credentials: map[string]any{"access_token": "parent-test-token", "chatgpt_account_id": "parent-workspace"}}
+			child := &Account{ID: 200, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, ParentAccountID: &parentID, UpstreamProtocol: UpstreamProtocolExcel}
+			repo := &stubQuotaAccountRepo{accounts: map[int64]*Account{100: parent, 200: child}}
+			tokens := &stubQuotaTokenCache{tokens: map[string]string{OpenAITokenCacheKey(parent): "parent-test-token"}}
+			type resetRequest struct {
+				route, authorization, workspace string
+				body                            map[string]string
+			}
+			var mu sync.Mutex
+			var requests []resetRequest
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				request := resetRequest{
+					route:         r.Method + " " + r.URL.Path,
+					authorization: r.Header.Get("Authorization"),
+					workspace:     r.Header.Get("ChatGPT-Account-ID"),
+				}
+				if request.route == consume {
+					if err := json.NewDecoder(r.Body).Decode(&request.body); err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+				}
+				mu.Lock()
+				requests = append(requests, request)
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				switch request.route {
+				case query:
+					w.WriteHeader(tc.creditsStatus)
+					_, _ = w.Write([]byte(tc.creditsBody))
+				case consume:
+					_, _ = w.Write([]byte(`{"code":"ok","windows_reset":1}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			svc := NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, tokens, nil), newQuotaRedirectingFactory(server), nil)
+			result, err := svc.ResetCredit(context.Background(), child.ID)
+			require.NoError(t, err)
+			require.Equal(t, "ok", result.Code)
+			require.EqualValues(t, 1, result.WindowsReset)
+			require.Empty(t, child.Credentials)
+			require.Equal(t, AccountTypeWeb, parent.Type)
+			require.Equal(t, &resetAt, parent.RateLimitResetAt)
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, requests, 2)
+			require.Equal(t, query, requests[0].route)
+			require.Equal(t, consume, requests[1].route)
+			for _, request := range requests {
+				require.Equal(t, "Bearer parent-test-token", request.authorization, request.route)
+				require.Equal(t, "parent-workspace", request.workspace, request.route)
+			}
+			body := requests[1].body
+			require.NotEmpty(t, body["redeem_request_id"])
+			if tc.creditID == "" {
+				require.NotContains(t, body, "credit_id")
+			} else {
+				require.Equal(t, tc.creditID, body["credit_id"])
+			}
+		})
+	}
 }
 
 func TestOpenAIQuotaExcelResetMissingParentFailsClosed(t *testing.T) {
