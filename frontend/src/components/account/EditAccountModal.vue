@@ -3796,7 +3796,6 @@ import { extractApiErrorMessage, extractI18nErrorMessage } from '@/utils/apiErro
 import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
 import { supportsAccountQuota } from '@/utils/accountQuota'
 import { getAccountEditCapabilities, isExcelAccount } from '@/utils/accountEditCapabilities'
-import { isOpenAIWebAccount } from '@/utils/openaiWebAccount'
 import { buildTempUnschedRules } from '@/utils/tempUnschedRules'
 import { getAccountExpiryTimestamp } from '@/components/account/accountExpiry'
 import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
@@ -3814,7 +3813,7 @@ import {
   isValidWildcardPattern,
   commonErrorCodes,
 } from '@/composables/useModelWhitelist'
-import { isOpenAIWebAccount, isOpenAIBackendOnlyWebAccount, isOpenAIWebAccountType, supportsOpenAICredits } from '@/utils/openaiWebAccount'
+import { isOpenAIWebAccount, isOpenAIBackendOnlyWebAccount, supportsOpenAICredits } from '@/utils/openaiWebAccount'
 import { isOpenAISiwcAccount, canUseAccountInference, siwcAuthorizationStatus, siwcInferenceHintKey } from '@/utils/openaiSiwc'
 import {
   OPENAI_WS_MODE_CTX_POOL,
