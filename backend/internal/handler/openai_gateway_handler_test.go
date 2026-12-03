@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -2463,6 +2464,67 @@ func TestOpenAIResponses_StreamTransportErrorDoesNotMixJSONAndSSE(t *testing.T) 
 	require.Contains(t, body, "event: response.failed\n")
 	require.False(t, strings.HasPrefix(body, `{"error":`), "streaming responses must not start with a JSON error before SSE: %q", body)
 	require.NotContains(t, body, `}event: response.failed`, "JSON and SSE frames must not be concatenated")
+}
+
+func TestOpenAIResponses_ConnectionResetWithOneShotBodyWritesFinalError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(9910)
+	accounts := []service.Account{{
+		ID:          9911,
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeAPIKey,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		GroupIDs:    []int64{groupID},
+		Credentials: map[string]any{"api_key": "sk-test"},
+	}}
+	for _, tc := range []struct {
+		name   string
+		stream bool
+	}{
+		{name: "json"},
+		{name: "sse", stream: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &openAIHandlerHTTPUpstreamStub{responder: func(req *http.Request, _ int64) (*http.Response, error) {
+				req.GetBody = nil
+				return nil, syscall.ECONNRESET
+			}}
+			h := newOpenAIHandlerForEndpointCapabilityTestWithUpstream(t, accounts, &config.Config{}, upstream)
+			body := fmt.Sprintf(`{"model":"gpt-5.4-mini","input":"hi","stream":%t}`, tc.stream)
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, EndpointResponses, strings.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+				ID:      101,
+				GroupID: &groupID,
+				User:    &service.User{ID: 1},
+				Group:   &service.Group{ID: groupID, Platform: service.PlatformOpenAI},
+			})
+			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1, Concurrency: 1})
+
+			h.Responses(c)
+
+			require.Equal(t, []int64{9911}, upstream.accountIDs, "a one-shot body must only be sent once")
+			if tc.stream {
+				require.Equal(t, http.StatusOK, w.Code)
+				require.Equal(t, "text/event-stream", w.Header().Get("Content-Type"))
+				payload, ok := strings.CutPrefix(w.Body.String(), "event: response.failed\ndata: ")
+				require.True(t, ok, w.Body.String())
+				require.True(t, json.Valid([]byte(payload)), payload)
+				require.Equal(t, "upstream_error", gjson.Get(payload, "response.error.code").String())
+				require.Equal(t, "Upstream request failed", gjson.Get(payload, "response.error.message").String())
+				return
+			}
+			require.Equal(t, http.StatusBadGateway, w.Code, w.Body.String())
+			require.True(t, json.Valid(w.Body.Bytes()), w.Body.String())
+			require.Equal(t, "upstream_error", gjson.GetBytes(w.Body.Bytes(), "error.type").String())
+			require.Equal(t, "Upstream request failed", gjson.GetBytes(w.Body.Bytes(), "error.message").String())
+		})
+	}
 }
 
 func TestOpenAIEnsureForwardErrorResponse_WritesFallbackWhenNotWritten(t *testing.T) {
