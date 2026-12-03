@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -235,7 +236,7 @@ func TestSecurityAuditErrors_StreamingCommittedEmitsSSEEventsInsteadOfRawJSON(t 
 	require.Contains(t, ccOut, ": ping\n\nevent: error\ndata: ")
 	require.Contains(t, ccOut, "content_policy_violation")
 
-	// 3. Anthropic /v1/messages 已发出 SSE 心跳后延迟拦截：输出 SSE data 帧而非裸 JSON。
+	// 3. Anthropic /v1/messages 已发出 SSE 心跳后延迟拦截：输出仅含 data 行的 SSE 错误帧。
 	recAnth := httptest.NewRecorder()
 	cAnth, _ := gin.CreateTestContext(recAnth)
 	cAnth.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
@@ -245,7 +246,20 @@ func TestSecurityAuditErrors_StreamingCommittedEmitsSSEEventsInsteadOfRawJSON(t 
 	cAnth.Writer.Flush()
 
 	(&GatewayHandler{}).anthropicSecurityAuditError(cAnth, legacyBlock)
-	anthOut := recAnth.Body.String()
-	require.Contains(t, anthOut, ": ping\n\ndata: {\"type\":\"error\"")
-	require.Contains(t, anthOut, "内容审计拦截测试")
+	require.Equal(t, http.StatusOK, recAnth.Code)
+	require.Equal(t, "text/event-stream", recAnth.Header().Get("Content-Type"))
+	lines := strings.Split(recAnth.Body.String(), "\n")
+	require.Len(t, lines, 5)
+	require.Equal(t, []string{": ping", ""}, lines[:2])
+	payload, ok := strings.CutPrefix(lines[2], "data: ")
+	require.True(t, ok, "expected a data-only Anthropic SSE error frame")
+	require.Equal(t, []string{"", ""}, lines[3:])
+	require.JSONEq(t, `{
+		"type": "error",
+		"error": {
+			"type": "content_policy_violation",
+			"code": "content_policy_violation",
+			"message": "内容审计拦截测试"
+		}
+	}`, payload)
 }
