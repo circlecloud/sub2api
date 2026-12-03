@@ -131,7 +131,7 @@ func (h *OpenAIGatewayHandler) codexModelsForGroup(c *gin.Context, group *servic
 		if err := h.gatewayService.CompleteAPIKeyCodexModelsManifestForClient(manifest, account); err != nil {
 			return nil, err
 		}
-		if err := service.ApplyPinnedCodexModelsMapping(manifest, account, group); err != nil {
+		if err := h.gatewayService.ApplyCodexModelsPolicy(ctx, manifest, account, group); err != nil {
 			return nil, err
 		}
 		if err := h.gatewayService.MergeGroupConfiguredCodexModels(ctx, group, manifest, ""); err != nil {
