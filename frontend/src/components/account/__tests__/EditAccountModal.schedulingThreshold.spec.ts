@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia } from 'pinia'
 import { defineComponent } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 
@@ -116,13 +117,15 @@ function mountModal(account: any) {
   return mount(EditAccountModal, {
     props: { show: true, account, proxies: [], groups: [] },
     global: {
+      plugins: [createPinia()],
       stubs: {
         BaseDialog: BaseDialogStub,
         Select: SelectStub,
         Icon: true,
         ProxySelector: true,
         GroupSelector: GroupSelectorStub,
-        ModelWhitelistSelector: ModelWhitelistSelectorStub
+        ModelWhitelistSelector: ModelWhitelistSelectorStub,
+        IntelligenceDetectionFields: true
       }
     }
   })
@@ -135,11 +138,11 @@ describe('EditAccountModal 账号自动停调阈值覆盖（套餐平台）', ()
     checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
   })
 
-  it.each(['zhipu', 'minimax', 'opencode_go', 'command_code'])(
+  it.each(['kimi', 'zhipu', 'minimax', 'opencode_go', 'command_code'])(
     '%s 账号显示阈值覆盖区块并能提交 account_scheduling_threshold',
     async (platform) => {
       const account = buildAccount(platform, {
-        account_mode: platform === 'zhipu' ? 'coding' : 'payg'
+        account_mode: platform === 'kimi' || platform === 'zhipu' ? 'coding' : 'payg'
       })
       updateAccountMock.mockResolvedValue(account)
       const wrapper = mountModal(account)
