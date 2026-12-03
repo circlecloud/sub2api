@@ -66,7 +66,18 @@ vi.mock('@/api/admin', () => ({
   }
 }))
 
-vi.mock('@/api/admin/settings', () => ({ getGoogleSettings: vi.fn().mockResolvedValue({ antigravity_model_ids: ['configured-ag'], antigravity_hidden_quota_windows: [] }), updateGoogleSettings: vi.fn(), getOpenAISettings: vi.fn().mockResolvedValue({ openai_intelligence_detection: { engine: 'lm-detector', enabled: true, rules: [{ model: 'global', mode: 'observe' }] },     }) }))
+vi.mock('@/api/admin/settings', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/api/admin/settings')>(),
+  getGoogleSettings: vi.fn().mockResolvedValue({
+    antigravity_model_ids: ['configured-ag'],
+    antigravity_hidden_quota_windows: [],
+  }),
+  updateGoogleSettings: vi.fn(),
+  getOpenAISettings: vi.fn().mockResolvedValue({
+    openai_intelligence_detection: { engine: 'lm-detector', enabled: true, rules: [{ model: 'global', mode: 'observe' }] },
+  }),
+  getIntelligenceBank: vi.fn().mockRejectedValue(new Error('Intelligence bank unavailable')),
+}))
 
 vi.mock('@/api/admin/accounts', () => ({
   accountsAPI: { syncUpstreamModels: syncUpstreamModelsMock },
