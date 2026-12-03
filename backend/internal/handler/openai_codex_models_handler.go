@@ -45,12 +45,7 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 		h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to build Codex models manifest")
 		return
 	}
-	if c.Param("model") == "" {
-		for i, group := range groups {
-			h.recordCodexModelsResponseETag(group, manifests[i], response.ETag)
-		}
-	}
-	writeOpenAIModelsResponse(c, response)
+	writeCodexModelsResponse(c, h.gatewayService, apiKey, groups, response)
 }
 
 func (h *OpenAIGatewayHandler) codexModelsForGroup(c *gin.Context, group *service.Group) (*service.OpenAIModelsResponse, error) {
@@ -157,12 +152,14 @@ func mergeCodexModelsResponses(manifests []*service.OpenAIModelsResponse, ifNone
 	return mergeModelDiscoveryResponses(bodies, true, ifNoneMatch)
 }
 
-// Keep the group's upstream ETag sources and record the ETag actually served.
-func (h *OpenAIGatewayHandler) recordCodexModelsResponseETag(group *service.Group, manifest *service.OpenAIModelsResponse, servedETag string) {
-	if group == nil || manifest == nil || h.gatewayService == nil {
-		return
+func writeCodexModelsResponse(c *gin.Context, gateway *service.OpenAIGatewayService, apiKey *service.APIKey, groups []*service.Group, manifest *service.OpenAIModelsResponse) {
+	// Only the ordinary single-group representation has an ETag shared by all clients in that group.
+	groupID := apiKey.SharedCodexModelsETagGroupID()
+	forcedPlatform, _ := middleware2.GetForcePlatformFromContext(c)
+	if gateway != nil && c.Param("model") == "" && groupID > 0 && len(groups) == 1 &&
+		groups[0].ID == groupID && groups[0].Platform == service.PlatformOpenAI &&
+		(forcedPlatform == "" || forcedPlatform == service.PlatformOpenAI) {
+		gateway.RecordCodexModelsManifestETag(groupID, manifest)
 	}
-	registered := *manifest
-	registered.ETag = servedETag
-	h.gatewayService.RecordCodexModelsManifestETag(group.ID, &registered)
+	writeOpenAIModelsResponse(c, manifest)
 }
