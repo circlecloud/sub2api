@@ -8525,7 +8525,7 @@ const handleAntigravityValidateRT = async (refreshTokenInput: string) => {
   if (antigravityModelsPending.value || !refreshTokenInput.trim()) return
 
   const requestMode = antigravityRequestMode.value
-  const extra = requestMode === 'ide' ? { antigravity_request_mode: requestMode } : {}
+  const extra = buildAntigravityExtra()
   const isCurrentAuthContext = antigravityOAuth.captureContext()
   const isCurrentBatch = () => isCurrentAuthContext() && props.show &&
     form.platform === 'antigravity' && form.type === 'oauth' && antigravityRequestMode.value === requestMode
@@ -8589,7 +8589,7 @@ const handleAntigravityValidateRT = async (refreshTokenInput: string) => {
           platform: 'antigravity',
           type: 'oauth',
           credentials,
-          extra: withAccountExtra(buildAntigravityExtra()),
+          extra: withAccountExtra(extra),
           proxy_id: form.proxy_id,
           proxy_pool_config: effectiveProxyPoolConfig.value,
           concurrency: form.concurrency,

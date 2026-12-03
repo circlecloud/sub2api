@@ -74,9 +74,6 @@ vi.mock('@/api/admin', () => ({
       importCodexSession: importCodexSessionMock,
       createOpenAICodexPAT: createOpenAICodexPATMock,
     },
-    antigravity: {
-      refreshAntigravityToken: vi.fn().mockResolvedValue({ access_token: 'test-access-token' }),
-    },
     settings: {
       getWebSearchEmulationConfig: vi.fn().mockResolvedValue({ enabled: false, providers: [] }),
       getSettings: vi.fn().mockResolvedValue({}),
@@ -397,7 +394,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     wrapper.unmount()
   })
 
-  it.each(['default', 'ide'] as const)('keeps the %s batch refresh-token extra payload independent of scheduling checkboxes', async mode => {
+  it.each(['default', 'ide'] as const)('preserves options in the %s batch refresh-token payload', async mode => {
     const wrapper = mountModal()
     await selectButtonByText(wrapper, 'Antigravity')
     await flushPromises()
@@ -409,10 +406,16 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
       expect(label).toBeDefined()
       await label!.get('input[type="checkbox"]').setValue(true)
     }
+    await wrapper.get('[data-testid="upstream-request-id-header"]').setValue('x-trace-id')
     await setup.handleAntigravityValidateRT('refresh-one\nrefresh-two')
     expect(createAccountMock).toHaveBeenCalledTimes(2)
     for (const [payload] of createAccountMock.mock.calls) {
-      expect(payload.extra).toEqual(mode === 'ide' ? { antigravity_request_mode: 'ide' } : {})
+      expect(payload.extra).toEqual({
+        mixed_scheduling: true,
+        allow_overages: true,
+        upstream_request_id_header: 'x-trace-id',
+        ...(mode === 'ide' ? { antigravity_request_mode: 'ide' } : {}),
+      })
     }
     wrapper.unmount()
   })
