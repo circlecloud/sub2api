@@ -28,7 +28,7 @@ func writeGenericSecurityAuditSSEError(c *gin.Context, status int, errType, code
 	}
 	service.MarkOpsStreamError(c, errType, message, status)
 	if inboundIsResponses(c) {
-		if writeResponsesFailedSSE(c, errType, code, message) {
+		if writeResponsesFailedSSEWithCode(c, errType, code, message) {
 			return
 		}
 	}
@@ -99,7 +99,7 @@ func (h *GatewayHandler) openAISecurityAuditError(c *gin.Context, decision *secu
 			}
 		}
 		if h != nil {
-			h.handleStreamingAwareErrorWithCode(c, status, errType, code, msg, true)
+			h.handleStreamingAwareErrorDetails(c, status, errType, code, msg, "", nil, true)
 			return
 		}
 		writeGenericSecurityAuditSSEError(c, status, errType, code, msg)
@@ -131,7 +131,7 @@ func (h *GatewayHandler) responsesSecurityAuditError(c *gin.Context, decision *s
 			errType = "api_error"
 		}
 		service.MarkOpsStreamError(c, errType, msg, status)
-		if !writeResponsesFailedSSE(c, errType, code, msg) {
+		if !writeResponsesFailedSSEWithCode(c, errType, code, msg) {
 			writeGenericSecurityAuditSSEError(c, status, errType, code, msg)
 		}
 		return
@@ -161,7 +161,7 @@ func (h *GatewayHandler) anthropicSecurityAuditError(c *gin.Context, decision *s
 			}
 		}
 		if h != nil {
-			h.handleStreamingAwareErrorWithCode(c, status, errType, code, msg, true)
+			h.handleStreamingAwareErrorDetails(c, status, errType, code, msg, "", nil, true)
 			return
 		}
 		writeGenericSecurityAuditSSEError(c, status, errType, code, msg)
