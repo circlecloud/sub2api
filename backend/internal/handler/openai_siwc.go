@@ -104,7 +104,7 @@ func openAISiwcFailureMayRetry(c *gin.Context, err error) bool {
 
 // Preserve the public SIWC error contract after the bounded same-protocol
 // retry budget is exhausted. Ordinary providers keep their gateway mappings.
-func handleOpenAISiwcFailoverExhausted(c *gin.Context, failure *service.UpstreamFailoverError, messages bool) bool {
+func (h *OpenAIGatewayHandler) handleOpenAISiwcFailoverExhausted(c *gin.Context, failure *service.UpstreamFailoverError, messages bool) bool {
 	if c == nil || !service.OpenAISiwcRequestSelected(c) || failure == nil {
 		return false
 	}
@@ -124,7 +124,6 @@ func handleOpenAISiwcFailoverExhausted(c *gin.Context, failure *service.Upstream
 	}
 	message := service.SanitizeUpstreamErrorMessage(protocol.Message)
 	service.SetOpsUpstreamError(c, status, message, "")
-	copyFailoverRetryAfter(c, failure.ResponseHeaders)
 	requestID := protocol.RequestID
 	if requestID == "" {
 		requestID = failure.ResponseHeaders.Get("x-request-id")
@@ -137,6 +136,7 @@ func handleOpenAISiwcFailoverExhausted(c *gin.Context, failure *service.Upstream
 	// while they remain mutable; use a terminal event after actual output.
 	service.StopOpenAICompactSSEKeepaliveCommitted(c)
 	if !c.Writer.Written() {
+		applyRateLimitRetryAfter(c, failure, h.cfg)
 		if requestID != "" {
 			c.Header("x-request-id", requestID)
 		}

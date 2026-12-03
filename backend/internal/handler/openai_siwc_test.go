@@ -293,7 +293,7 @@ func TestOpenAISiwcFailoverExhaustedPreservesPublicErrorContract(t *testing.T) {
 				if !streamStarted {
 					require.Equal(t, 503, w.Code)
 					require.Equal(t, "req_siwc_final", w.Header().Get("x-request-id"))
-					require.Equal(t, "2", w.Header().Get("Retry-After"))
+					require.Empty(t, w.Header().Get("Retry-After"))
 					require.Equal(t, "subscription_sharing_usage_unavailable", gjson.GetBytes(w.Body.Bytes(), "error.code").String())
 					require.Equal(t, "model", gjson.GetBytes(w.Body.Bytes(), "error.param").String())
 				} else {
@@ -309,6 +309,27 @@ func TestOpenAISiwcFailoverExhaustedPreservesPublicErrorContract(t *testing.T) {
 			})
 		}
 	}
+	t.Run("upstream_429_applies_retry_after_cap", func(t *testing.T) {
+		c, w, _ := newBillingGroupFailoverTestContext(t)
+		service.MarkOpenAISiwcRequest(c, service.OpenAISiwcResponsesRequest, nil)
+		failure := &service.UpstreamFailoverError{
+			Origin:          service.GatewayFailureOriginUpstream,
+			StatusCode:      http.StatusTooManyRequests,
+			ResponseHeaders: http.Header{"Retry-After": {"30"}},
+			Cause: &service.OpenAISiwcProtocolError{
+				StatusCode: http.StatusTooManyRequests,
+				Type:       "rate_limit_error",
+				Code:       "rate_limit_exceeded",
+				Message:    "SIWC rate limit exceeded",
+			},
+		}
+		h := &OpenAIGatewayHandler{cfg: &config.Config{}}
+		h.cfg.Gateway.RetryAfterMaxSeconds = 7
+		h.handleFailoverExhausted(c, failure, false)
+		require.Equal(t, http.StatusTooManyRequests, w.Code)
+		require.Equal(t, "7", w.Result().Header.Get("Retry-After"))
+		require.Equal(t, "rate_limit_exceeded", gjson.GetBytes(w.Body.Bytes(), "error.code").String())
+	})
 	for _, messages := range []bool{false, true} {
 		t.Run(fmt.Sprintf("ordinary_provider/messages=%t", messages), func(t *testing.T) {
 			c, w, _ := newBillingGroupFailoverTestContext(t)

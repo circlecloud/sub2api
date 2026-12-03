@@ -2735,7 +2735,7 @@ func (h *OpenAIGatewayHandler) anthropicStreamingAwareError(c *gin.Context, stat
 
 // handleAnthropicFailoverExhausted maps upstream failover errors to Anthropic format.
 func (h *OpenAIGatewayHandler) handleAnthropicFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, streamStarted bool) {
-	if handleOpenAISiwcFailoverExhausted(c, failoverErr, true) {
+	if h.handleOpenAISiwcFailoverExhausted(c, failoverErr, true) {
 		return
 	}
 	if billingGroupValidationFailure(c) != nil {
@@ -7205,7 +7205,7 @@ func shouldEmitOpenAIResponsesFailoverAsSSE(streamStarted, reqStream bool, failo
 }
 
 func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, streamStarted bool) {
-	if handleOpenAISiwcFailoverExhausted(c, failoverErr, false) {
+	if h.handleOpenAISiwcFailoverExhausted(c, failoverErr, false) {
 		return
 	}
 	if billingGroupValidationFailure(c) != nil {
