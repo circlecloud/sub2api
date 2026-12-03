@@ -654,6 +654,7 @@ func TestOpenAIGatewayService_WSHTTPBridgeImage429ReturnsPendingWithoutWritingCl
 		"1024x1024",
 		"",
 		1,
+		nil,
 		func([]byte) error {
 			writeCalls++
 			return nil
