@@ -313,6 +313,11 @@ func (h *OpenAIGatewayHandler) forwardChatCompletionsImageRoute(
 			return
 		}
 
+		if rejectSelectedAccountIfModerated(c, account.ID, accountReleaseFunc, h.openAISecurityAuditError) {
+			pendingImageCooldown.finalizeBeforeUpstreamAttempt(c.Request.Context())
+			return
+		}
+
 		setContextLatencyMsIfAbsent(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		forwardStart := time.Now()
 		forwardCtx := c.Request.Context()

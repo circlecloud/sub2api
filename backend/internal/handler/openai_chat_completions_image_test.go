@@ -144,6 +144,98 @@ func TestOpenAIChatCompletionsImage_DoesNotSelectAccountWhenParseFails(t *testin
 	require.Equal(t, int32(0), atomic.LoadInt32(&cache.releaseAccountCalled))
 }
 
+func TestOpenAIDedicatedImageRoutes_AccountModeration(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const (
+		groupID           int64 = 9802
+		excludedAccountID int64 = 980201
+		ordinaryAccountID int64 = 980202
+		responsesBody           = `{"model":"gpt-image-2","input":"draw a blocked-image-keyword","stream":true}`
+	)
+	for _, tc := range []struct {
+		name, path, body string
+		run              func(*OpenAIGatewayHandler, *gin.Context)
+		failover         bool
+		wantStatus       int
+	}{
+		{
+			name:       "chat failover returns JSON",
+			path:       "/v1/chat/completions",
+			body:       `{"model":"gpt-image-2","messages":[{"role":"user","content":"draw a blocked-image-keyword"}]}`,
+			run:        (*OpenAIGatewayHandler).ChatCompletions,
+			failover:   true,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "responses initial rejection returns JSON",
+			path:       "/v1/responses",
+			body:       responsesBody,
+			run:        (*OpenAIGatewayHandler).Responses,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "responses failover terminates committed stream",
+			path:       "/v1/responses",
+			body:       responsesBody,
+			run:        (*OpenAIGatewayHandler).Responses,
+			failover:   true,
+			wantStatus: http.StatusOK,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ordinary := newOpenAIResponsesNativeAndImagesAPIKeyAccount(ordinaryAccountID, groupID, []any{"responses_native"})
+			ordinary.Priority = 10
+			accounts := []service.Account{ordinary}
+			if tc.failover {
+				excluded := newOpenAIResponsesNativeAndImagesAPIKeyAccount(excludedAccountID, groupID, []any{"responses_native"})
+				accounts = append(accounts, excluded)
+			}
+			upstream := &openAIHandlerHTTPUpstreamStub{
+				statusCode: http.StatusServiceUnavailable,
+				body:       `{"error":{"type":"server_error","message":"temporary upstream failure"}}`,
+			}
+			cache := newOpenAIImageSlotTestConcurrencyCache()
+			var acquiredSlots atomic.Int32
+			cache.acquireAccountSlotFn = func(context.Context, int64, int, string) (bool, error) {
+				acquiredSlots.Add(1)
+				return true, nil
+			}
+			h := newOpenAIHandlerForImageSlotTestWithCache(t, accounts, &config.Config{}, upstream, nil, cache)
+			t.Cleanup(h.billingCacheService.Stop)
+			h.maxAccountSwitches = 2
+			h.contentModerationService = service.NewContentModerationService(
+				&contentModerationHandlerSettingRepo{values: map[string]string{
+					service.SettingKeyRiskControlEnabled:      "true",
+					service.SettingKeyContentModerationConfig: `{"enabled":true,"mode":"pre_block","all_groups":true,"excluded_account_ids":[980201],"blocked_keywords":["blocked-image-keyword"]}`,
+				}},
+				&contentModerationHandlerTestRepo{}, nil, nil, nil, nil, nil, nil,
+			)
+			w, c := newOpenAIImagesHandlerTestContext(groupID, tc.path, tc.body)
+			tc.run(h, c)
+
+			if tc.failover {
+				require.NotEmpty(t, upstream.accountIDs, "excluded account must reach upstream")
+				for _, accountID := range upstream.accountIDs {
+					require.Equal(t, excludedAccountID, accountID, "blocked account must never reach upstream")
+				}
+			} else {
+				require.Empty(t, upstream.accountIDs, "blocked account must never reach upstream")
+			}
+			require.GreaterOrEqual(t, acquiredSlots.Load(), int32(len(accounts)))
+			require.Equal(t, acquiredSlots.Load(), atomic.LoadInt32(&cache.releaseAccountCalled))
+			require.Equal(t, tc.wantStatus, w.Code, w.Body.String())
+			if tc.wantStatus == http.StatusOK {
+				require.Equal(t, 1, strings.Count(w.Body.String(), "event: response.failed\n"), w.Body.String())
+				require.Contains(t, w.Body.String(), `"code":"content_policy_violation"`)
+				return
+			}
+			require.True(t, json.Valid(w.Body.Bytes()), w.Body.String())
+			require.Equal(t, "content_policy_violation", gjson.GetBytes(w.Body.Bytes(), "error.type").String())
+		})
+	}
+}
+
 func TestOpenAIChatCompletionsImage_FireFlyAccountRoutesGenerationThroughFireFlyAdapter(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

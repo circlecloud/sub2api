@@ -496,6 +496,11 @@ func (h *OpenAIGatewayHandler) forwardResponsesImageRoute(
 			return
 		}
 
+		if rejectSelectedAccountIfModerated(c, account.ID, accountReleaseFunc, h.openAISecurityAuditError) {
+			pendingImageCooldown.finalizeBeforeUpstreamAttempt(c.Request.Context())
+			return
+		}
+
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		if err := beginResponsesImageRouteStream(c, task, plan.Upstream, streamStarted, h.responsesImageRouteKeepaliveEnabled(c.Request.Context())); err != nil {
 			pendingImageCooldown.finalizeBeforeUpstreamAttempt(c.Request.Context())
