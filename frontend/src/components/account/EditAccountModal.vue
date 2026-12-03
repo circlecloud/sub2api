@@ -3703,7 +3703,6 @@ import type {
   TempUnschedulableScope
 } from '@/types'
 import FireFlyAuthFields from './FireFlyAuthFields.vue'
-import { normalizeExcelFastBilling, type ExcelFastBillingConfig } from './ExcelFastBillingFields.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
@@ -3795,7 +3794,6 @@ import {
 import { extractApiErrorMessage, extractI18nErrorMessage } from '@/utils/apiError'
 import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
 import { supportsAccountQuota } from '@/utils/accountQuota'
-import { getAccountEditCapabilities, isExcelAccount } from '@/utils/accountEditCapabilities'
 import { buildTempUnschedRules } from '@/utils/tempUnschedRules'
 import { getAccountExpiryTimestamp } from '@/components/account/accountExpiry'
 import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
