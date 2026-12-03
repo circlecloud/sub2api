@@ -1049,7 +1049,7 @@ func TestProxyOpenAIWSHTTPBridgeTurnStream403RequiresAccountEvidence(t *testing.
 						c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
 						payload := []byte(`{"type":"response.create","model":"gpt-5","input":"hi"}`)
 						var writes [][]byte
-						result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "sk-test", payload, len(payload), "gpt-5", false, "", "", "", "", 1, func(message []byte) error {
+						result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "sk-test", payload, len(payload), "gpt-5", false, "", "", "", "", 1, nil, func(message []byte) error {
 							writes = append(writes, append([]byte(nil), message...))
 							return nil
 						})
