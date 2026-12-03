@@ -101,6 +101,16 @@ vi.mock('@/api/admin/settings', async () => ({
   getOpenAISettings: vi.fn().mockResolvedValue({
     openai_intelligence_detection: { engine: 'lm-detector', enabled: false, rules: [] },
   }),
+  getIntelligenceBank: vi.fn<typeof import('@/api/admin/settings').getIntelligenceBank>().mockResolvedValue({
+    engine: 'lm-detector',
+    configured: false,
+    models: [],
+    hash: '',
+    activation_revision: '',
+    available: false,
+    source: '',
+    auto_update_enabled: false,
+  }),
 }))
 
 vi.mock('@/api/admin/accounts', () => ({
@@ -340,7 +350,9 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
       await flushPromises()
       await wrapper.get('form#create-account-form input[type="text"]').setValue('Claude detector')
       await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key')
-      wrapper.getComponent('[data-testid="intelligence-account-mode"]').vm.$emit('update:modelValue', 'disabled')
+      const detectionMode = wrapper.getComponent('[data-testid="intelligence-account-mode"]')
+      expect(detectionMode.props('disabled')).toBe(false)
+      detectionMode.vm.$emit('update:modelValue', 'disabled')
       await flushPromises()
       await wrapper.get('form#create-account-form').trigger('submit.prevent'); await flushPromises()
       const key = 'intelligence_detection_lm_detector_config'
