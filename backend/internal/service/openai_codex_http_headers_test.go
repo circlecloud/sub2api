@@ -139,7 +139,7 @@ func TestCodexHTTPStreamingQuotaUsesResponseHeaders(t *testing.T) {
 				var usage OpenAIUsage
 				if protocol == "http-bridge" {
 					payload := []byte(`{"type":"response.create","model":"gpt-5.4","stream":true,"input":"hello"}`)
-					result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, account.GetOpenAIAccessToken(), payload, len(payload), "gpt-5.4", false, "", "", "", "", 1, func(message []byte) error {
+					result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, account.GetOpenAIAccessToken(), payload, len(payload), "gpt-5.4", false, "", "", "", "", 1, nil, func(message []byte) error {
 						_, writeErr := recorder.Write(message)
 						return writeErr
 					})
