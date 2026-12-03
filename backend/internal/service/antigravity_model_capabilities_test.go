@@ -129,7 +129,7 @@ func TestAntigravityCompatThinkingCapabilityRules(t *testing.T) {
 				account.Extra = map[string]any{AntigravityModelCapabilitiesExtraKey: json.RawMessage(fmt.Sprintf(`{"source_base_url":%q,"synced_at":"2026-11-13T00:00:00Z","models":{%q:%s}}`, source, physical, tc.capability))}
 			}
 			body := []byte(fmt.Sprintf(`{"model":%q,"request":{"generationConfig":{"maxOutputTokens":%d}}}`, physical, tc.requested))
-			got, err := applyAntigravityCompatThinking(body, account, physical, []byte(tc.original))
+			got, err := applyAntigravityCompatThinking(body, account, physical, []byte(tc.original), 0)
 			require.NoError(t, err)
 			if !tc.want {
 				require.Equal(t, string(body), string(got))
@@ -152,6 +152,7 @@ func TestAntigravityCompatForwardCapabilityScope(t *testing.T) {
 				name, physical, extra, capability string
 				want                              bool
 				mismatch, aliasOnly, otherAccount bool
+				omitResponsesLimit                bool
 			}{
 				{name: "dynamic physical", physical: "gemini-hydrogen", capability: `{"supportsThinking":true,"thinkingBudget":4000,"maxOutputTokens":5000}`, want: true},
 				{name: "dynamic host mismatch", physical: "gemini-hydrogen", capability: `{"supportsThinking":true,"thinkingBudget":4000,"maxOutputTokens":5000}`, mismatch: true},
@@ -160,6 +161,7 @@ func TestAntigravityCompatForwardCapabilityScope(t *testing.T) {
 				{name: "unknown Hydrogen", physical: "gemini-hydrogen"},
 				{name: "unknown high suffix", physical: "gemini-hydrogen-high"},
 				{name: "fixed none nested", physical: "gemini-3.8-flash-high", extra: `,"reasoning":{"effort":"none"}`},
+				{name: "fixed none nested default limit", physical: "gemini-3.8-flash-high", extra: `,"reasoning":{"effort":"none"}`, omitResponsesLimit: true},
 				{name: "fixed none flat", physical: "gemini-3.8-flash-high", extra: `,"reasoning_effort":"none"`},
 				{name: "fixed disabled", physical: "gemini-3.8-flash-high", extra: `,"thinking":{"type":"disabled"}`},
 			} {
@@ -185,7 +187,15 @@ func TestAntigravityCompatForwardCapabilityScope(t *testing.T) {
 						}
 						owner.SetAntigravityModelCapabilitiesSnapshot(*snapshot)
 					}
-					body := []byte(fmt.Sprintf(`{"model":"public-alias","stream":%v,"max_tokens":2000,"max_output_tokens":2000,"input":"ok","messages":[{"role":"user","content":"ok"}]%s}`, stream, tc.extra))
+					responsesLimit := `,"max_output_tokens":2000`
+					wantUnpaddedOutput := int64(2000)
+					if tc.omitResponsesLimit {
+						responsesLimit = ""
+						if protocol == "responses" {
+							wantUnpaddedOutput = 8192
+						}
+					}
+					body := []byte(fmt.Sprintf(`{"model":"public-alias","stream":%v,"max_tokens":2000,"input":"ok","messages":[{"role":"user","content":"ok"}]%s%s}`, stream, responsesLimit, tc.extra))
 					upstream.onCall = func(req *http.Request, _ *queuedHTTPUpstreamStub) {
 						require.Equal(t, "/v1internal:streamGenerateContent", req.URL.Path, "hot path must not fetch a catalog")
 						captured, err := io.ReadAll(req.Body)
@@ -198,7 +208,7 @@ func TestAntigravityCompatForwardCapabilityScope(t *testing.T) {
 							require.Equal(t, int64(4000), thinking.Get("thinkingBudget").Int())
 							require.Equal(t, int64(5000), gjson.GetBytes(captured, "request.generationConfig.maxOutputTokens").Int())
 						} else {
-							require.Equal(t, int64(2000), gjson.GetBytes(captured, "request.generationConfig.maxOutputTokens").Int())
+							require.Equal(t, wantUnpaddedOutput, gjson.GetBytes(captured, "request.generationConfig.maxOutputTokens").Int())
 						}
 					}
 					c, _ := newAntigravityCompatContext(http.MethodPost, antigravityCapabilityProtocolPath(protocol), body)
@@ -353,7 +363,7 @@ func TestAntigravityThinkingScopeLeavesExistingBranches(t *testing.T) {
 	for _, platform := range []string{PlatformOpenAI, PlatformGemini, PlatformAnthropic, PlatformAntigravity} {
 		for _, accountType := range []string{AccountTypeAPIKey, AccountTypeUpstream} {
 			account := &Account{Platform: platform, Type: accountType}
-			got, err := applyAntigravityCompatThinking(body, account, "gemini-3.8-flash-high", nil)
+			got, err := applyAntigravityCompatThinking(body, account, "gemini-3.8-flash-high", nil, 0)
 			require.NoError(t, err)
 			require.Equal(t, string(body), string(got))
 		}
@@ -656,7 +666,7 @@ func TestAntigravityCapabilitySyncClearsOmittedFactsAndRetainsCompleteMetadata(t
 	require.True(t, ok)
 	require.Equal(t, AntigravityModelCapability{}, capability)
 	body := []byte(`{"request":{"generationConfig":{"maxOutputTokens":8192}}}`)
-	got, err := applyAntigravityCompatThinking(body, account, "gemini-hydrogen", nil)
+	got, err := applyAntigravityCompatThinking(body, account, "gemini-hydrogen", nil, 0)
 	require.NoError(t, err)
 	require.Equal(t, string(body), string(got))
 }

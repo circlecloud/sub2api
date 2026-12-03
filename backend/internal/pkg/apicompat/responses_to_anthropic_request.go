@@ -27,6 +27,7 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 	out := &AnthropicRequest{
 		Model:       req.Model,
 		Messages:    messages,
+		MaxTokens:   ResponsesMaxTokensBeforeThinking(req),
 		Temperature: req.Temperature,
 		TopP:        req.TopP,
 		Stream:      req.Stream,
@@ -34,15 +35,6 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 
 	if len(system) > 0 {
 		out.System = system
-	}
-
-	// max_output_tokens → max_tokens
-	if req.MaxOutputTokens != nil && *req.MaxOutputTokens > 0 {
-		out.MaxTokens = *req.MaxOutputTokens
-	}
-	if out.MaxTokens == 0 {
-		// Anthropic requires max_tokens; default to a sensible value.
-		out.MaxTokens = 8192
 	}
 
 	// Convert tools
@@ -150,6 +142,15 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 	ensureMaxTokensAboveThinkingBudget(out)
 
 	return out, nil
+}
+
+// ResponsesMaxTokensBeforeThinking returns the requested output limit or the
+// default required by an Anthropic request, before any thinking budget padding.
+func ResponsesMaxTokensBeforeThinking(req *ResponsesRequest) int {
+	if req.MaxOutputTokens != nil && *req.MaxOutputTokens > 0 {
+		return *req.MaxOutputTokens
+	}
+	return 8192
 }
 
 // thinkingBudgetMaxTokensPadding is the room left above budget_tokens when

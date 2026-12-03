@@ -34,14 +34,15 @@ const (
 const antigravityCompatMaxTokens = 64000
 
 type antigravityCompatRequest struct {
-	protocol        antigravityCompatProtocol
-	originalBody    []byte
-	claudeBody      []byte
-	originalModel   string
-	clientStream    bool
-	includeUsage    bool
-	startTime       time.Time
-	reasoningEffort *string
+	protocol                antigravityCompatProtocol
+	originalBody            []byte
+	claudeBody              []byte
+	originalModel           string
+	clientStream            bool
+	includeUsage            bool
+	startTime               time.Time
+	reasoningEffort         *string
+	maxTokensBeforeThinking int
 }
 
 type antigravityCompatUpstreamCall struct {
@@ -131,13 +132,14 @@ func (s *AntigravityGatewayService) ForwardAsResponses(
 	}
 
 	return s.forwardAntigravityCompat(ctx, c, account, antigravityCompatRequest{
-		protocol:        antigravityCompatResponses,
-		originalBody:    body,
-		claudeBody:      claudeBody,
-		originalModel:   request.Model,
-		clientStream:    request.Stream,
-		startTime:       time.Now(),
-		reasoningEffort: ExtractResponsesReasoningEffortFromBody(body),
+		protocol:                antigravityCompatResponses,
+		originalBody:            body,
+		claudeBody:              claudeBody,
+		originalModel:           request.Model,
+		clientStream:            request.Stream,
+		startTime:               time.Now(),
+		reasoningEffort:         ExtractResponsesReasoningEffortFromBody(body),
+		maxTokensBeforeThinking: apicompat.ResponsesMaxTokensBeforeThinking(&request),
 	})
 }
 
@@ -320,7 +322,7 @@ func (s *AntigravityGatewayService) prepareAntigravityCompatCall(
 	}
 	geminiBody, err := s.buildAntigravityCompatGeminiBody(ctx, request.claudeBody, &claudeRequest, projectID, mappedModel)
 	if err == nil {
-		geminiBody, err = applyAntigravityCompatThinking(geminiBody, account, mappedModel, request.originalBody)
+		geminiBody, err = applyAntigravityCompatThinking(geminiBody, account, mappedModel, request.originalBody, request.maxTokensBeforeThinking)
 	}
 	if err != nil {
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", "Invalid request")

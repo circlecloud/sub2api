@@ -133,14 +133,22 @@ func antigravityCompatThinkingExplicitlyDisabled(body []byte) bool {
 
 // applyAntigravityCompatThinking is deliberately local to ordinary AG OAuth
 // Responses/Chat. Messages and shared Gemini converters keep their own contract.
-func applyAntigravityCompatThinking(body []byte, account *Account, modelID string, originalBody []byte) ([]byte, error) {
+func applyAntigravityCompatThinking(body []byte, account *Account, modelID string, originalBody []byte, maxTokensBeforeThinking int) ([]byte, error) {
 	if account == nil || account.Platform != PlatformAntigravity || account.Type != AccountTypeOAuth ||
 		!strings.HasPrefix(modelID, "gemini-") || isGeminiImageGenerationIntent([]byte(gjson.GetBytes(body, "request").Raw), modelID) {
 		return body, nil
 	}
 	if antigravityCompatThinkingExplicitlyDisabled(originalBody) {
-		// The shared converter can add streaming thought output before this
-		// account-local policy runs. Explicit disable must take precedence.
+		// The Anthropic bridge can pad the output limit for a budget that this
+		// Gemini route will not use. Keep the unpadded Responses limit.
+		const outputPath = "request.generationConfig.maxOutputTokens"
+		if maxTokensBeforeThinking > 0 && gjson.GetBytes(body, outputPath).Int() > int64(maxTokensBeforeThinking) {
+			var err error
+			body, err = sjson.SetBytes(body, outputPath, maxTokensBeforeThinking)
+			if err != nil {
+				return nil, err
+			}
+		}
 		return sjson.DeleteBytes(body, "request.generationConfig.thinkingConfig")
 	}
 
