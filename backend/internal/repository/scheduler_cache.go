@@ -1527,6 +1527,7 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 		chunk := writes[start:end]
 		pipe := c.rdb.Pipeline()
 		metaWrites := make([]metaWrite, 0, len(chunk))
+		var payloadExpirations []*redis.BoolCmd
 		for offset, write := range chunk {
 			change := changes[start+offset]
 			fullKey := schedulerAccountKey(write.keyID)
@@ -1534,7 +1535,7 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 			if change.fullChanged {
 				pipe.Set(ctx, fullKey, write.fullPayload, schedulerAccountCacheTTL)
 			} else {
-				pipe.Expire(ctx, fullKey, schedulerAccountCacheTTL)
+				payloadExpirations = append(payloadExpirations, pipe.Expire(ctx, fullKey, schedulerAccountCacheTTL))
 			}
 			if change.metaChanged {
 				if unconditional {
@@ -1547,7 +1548,7 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 					platformChanged = platformChanged || change.platformChanged
 				}
 			} else {
-				pipe.Expire(ctx, metaKey, schedulerAccountCacheTTL)
+				payloadExpirations = append(payloadExpirations, pipe.Expire(ctx, metaKey, schedulerAccountCacheTTL))
 			}
 			// Refresh the existing side key without overwriting a newer LastUsedAt.
 			pipe.Expire(ctx, schedulerLastUsedKey(write.keyID), schedulerAccountCacheTTL)
@@ -1570,6 +1571,14 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 			if cmdErr := cmd.Err(); cmdErr != nil && !errors.Is(cmdErr, redis.Nil) {
 				execFailed = true
 				return nil, cmdErr
+			}
+		}
+		// A payload can expire or be deleted after MGET. Fail this write without
+		// restoring the old payload, so callers can retry from a fresh account read.
+		for _, expiration := range payloadExpirations {
+			if !expiration.Val() {
+				execFailed = true
+				return nil, fmt.Errorf("scheduler account cache key disappeared before TTL refresh: %s", expiration.Args()[1])
 			}
 		}
 		for _, write := range metaWrites {

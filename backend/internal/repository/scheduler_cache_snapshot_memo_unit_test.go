@@ -1348,11 +1348,15 @@ func TestSchedulerCacheSnapshotMemoNilBeforeRealPipelineError(t *testing.T) {
 	// 让写前读取失败，覆盖降级后的 SET ... GET 错误处理路径。
 	cache.rdb.AddHook(&schedulerCacheMGetFailHook{})
 
-	_, err := cache.writeAccountIDs(ctx, []service.Account{
+	ids, err := cache.writeAccountIDs(ctx, []service.Account{
 		memoTestAccount(261, "fresh"),
 		memoTestAccount(262, "wrong-type"),
 	})
-	require.Error(t, err, "a WRONGTYPE reply on the fallback SET ... GET path must fail the write")
+	require.ErrorContains(t, err, "WRONGTYPE")
+	require.Nil(t, ids)
+	written, err := cache.rdb.Exists(ctx, schedulerAccountKey("261"), schedulerAccountMetaKey("261"), schedulerAccountKey("262")).Result()
+	require.NoError(t, err)
+	require.EqualValues(t, 3, written, "successful commands in the same pipeline are already applied")
 	require.Eventually(t, func() bool {
 		return memoRevisionValue(cache, schedulerAccountMetaRevisionKey) != ""
 	}, 2*time.Second, 5*time.Millisecond, "the global revision is advanced in the background")
