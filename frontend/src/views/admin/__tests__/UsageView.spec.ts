@@ -1643,7 +1643,7 @@ describe('admin UsageView Excel export', () => {
 	})
 
 	it('exports numeric cost components for image and text-only requests', async () => {
-		exportList.mockResolvedValueOnce({
+		adminUsageList.mockResolvedValueOnce({
 			items: [
 				{ input_cost: 0.001, image_input_cost: 0.020, image_output_cost: 0.120, total_cost: 0.141 },
 				{ output_cost: 0.003, cache_read_cost: 0.002, cache_creation_cost: 0.004, total_cost: 0.009 },
