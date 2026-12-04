@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -215,33 +216,102 @@ type excelRepairTestBlockingBody struct {
 func (b *excelRepairTestBlockingBody) Read(p []byte) (int, error) { return b.reader.Read(p) }
 func (b *excelRepairTestBlockingBody) Close() error               { b.closed.Store(true); return b.reader.Close() }
 
-func TestExcelHiddenReaderCancellationDeadlineActivityAndKeepalive(t *testing.T) {
-	for _, mode := range []string{"cancel", "deadline", "activity"} {
-		t.Run(mode, func(t *testing.T) {
-			reader, writer := io.Pipe()
-			defer writer.Close()
-			body := &excelRepairTestBlockingBody{reader: reader}
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			opts := excelHiddenReadOptions{Keepalive: time.Millisecond}
-			var keepalive atomic.Int32
-			opts.OnKeepalive = func() { keepalive.Add(1) }
-			switch mode {
-			case "deadline":
-				opts.HardDeadline = time.Now().Add(10 * time.Millisecond)
-			case "activity":
-				opts.ActivityTimeout = 10 * time.Millisecond
-			case "cancel":
-				go func() { _, _ = io.WriteString(writer, ": upstream active\n\n"); cancel() }()
-			}
-			_, err := excelReadHiddenRound(ctx, body, opts)
-			require.Error(t, err)
-			require.True(t, body.closed.Load())
-			if mode != "cancel" {
-				require.Positive(t, keepalive.Load())
-			}
-		})
+func TestExcelHiddenReaderKeepalivesAndSilenceWaitForTerminal(t *testing.T) {
+	for _, protocol := range []ExcelToolProtocol{ExcelToolProtocolJSON, ExcelToolProtocolRAW} {
+		for _, hasOutput := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/output=%t", protocol, hasOutput), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					reader, writer := io.Pipe()
+					defer writer.Close()
+					body := &excelRepairTestBlockingBody{reader: reader}
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					type result struct {
+						round *excelHiddenRound
+						err   error
+					}
+					done := make(chan result, 1)
+					go func() {
+						round, err := excelReadHiddenRound(ctx, body, excelHiddenReadOptions{Protocol: protocol, BlankLimit: 1})
+						done <- result{round, err}
+					}()
+					prefix := ": upstream heartbeat\n\nevent: keepalive\n\nevent: keepalive\ndata: {}\n\ndata: {\"type\":\"keepalive\"}\n\n"
+					output := []any{}
+					if hasOutput {
+						prefix += excelRepairTestFrame(t, map[string]any{"type": "response.output_text.delta", "output_index": 0, "item_id": "message", "content_index": 0, "delta": "slow answer"})
+						output = append(output, map[string]any{"type": "message", "id": "message", "content": []any{map[string]any{"type": "output_text", "text": "slow answer"}}})
+					}
+					_, err := io.WriteString(writer, prefix)
+					require.NoError(t, err)
+					time.Sleep(3 * time.Minute)
+					synctest.Wait()
+					require.False(t, body.closed.Load())
+					require.Empty(t, done)
+					_, err = io.WriteString(writer, excelRepairTestTerminal(t, "resp", output, excelRepairTestUsage(7, 3)))
+					require.NoError(t, err)
+					got := <-done
+					require.NoError(t, got.err)
+					require.True(t, got.round.validated)
+					require.Equal(t, hasOutput, got.round.BusinessSeen)
+					require.Equal(t, 7, excelRepairTestTokens(t, got.round.Usage))
+					require.Empty(t, got.round.Extensions)
+					require.True(t, body.closed.Load())
+				})
+			})
+		}
 	}
+}
+
+func TestExcelProtocolRepairSlowCorrectionRetainsBothAttemptsUsage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		prepared, requestBody := excelRepairTestPrepared(t)
+		original := excelRepairTestRound(t, []any{excelRepairTestCall(t, "original", "payload", false)}, excelRepairTestUsage(5, 2))
+		_, _, _, validation := prepareExcelOutput(original.Output, prepared.catalog, prepared.options)
+		require.Error(t, validation)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		reader, writer := io.Pipe()
+		defer writer.Close()
+		body := &excelRepairTestBlockingBody{reader: reader}
+		requestCtx := make(chan context.Context, 1)
+		requests := 0
+		cfg := excelProtocolRepairConfig{PreparedBody: requestBody, Catalog: prepared.catalog, Options: prepared.options,
+			Request: func(ctx context.Context, _ []byte) (io.ReadCloser, error) {
+				requests++
+				requestCtx <- ctx
+				return body, nil
+			},
+		}
+		type result struct {
+			round *excelHiddenRound
+			err   error
+		}
+		done := make(chan result, 1)
+		go func() {
+			round, err := excelRepairProtocol(ctx, original, validation, cfg)
+			done <- result{round, err}
+		}()
+		upstreamCtx := <-requestCtx
+		corrected := excelRepairTestCall(t, "corrected", "payload", true)
+		prefix := ": correction keepalive\n\nevent: keepalive\ndata: {}\n\n"
+		prefix += excelRepairTestFrame(t, map[string]any{"type": "response.output_item.added", "output_index": 0, "item": corrected})
+		_, err := io.WriteString(writer, prefix)
+		require.NoError(t, err)
+		time.Sleep(3 * time.Minute)
+		synctest.Wait()
+		require.NoError(t, upstreamCtx.Err())
+		require.False(t, body.closed.Load())
+		require.Empty(t, done)
+		_, err = io.WriteString(writer, excelRepairTestTerminal(t, "resp_corrected", []any{corrected}, excelRepairTestUsage(3, 1)))
+		require.NoError(t, err)
+		got := <-done
+		require.NoError(t, got.err)
+		require.Equal(t, "response.completed", got.round.Terminal)
+		require.Equal(t, 8, excelUsage(got.round.Usage).InputTokens)
+		require.Equal(t, 3, excelUsage(got.round.Usage).OutputTokens)
+		require.Equal(t, 1, requests)
+		require.True(t, body.closed.Load())
+	})
 }
 
 func TestExcelProtocolRepairFormatPreservesOperationsAndResponse(t *testing.T) {
@@ -718,28 +788,22 @@ func TestExcelHiddenReaderFinalTerminalOwnsBareErrorHints(t *testing.T) {
 		require.Error(t, err)
 		require.Nil(t, round.RetryEvent)
 	}
-	for _, timeout := range []string{"deadline", "activity", "cancel"} {
-		t.Run(timeout, func(t *testing.T) {
-			reader, writer := io.Pipe()
-			defer writer.Close()
-			body := &excelRepairTestBlockingBody{reader: reader}
-			go func() { _, _ = io.WriteString(writer, bare) }()
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			opts := excelHiddenReadOptions{}
-			if timeout == "deadline" {
-				opts.HardDeadline = time.Now().Add(10 * time.Millisecond)
-			} else if timeout == "activity" {
-				opts.ActivityTimeout = 10 * time.Millisecond
-			} else {
-				timer := time.AfterFunc(10*time.Millisecond, cancel)
-				defer timer.Stop()
-			}
-			round, err := excelReadHiddenRound(ctx, body, opts)
-			require.Error(t, err)
-			require.Nil(t, round.RetryEvent)
-		})
-	}
+	synctest.Test(t, func(t *testing.T) {
+		reader, writer := io.Pipe()
+		defer writer.Close()
+		body := &excelRepairTestBlockingBody{reader: reader}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() {
+			_, _ = io.WriteString(writer, bare)
+			time.Sleep(3 * time.Minute)
+			cancel()
+		}()
+		round, err := excelReadHiddenRound(ctx, body, excelHiddenReadOptions{})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, round.RetryEvent)
+		require.True(t, body.closed.Load())
+	})
 }
 
 func TestExcelProtocolRepairIOStopsAndRetainsConfirmedUsage(t *testing.T) {

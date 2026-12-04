@@ -269,7 +269,7 @@ func TestExcelDashboardRepairSendBeforeAttempt(t *testing.T) {
 		finished := make(chan struct{})
 		_, err = excelRepairProtocol(req.Context(), original, validation, excelProtocolRepairConfig{
 			PreparedBody: body, Catalog: prepared.catalog, Options: prepared.options,
-			ReadOptions: excelHiddenReadOptions{ActivityTimeout: time.Millisecond},
+			ReadOptions: excelHiddenReadOptions{HeaderTimeout: time.Millisecond},
 			Request: func(ctx context.Context, _ []byte) (io.ReadCloser, error) {
 				defer close(finished)
 				<-ctx.Done()

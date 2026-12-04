@@ -1075,10 +1075,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 
 	scanner := s.newUpstreamSSEScanner(resp.Body)
 
-	streamInterval := time.Duration(0)
-	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
-		streamInterval = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
-	}
+	streamInterval := s.openAICompatStreamIdleTimeout(isExcelStreamBody(resp.Body))
 	var timeoutCh <-chan time.Time
 	var timeoutTimer *time.Timer
 	resetTimeout := func() {
@@ -1387,8 +1384,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	streamSearchSeen := make(map[string]struct{})
 	countSearch := account != nil && account.IsGrok()
 	bufferedExcel := excelBufferedProtocolRepairBody(resp.Body)
+	excelStream := isExcelStreamBody(resp.Body)
 	rectifier, rectifierEnabled := getOpenAIStreamFirstTokenRectifier(ctx)
-	if bufferedExcel {
+	if excelStream {
 		rectifierEnabled = false
 	}
 	firstByteTracker := streamResponseTiming(resp, startTime)
@@ -1412,10 +1410,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 
 	scanner := s.newUpstreamSSEScanner(resp.Body)
 
-	streamInterval := time.Duration(0)
-	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
-		streamInterval = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
-	}
+	streamInterval := s.openAICompatStreamIdleTimeout(excelStream)
 	var intervalTicker *time.Ticker
 	if streamInterval > 0 {
 		intervalTicker = time.NewTicker(streamInterval)

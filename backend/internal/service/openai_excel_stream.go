@@ -11,10 +11,12 @@ import (
 	"net/http"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"go.uber.org/zap"
@@ -47,7 +49,6 @@ type excelStreamBody struct {
 	cancel                 context.CancelFunc
 	done                   chan struct{}
 	state                  *excelStreamState
-	retryWait              *excelRetryWaitState
 	readBytes              atomic.Int64
 	terminalEnd            atomic.Int64
 	replayMu               sync.Mutex
@@ -119,6 +120,7 @@ type excelSSEFrame struct {
 	data     string
 	event    string
 	err      error
+	hasData  bool
 	activity bool
 }
 
@@ -144,7 +146,7 @@ func excelKnownSSEEvent(name string) bool {
 		return true
 	}
 	switch name {
-	case "error", "response.created", "response.in_progress", "response.completed", "response.failed", "response.incomplete", "response.cancelled",
+	case "keepalive", "error", "response.created", "response.in_progress", "response.completed", "response.failed", "response.incomplete", "response.cancelled",
 		"response.output_item.added", "response.output_item.done", "response.content_part.added", "response.content_part.done",
 		"response.output_text.delta", "response.output_text.done", "response.output_text.annotation.added", "response.refusal.delta", "response.refusal.done",
 		"response.reasoning_summary_part.added", "response.reasoning_summary_part.done", "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
@@ -171,22 +173,14 @@ func readExcelSSEFrames(ctx context.Context, source io.Reader, frames chan<- exc
 		}
 	}
 	flush := func() bool {
-		if len(blockUpstreamIDE) > 0 && blockUpstreamIDE[0] && isUpstreamIDEEventFrame([]byte(strings.Join(lines, "\n")), eventName) {
-			lines, eventName = nil, ""
+		if len(lines) == 0 && eventName == "" {
+			return true // SSE comments and empty records carry no application data.
+		}
+		frame := excelSSEFrame{data: strings.Join(lines, "\n"), event: eventName, hasData: len(lines) > 0}
+		lines, eventName = nil, ""
+		if len(blockUpstreamIDE) > 0 && blockUpstreamIDE[0] && isUpstreamIDEEventFrame([]byte(frame.data), frame.event) {
 			return send(excelSSEFrame{activity: true})
 		}
-		// An explicit event type is still a protocol declaration on empty or
-		// [DONE] frames; keep ordinary comments and untyped sentinels unchanged.
-		if eventName != "" && !excelLegalSSEEvent(eventName) {
-			_ = send(excelSSEFrame{err: fmt.Errorf("unsupported Excel SSE event type")})
-			return false
-		}
-		if len(lines) == 0 {
-			eventName = ""
-			return true
-		}
-		frame := excelSSEFrame{data: strings.Join(lines, "\n"), event: eventName}
-		lines, eventName = nil, ""
 		return send(frame)
 	}
 	for scanner.Scan() {
@@ -210,6 +204,104 @@ func readExcelSSEFrames(ctx context.Context, source io.Reader, frames chan<- exc
 	if err := scanner.Err(); err != nil {
 		send(excelSSEFrame{err: err})
 	}
+}
+
+type excelSSETypeError string
+
+func (e excelSSETypeError) Error() string { return string(e) }
+
+func excelSSEEventTypeError(message, eventName, jsonType string, redactor *excelErrorRedactor) excelSSETypeError {
+	quote := func(name string) string {
+		name = redactor.text(name)
+		if end := 96; len(name) > end {
+			for end > 0 && !utf8.RuneStart(name[end]) {
+				end--
+			}
+			name = name[:end] + "..."
+		}
+		return strconv.QuoteToASCII(name)
+	}
+	return excelSSETypeError(fmt.Sprintf("%s (event: %s, type: %s)", message, quote(eventName), quote(jsonType)))
+}
+
+// Keep heartbeats and ignored frames out of the response assembler. Unknown
+// event names are private diagnostic metadata, separate from frame contents.
+func decodeExcelSSEFrame(frame excelSSEFrame, protocol ExcelToolProtocol, evidence excelDashboardEvidence, redactor *excelErrorRedactor) (map[string]any, string, error) {
+	const unsupported = "unsupported Excel SSE event type"
+	ordinaryHeader := !excelKnownSSEEvent(frame.event) && excelOrdinaryExtensionEvent(frame.event)
+	unsupportedHeader := frame.event != "" && !excelLegalSSEEvent(frame.event)
+	if !frame.hasData && frame.data == "" || frame.data == "[DONE]" || frame.event == "keepalive" && strings.TrimSpace(frame.data) == "" {
+		if unsupportedHeader {
+			return nil, "", excelSSEEventTypeError(unsupported, frame.event, "", redactor)
+		}
+		if ordinaryHeader {
+			evidence.diagnostic().report("stream_event_type", "", nil, excelSSEEventTypeError(unsupported, frame.event, "", redactor))
+		}
+		return nil, "", nil
+	}
+
+	var event map[string]any
+	var decodeErr error
+	if unsupportedHeader || ordinaryHeader {
+		decodeErr = decodeExcelToolJSON([]byte(frame.data), &event)
+	} else {
+		decodeErr = evidence.decodeTool("stream_event_json", "", []byte(frame.data), &event)
+	}
+	typ, _ := event["type"].(string)
+	if unsupportedHeader {
+		return nil, "", excelSSEEventTypeError(unsupported, frame.event, typ, redactor)
+	}
+	if decodeErr != nil || event == nil {
+		if decodeErr == nil {
+			decodeErr = errors.New("expected a JSON object")
+			if !ordinaryHeader {
+				evidence.report("stream_event_json", "", frame.data, decodeErr)
+			}
+		}
+		if protocol == ExcelToolProtocolRAW && (frame.event == "" || ordinaryHeader) {
+			if ordinaryHeader {
+				evidence.diagnostic().report("stream_event_type", "", nil, excelSSEEventTypeError(unsupported, frame.event, "", redactor))
+			}
+			return nil, "", nil
+		}
+		if ordinaryHeader {
+			return nil, "", excelSSEEventTypeError("invalid Excel SSE JSON", frame.event, "", redactor)
+		}
+		return nil, "", fmt.Errorf("invalid Excel SSE JSON: %w", decodeErr)
+	}
+
+	if _, exists := event["type"]; !exists && excelLegalSSEEvent(frame.event) {
+		typ = frame.event
+		event["type"] = typ
+	}
+	ordinaryType := !excelKnownSSEEvent(typ) && excelOrdinaryExtensionEvent(typ)
+	if typ == "" || (frame.event != "" && frame.event != typ && !(ordinaryHeader && ordinaryType)) {
+		return nil, "", excelSSEEventTypeError("Excel SSE event type mismatch", frame.event, typ, redactor)
+	}
+	if !excelLegalSSEEvent(typ) {
+		return nil, "", excelSSEEventTypeError(unsupported, frame.event, typ, redactor)
+	}
+	if typ == "keepalive" {
+		return nil, "", nil
+	}
+	return event, typ, nil
+}
+
+func excelSSETerminalEvent(typ string) bool {
+	switch typ {
+	case "response.completed", "response.failed", "response.incomplete", "response.cancelled":
+		return true
+	}
+	return false
+}
+
+func excelSSEEndOfRound(event map[string]any, typ string) bool {
+	if !excelSSETerminalEvent(typ) {
+		return false
+	}
+	response, _ := event["response"].(map[string]any)
+	status, _ := response["status"].(string)
+	return response != nil && (status == "" || "response."+status == typ)
 }
 
 // Private classifier input; public projections are applied only at delivery.
@@ -322,9 +414,6 @@ func newExcelStreamBodyWithOptions(ctx context.Context, source io.ReadCloser, ca
 	opts.dashboard = excelDashboardObserve(ctx).forBody(source)
 	reader, writer := io.Pipe()
 	body := &excelStreamBody{PipeReader: reader, source: source, cancel: cancel, done: make(chan struct{}), state: &excelStreamState{declared: cloneExcelTools(opts.declared)}}
-	if opts.runtime != nil {
-		body.retryWait = opts.runtime.wait
-	}
 	// A terminal writer can be blocked in Pipe.Write rather than its select.
 	// Cancellation must still release it so tentative replay is rolled back.
 	go func() {
@@ -342,6 +431,19 @@ func newExcelStreamBodyWithOptions(ctx context.Context, source io.ReadCloser, ca
 		state := body.state
 		sequence := 0
 		var emittedBytes int64
+		frames := make(chan excelSSEFrame)
+		go readExcelSSEFrames(ctx, source, frames, opts.blockUpstreamIDE)
+		if keepalive <= 0 {
+			keepalive = 15 * time.Second
+		}
+		ticker := time.NewTicker(keepalive)
+		defer ticker.Stop()
+		writeHeartbeat := func() error {
+			const heartbeat = ": keepalive\n\n"
+			n, err := io.WriteString(writer, heartbeat)
+			emittedBytes += int64(n)
+			return err
+		}
 		var started map[string]any
 		added := map[int]bool{}
 		finished := map[int]map[string]any{}
@@ -379,7 +481,6 @@ func newExcelStreamBodyWithOptions(ctx context.Context, source io.ReadCloser, ca
 		publishedNativeCustom := map[int]map[string]any{}
 		publishedToolPrefix := false
 		// Text done snapshots are normalized to suffix deltas for both converters.
-		lastActivity := time.Now()
 		outputWriteFailed := false
 		var emit func(map[string]any, ...string) error
 		emit = func(event map[string]any, eventNames ...string) error {
@@ -467,6 +568,36 @@ func newExcelStreamBodyWithOptions(ctx context.Context, source io.ReadCloser, ca
 			}
 			return err
 		}
+		// After a protocol failure, consume the rest of the upstream round without
+		// publishing its frames or using them to authorize replay.
+		drainBeforeFailure := func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if err := writeHeartbeat(); err != nil {
+						return
+					}
+				case frame, ok := <-frames:
+					if !ok || frame.err != nil {
+						return
+					}
+					if frame.activity {
+						continue
+					}
+					event, typ, err := decodeExcelSSEFrame(frame, opts.Protocol, opts.dashboard, opts.redaction)
+					if err != nil {
+						opts.dashboard.diagnostic().report("stream_event_type", "", nil, err)
+						continue
+					}
+					if excelSSEEndOfRound(event, typ) {
+						return
+					}
+				}
+			}
+		}
+		drainOnFailure := false
 		failedOutput := false
 		fail := func(err error, local ...bool) {
 			if failedOutput {
@@ -489,6 +620,13 @@ func newExcelStreamBodyWithOptions(ctx context.Context, source io.ReadCloser, ca
 				state.diagnosticBody = append([]byte(nil), httpErr.body...)
 			}
 			state.mu.Unlock()
+			if drainOnFailure && !outputWriteFailed {
+				drainBeforeFailure()
+				if cancelErr := ctx.Err(); cancelErr != nil {
+					_ = writer.CloseWithError(cancelErr)
+					return
+				}
+			}
 			if IsModelRouterBlocked(err) {
 				_ = writer.CloseWithError(err)
 				return
@@ -977,19 +1115,6 @@ func newExcelStreamBodyWithOptions(ctx context.Context, source io.ReadCloser, ca
 			}
 			return nil
 		}
-		frames := make(chan excelSSEFrame)
-		go readExcelSSEFrames(ctx, source, frames, opts.blockUpstreamIDE)
-		if keepalive <= 0 {
-			keepalive = 15 * time.Second
-		}
-		ticker := time.NewTicker(keepalive)
-		defer ticker.Stop()
-		writeHeartbeat := func() error {
-			const heartbeat = ": keepalive\n\n"
-			n, err := io.WriteString(writer, heartbeat)
-			emittedBytes += int64(n)
-			return err
-		}
 		retrySource := func(headers http.Header) (io.ReadCloser, error) {
 			type result struct {
 				source io.ReadCloser
@@ -1028,15 +1153,19 @@ func newExcelStreamBodyWithOptions(ctx context.Context, source io.ReadCloser, ca
 				_ = writer.CloseWithError(ctx.Err())
 				return
 			case <-ticker.C:
-				if time.Since(lastActivity) > 2*time.Minute {
-					fail(fmt.Errorf("Excel upstream activity timeout"))
-					return
-				}
 				if err := writeHeartbeat(); err != nil {
 					_ = writer.CloseWithError(err)
 					return
 				}
 			case frame, ok := <-frames:
+				drainOnFailure = false
+				if err := ctx.Err(); err != nil {
+					state.mu.Lock()
+					state.err = err
+					state.mu.Unlock()
+					_ = writer.CloseWithError(err)
+					return
+				}
 				if (!ok || frame.err != nil) && pendingError != nil {
 					bareErrorEOF = true
 					response := cloneExcelObject(started)
@@ -1109,39 +1238,17 @@ func newExcelStreamBodyWithOptions(ctx context.Context, source io.ReadCloser, ca
 					fail(err, frame.err == http.ErrBodyReadAfterClose || frame.err == nil && ctx.Err() != nil)
 					return
 				}
-				if frame.data == "[DONE]" {
-					continue
-				}
-				lastActivity = time.Now()
 				if frame.activity {
 					continue
 				}
-				var event map[string]any
-				decodeErr := opts.dashboard.decodeTool("stream_event_json", "", []byte(frame.data), &event)
-				if decodeErr != nil || event == nil {
-					if decodeErr == nil {
-						decodeErr = errors.New("expected a JSON object")
-						opts.dashboard.report("stream_event_json", "", frame.data, decodeErr)
-					}
-					if opts.Protocol == ExcelToolProtocolRAW && (frame.event == "" || !excelKnownSSEEvent(frame.event) && excelOrdinaryExtensionEvent(frame.event)) {
-						continue
-					}
-					fail(fmt.Errorf("invalid Excel SSE JSON: %w", decodeErr))
+				event, typ, decodeErr := decodeExcelSSEFrame(frame, opts.Protocol, opts.dashboard, opts.redaction)
+				drainOnFailure = !excelSSEEndOfRound(event, typ)
+				if decodeErr != nil {
+					fail(decodeErr)
 					return
 				}
-				typ, _ := event["type"].(string)
-				if _, exists := event["type"]; !exists && excelLegalSSEEvent(frame.event) {
-					typ = frame.event
-					event["type"] = typ
-				}
-				ordinaryMismatch := !excelKnownSSEEvent(typ) && excelOrdinaryExtensionEvent(typ) && !excelKnownSSEEvent(frame.event) && excelOrdinaryExtensionEvent(frame.event)
-				if typ == "" || frame.event != "" && frame.event != typ && !ordinaryMismatch {
-					fail(fmt.Errorf("Excel SSE event type mismatch"))
-					return
-				}
-				if !excelLegalSSEEvent(typ) {
-					fail(fmt.Errorf("unsupported Excel SSE event type"))
-					return
+				if event == nil {
+					continue
 				}
 				if (typ == "error" || typ == "response.failed" || typ == "response.incomplete" || typ == "response.cancelled") && excelQuotaExhausted(event) {
 					state.mu.Lock()
@@ -1231,6 +1338,9 @@ func newExcelStreamBodyWithOptions(ctx context.Context, source io.ReadCloser, ca
 						blankLimit = blanks[key] >= settings.BlankDeltaThreshold
 					}
 				}
+				if blankLimit {
+					drainOnFailure = false
+				}
 				// Authorize before retry, blank completion, or any direct event output.
 				item, hasItem := event["item"].(map[string]any)
 				guardIndex := int(excelNumber(event["output_index"]))
@@ -1312,7 +1422,8 @@ func newExcelStreamBodyWithOptions(ctx context.Context, source io.ReadCloser, ca
 				if state.quotaDetail != nil || replayForbidden {
 					matched = false
 				}
-				if matched && len(settings.RetryIntervals) > 0 && !usageSeen && !businessSeen && len(publishedTools) == 0 && opts.runtime != nil && opts.runtime.retry != nil {
+				if matched && excelSSETerminalEvent(typ) && typ != "response.completed" && (bareErrorEOF || !drainOnFailure) &&
+					len(settings.RetryIntervals) > 0 && !usageSeen && !businessSeen && len(publishedTools) == 0 && opts.runtime != nil && opts.runtime.retry != nil {
 					opts.dashboard.diagnostic().report("stream_retry", "", frame.data, fmt.Errorf("Excel upstream returned %s", typ))
 					body.closeSource()
 					// Drain the old reader before replacing its source and metadata.
@@ -1354,7 +1465,6 @@ func newExcelStreamBodyWithOptions(ctx context.Context, source io.ReadCloser, ca
 						pendingError = nil
 						bareErrorEOF = false
 						started = nil
-						lastActivity = time.Now()
 						continue
 					}
 				}
@@ -1827,7 +1937,11 @@ func newExcelStreamBodyWithOptions(ctx context.Context, source io.ReadCloser, ca
 					continue
 				}
 				if err := emit(event, frame.event); err != nil {
-					_ = writer.CloseWithError(err)
+					if outputWriteFailed {
+						_ = writer.CloseWithError(err)
+					} else {
+						fail(err)
+					}
 					return
 				}
 			}

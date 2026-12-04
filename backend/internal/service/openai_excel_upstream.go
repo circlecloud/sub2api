@@ -1165,7 +1165,6 @@ func (s *OpenAIGatewayService) forwardExcelResponses(ctx context.Context, c *gin
 	}
 	encryptedRetried := false
 	retryIndex := 0
-	retryWait := &excelRetryWaitState{}
 	consumeRetry := func(ctx context.Context, headers http.Header) (bool, error) {
 		if retryIndex >= len(excelSettings.RetryIntervals) {
 			exhaustion.exhausted.Store(retryIndex > 0 && ctx.Err() == nil)
@@ -1173,8 +1172,6 @@ func (s *OpenAIGatewayService) forwardExcelResponses(ctx context.Context, c *gin
 		}
 		delay := excelRetryDelay(excelSettings.RetryIntervals[retryIndex], headers)
 		retryIndex++
-		finishWait := retryWait.begin()
-		defer finishWait()
 		return true, excelWaitRetry(ctx, delay)
 	}
 	{
@@ -1388,7 +1385,7 @@ func (s *OpenAIGatewayService) forwardExcelResponses(ctx context.Context, c *gin
 		toolOptions.deferToolPreviews = ingress == "messages"
 		toolOptions.suppressFailedToolRetention = !clientStream
 		ttftMode := s.openAITTFTMode(ctx)
-		toolOptions.runtime = &excelStreamRuntime{settings: excelSettings, wait: retryWait, exhaustion: exhaustion, diagnose: diagnostics.stage,
+		toolOptions.runtime = &excelStreamRuntime{settings: excelSettings, exhaustion: exhaustion, diagnose: diagnostics.stage,
 			observeOutput: func(data []byte, kind string) {
 				// Synthetic terminal failures and control events cannot supply a token.
 				if !clientStream || !excelStreamDataStartsTTFT(data, kind, ttftMode) {
@@ -1449,7 +1446,6 @@ func (s *OpenAIGatewayService) forwardExcelResponses(ctx context.Context, c *gin
 		}
 		if excelSettings.ProtocolRepairEnabled {
 			toolOptions.runtime.preparedBody = requestBody
-			toolOptions.runtime.hardTimeout = s.openAIFirstOutputTimeout(reasoningEffort)
 			toolOptions.runtime.keepalive = 15 * time.Second
 			if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
 				idleHalf := time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second / 2

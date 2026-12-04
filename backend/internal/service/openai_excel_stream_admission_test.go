@@ -424,13 +424,13 @@ func TestExcelStreamExtensionsRejectToolPayloadBeforeTerminal(t *testing.T) {
 					event["toolName"], event["toolCallId"], event["toolArguments"] = "private.compute", "PRIVATE_EXTENSION_CALL", "PRIVATE_EXTENSION_PAYLOAD"
 				}
 				s := newEarlyParityStreamWithOptions(t, nil, excelToolOptions{Protocol: protocol})
-				// No upstream terminal is supplied: rejection must happen before it.
-				require.Error(t, s.finish(event))
+				require.Error(t, s.finish(event, earlyParityCompleted()))
 				for _, public := range s.events {
 					raw := string(excelJSON(t, public))
 					require.NotContains(t, raw, "private.compute")
 					require.NotContains(t, raw, "PRIVATE_EXTENSION")
 					require.NotEqual(t, "response.future_event", public["type"])
+					require.NotEqual(t, "response.completed", public["type"])
 				}
 			})
 		}
@@ -469,7 +469,7 @@ func TestExcelStreamPassiveEventsRejectToolOwners(t *testing.T) {
 					case "tool_item":
 						event["item"] = native
 					}
-					require.Error(t, s.finish(event))
+					require.Error(t, s.finish(event, earlyParityCompleted()))
 					for _, public := range s.events {
 						raw := string(excelJSON(t, public))
 						require.NotContains(t, raw, "PRIVATE_PASSIVE")
@@ -493,7 +493,7 @@ func TestExcelStreamOutputOwnerTypeCannotChange(t *testing.T) {
 			s := newEarlyParityStreamWithOptions(t, nil, opts)
 			s.gate(false, earlyParityStart(native, 0))
 			rebound := map[string]any{"type": "message", "id": native["id"], "role": "assistant", "status": "in_progress", "content": []any{map[string]any{"type": "output_text", "text": "PRIVATE_REBOUND_PAYLOAD"}}}
-			require.Error(t, s.finish(map[string]any{"type": "response.output_item.added", "output_index": 0, "item": rebound}))
+			require.Error(t, s.finish(map[string]any{"type": "response.output_item.added", "output_index": 0, "item": rebound}, earlyParityCompleted()))
 			for _, public := range s.events {
 				raw := string(excelJSON(t, public))
 				require.NotContains(t, raw, "PRIVATE_REBOUND")

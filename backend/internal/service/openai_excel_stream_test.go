@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"context"
 	"fmt"
-	"github.com/stretchr/testify/require"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 )
 
 func excelFrame(t *testing.T, event map[string]any) string {
@@ -1155,6 +1157,180 @@ func TestExcelStreamTextSnapshotsRecoverOnlySuffix(t *testing.T) {
 			require.Equal(t, "before after", text.String())
 		})
 	}
+}
+
+func TestExcelStreamWaitsThroughHeartbeatsAndIgnoredExtension(t *testing.T) {
+	for _, ending := range []string{"terminal", "eof"} {
+		t.Run(ending, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			upstream, feed := io.Pipe()
+			defer feed.Close()
+			settings := excelRuntimeRetryDefaults()
+			attempts := 0
+			runtime := &excelStreamRuntime{settings: settings, retry: func(context.Context, http.Header) (io.ReadCloser, error) {
+				attempts++
+				return nil, nil
+			}}
+			body := newExcelStreamBodyWithOptions(ctx, upstream, nil, t.Name(), 5*time.Millisecond, false, excelToolOptions{Protocol: ExcelToolProtocolRAW, runtime: runtime})
+			defer body.Close()
+			var public strings.Builder
+			read := make(chan error, 1)
+			go func() {
+				_, err := io.Copy(&public, body)
+				read <- err
+			}()
+
+			preamble := excelFrame(t, map[string]any{"type": "response.created", "response": map[string]any{"id": "resp_excel", "status": "in_progress", "retryable": true}})
+			delta := func(text string) string {
+				return excelFrame(t, map[string]any{"type": "response.output_text.delta", "output_index": 0, "item_id": "msg", "content_index": 0, "delta": text})
+			}
+			const heartbeats = ": keepalive\n\n: keepalive\n\nevent: keepalive\ndata: {\"type\":\"keepalive\",\"sequence_number\":3}\n\n"
+			const ignored = "event: response.future_event\ndata: {invalid\n\n"
+			_, err := io.WriteString(feed, heartbeats+preamble+delta("leading")+heartbeats+ignored+"data: [DONE]\n\n")
+			require.NoError(t, err)
+			select {
+			case <-body.done:
+				t.Fatal("adapter ended before upstream terminal or EOF")
+			case <-time.After(30 * time.Millisecond):
+			}
+
+			if ending == "terminal" {
+				message := map[string]any{"type": "message", "id": "msg", "status": "completed", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "leading tail"}}}
+				_, err = io.WriteString(feed, delta(" tail")+excelFrame(t, earlyParityCompleted(message)))
+				require.NoError(t, err)
+				require.NoError(t, <-read)
+			} else {
+				require.NoError(t, feed.Close())
+				require.ErrorContains(t, <-read, "ended without a terminal response")
+			}
+			<-body.done
+			require.Zero(t, attempts)
+			terminal, _, usage, stateErr := body.state.snapshot()
+			require.Contains(t, public.String(), "leading")
+			require.NotContains(t, public.String(), "event: keepalive")
+			require.NotContains(t, public.String(), "response.future_event")
+			if ending == "terminal" {
+				require.NoError(t, stateErr)
+				require.Equal(t, "response.completed", terminal)
+				require.Equal(t, 100, excelUsage(usage).InputTokens)
+				require.Contains(t, public.String(), `"delta":" tail"`)
+			} else {
+				require.Error(t, stateErr)
+				require.Equal(t, "response.failed", terminal)
+				require.Nil(t, usage)
+				require.NotContains(t, public.String(), "event: response.completed")
+			}
+		})
+	}
+}
+
+func TestExcelStreamHeartbeatsDoNotResetBlankDeltaGuard(t *testing.T) {
+	settings := defaultOpenAIExcelSettings()
+	settings.BlankDeltaThreshold = 2
+	blank := excelFrame(t, map[string]any{"type": "response.output_text.delta", "output_index": 0, "item_id": "msg", "delta": " "})
+	wire := blank + ": keepalive\n\nevent: keepalive\ndata: {\"type\":\"keepalive\",\"sequence_number\":3}\n\n" + blank
+	wire += excelFrame(t, earlyParityCompleted())
+	body := newExcelStreamBodyWithOptions(context.Background(), io.NopCloser(strings.NewReader(wire)), nil, t.Name(), time.Hour, false, excelToolOptions{
+		Protocol: ExcelToolProtocolJSON, runtime: &excelStreamRuntime{settings: settings},
+	})
+	defer body.Close()
+	out, err := io.ReadAll(body)
+	require.ErrorContains(t, err, "upstream_blank_delta_limit")
+	require.NotContains(t, string(out), "event: response.completed")
+}
+
+func TestExcelStreamDrainsAfterStrictSSEEventFailure(t *testing.T) {
+	for _, ending := range []string{"terminal", "eof", "cancel"} {
+		t.Run(ending, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			upstream, feed := io.Pipe()
+			defer feed.Close()
+			body := newExcelStreamBodyWithOptions(ctx, upstream, nil, t.Name(), time.Hour, false, excelToolOptions{Protocol: ExcelToolProtocolJSON})
+			defer body.Close()
+			var public strings.Builder
+			read := make(chan error, 1)
+			go func() {
+				_, err := io.Copy(&public, body)
+				read <- err
+			}()
+
+			prefix := excelFrame(t, map[string]any{"type": "response.output_text.delta", "output_index": 0, "item_id": "msg", "delta": "accepted"})
+			const unsupported = "event: response.shell_command.started\ndata: {\"type\":\"internal.private\",\"authorization\":\"PRIVATE_PAYLOAD\"}\n\n"
+			_, err := io.WriteString(feed, prefix+unsupported)
+			require.NoError(t, err)
+			require.Eventually(t, func() bool {
+				_, _, _, err := body.state.snapshot()
+				return err != nil && strings.Contains(err.Error(), "response.shell_command.started")
+			}, time.Second, time.Millisecond)
+			select {
+			case <-body.done:
+				t.Fatal("adapter released the upstream before its round ended")
+			default:
+			}
+
+			_, err = io.WriteString(feed, "event: keepalive\ndata: {\"type\":\"keepalive\"}\n\n"+
+				excelFrame(t, map[string]any{"type": "response.reasoning_text.delta", "item_id": "r", "delta": "PRIVATE_LATE_OUTPUT"}))
+			require.NoError(t, err)
+			switch ending {
+			case "terminal":
+				_, err = io.WriteString(feed, excelFrame(t, earlyParityCompleted()))
+				require.NoError(t, err)
+			case "eof":
+				require.NoError(t, feed.Close())
+			case "cancel":
+				cancel()
+			}
+			if ending == "cancel" {
+				require.ErrorIs(t, <-read, context.Canceled)
+			} else {
+				require.ErrorContains(t, <-read, "unsupported Excel SSE event type")
+			}
+			<-body.done
+			_, _, usage, stateErr := body.state.snapshot()
+			require.ErrorContains(t, stateErr, `event: "response.shell_command.started", type: "internal.private"`)
+			require.Nil(t, usage)
+			require.Contains(t, public.String(), "accepted")
+			require.NotContains(t, public.String(), "PRIVATE_LATE_OUTPUT")
+			require.NotContains(t, public.String(), "PRIVATE_PAYLOAD")
+			require.NotContains(t, public.String(), "event: response.completed")
+		})
+	}
+}
+
+func TestExcelStreamSSEEventNamesInDiagnostics(t *testing.T) {
+	const secret = "EXCEL_DIAGNOSTIC_CREDENTIAL"
+	detail, _ := excelDashboardTestDetail(t, func(c *gin.Context) {
+		wire := "event: response.future_compatible\n" + excelFrame(t, map[string]any{"type": "response.future_extension"})
+		wire += "event: response.future_event\ndata: {invalid PRIVATE_EXTENSION_PAYLOAD\n\n"
+		wire += "event: response.failed\n" + excelFrame(t, map[string]any{
+			"type":          "internal.\n\t" + secret + strings.Repeat("x", 100) + "TRUNCATED_SUFFIX",
+			"authorization": "PRIVATE_AUTHORIZATION_PAYLOAD",
+		})
+		wire += excelFrame(t, earlyParityCompleted())
+		body := newExcelStreamBodyWithOptions(c.Request.Context(), io.NopCloser(strings.NewReader(wire)), nil, t.Name(), time.Hour, false, excelToolOptions{
+			Protocol: ExcelToolProtocolRAW, redaction: newExcelErrorRedactor(secret),
+		})
+		defer body.Close()
+		out, err := io.ReadAll(body)
+		require.ErrorContains(t, err, "Excel SSE event type mismatch")
+		require.Contains(t, string(out), "event: response.future_compatible")
+		require.Contains(t, string(out), `"type":"response.future_extension"`)
+		require.NotContains(t, string(out), "response.future_event")
+		require.NotContains(t, string(out), "PRIVATE_AUTHORIZATION_PAYLOAD")
+	})
+	require.Len(t, detail.Errors, 2)
+	ignored, failed := detail.Errors[0], detail.Errors[1]
+	require.Equal(t, "stream_event_type", ignored.Stage)
+	require.Contains(t, ignored.Message, `event: "response.future_event"`)
+	require.Empty(t, ignored.Input)
+	require.Equal(t, "stream_assembly", failed.Stage)
+	require.Contains(t, failed.Message, `event: "response.failed", type: "internal.\n\t[redacted]`)
+	require.Contains(t, failed.Message, `...")`)
+	require.NotContains(t, failed.Message, "TRUNCATED_SUFFIX")
+	require.NotContains(t, failed.Message, secret)
+	require.Empty(t, failed.Input)
 }
 
 func TestExcelStreamRepeatsKeepaliveAndTextIsImmediate(t *testing.T) {

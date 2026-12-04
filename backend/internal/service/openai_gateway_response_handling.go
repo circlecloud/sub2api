@@ -80,13 +80,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 		observer = beginUpstreamResponseModelObservation(c)
 	}
 	initialResponseHeaders := resp.Header.Clone()
-	bufferedExcel := excelBufferedProtocolRepairBody(resp.Body)
-	var excelWait *excelRetryWaitState
-	if body, ok := resp.Body.(*excelStreamBody); ok {
-		excelWait = body.retryWait
-	}
+	excelStream := isExcelStreamBody(resp.Body)
 	firstOutputTimeout := time.Duration(0)
-	if account != nil && account.Platform == PlatformOpenAI && !bufferedExcel {
+	if account != nil && account.Platform == PlatformOpenAI && !excelStream {
 		firstOutputTimeout = s.openAIFirstOutputTimeout(reasoningEffort)
 	}
 	guardFirstOutput := firstOutputTimeout > 0
@@ -254,7 +250,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 		}
 	}
 	rectifier, rectifierEnabled := getOpenAIStreamFirstTokenRectifier(ctx)
-	if bufferedExcel {
+	if excelStream {
 		rectifierEnabled = false
 	}
 	if rectifierEnabled && rectifier.FirstTokenTimeout > 0 {
@@ -279,14 +275,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 	}
 	documentScanner := newOpenAISSEJSONDocumentScanner(scanner)
 
-	streamInterval := time.Duration(0)
-	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
-		streamInterval = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
-	}
+	streamInterval := s.openAICompatStreamIdleTimeout(excelStream)
 	// Grok: always enforce an upstream-read idle so hung SSE bodies fail over
 	// instead of holding the OAuth slot until the client cancels. Prefer the
 	// global gateway setting when set; otherwise apply a Grok-only default.
-	if account != nil && account.Platform == PlatformGrok {
+	if !excelStream && account != nil && account.Platform == PlatformGrok {
 		cfgSec := 0
 		if s.cfg != nil {
 			cfgSec = s.cfg.Gateway.StreamDataIntervalTimeout
@@ -321,17 +314,8 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 
 	var firstOutputTimer *time.Timer
 	var firstOutputCh <-chan time.Time
-	var excelRetryDone <-chan struct{}
-	firstOutputRemaining := func() (time.Duration, <-chan struct{}) {
-		elapsed := time.Duration(0)
-		var waiting <-chan struct{}
-		if excelWait != nil {
-			elapsed, waiting = excelWait.snapshot()
-		}
-		return time.Until(startTime.Add(firstOutputTimeout + elapsed)), waiting
-	}
 	if firstOutputTimeout > 0 {
-		remaining, _ := firstOutputRemaining()
+		remaining := time.Until(startTime.Add(firstOutputTimeout))
 		if remaining <= 0 {
 			remaining = time.Nanosecond
 		}
@@ -351,7 +335,6 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 		}
 		firstOutputTimer = nil
 		firstOutputCh = nil
-		excelRetryDone = nil
 	}
 	recordTTFTOutputTiming := func() {
 		if firstTokenMs != nil {
@@ -1308,39 +1291,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 			sendErrorEvent("stream_timeout", "Upstream response stream timed out")
 			return resultWithUsage(), fmt.Errorf("stream data interval timeout")
 
-		case <-excelRetryDone:
-			excelRetryDone = nil
-			if firstOutputTimer != nil && !firstOutputProgressObserved {
-				remaining, waiting := firstOutputRemaining()
-				if waiting != nil {
-					excelRetryDone = waiting
-					continue
-				}
-				if remaining <= 0 {
-					remaining = time.Nanosecond
-				}
-				firstOutputTimer.Reset(remaining)
-				firstOutputCh = firstOutputTimer.C
-			}
-			continue
-
 		case <-firstOutputCh:
 			if firstOutputProgressObserved {
 				stopFirstOutputTimer()
 				continue
-			}
-			if excelWait != nil {
-				remaining, waiting := firstOutputRemaining()
-				if waiting != nil {
-					excelRetryDone = waiting
-					firstOutputCh = nil
-					continue
-				}
-				if remaining > 0 {
-					firstOutputTimer.Reset(remaining)
-					firstOutputCh = firstOutputTimer.C
-					continue
-				}
 			}
 			if codexFailureTerminal && sawBareError && !sawResponseFailed && len(events) == 0 {
 				_ = resp.Body.Close()

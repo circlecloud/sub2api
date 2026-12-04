@@ -7,12 +7,48 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+func TestNonExcelAdaptersRetainStreamIdleTimeout(t *testing.T) {
+	for _, ingress := range []string{"responses", "chat", "messages", "buffered"} {
+		t.Run(ingress, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				reader, writer := io.Pipe()
+				defer reader.Close()
+				defer writer.Close()
+				go func() {
+					_, _ = io.WriteString(writer, `data: {"type":"response.created","response":{"id":"r"}}`+"\n\n"+
+						`data: {"type":"response.output_text.delta","delta":"partial"}`+"\n\n")
+				}()
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+				ctx := c.Request.Context()
+				svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{StreamDataIntervalTimeout: 1}}}
+				resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: reader}
+				account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+				start := time.Now()
+				var err error
+				switch ingress {
+				case "responses":
+					_, err = svc.handleStreamingResponse(ctx, resp, c, account, start, "model", "model")
+				case "chat":
+					_, err = svc.handleChatStreamingResponse(ctx, resp, c, account, "model", "model", "model", start, 0, false)
+				case "messages":
+					_, err = svc.handleAnthropicStreamingResponse(ctx, resp, c, account, "model", "model", "model", start)
+				case "buffered":
+					_, _, _, _, err = svc.readOpenAICompatBufferedTerminal(resp, c, account, "buffered stream", "")
+				}
+				require.ErrorContains(t, err, "stream data interval timeout")
+			})
+		})
+	}
+}
 
 func TestRelayStallsIdleDeadlineTracksLastRead(t *testing.T) {
 	gin.SetMode(gin.TestMode)

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -401,31 +402,92 @@ func TestExcelBufferedRepairReadCloseRollsBackReservation(t *testing.T) {
 }
 
 func TestExcelBufferedRepairParentDeadlineAndCancellation(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	r, w := io.Pipe()
-	defer w.Close()
-	opts := excelBufferedTestOptions(t, nil)
-	body := newExcelStreamBodyWithOptions(ctx, r, nil, t.Name(), time.Hour, false, opts)
-	defer body.Close()
-	_, err := io.ReadAll(body)
-	require.Error(t, err)
-	select {
-	case <-body.done:
-	case <-time.After(time.Second):
-		t.Fatal("hidden cancellation did not close body")
-	}
-	require.Error(t, body.state.err)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer cancel()
+		r, w := io.Pipe()
+		defer w.Close()
+		source := &excelRepairTestBlockingBody{reader: r}
+		opts := excelBufferedTestOptions(t, nil)
+		opts.runtime.keepalive = 15 * time.Second
+		body := newExcelStreamBodyWithOptions(ctx, source, nil, t.Name(), time.Hour, false, opts)
+		defer body.Close()
+		prefix := excelRepairTestFrame(t, map[string]any{"type": "response.output_text.delta", "output_index": 0, "item_id": "message", "content_index": 0, "delta": "private draft"})
+		_, err := io.WriteString(w, prefix)
+		require.NoError(t, err)
+		raw, err := io.ReadAll(body)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		<-body.done
+		require.True(t, source.closed.Load())
+		require.NotContains(t, string(raw), "private draft")
+		_, _, usage, protocolErr := body.state.snapshot()
+		require.ErrorIs(t, protocolErr, context.DeadlineExceeded)
+		require.Empty(t, usage)
+	})
 }
 
-func TestExcelBufferedRepairOriginalSSERetryKeepsBudget(t *testing.T) {
+func TestExcelBufferedRepairUnknownEventDrainsToMeasuredTerminal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		r, w := io.Pipe()
+		defer w.Close()
+		source := &excelRepairTestBlockingBody{reader: r}
+		opts := excelBufferedTestOptions(t, nil)
+		opts.runtime.keepalive = 15 * time.Second
+		opts.runtime.settings.RetryIntervals = []int{0}
+		retries := 0
+		opts.runtime.retry = func(context.Context, http.Header) (io.ReadCloser, error) {
+			retries++
+			return nil, nil
+		}
+		body := newExcelStreamBodyWithOptions(ctx, source, nil, t.Name(), time.Hour, false, opts)
+		defer body.Close()
+		type result struct {
+			raw []byte
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			raw, err := io.ReadAll(body)
+			done <- result{raw, err}
+		}()
+		wire := excelRepairTestFrame(t, map[string]any{"type": "response.in_progress", "response": map[string]any{"id": "resp_excel", "status": "in_progress"}})
+		wire += excelRepairTestFrame(t, map[string]any{"type": "response.output_text.delta", "output_index": 0, "item_id": "message", "content_index": 0, "delta": "private draft"})
+		wire += "event: response.unknown_tool_call\n\n"
+		wire += excelRepairTestTerminal(t, "wrong_response", []any{}, excelRepairTestUsage(999, 9))
+		_, err := io.WriteString(w, wire)
+		require.NoError(t, err)
+		time.Sleep(3 * time.Minute)
+		synctest.Wait()
+		require.False(t, source.closed.Load())
+		require.Empty(t, done)
+		_, err = io.WriteString(w, excelRepairTestTerminal(t, "resp_excel", []any{}, excelRepairTestUsage(11, 3)))
+		require.NoError(t, err)
+		got := <-done
+		<-body.done
+		require.ErrorContains(t, got.err, "response.unknown_tool_call")
+		require.NotContains(t, string(got.raw), "response.unknown_tool_call")
+		require.NotContains(t, string(got.raw), "private draft")
+		events := excelBufferedEvents(t, got.raw)
+		require.Len(t, events, 1)
+		require.Equal(t, "response.failed", events[0]["type"])
+		_, _, usage, protocolErr := body.state.snapshot()
+		require.ErrorContains(t, protocolErr, "response.unknown_tool_call")
+		require.Equal(t, 11, excelUsage(usage).InputTokens)
+		require.Zero(t, retries)
+		require.True(t, source.closed.Load())
+	})
+}
+
+func TestExcelBufferedRepairOriginalSSERetryUsesParentContext(t *testing.T) {
 	opts := excelBufferedTestOptions(t, nil)
 	opts.runtime.settings.RetryIntervals = []int{0}
 	calls := 0
 	opts.runtime.retry = func(ctx context.Context, _ http.Header) (io.ReadCloser, error) {
 		calls++
-		_, deadline := ctx.Deadline()
-		require.True(t, deadline)
+		_, hasDeadline := ctx.Deadline()
+		require.False(t, hasDeadline)
 		response := excelCompletedResponse([]any{})
 		response["usage"] = map[string]any{"input_tokens": json.Number("9007199254740993"), "output_tokens": json.Number("20")}
 		return io.NopCloser(strings.NewReader(excelFrame(t, map[string]any{"type": "response.completed", "response": response}))), nil

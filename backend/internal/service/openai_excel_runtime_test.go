@@ -987,7 +987,96 @@ func TestExcelPublicBlankFailureAcrossIngress(t *testing.T) {
 	}
 }
 
-func TestExcelSSEHTTPRetryHintPausesFirstOutputBudget(t *testing.T) {
+func TestExcelAdaptersWaitForDelayedTerminal(t *testing.T) {
+	for _, ingress := range []string{"responses", "chat", "messages"} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", ingress, stream), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					first := excelFrame(t, map[string]any{"type": "response.created", "response": map[string]any{"id": "resp_excel", "status": "in_progress"}}) +
+						excelFrame(t, map[string]any{"type": "response.output_text.delta", "output_index": 0, "item_id": "msg", "content_index": 0, "delta": "first text"})
+					lastDelta := excelFrame(t, map[string]any{"type": "response.output_text.delta", "output_index": 0, "item_id": "msg", "content_index": 0, "delta": " and final text"})
+					message := map[string]any{"type": "message", "id": "msg", "role": "assistant", "status": "completed", "content": []any{map[string]any{"type": "output_text", "text": "first text and final text"}}}
+					terminal := excelFrame(t, map[string]any{"type": "response.completed", "response": excelCompletedResponse([]any{message})})
+					reader, writer := io.Pipe()
+					defer reader.Close()
+					go func() {
+						defer writer.Close()
+						time.Sleep(2 * time.Second)
+						if _, err := io.WriteString(writer, first); err != nil {
+							return
+						}
+						time.Sleep(16 * time.Second)
+						_, _ = io.WriteString(writer, lastDelta+terminal)
+					}()
+					transport := &excelTestHTTP{do: func(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+						return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: reader}, nil
+					}}
+					svc := excelPublicTestService(t, transport)
+					svc.cfg.Gateway.StreamDataIntervalTimeout = 1
+					svc.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 1
+					raw := excelJSON(t, excelPublicRequest(ingress, stream))
+					c, w := excelTestContext(string(raw))
+					ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+					defer cancel()
+					c.Request = c.Request.WithContext(WithOpenAIStreamFirstTokenRectifier(ctx, 1, 1, time.Second, 500*time.Millisecond))
+
+					result, err := excelPublicForward(svc, c, excelTestAccount(), raw, ingress)
+					require.NoError(t, err, w.Body.String())
+					require.True(t, result.StreamCompleted)
+					require.Equal(t, "response.completed", result.UpstreamTerminalEvent)
+					require.Equal(t, 100, result.Usage.InputTokens)
+					require.Contains(t, w.Body.String(), "first text")
+					require.Contains(t, w.Body.String(), "final text")
+				})
+			})
+		}
+	}
+}
+
+func TestExcelAdaptersRespectCallerCancellation(t *testing.T) {
+	for _, ingress := range []string{"responses", "chat", "messages"} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", ingress, stream), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					first := excelFrame(t, map[string]any{"type": "response.output_text.delta", "output_index": 0, "item_id": "msg", "content_index": 0, "delta": "partial text"})
+					reader, writer := io.Pipe()
+					defer reader.Close()
+					defer writer.Close()
+					transport := &excelTestHTTP{do: func(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+						return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: reader}, nil
+					}}
+					svc := excelPublicTestService(t, transport)
+					svc.cfg.Gateway.StreamDataIntervalTimeout = 1
+					svc.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 1
+					raw := excelJSON(t, excelPublicRequest(ingress, stream))
+					c, w := excelTestContext(string(raw))
+					ctx, cancel := context.WithCancel(c.Request.Context())
+					defer cancel()
+					c.Request = c.Request.WithContext(ctx)
+					go func() {
+						if _, err := io.WriteString(writer, first); err == nil {
+							time.Sleep(2 * time.Second)
+						}
+						cancel()
+					}()
+
+					result, err := excelPublicForward(svc, c, excelTestAccount(), raw, ingress)
+					require.ErrorIs(t, err, context.Canceled)
+					if result != nil {
+						require.False(t, result.StreamCompleted)
+					}
+					if stream {
+						require.Contains(t, w.Body.String(), "partial text")
+					}
+					_, err = io.WriteString(writer, "upstream body closed")
+					require.ErrorIs(t, err, io.ErrClosedPipe)
+				})
+			})
+		}
+	}
+}
+
+func TestExcelSSEHTTPRetryHintWaitIsHonored(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		attempts := 0
 		started := time.Now()

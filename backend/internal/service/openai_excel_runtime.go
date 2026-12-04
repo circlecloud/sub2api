@@ -372,44 +372,9 @@ func (e *excelRetryHTTPError) Error() string {
 	return fmt.Sprintf("Excel retry HTTP status %d", e.status)
 }
 
-// Account only explicit automatic-retry waits; network and business-output timeouts
-// keep their existing budgets. The completion channel lets the SSE timer pause.
-type excelRetryWaitState struct {
-	mu      sync.Mutex
-	elapsed time.Duration
-	started time.Time
-	done    chan struct{}
-}
-
-func (s *excelRetryWaitState) begin() func() {
-	s.mu.Lock()
-	s.started = time.Now()
-	s.done = make(chan struct{})
-	s.mu.Unlock()
-	return func() {
-		s.mu.Lock()
-		s.elapsed += time.Since(s.started)
-		s.started = time.Time{}
-		close(s.done)
-		s.done = nil
-		s.mu.Unlock()
-	}
-}
-
-func (s *excelRetryWaitState) snapshot() (time.Duration, <-chan struct{}) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	elapsed := s.elapsed
-	if !s.started.IsZero() {
-		elapsed += time.Since(s.started)
-	}
-	return elapsed, s.done
-}
-
 // Per-request options are immutable; retry consumption belongs to the request.
 type excelStreamRuntime struct {
 	settings       OpenAIExcelSettings
-	wait           *excelRetryWaitState
 	count          func([]any) (map[string]any, error)
 	headers        func() http.Header
 	observeOutput  func([]byte, string)
@@ -418,7 +383,6 @@ type excelStreamRuntime struct {
 	exhaustion     *excelRetryExhaustion
 	protocolRepair func(context.Context, []byte) (io.ReadCloser, error)
 	preparedBody   func() []byte
-	hardTimeout    time.Duration
 	keepalive      time.Duration
 }
 

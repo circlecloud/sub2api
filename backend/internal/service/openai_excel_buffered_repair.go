@@ -30,11 +30,6 @@ func newExcelBufferedRepairBody(ctx context.Context, source io.ReadCloser, catal
 	reader, writer := io.Pipe()
 	body := &excelStreamBody{PipeReader: reader, source: source, cancel: cancel, done: make(chan struct{}), state: &excelStreamState{declared: cloneExcelTools(opts.declared)}, bufferedProtocolRepair: true}
 	runtime := opts.runtime
-	body.retryWait = runtime.wait
-	hardTimeout := runtime.hardTimeout
-	if hardTimeout < 2*time.Minute {
-		hardTimeout = 2 * time.Minute
-	}
 	if runtime.keepalive > 0 {
 		keepalive = runtime.keepalive
 	}
@@ -45,7 +40,7 @@ func newExcelBufferedRepairBody(ctx context.Context, source io.ReadCloser, catal
 	if blankLimit < 1 || blankLimit > 10000 {
 		blankLimit = defaultOpenAIExcelSettings().BlankDeltaThreshold
 	}
-	readOptions := excelHiddenReadOptions{Protocol: opts.Protocol, BlockUpstreamIDE: opts.blockUpstreamIDE, HardDeadline: time.Now().Add(hardTimeout), HardTimeout: hardTimeout, ActivityTimeout: 2 * time.Minute, BlankLimit: blankLimit, AllowTruncated: true}
+	readOptions := excelHiddenReadOptions{Protocol: opts.Protocol, BlockUpstreamIDE: opts.blockUpstreamIDE, BlankLimit: blankLimit, AllowTruncated: true}
 	type outcome struct {
 		round *excelHiddenRound
 		err   error
@@ -109,15 +104,13 @@ func newExcelBufferedRepairBody(ctx context.Context, source io.ReadCloser, catal
 	go func() {
 		var round *excelHiddenRound
 		var err error
-		originalCtx, originalCancel := context.WithDeadline(ctx, readOptions.HardDeadline)
-		defer originalCancel()
 		current := source
 		originalReadOptions := readOptions
 		originalReadOptions.RetryBareError = func(event map[string]any) bool {
 			return runtime.retry != nil && excelImmediateSSEErrorRetry(event, runtime.settings)
 		}
 		for {
-			round, err = excelReadHiddenRound(originalCtx, current, originalReadOptions)
+			round, err = excelReadHiddenRound(ctx, current, originalReadOptions)
 			remember(round)
 			if round == nil || round.RetryEvent == nil {
 				break
@@ -169,7 +162,7 @@ func newExcelBufferedRepairBody(ctx context.Context, source io.ReadCloser, catal
 			if runtime.diagnose != nil {
 				finishDiagnostic = runtime.diagnose(http.StatusOK, diagnosticHeaders, excelFailureDiagnosticBody(event), nil)
 			}
-			next, retryErr := runtime.retry(originalCtx, headers)
+			next, retryErr := runtime.retry(ctx, headers)
 			if finishDiagnostic != nil {
 				finishDiagnostic(next != nil || retryErr != nil)
 			}
@@ -189,7 +182,7 @@ func newExcelBufferedRepairBody(ctx context.Context, source io.ReadCloser, catal
 			current = next
 		}
 		if err == nil {
-			err = originalCtx.Err()
+			err = ctx.Err()
 		}
 		if err == nil && round != nil && round.Terminal == "response.completed" {
 			observed := opts
@@ -200,11 +193,10 @@ func newExcelBufferedRepairBody(ctx context.Context, source io.ReadCloser, catal
 					validationErr = observed
 				}
 			}
-			if deadlineErr := originalCtx.Err(); deadlineErr != nil {
-				completed <- outcome{round, deadlineErr}
+			if cancelErr := ctx.Err(); cancelErr != nil {
+				completed <- outcome{round, cancelErr}
 				return
 			}
-			originalCancel()
 			if validationErr != nil {
 				var unknown excelUnknownToolWrapperError
 				if publishedPrefix.Load() || runtime.protocolRepair == nil || (!excelFormatRepairError(validationErr) && !errors.As(validationErr, &unknown)) {

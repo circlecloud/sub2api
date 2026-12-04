@@ -290,7 +290,7 @@ describe('Excel Dashboard live view', () => {
     const list = openStream()
     const fetchStream = vi.fn().mockResolvedValueOnce(list.response)
     vi.stubGlobal('fetch', fetchStream)
-    const localReason = 'stream assembly stopped after consecutive blank deltas'
+    const localReason = 'Excel SSE event type mismatch (event: "response.failed", type: "response.completed")'
     const upstreamReason = 'upstream returned 429 with body <error>rate limited</error>'
     const cases: RequestSummary[] = [
       { ...first, id: 'stream-error', status: 200, stream: true, has_error: true, error_count: 1,
