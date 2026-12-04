@@ -64,7 +64,7 @@ type excelProtocolRepairConfig struct {
 
 // Repair errors intentionally have no Unwrap: a correction failure must not
 // become a replayable HTTP/policy error in an outer gateway retry loop.
-func excelProtocolRepairFailure(reason string) error {
+func excelProtocolRepairFailure(reason string) excelToolValidationError {
 	return excelToolValidationError{reason: "protocol_repair_" + reason, code: "excel_protocol_repair_failed", kind: "tool_validation_error", message: "The bridge could not safely correct the tool protocol."}
 }
 
@@ -1651,7 +1651,12 @@ func excelRepairProtocol(ctx context.Context, original *excelHiddenRound, valida
 			failure.Usage = merged
 		}
 		if readErr != nil {
-			return failure, excelProtocolRepairFailure("read")
+			err := excelProtocolRepairFailure("read")
+			var eventErr excelSSETypeError
+			if errors.As(readErr, &eventErr) {
+				err.message += " " + eventErr.Error()
+			}
+			return failure, err
 		}
 		if corrected == nil || !corrected.validated || corrected.Terminal != "response.completed" || corrected.NativeExecution {
 			return failure, excelProtocolRepairFailure("terminal")

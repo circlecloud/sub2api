@@ -807,7 +807,7 @@ func TestExcelHiddenReaderFinalTerminalOwnsBareErrorHints(t *testing.T) {
 }
 
 func TestExcelProtocolRepairIOStopsAndRetainsConfirmedUsage(t *testing.T) {
-	for _, failureMode := range []string{"http", "read", "usage_overflow"} {
+	for _, failureMode := range []string{"http", "read", "unknown_event", "usage_overflow"} {
 		t.Run(failureMode, func(t *testing.T) {
 			prepared, body := excelRepairTestPrepared(t)
 			original := excelRepairTestRound(t, []any{excelRepairTestCall(t, "original", "payload", false)}, excelRepairTestUsage(5, 2))
@@ -820,6 +820,10 @@ func TestExcelProtocolRepairIOStopsAndRetainsConfirmedUsage(t *testing.T) {
 					return nil, sentinel
 				}
 				usage := excelRepairTestUsage(3, 1)
+				if failureMode == "unknown_event" {
+					wire := "event: response.unknown_tool_call\n\n" + excelRepairTestTerminal(t, "resp_corrected", []any{}, usage)
+					return io.NopCloser(strings.NewReader(wire)), nil
+				}
 				if failureMode == "usage_overflow" {
 					usage["input_tokens"] = int(^uint(0) >> 1)
 				}
@@ -831,8 +835,12 @@ func TestExcelProtocolRepairIOStopsAndRetainsConfirmedUsage(t *testing.T) {
 			require.NotContains(t, err.Error(), "private HTTP")
 			require.Equal(t, 1, count)
 			want := 5
-			if failureMode == "read" {
+			if failureMode == "read" || failureMode == "unknown_event" {
 				want = 8
+			}
+			if failureMode == "unknown_event" {
+				require.ErrorContains(t, err, "response.unknown_tool_call")
+				require.ErrorContains(t, err, "protocol_repair_read")
 			}
 			require.Equal(t, want, excelRepairTestTokens(t, result.Usage))
 		})
