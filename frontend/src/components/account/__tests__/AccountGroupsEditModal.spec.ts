@@ -29,9 +29,9 @@ const account = (overrides: Partial<Account> = {}) => ({
 }) as Account
 const risk = { has_risk: true, details: { group_id: 2, group_name: 'Claude', current_platform: 'anthropic', other_platform: 'antigravity' } }
 
-function mountModal(value = account()) {
+function mountModal(value = account(), catalogProps: Partial<Pick<InstanceType<typeof AccountGroupsEditModal>['$props'], 'groups' | 'loading' | 'loadError'>> = {}) {
   return mount(AccountGroupsEditModal, {
-    props: { show: true, account: value },
+    props: { show: true, account: value, groups: catalog, loading: false, loadError: '', ...catalogProps },
     global: { stubs: {
       BaseDialog: { props: ['show'], template: '<div v-if="show"><slot /><slot name="footer" /></div>' },
       GroupBadge: { props: ['name'], template: '<span>{{ name }}</span>' },
@@ -43,21 +43,16 @@ function mountModal(value = account()) {
 beforeEach(() => {
   vi.clearAllMocks()
   authState.isSimpleMode = false
-  mocks.getAll.mockReset().mockResolvedValue(catalog)
   mocks.update.mockReset().mockImplementation(async (id, payload) => account({ id, group_ids: payload.group_ids }))
   mocks.checkMixedChannelRisk.mockReset().mockResolvedValue({ has_risk: false })
 })
 
 describe('AccountGroupsEditModal', () => {
-  it('loads inactive groups, keeps every assigned ID and fills missing assigned group details', async () => {
-    mocks.getAll.mockResolvedValueOnce([group(1)])
+  it('uses the shared catalog and preserves assigned IDs missing from it', async () => {
     const assigned = group(6, 'openai', 'inactive')
-    const wrapper = mountModal(account({ group_ids: [1, 6, 77], groups: [assigned] }))
-    expect(wrapper.get('[data-testid="account-groups-save"]').attributes('disabled')).toBeDefined()
-    await flushPromises()
+    const wrapper = mountModal(account({ group_ids: [1, 6, 77], groups: [assigned] }), { groups: [group(1)] })
 
-    expect(mocks.getAll).toHaveBeenCalledWith({ include_inactive: true })
-    expect(wrapper.emitted('groups-loaded')).toEqual([[[group(1)]]])
+    expect(mocks.getAll).not.toHaveBeenCalled()
     expect(wrapper.getComponent(GroupSelector).props('groups')).toEqual([group(1), assigned])
     expect(wrapper.getComponent(GroupSelector).props('modelValue')).toEqual([1, 6, 77])
     await wrapper.get('[data-testid="account-groups-save"]').trigger('click')
@@ -114,16 +109,19 @@ describe('AccountGroupsEditModal', () => {
     expect(mocks.update).toHaveBeenCalledWith(42, { group_ids: [1, 6] })
   })
 
-  it('blocks saving an incomplete catalog and supports retrying the load', async () => {
-    mocks.getAll.mockRejectedValueOnce(new Error('catalog unavailable'))
-    const wrapper = mountModal()
-    await flushPromises()
+  it('blocks saving while the shared catalog loads and requests a retry on failure', async () => {
+    const wrapper = mountModal(account(), { groups: [], loading: true })
+    expect(wrapper.get('[role="status"]').text()).toBe('common.loading')
+    expect(wrapper.get('[data-testid="account-groups-save"]').attributes('disabled')).toBeDefined()
+    await wrapper.setProps({ loading: false, loadError: 'catalog unavailable' })
     expect(wrapper.get('[role="alert"]').text()).toBe('catalog unavailable')
     expect(wrapper.findComponent(GroupSelector).exists()).toBe(false)
     await wrapper.get('[data-testid="account-groups-save"]').trigger('click')
     expect(mocks.update).not.toHaveBeenCalled()
     await wrapper.findAll('button').find(button => button.text() === 'common.tryAgain')!.trigger('click')
-    await flushPromises()
+    expect(wrapper.emitted('retry')).toHaveLength(1)
+    expect(mocks.getAll).not.toHaveBeenCalled()
+    await wrapper.setProps({ groups: catalog, loadError: '' })
     expect(wrapper.getComponent(GroupSelector).props('modelValue')).toEqual([1])
     expect(wrapper.get('[data-testid="account-groups-save"]').attributes('disabled')).toBeUndefined()
   })
@@ -234,16 +232,16 @@ describe('AccountGroupsEditModal', () => {
     expect(wrapper.emitted('updated')).toHaveLength(1)
   })
 
-  it('ignores catalog responses from the previously opened account', async () => {
-    let resolveOld!: (value: Group[]) => void
-    mocks.getAll.mockReturnValueOnce(new Promise<Group[]>((resolve) => { resolveOld = resolve }))
-    const wrapper = mountModal()
+  it('uses the current account selection when the shared catalog finishes loading', async () => {
+    const wrapper = mountModal(account(), { groups: [], loading: true })
     await wrapper.setProps({ account: account({ id: 43, group_ids: [6] }) })
-    await flushPromises()
-    resolveOld([group(99)])
-    await flushPromises()
+    await wrapper.setProps({ groups: catalog, loading: false })
     expect(wrapper.getComponent(GroupSelector).props('groups')).toEqual(catalog)
     expect(wrapper.getComponent(GroupSelector).props('modelValue')).toEqual([6])
-    expect(wrapper.emitted('groups-loaded')).toEqual([[catalog]])
+
+    await wrapper.get('input[value="1"]').setValue(true)
+    await wrapper.setProps({ groups: [...catalog, group(7)] })
+    expect(wrapper.getComponent(GroupSelector).props('modelValue')).toEqual([6, 1])
+    expect(mocks.getAll).not.toHaveBeenCalled()
   })
 })

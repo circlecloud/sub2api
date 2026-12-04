@@ -531,7 +531,16 @@
     </TablePageLayout>
     <CreateAccountModal :show="showCreate" :proxies="proxies" :groups="groups" :bulk-operation-running="isAnyBulkOperationRunning" :siwc-copy-config="siwcCopyConfig" @close="closeCreateModal" @created="handleAccountCreated" @batch-login="handleBatchCreateLogin" />
     <EditAccountModal :show="showEdit" :account="edAcc" :proxies="proxies" :groups="groups" @close="showEdit = false" @updated="handleAccountUpdated" />
-    <AccountGroupsEditModal :show="groupEditAccount !== null" :account="groupEditAccount" @close="groupEditAccount = null" @updated="handleAccountUpdated" @groups-loaded="groups = $event" />
+    <AccountGroupsEditModal
+      :show="groupEditAccount !== null"
+      :account="groupEditAccount"
+      :groups="groups"
+      :loading="groupsLoading"
+      :load-error="groupsLoadError"
+      @close="groupEditAccount = null"
+      @updated="handleAccountGroupsUpdated"
+      @retry="loadGroups"
+    />
     <ReAuthAccountModal :show="showReAuth" :account="reAuthAcc" :proxies="proxies" managed-s-i-w-c :siwc-login-active="siwcLogin.active" :siwc-login-running="siwcLogin.running" :siwc-login-account-id="siwcLogin.account?.id" @start-siwc-login="startSIWCLogin" @view-siwc-login="siwcLogin.visible = true" @close="closeReAuthModal" @updated="handleAccountUpdated" @reauthorized="handleAccountReauthorized" />
     <button v-if="siwcLogin.active && !siwcLogin.visible" type="button" class="btn btn-primary fixed bottom-6 right-6 z-40" data-testid="siwc-view-progress" @click="siwcLogin.visible = true">{{ t('admin.accounts.siwc.viewProgress') }}</button>
     <OpenAILoginFlowLogModal v-if="siwcLogin.active && siwcLogin.account" :key="siwcLogin.runKey" :run-key="siwcLogin.runKey" managed :show="siwcLogin.visible" mode="reauthorize-oauth" :payload="siwcLogin.payload" :account-id="siwcLogin.account.id" :credentials-status="siwcLogin.account.credentials_status" :validate-account="validateSIWCLoginResult" @close="closeSIWCLogin" @completed="completeSIWCLogin" @settled="settleSIWCLogin" @retry="retrySIWCLogin" />
@@ -844,12 +853,26 @@ onActivated(() => {
 
 const proxies = ref<AccountProxy[]>([])
 const groups = ref<AdminGroup[]>([])
-const groupsByID = computed(() => new Map(groups.value.map(group => [group.id, group])))
-const accountGroupsForRow = (account: Pick<AccountListItem, 'group_ids'>): AdminGroup[] => {
-  const groupIDs = account.group_ids ?? []
-  if (groupIDs.length === 0) return []
-  return groupIDs.map(id => groupsByID.value.get(id)).filter((group): group is AdminGroup => Boolean(group))
+const groupsLoading = ref(false)
+const groupsLoadError = ref('')
+const loadGroups = async () => {
+  if (groupsLoading.value) return
+  groupsLoading.value = true
+  groupsLoadError.value = ''
+  try {
+    groups.value = await adminAPI.groups.getAll({ include_inactive: true })
+  } catch (error) {
+    groupsLoadError.value = extractApiErrorMessage(error, t('admin.accounts.failedToLoadGroups'))
+  } finally {
+    groupsLoading.value = false
+  }
 }
+const groupsByID = computed(() => new Map(groups.value.map(group => [group.id, group])))
+const accountGroupsForRow = (account: Pick<Account, 'group_ids' | 'groups'>) => (
+  (account.group_ids ?? [])
+    .map(id => groupsByID.value.get(id) ?? account.groups?.find(group => group.id === id))
+    .filter(group => group !== undefined)
+)
 const accountTableRef = ref<HTMLElement | null>(null)
 const accountTableFiltersRef = ref<InstanceType<typeof AccountTableFilters> | null>(null)
 const dataTableRef = ref<InstanceType<typeof DataTable> | null>(null)
@@ -2277,6 +2300,7 @@ const isAnyModalOpen = computed(() => {
   return (
     showCreate.value ||
     showEdit.value ||
+    groupEditAccount.value !== null ||
     showSync.value ||
     showImportData.value ||
     showExportDataDialog.value ||
@@ -2347,6 +2371,7 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
     buildProxyPoolAssignmentRefreshKey(current) !== buildProxyPoolAssignmentRefreshKey(next) ||
     buildIntelligenceCooldownRefreshKey(current) !== buildIntelligenceCooldownRefreshKey(next) ||
     current.updated_at !== next.updated_at ||
+    !sameAccountIDOrder(current.group_ids ?? [], next.group_ids ?? []) ||
     current.current_concurrency !== next.current_concurrency ||
     current.current_window_cost !== next.current_window_cost ||
     current.active_sessions !== next.active_sessions ||
@@ -2418,11 +2443,13 @@ const mergeAccountsIncrementally = (nextRows: Account[], capacityPatches: Map<nu
   }
 }
 
+let accountGroupsVersion = 0
 const refreshAccountsIncrementally = async () => {
   if (autoRefreshFetching.value) return
   syncAccountListDerivedParams()
   autoRefreshFetching.value = true
   const scope = accountSnapshotScope.value
+  const groupsVersion = accountGroupsVersion
   const capacityPatches = new Map<number, Partial<Account>>()
   pendingAutoRefreshCapacityPatches = capacityPatches
   try {
@@ -2433,7 +2460,7 @@ const refreshAccountsIncrementally = async () => {
       { etag: autoRefreshETag.value }
     )
 
-    if (accountSnapshotsDisposed || scope !== accountSnapshotScope.value) return
+    if (accountSnapshotsDisposed || scope !== accountSnapshotScope.value || groupsVersion !== accountGroupsVersion) return
     if (result.etag) {
       autoRefreshETag.value = result.etag
     }
@@ -2819,9 +2846,12 @@ const handleEdit = async (a: AccountListItem) => {
   edAcc.value = account
   showEdit.value = true
 }
+let groupEditRequestVersion = 0
 const handleEditGroups = async (row: AccountListItem) => {
+  if (groupEditAccount.value || accountDetailLoading.has(row.id)) return
+  const version = ++groupEditRequestVersion
   const account = await loadAccountDetails(row)
-  if (account) groupEditAccount.value = account
+  if (account && version === groupEditRequestVersion && !accountSnapshotsDisposed) groupEditAccount.value = account
 }
 const openMenu = (a: Account, e: MouseEvent) => {
   menu.acc = a
@@ -3266,7 +3296,7 @@ const patchAccountInList = (updatedAccount: Account) => {
     ? { ...updatedAccount, intelligence_status: preserveIntelligenceHistory(updatedAccount.intelligence_status, accounts.value.find(row => row.id === updatedAccount.id)?.intelligence_status) }
     : updatedAccount
   const result = applyAccountUpdateToList(accounts.value, nextAccount, buildAccountQueryFilters())
-  if (!result.updated) return
+  if (!result.updated) return false
 
   accounts.value = result.accounts
   if (result.removed) {
@@ -3276,14 +3306,49 @@ const patchAccountInList = (updatedAccount: Account) => {
       menu.show = false
       menu.acc = null
     }
-    return
+    return true
   }
 
   const mergedAccount = result.accounts.find(account => account.id === updatedAccount.id)
   if (mergedAccount) {
     syncAccountRefs(mergedAccount)
   }
+  return false
 }
+
+const handleAccountGroupsUpdated = async (updatedAccount: Account) => {
+  ++accountGroupsVersion
+  autoRefreshETag.value = null
+  const current = getVisibleAccountById(updatedAccount.id)
+  if (!current) return
+
+  const previousPage = pagination.page
+  const wasPendingSync = hasPendingListSync.value
+  // The full update response omits the relationship fields for an ungrouped account.
+  const removed = patchAccountInList({
+    ...current,
+    group_ids: updatedAccount.group_ids ?? [],
+    groups: updatedAccount.groups ?? []
+  })
+  const remainingRows = pagination.total - (pagination.page - 1) * pagination.page_size
+  const needsRefill = removed && (
+    pagination.page !== previousPage || accounts.value.length < Math.min(pagination.page_size, remainingRows)
+  )
+  if (!loading.value && !needsRefill) {
+    if (removed) hasPendingListSync.value = wasPendingSync
+    return
+  }
+
+  // A list request already in flight can still contain the previous group bindings.
+  const scope = accountSnapshotScope.value
+  try {
+    await loadPreservingPage()
+  } catch (error) {
+    if (!accountSnapshotsDisposed && scope === accountSnapshotScope.value) hasPendingListSync.value = true
+    console.error('Failed to refill accounts after updating groups:', error)
+  }
+}
+
 const patchUpstreamBillingSnapshot = (accountID: number, snapshot: UpstreamBillingProbeSnapshot) => {
   const account = accounts.value.find(item => item.id === accountID)
   const syncedRateMultiplier = snapshot.synced_rate_multiplier
@@ -3862,7 +3927,7 @@ const handleClickOutside = (event: MouseEvent) => {
   }
 }
 
-onMounted(async () => {
+onMounted(() => {
   void loadIntelligenceEngine()
   loadGoogleUsageDisplaySettings()
   if (typeof window !== 'undefined') {
@@ -3880,15 +3945,8 @@ onMounted(async () => {
 
   load()
   loadUpstreamBillingProbeEnabled()
-  const [, groupsResult] = await Promise.allSettled([
-    loadProxies(),
-    adminAPI.groups.getAll({ include_inactive: true })
-  ])
-  if (groupsResult.status === 'fulfilled') {
-    groups.value = groupsResult.value
-  } else {
-    console.error('Failed to load groups:', groupsResult.reason)
-  }
+  void loadProxies()
+  void loadGroups()
   window.addEventListener('scroll', handleScroll, true)
   document.addEventListener('click', handleClickOutside)
 

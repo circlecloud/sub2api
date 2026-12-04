@@ -11,7 +11,7 @@
       <p v-if="loading" class="text-sm text-gray-500" role="status">{{ t('common.loading') }}</p>
       <div v-else-if="loadError" class="space-y-2">
         <p class="text-sm text-red-600 dark:text-red-400" role="alert">{{ loadError }}</p>
-        <button type="button" class="btn btn-secondary" @click="loadGroups">{{ t('common.tryAgain') }}</button>
+        <button type="button" class="btn btn-secondary" @click="emit('retry')">{{ t('common.tryAgain') }}</button>
       </div>
       <fieldset v-else :disabled="submitting || showMixedChannelWarning">
         <GroupSelector
@@ -59,16 +59,19 @@ import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import { useAppStore } from '@/stores/app'
 import { extractApiErrorMessage } from '@/utils/apiError'
-import type { Account, AdminGroup, CheckMixedChannelResponse, Group } from '@/types'
+import type { Account, CheckMixedChannelResponse, Group } from '@/types'
 
-const props = defineProps<{ show: boolean; account: Account | null }>()
-const emit = defineEmits<{ close: []; updated: [account: Account]; 'groups-loaded': [groups: AdminGroup[]] }>()
+const props = defineProps<{
+  show: boolean
+  account: Account | null
+  groups: Group[]
+  loading: boolean
+  loadError: string
+}>()
+const emit = defineEmits<{ close: []; updated: [account: Account]; retry: [] }>()
 const { t } = useI18n()
 const appStore = useAppStore()
-const groups = ref<Group[]>([])
 const selectedGroupIds = ref<number[]>([])
-const loading = ref(false)
-const loadError = ref('')
 const submitting = ref(false)
 const showMixedChannelWarning = ref(false)
 const mixedChannelWarningMessage = ref('')
@@ -76,7 +79,7 @@ let session = 0
 let pendingConfirmation: { session: number; account: Account; groupIds: number[] } | null = null
 
 const selectableGroups = computed(() => {
-  const catalog = new Map(groups.value.map(group => [group.id, group]))
+  const catalog = new Map(props.groups.map(group => [group.id, group]))
   const assignedIds = new Set(props.account?.group_ids ?? [])
   for (const group of props.account?.groups ?? []) {
     if (assignedIds.has(group.id) && !catalog.has(group.id)) catalog.set(group.id, group)
@@ -90,33 +93,11 @@ const clearMixedChannelWarning = () => {
   pendingConfirmation = null
 }
 
-const loadGroups = async () => {
-  const currentSession = session
-  loading.value = true
-  loadError.value = ''
-  try {
-    const result = await adminAPI.groups.getAll({ include_inactive: true })
-    if (currentSession === session) {
-      groups.value = result
-      emit('groups-loaded', result)
-    }
-  } catch (error) {
-    if (currentSession === session) {
-      loadError.value = extractApiErrorMessage(error, t('admin.accounts.failedToLoadGroups'))
-    }
-  } finally {
-    if (currentSession === session) loading.value = false
-  }
-}
-
-watch(() => [props.show, props.account?.id] as const, () => {
+watch([() => props.show, () => props.account?.id], () => {
   session++
   clearMixedChannelWarning()
   submitting.value = false
-  groups.value = []
-  loadError.value = ''
   selectedGroupIds.value = [...(props.account?.group_ids ?? [])]
-  if (props.show && props.account) void loadGroups()
 }, { immediate: true })
 
 // A risk confirmation belongs only to the selection that produced it.
@@ -164,7 +145,7 @@ const submitGroups = async (account: Account, groupIds: number[], currentSession
 }
 
 const handleSubmit = async () => {
-  if (!props.account || loading.value || loadError.value || submitting.value || showMixedChannelWarning.value) return
+  if (!props.account || props.loading || props.loadError || submitting.value || showMixedChannelWarning.value) return
   const account = props.account
   const groupIds = [...selectedGroupIds.value]
   const currentSession = session

@@ -16,6 +16,9 @@ import { getOpenAISettings } from '@/api/admin/settings'
 vi.mock('@/api/admin/accounts', async () => ({ ...await vi.importActual('@/api/admin/accounts'), getById: (...args: unknown[]) => getById(...args), getCapacity: vi.fn(), refreshOpenAIQuota: vi.fn(), resetOpenAIQuota: vi.fn() }))
 vi.mock('@/api/admin/settings', async () => ({ ...await vi.importActual('@/api/admin/settings'), getOpenAISettings: vi.fn() }))
 import AccountCapacityCell from '@/components/account/AccountCapacityCell.vue'
+import AccountGroupsCell from '@/components/account/AccountGroupsCell.vue'
+import AccountGroupsEditModal from '@/components/account/AccountGroupsEditModal.vue'
+import AccountTableFilters from '@/components/admin/account/AccountTableFilters.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
 import type { Account, IntelligenceModelStatus, IntelligenceStatus } from '@/types'
@@ -77,7 +80,8 @@ vi.mock('@/api/admin', () => ({
       update: updateAccount
     },
     proxies: { getAll: getAllProxies, getAllWithCount: getAllProxies },
-    groups: { getAll: getAllGroups }
+    groups: { getAll: getAllGroups },
+    virtualGroups: { list: async () => [] }
   }
 }))
 
@@ -119,7 +123,7 @@ const AccountGroupsCellStub = defineComponent({
 
 const AccountGroupsEditModalStub = defineComponent({
   props: { show: Boolean, account: { type: Object, default: null } },
-  emits: ['updated', 'close', 'groups-loaded'],
+  emits: ['updated', 'close', 'retry'],
   template: '<div data-test="edit-account-groups">{{ show ? account?.name : "" }}</div>'
 })
 
@@ -138,7 +142,7 @@ const AccountStatsModalStub = defineComponent({
   template: '<div data-test="stats-account">{{ show ? account?.name : "" }}</div>'
 })
 
-function mountView(stubActionMenu = true, stubCapacity = true, stubUsage = true, stubTable = true) {
+function mountView(stubActionMenu = true, stubCapacity = true, stubUsage = true, stubTable = true, stubGroups = true) {
   return mount(AccountsView, {
     attachTo: document.body,
     global: {
@@ -169,8 +173,8 @@ function mountView(stubActionMenu = true, stubCapacity = true, stubUsage = true,
         TotpStepUpDialog: true,
         AccountStatusIndicator: true,
         AccountTodayStatsCell: true,
-        AccountGroupsCell: AccountGroupsCellStub,
-        AccountGroupsEditModal: AccountGroupsEditModalStub,
+        AccountGroupsCell: stubGroups ? AccountGroupsCellStub : false,
+        AccountGroupsEditModal: stubGroups ? AccountGroupsEditModalStub : false,
         AccountUsageCell: stubUsage,
         UpstreamBillingRateCell: true,
         HelpTooltip: stubTable,
@@ -547,21 +551,199 @@ describe('admin AccountsView lite account list', () => {
     } finally { wrapper.unmount() }
   })
 
-  it('displays a newly selected group from the refreshed editor catalog immediately', async () => {
-    const wrapper = mountView()
+  it('updates only the edited row and reuses the page catalog across accounts and reopening', async () => {
+    const inactiveGroup = { id: 8, name: 'paused group', platform: 'openai', status: 'inactive' }
+    getAllGroups.mockResolvedValue([fullAccount.groups[0], inactiveGroup])
+    const secondRow = { ...listRow, id: 43, name: 'second row' }
+    const ungroupedAccount = { ...secondRow, group_ids: undefined }
+    const details = new Map<number, object>([[42, fullAccount], [43, { ...fullAccount, ...secondRow }]])
+    getById.mockImplementation(async (id: number) => details.get(id))
+    updateAccount.mockReset().mockImplementation(async (id: number, payload: { group_ids: number[] }) => {
+      const updated = payload.group_ids.length > 0
+        ? { ...details.get(id), group_ids: payload.group_ids, groups: [inactiveGroup] }
+        : { ...ungroupedAccount, id }
+      details.set(id, updated)
+      return updated
+    })
+    listAccounts.mockResolvedValue({ items: [listRow, secondRow], total: 2, pages: 1 })
+    const wrapper = mountView(true, true, true, false, false)
     try {
       await flushPromises()
-      expect(wrapper.get('[data-test="account-groups"]').text()).toBe('codex')
-      await wrapper.get('[data-test="account-groups"]').trigger('click')
-      await flushPromises()
-      const newGroup = { id: 8, name: 'new group', platform: 'openai' }
-      const modal = wrapper.getComponent(AccountGroupsEditModalStub)
-      modal.vm.$emit('groups-loaded', [fullAccount.groups[0], newGroup])
-      modal.vm.$emit('updated', { ...fullAccount, group_ids: [8], groups: [newGroup] })
-      modal.vm.$emit('close')
-      await flushPromises()
-      expect(wrapper.get('[data-test="account-groups"]').text()).toBe('new group')
+      const cells = wrapper.findAllComponents(AccountGroupsCell)
+      const modal = wrapper.getComponent(AccountGroupsEditModal)
+      const sibling = wrapper.findAllComponents(AccountCapacityCell)[1]!.props('account')
+      const open = async (index: number) => {
+        await cells[index]!.get('button').trigger('click')
+        await flushPromises()
+      }
+      const save = async () => {
+        await modal.get('[data-testid="account-groups-save"]').trigger('click')
+        await flushPromises()
+      }
+
+      await open(0)
+      await modal.get('input[value="7"]').setValue(false)
+      await modal.get('input[value="8"]').setValue(true)
+      await save()
+      expect(updateAccount).toHaveBeenLastCalledWith(42, { group_ids: [8] })
+      expect(cells.map(cell => cell.text())).toEqual(['paused group', 'codex'])
+      expect(wrapper.findAllComponents(AccountCapacityCell)[1]!.props('account')).toBe(sibling)
+
+      await open(1)
+      expect((modal.get('input[value="7"]').element as HTMLInputElement).checked).toBe(true)
+      await modal.get('input[value="7"]').setValue(false)
+      updateAccount.mockRejectedValueOnce(new Error('update refused'))
+      await save()
+      expect(showError).toHaveBeenCalledWith('update refused')
+      expect(modal.props('show')).toBe(true)
+      expect(cells.map(cell => cell.text())).toEqual(['paused group', 'codex'])
+
+      await save()
+      expect(updateAccount).toHaveBeenLastCalledWith(43, { group_ids: [] })
+      expect(cells.map(cell => cell.text())).toEqual(['paused group', '-'])
+      await open(1)
+      expect((modal.get('input[value="7"]').element as HTMLInputElement).checked).toBe(false)
+      expect((modal.get('input[value="8"]').element as HTMLInputElement).checked).toBe(false)
+      expect(getAllGroups).toHaveBeenCalledWith({ include_inactive: true })
       expect(getAllGroups).toHaveBeenCalledTimes(1)
+      expect(listAccounts).toHaveBeenCalledTimes(1)
+    } finally { wrapper.unmount() }
+  })
+
+  it('shows the page catalog and retries failures without waiting for proxies', async () => {
+    getAllProxies.mockReturnValueOnce(new Promise(() => {}))
+    let rejectCatalog!: (error: Error) => void
+    getAllGroups.mockReturnValueOnce(new Promise((_, reject) => { rejectCatalog = reject }))
+    const wrapper = mountView(true, true, true, true, false)
+    try {
+      await flushPromises()
+      const cell = wrapper.getComponent(AccountGroupsCell)
+      await cell.get('button').trigger('click')
+      await flushPromises()
+      const modal = wrapper.getComponent(AccountGroupsEditModal)
+      expect(modal.get('[role="status"]').text()).toBe('common.loading')
+      expect(getAllGroups).toHaveBeenCalledTimes(1)
+      rejectCatalog(new Error('catalog unavailable'))
+      await flushPromises()
+      expect(modal.get('[role="alert"]').text()).toBe('catalog unavailable')
+      const retry = modal.findAll('button').find(button => button.text() === 'common.tryAgain')!
+      const firstRetry = retry.trigger('click')
+      await retry.trigger('click')
+      await firstRetry
+      await flushPromises()
+      expect(getAllGroups).toHaveBeenCalledTimes(2)
+      expect(modal.get('input[value="7"]').exists()).toBe(true)
+      expect(cell.text()).toBe('codex')
+    } finally { wrapper.unmount() }
+  })
+
+  it('refills the previous page when the edit removes the last matching row on this page', async () => {
+    vi.useFakeTimers()
+    const firstPageRows = Array.from({ length: 20 }, (_, index) => ({ ...listRow, id: index + 100 }))
+    let removed = false
+    listAccounts.mockImplementation(async (page: number, _pageSize: number, filters: { group?: string }) => {
+      if (filters.group !== '7') return { items: [listRow], total: 1, pages: 1 }
+      return {
+        items: page === 1 ? firstPageRows : [listRow],
+        total: removed ? 20 : 21,
+        pages: removed ? 1 : 2
+      }
+    })
+    updateAccount.mockReset().mockImplementationOnce(async () => {
+      removed = true
+      return { ...listRow, group_ids: undefined }
+    })
+    const wrapper = mountView(true, true, true, true, false)
+    try {
+      await flushPromises()
+      const filters = wrapper.getComponent(AccountTableFilters)
+      filters.vm.$emit('update:filters', { group: '7', group_match: 'exact' })
+      filters.vm.$emit('change')
+      await vi.advanceTimersByTimeAsync(300)
+      await flushPromises()
+      const pagination = wrapper.getComponent(Pagination)
+      expect(pagination.props('total')).toBe(21)
+      pagination.vm.$emit('update:page', 2)
+      await flushPromises()
+      expect(pagination.props('page')).toBe(2)
+
+      await wrapper.getComponent(AccountGroupsCell).get('button').trigger('click')
+      await flushPromises()
+      const modal = wrapper.getComponent(AccountGroupsEditModal)
+      await modal.get('input[value="7"]').setValue(false)
+      await modal.get('[data-testid="account-groups-save"]').trigger('click')
+      await flushPromises()
+      expect(pagination.props('page')).toBe(1)
+      expect(pagination.props('total')).toBe(20)
+      expect(wrapper.findAllComponents(AccountGroupsCell)).toHaveLength(20)
+      expect(listAccounts).toHaveBeenLastCalledWith(1, 20, expect.objectContaining({ group: '7', group_match: 'exact' }), expect.anything())
+    } finally { wrapper.unmount() }
+  })
+
+  it('keeps the confirmed groups if a debounced list load was already in flight', async () => {
+    vi.useFakeTimers()
+    const wrapper = mountView(true, true, true, true, false)
+    try {
+      await flushPromises()
+      const stalePage = { items: [listRow], total: 1, pages: 1 }
+      let finishList!: (value: typeof stalePage) => void
+      listAccounts.mockReturnValueOnce(new Promise(resolve => { finishList = resolve }))
+      wrapper.getComponent(AccountTableFilters).vm.$emit('change')
+      const cell = wrapper.getComponent(AccountGroupsCell)
+      await cell.get('button').trigger('click')
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(300)
+      expect(listAccounts).toHaveBeenCalledTimes(2)
+      const oldSignal = listAccounts.mock.lastCall?.[3]?.signal as AbortSignal
+
+      const clearedRow = { ...listRow, group_ids: undefined }
+      updateAccount.mockReset().mockResolvedValueOnce(clearedRow)
+      listAccounts.mockResolvedValueOnce({ ...stalePage, items: [clearedRow] })
+      const modal = wrapper.getComponent(AccountGroupsEditModal)
+      await modal.get('input[value="7"]').setValue(false)
+      await modal.get('[data-testid="account-groups-save"]').trigger('click')
+      await flushPromises()
+      expect(listAccounts).toHaveBeenCalledTimes(3)
+      expect(oldSignal.aborted).toBe(true)
+      expect(cell.text()).toBe('-')
+      finishList(stalePage)
+      await flushPromises()
+      expect(cell.text()).toBe('-')
+    } finally { wrapper.unmount() }
+  })
+
+  it('keeps a saved group change when an older auto-refresh response arrives', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    const row = { ...listRow, current_concurrency: 0, proxy_pool_assignment: null }
+    listAccounts.mockResolvedValue({ items: [row], total: 1, pages: 1 })
+    const earlySnapshot = { notModified: false, data: { items: [row], total: 1, pages: 1 } }
+    let finishList!: (value: typeof earlySnapshot) => void
+    listWithEtag.mockReturnValueOnce(new Promise(resolve => { finishList = resolve }))
+    updateAccount.mockReset().mockResolvedValue({ ...row, group_ids: undefined })
+    const wrapper = mountView(true, true, true, true, false)
+    try {
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(6000)
+      expect(listWithEtag).toHaveBeenCalledTimes(1)
+      const cell = wrapper.getComponent(AccountGroupsCell)
+      await cell.get('button').trigger('click')
+      await flushPromises()
+      const modal = wrapper.getComponent(AccountGroupsEditModal)
+      await modal.get('input[value="7"]').setValue(false)
+      await modal.get('[data-testid="account-groups-save"]').trigger('click')
+      await flushPromises()
+      expect(cell.text()).toBe('-')
+      finishList(earlySnapshot)
+      await flushPromises()
+      expect(cell.text()).toBe('-')
+
+      listWithEtag.mockResolvedValueOnce(earlySnapshot)
+      await vi.advanceTimersByTimeAsync(6000)
+      await flushPromises()
+      expect(cell.text()).toBe('codex')
+      expect(listAccounts).toHaveBeenCalledTimes(1)
     } finally { wrapper.unmount() }
   })
 
