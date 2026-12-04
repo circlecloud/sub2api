@@ -1216,6 +1216,7 @@ export default {
         concurrency: '并发数',
         humanActionHint: '如果需要选择 Workspace、输入验证码或其它人工步骤，账号会以黄色显示，请管理员打开授权页面继续处理。',
         confirm: '开始重新授权',
+        cancelBatchAndClose: '取消本批授权并关闭',
         loadProvidersFailed: '加载邮件提供者失败',
         running: '重新授权中...',
         needsAction: '待处理',

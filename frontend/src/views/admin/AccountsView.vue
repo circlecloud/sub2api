@@ -213,7 +213,12 @@
           </button>
         </div>
         <div v-if="visibleProgressItems.length > 0" data-test="account-page-top-progress" class="mt-3">
-          <AccountBulkOperationProgressList :items="visibleProgressItems" @view-details="openBulkOperationDetails" @dismiss="handleDismissBulkOperationProgress" />
+          <AccountBulkOperationProgressList
+            :items="visibleProgressItems"
+            :cancelable-item="cancelableLoginProgressItem"
+            @view-details="openBulkOperationDetails"
+            @dismiss="handleDismissBulkOperationProgress"
+          />
         </div>
       </template>
       <template #table>
@@ -2114,6 +2119,7 @@ const {
   retryBulkOperation,
   progressItems,
   visibleProgressItems,
+  cancelableLoginProgressItem,
   dismissProgressItem,
   dismissAllProgressItems,
   openBulkEditSelected,
@@ -2228,8 +2234,7 @@ const closeBulkOperationDetails = () => {
 }
 
 const handleDismissBulkOperationProgress = (item: AccountBulkOperationProgressItem) => {
-  dismissProgressItem(item.id)
-  if (bulkOperationDetailsItem.value?.id === item.id) {
+  if (dismissProgressItem(item) && bulkOperationDetailsItem.value?.id === item.id) {
     bulkOperationDetailsItem.value = null
   }
 }

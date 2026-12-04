@@ -298,6 +298,16 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
     progressItems.value.filter(item => !dismissedProgressItemIds.value.has(item.id))
   )
 
+  const cancelableLoginProgressItem = computed(() => {
+    const item = progressItems.value[0]
+    if (!item || (item.id !== 'bulk-create' && item.id !== 'bulk-reauth') || !bulkReauthorizing.value) return null
+    const states = bulkReauthFlowStates.value
+    const pending = states.length === 0
+      ? item.status === 'running' || item.status === 'needs_action'
+      : states.some(({ status }) => status === 'queued' || status === 'running' || status === 'needs_action')
+    return pending ? item : null
+  })
+
   const getRetryableProgressLogs = (): AccountBulkOperationLogItem[] => {
     const context = operationRetryContext.value
     const item = progressItems.value[0]
@@ -353,13 +363,14 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
     await handler?.(account)
   }
 
-  const syncBulkAccountAfterSuccess = async (loadAccount: () => Account | Promise<Account>) => {
+  const syncBulkAccountAfterSuccess = async (loadAccount: () => Account | Promise<Account>, isCurrent?: () => boolean) => {
     try {
-      await notifyBulkAccountUpdated(await loadAccount())
+      const account = await loadAccount()
+      if (isCurrent?.() !== false) await notifyBulkAccountUpdated(account)
     } catch {
       // A local synchronization error must not turn confirmed remote success
       // into a retryable operation. The runner refreshes the list afterwards.
-      if (!scopeDisposed) appStore.showError(t('admin.accounts.bulkActions.syncAfterSuccessFailed'))
+      if (!scopeDisposed && isCurrent?.() !== false) appStore.showError(t('admin.accounts.bulkActions.syncAfterSuccessFailed'))
     }
   }
 
@@ -427,9 +438,31 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
     if (operationRetryContext.value?.generation === generation) operationRetryContext.value.retrying = false
   }
 
-  const dismissProgressItem = (id: string) => {
+  const dismissProgressItem = (item: AccountBulkOperationProgressItem): boolean => {
+    const current = progressItems.value[0]
+    const generation = progressGenerations.get(toRaw(item))
+    if (!current || generation === undefined || generation !== progressGenerations.get(toRaw(current))) return false
+
+    const { id } = current
     dismissedProgressItemIds.value = new Set([...dismissedProgressItemIds.value, id])
     if (operationRetryContext.value?.operationId === id) operationRetryContext.value = null
+    if ((id === 'bulk-create' || id === 'bulk-reauth') && bulkReauthorizing.value) {
+      if (cancelableLoginProgressItem.value === current) cancelBulkReauth()
+      else {
+        resetBulkWorkspacePreference()
+        bulkReauthAuthorizationAccountId.value = null
+      }
+      // The runner starts its own refresh once it publishes the final summary.
+      const needsReload = (current.status === 'running' || current.status === 'needs_action')
+        && bulkReauthFlowStates.value.some(({ status }) => status === 'success' || status === 'unknown')
+      // Retire the batch before releasing the page so late callbacks cannot touch the next operation.
+      ++bulkLoginBatch
+      bulkControllers.clear()
+      bulkSessions.clear()
+      bulkReauthorizing.value = false
+      if (needsReload) void reloadAfterBulkOperation()
+    }
+    return true
   }
 
   const dismissAllProgressItems = () => {
@@ -1376,10 +1409,10 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
     return bulkReauthFlowStates.value[bulkReauthFlowStates.value.length - 1]
   }
 
-  const loadBulkReauthAccount = async (accountId: number): Promise<Account> => {
+  const loadBulkReauthAccount = async (accountId: number, signal: AbortSignal): Promise<Account> => {
     const loaded = options.getLoadedAccount?.(accountId)
     if (loaded) return loaded
-    return adminAPI.accounts.getById(accountId)
+    return adminAPI.accounts.getById(accountId, signal)
   }
 
   const openBulkReauthAuthorization = (accountId: AccountBulkLoginTaskKey) => {
@@ -1399,9 +1432,9 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
     const task = bulkLoginTasks.get(accountId)
     if (state && ['success', 'error', 'unknown', 'skipped'].includes(state.status)) return
     if (task) settleBulkWorkspaceInteractions(task, false)
-    if (!controller) {
-      if (!task || state?.status !== 'queued') return
+    if (state?.status === 'queued' && task) {
       task.cancelled = true
+      controller?.abort()
       if (operationRetryContext.value?.kind === 'login') operationRetryContext.value.cancelledKeys.add(accountId)
       task.accountName = state.accountName
       updateBulkReauthFlowState(accountId, { status: 'skipped' })
@@ -1413,6 +1446,7 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
       releaseBulkLoginCredentials(task)
       return
     }
+    if (!controller || controller.signal.aborted) return
     if (operationRetryContext.value?.kind === 'login') operationRetryContext.value.cancelledKeys.add(accountId)
     controller.abort()
     for (const sessionId of bulkSessions.get(accountId) ?? []) void login.cancelSession(sessionId).catch(() => {})
@@ -1672,7 +1706,7 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
       })
     } finally {
       if (isCurrent() && !interaction?.succeeded) updateBulkReauthFlowState(accountId, { workspaceSubmitting: false })
-      void submitBulkWorkspaceSelections()
+      if (batch === bulkLoginBatch) void submitBulkWorkspaceSelections()
     }
   }
 
@@ -1727,7 +1761,7 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
     task.payload = undefined
     task.account = undefined
     task.secrets.clear()
-    bulkLoginTasks.delete(task.taskKey)
+    if (bulkLoginTasks.get(task.taskKey) === task) bulkLoginTasks.delete(task.taskKey)
     bulkWorkspaceWaits.delete(task)
     bulkWorkspaceAutoAttempts.delete(task)
   }
@@ -1830,6 +1864,7 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
     retrying = false
   ) => {
     const batch = ++bulkLoginBatch
+    const isCurrentBatch = () => bulkLoginBatch === batch
     resetBulkWorkspacePreference()
     const creating = target.mode === 'create'
     const total = tasks.length
@@ -1906,7 +1941,8 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
 
     const settledUnstartedTasks = new Set<AccountBulkLoginTaskKey>()
     const finishUnstarted = (task: BulkLoginTask, status: 'error' | 'skipped', message: string) => {
-      if (bulkLoginBatch !== batch || settledUnstartedTasks.has(task.taskKey)) return
+      if (!isCurrentBatch() || settledUnstartedTasks.has(task.taskKey)) return
+      bulkControllers.delete(task.taskKey)
       settledUnstartedTasks.add(task.taskKey)
       if (status === 'error') counts.failed++
       else counts.skipped++
@@ -1918,10 +1954,13 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
 
     try {
       await runWithConcurrency(tasks, optionsPayload.concurrency, async (task) => {
+        if (!isCurrentBatch()) return
         if (bulkCanceled || scopeDisposed || task.cancelled) {
           finishUnstarted(task, 'skipped', skippedMessage)
           return
         }
+        const controller = new AbortController()
+        bulkControllers.set(task.taskKey, controller)
         let path: string | null
         try {
           if (task.mode === 'create') {
@@ -1935,7 +1974,8 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
           } else {
             const accountId = task.accountId
             if (accountId === undefined || !Number.isSafeInteger(accountId) || accountId <= 0) throw new Error(t('admin.accounts.oauth.authFailed'))
-            const account = await loadBulkReauthAccount(accountId)
+            const account = await loadBulkReauthAccount(accountId, controller.signal)
+            if (!isCurrentBatch()) return
             if (bulkCanceled || scopeDisposed || task.cancelled) {
               finishUnstarted(task, 'skipped', skippedMessage)
               return
@@ -1953,7 +1993,7 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
             task.payload = buildBulkReauthPayload(account, optionsPayload.mailProviderId, optionsPayload.oauthProxyId, optionsPayload.loginMethod)
           }
         } catch (error) {
-          if (bulkLoginBatch !== batch) return
+          if (!isCurrentBatch()) return
           if (bulkCanceled || scopeDisposed || task.cancelled) {
             finishUnstarted(task, 'skipped', skippedMessage)
           } else {
@@ -1964,11 +2004,9 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
 
         ensureBulkReauthFlowState(task, 'running')
         upsertProgressLog(taskLog(task, 'running', runningMessage))
-        const controller = new AbortController()
-        bulkControllers.set(task.taskKey, controller)
         let streamSettled = false
         let invalidAccountResult = false
-        const isCurrent = () => !streamSettled && bulkLoginBatch === batch && bulkControllers.get(task.taskKey) === controller && !controller.signal.aborted && !scopeDisposed
+        const isCurrent = () => !streamSettled && isCurrentBatch() && bulkControllers.get(task.taskKey) === controller && !controller.signal.aborted && !scopeDisposed
         let releaseSlot!: () => void
         const waitingForInput = new Promise<void>((resolve) => { releaseSlot = resolve })
         let abortFlow!: () => void
@@ -2019,7 +2057,7 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
                 (updatedAccount.parent_account_id ?? null) !== (original.parent_account_id ?? null) ||
                 isUnboundSIWCAccount(updatedAccount)) throw new Error(t('admin.accounts.oauth.authFailed'))
               if (isOpenAISiwcShadow(original) && !canUseAccountInference(updatedAccount)) {
-                await syncBulkAccountAfterSuccess(() => updatedAccount)
+                await syncBulkAccountAfterSuccess(() => updatedAccount, isCurrentBatch)
                 throw new Error(t(siwcAuthorizationStatus(updatedAccount) === 'scope_insufficient' ? 'admin.accounts.siwc.scopeInsufficient' : siwcInferenceHintKey(updatedAccount)))
               }
             }
@@ -2031,8 +2069,9 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
             updateBulkReauthFlowState(task.taskKey, { status: 'success', accountId: task.accountId })
             upsertProgressLog(taskLog(task, 'success', t(creating ? 'admin.accounts.openaiLogin.batchCreate.logSuccess' : 'admin.accounts.bulkReauth.logSuccess')))
             releaseBulkLoginCredentials(task)
-            if (updatedAccount) await syncBulkAccountAfterSuccess(() => updatedAccount)
+            if (updatedAccount) await syncBulkAccountAfterSuccess(() => updatedAccount, isCurrentBatch)
           } catch (error) {
+            if (!isCurrentBatch()) return
             streamSettled = true
             settleBulkWorkspaceInteractions(task, false)
             resolveBulkReauthNeedsAction(task.taskKey)
@@ -2059,14 +2098,16 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
             upsertProgressLog(taskLog(task, status, message))
           } finally {
             controller.signal.removeEventListener('abort', abortFlow)
-            resolveBulkReauthNeedsAction(task.taskKey)
-            bulkControllers.delete(task.taskKey)
-            if (creating && getBulkReauthFlowState(task.taskKey)?.status !== 'success') {
-              for (const sessionId of bulkSessions.get(task.taskKey) ?? []) void login.cancelSession(sessionId).catch(() => {})
+            if (isCurrentBatch()) {
+              resolveBulkReauthNeedsAction(task.taskKey)
+              bulkControllers.delete(task.taskKey)
+              if (creating && getBulkReauthFlowState(task.taskKey)?.status !== 'success') {
+                for (const sessionId of bulkSessions.get(task.taskKey) ?? []) void login.cancelSession(sessionId).catch(() => {})
+              }
+              bulkSessions.delete(task.taskKey)
+              updateBulkReauthFlowState(task.taskKey, { credentialsChallenge: undefined, otpSessionId: undefined, otpChallenge: undefined, workspaceSessionId: undefined, workspaceChallenge: undefined, credentialsResolver: undefined, otpResolver: undefined, workspaceResolver: undefined })
+              patchBulkReauthProgressCounts(counts)
             }
-            bulkSessions.delete(task.taskKey)
-            updateBulkReauthFlowState(task.taskKey, { credentialsChallenge: undefined, otpSessionId: undefined, otpChallenge: undefined, workspaceSessionId: undefined, workspaceChallenge: undefined, credentialsResolver: undefined, otpResolver: undefined, workspaceResolver: undefined })
-            patchBulkReauthProgressCounts(counts)
             releaseBulkLoginCredentials(task)
           }
         })()
@@ -2074,6 +2115,7 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
         await Promise.race([flow, waitingForInput])
       })
       await Promise.all(pendingFlows)
+      if (!isCurrentBatch()) return
 
       const needsAction = progressItems.value[0]?.needsAction ?? 0
       patchSingleProgress({
@@ -2094,12 +2136,16 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
                 : t('admin.accounts.bulkReauth.success', { count: counts.success, skipped: counts.skipped }))
       })
       if (!scopeDisposed && (counts.success > 0 || counts.unknown > 0)) await reloadAfterBulkOperation()
-      if (!creating && target.scope === 'selected' && counts.failed === 0 && needsAction === 0) options.clearSelection()
+      if (isCurrentBatch() && !creating && target.scope === 'selected' && counts.failed === 0 && needsAction === 0) options.clearSelection()
+    } catch (error) {
+      if (isCurrentBatch()) throw error
     } finally {
-      if (bulkLoginBatch === batch) resetBulkWorkspacePreference()
       for (const task of tasks) releaseBulkLoginCredentials(task)
-      bulkReauthorizing.value = false
-      finishRetryRound(retryGeneration)
+      if (isCurrentBatch()) {
+        resetBulkWorkspacePreference()
+        bulkReauthorizing.value = false
+        finishRetryRound(retryGeneration)
+      }
     }
   }
 
@@ -2332,6 +2378,7 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
     isBulkOperationRunning,
     progressItems,
     visibleProgressItems,
+    cancelableLoginProgressItem,
     bulkOperationRetryState,
     retryBulkOperation,
     dismissProgressItem,

@@ -1059,6 +1059,7 @@ export default {
         concurrency: 'Concurrency',
         humanActionHint: 'If workspace selection, OTP, or another manual step is required, the account will be shown in yellow so an administrator can open the authorization page to continue.',
         confirm: 'Start reauthorization',
+        cancelBatchAndClose: 'Cancel batch authorization and close',
         loadProvidersFailed: 'Failed to load mail providers',
         running: 'Reauthorizing...',
         needsAction: 'Needs action',

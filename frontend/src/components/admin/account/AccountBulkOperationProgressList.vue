@@ -30,7 +30,8 @@
             type="button"
             data-test="bulk-operation-dismiss"
             class="rounded-lg bg-white/70 px-2 py-1 text-xs font-medium transition-colors hover:bg-white dark:bg-dark-800/50 dark:hover:bg-dark-700"
-            :aria-label="t('common.close')"
+            :aria-label="dismissLabel(item)"
+            :title="dismissLabel(item)"
             @click="emit('dismiss', item)"
           >
             ×
@@ -71,8 +72,9 @@
 import { useI18n } from 'vue-i18n'
 import type { AccountBulkOperationProgressItem } from '@/views/admin/accounts/useAccountBulkOperations'
 
-defineProps<{
+const props = defineProps<{
   items: AccountBulkOperationProgressItem[]
+  cancelableItem?: AccountBulkOperationProgressItem | null
 }>()
 
 const emit = defineEmits<{
@@ -81,6 +83,9 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
+
+const dismissLabel = (item: AccountBulkOperationProgressItem) =>
+  t(item === props.cancelableItem ? 'admin.accounts.bulkReauth.cancelBatchAndClose' : 'common.close')
 
 const showUnknownCount = (item: AccountBulkOperationProgressItem) => {
   return typeof item.unknown === 'number' && (item.id === 'bulk-create' || item.unknown > 0)

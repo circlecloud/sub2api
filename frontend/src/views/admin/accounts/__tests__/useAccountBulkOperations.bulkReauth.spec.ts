@@ -1627,7 +1627,7 @@ describe('useAccountBulkOperations failed subset retry', () => {
     harness.bulk.setPrivacySelected()
     await harness.bulk.confirmOperationOptions(1)
     expect(harness.bulk.bulkOperationRetryState.value.canRetry).toBe(true)
-    if (cleanup === 'dismiss') harness.bulk.dismissProgressItem('set-privacy')
+    if (cleanup === 'dismiss') harness.bulk.dismissProgressItem(harness.bulk.progressItems.value[0])
     else if (cleanup === 'dismiss-all') harness.bulk.dismissAllProgressItems()
     else if (cleanup === 'scope') harness.wrapper.unmount()
     else harness.bulk.progressItems.value = [{ ...harness.bulk.progressItems.value[0] }]
@@ -2061,7 +2061,7 @@ describe('useAccountBulkOperations bulk reauth', () => {
     expect(harness.bulk.retryBulkOperation('bulk-reauth')).toBe(true)
     await flushPromises()
 
-    expect(getByIdMock.mock.calls).toEqual([[targetId], [targetId]])
+    expect(getByIdMock.mock.calls).toEqual([[targetId, expect.any(AbortSignal)], [targetId, expect.any(AbortSignal)]])
     expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(1)
     expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 0, skipped: 1, failed: 0 })
     expect(harness.updated).toEqual([])
@@ -2087,7 +2087,7 @@ describe('useAccountBulkOperations bulk reauth', () => {
     const harness = mountHarness([], [1])
     expect(harness.bulk.confirmBulkReauthOptions({ mailProviderId: 7, concurrency: 1 })).toBe(true)
     await flushPromises()
-    expect(getByIdMock).toHaveBeenCalledWith(1)
+    expect(getByIdMock).toHaveBeenCalledWith(1, expect.any(AbortSignal))
     expect(runOpenAILoginFlowStreamMock).not.toHaveBeenCalled()
     expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 0, failed: 1 })
     expect(harness.updated).toEqual([])
