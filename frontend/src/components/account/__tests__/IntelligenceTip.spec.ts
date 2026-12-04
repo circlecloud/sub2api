@@ -144,6 +144,37 @@ describe('manual intelligence availability', () => {
 })
 
 describe('recorded history and member details', () => {
+  it.each([
+    { comparison: 'mismatch', prediction: 'gpt-5.6-luna' },
+    { comparison: 'match', prediction: 'gpt-6.1-sol' },
+    { comparison: 'match', prediction: undefined },
+  ] as const)('shows the hovered member with the actual shared prediction $prediction', async ({ comparison, prediction }) => {
+    const astra = 'gpt-6.2-astra'
+    const sol = 'gpt-6.1-sol'
+    const linkedRound = round({ request_model: sol, upstream_model: 'sol-route', expected_model_id: sol, prediction, comparison: { status: comparison } })
+    const link = source({ request_model: sol, upstream_model: 'sol-route', latest: linkedRound })
+    const { wrapper } = render(status({ models: [
+      model({ request_model: astra, model: 'astra-route', mode: undefined, linked_sources: [link] }),
+      model({ request_model: sol, model: 'sol-route', history: [linkedRound], latest: linkedRound, linked_sources: [link] }),
+    ] }))
+    const member = wrapper.findAll('[data-testid="intelligence-model-tag"]').find(row => row.get('[data-testid="intelligence-model-name"]').text() === astra)!
+    const expectBar = (request: string, detected?: string) => {
+      const bar = panel().querySelector('[data-field="models"]')!
+      expect(bar.textContent).toBe(`${request}${detected ?? ''}`)
+      expect(!!bar.querySelector('[role="img"]')).toBe(!!detected)
+    }
+
+    await member.get('[data-testid="intelligence-model-name"]').trigger('mouseenter')
+    expectBar(astra, prediction)
+    await member.get('[data-testid="intelligence-result-lm-detector"]').trigger('mouseenter')
+    expectBar(astra, prediction)
+    await action('intelligence-view-details')
+    expect(wrapper.emitted('open-test')).toEqual([[sol, linkedRound, 'sol-route']])
+
+    await member.get('[data-testid="intelligence-linked-chain"]').trigger('mouseenter')
+    expectBar(sol, comparison === 'mismatch' ? prediction : undefined)
+  })
+
   it.each(['independent', 'linked'] as const)('shows the latest mismatch from five recorded rounds with old evidence, %s', async target => {
     const request = target === 'linked' ? 'source' : 'member'
     const upstream = `${request}-route`
@@ -155,7 +186,7 @@ describe('recorded history and member details', () => {
     const { wrapper } = render(value)
     const member = wrapper.findAll('[data-testid="intelligence-model-tag"]').find(row => row.get('[data-testid="intelligence-model-name"]').text() === 'member')!
     await member.get('[data-testid="intelligence-model-name"]').trigger('click'); await flushPromises()
-    expect(panel().querySelector('[data-field="models"]')!.textContent).toBe(`${request}new-prediction`)
+    expect(panel().querySelector('[data-field="models"]')!.textContent).toBe('membernew-prediction')
     expect(panel().querySelector('[data-testid="intelligence-history-summary"]')!.textContent).toContain('最近 5 轮汇总')
     expect(panel().querySelector('[data-testid="intelligence-history-summary"]')!.textContent).toContain('不匹配: 4')
     const badge = panel().querySelector('[data-testid="intelligence-policy-state"]')!
@@ -174,7 +205,7 @@ describe('recorded history and member details', () => {
     const member = wrapper.findAll('[data-testid="intelligence-model-tag"]').find(row => row.get('[data-testid="intelligence-model-name"]').text() === 'member')!
     await member.get('[data-testid="intelligence-model-name"]').trigger('click'); await flushPromises()
     expect(panel().querySelector('[data-testid="intelligence-policy-state"]')!.textContent).toBe(comparison === 'match' ? '正常' : '降智')
-    expect(panel().querySelector('[data-field="models"]')!.textContent).toBe(comparison === 'match' ? identity.request_model : `${identity.request_model}latest-prediction`)
+    expect(panel().querySelector('[data-field="models"]')!.textContent).toBe(target === 'shared' || comparison === 'mismatch' ? 'memberlatest-prediction' : 'member')
     expect(panel().querySelector('[data-testid="intelligence-current-result"]')!.textContent).toContain(new Date(latest.checked_at).toLocaleString('zh'))
   })
 
@@ -190,7 +221,7 @@ describe('recorded history and member details', () => {
     const member = wrapper.findAll('[data-testid="intelligence-model-tag"]').find(row => row.get('[data-testid="intelligence-model-name"]').text() === 'member')!
     await member.get('[data-testid="intelligence-model-name"]').trigger('click'); await flushPromises()
     const rows = [...panel().querySelectorAll('[data-testid="intelligence-current-state"]')]
-    const evidence = rows.find(row => row.querySelector('[data-field="models"]')!.textContent === `${identity.request_model}predicted-model`)!
+    const evidence = rows.find(row => row.querySelector('[data-field="models"]')!.textContent === 'memberpredicted-model')!
     expect(evidence.querySelector('[data-testid="intelligence-policy-state"]')!.textContent).toBe('降智')
     expect(evidence.querySelector('[data-field="models"]')!.textContent).not.toMatch(/匹配|·/)
     expect(evidence.querySelector('[data-field="models"]')!.children[2]!.classList).toContain('bg-red-100')
@@ -249,7 +280,7 @@ describe('recorded history and member details', () => {
     const member = wrapper.findAll('[data-testid="intelligence-model-tag"]').find(row => row.get('[data-testid="intelligence-model-name"]').text() === 'member')!
     await member.get('[data-testid="intelligence-model-name"]').trigger('click'); await flushPromises()
     expect(panel().querySelector('[data-testid="intelligence-policy-state"]')!.textContent).toBe(comparison === 'match' ? '正常' : '降智')
-    expect(panel().querySelector('[data-field="models"]')!.textContent).toBe(comparison === 'match' ? identity.request_model : `${identity.request_model}partial-prediction`)
+    expect(panel().querySelector('[data-field="models"]')!.textContent).toBe(target === 'shared' || comparison === 'mismatch' ? 'memberpartial-prediction' : 'member')
     expect(panel().querySelector('[data-testid="intelligence-current-result"]')!.textContent).toContain(new Date(partial.checked_at).toLocaleString('zh'))
   })
 
@@ -260,6 +291,28 @@ describe('recorded history and member details', () => {
     expect(panel().querySelector('[data-testid="intelligence-policy-state"]')!.textContent).toBe('未知')
     expect(panel().querySelector('[data-testid="intelligence-current-verdict"]')!.textContent).toBe(ending === 'failed' ? '执行失败' : ending === 'cancelled' ? '已取消' : '暂无结论')
     expect(panel().querySelector('[data-testid="intelligence-current-result"]')!.textContent).toContain(new Date(diagnostic.checked_at).toLocaleString('zh'))
+  })
+
+  it.each([
+    { execution: 'failed', reason: 'http_403', label: '上游返回非成功状态。 · HTTP 403' },
+    { execution: 'completed', reason: 'missing_final_text', label: '响应没有最终助手答案。' },
+  ] as const)('shows the $reason diagnostic outside the round metrics and retains its details', async ({ execution, reason, label }) => {
+    const recorded = round({
+      request_model: 'member', upstream_model: 'member-route', prediction: undefined,
+      execution: { status: execution, reason, completed_samples: 0, total_samples: 3, requests: 1 },
+      analysis: { status: 'failed', calibrated: false, valid_samples: 0, probability: null },
+      comparison: { status: 'unknown' },
+    })
+    const { wrapper } = render(status({ models: [model({ history: [recorded] })] }))
+    await wrapper.get('[data-testid="intelligence-result-lm-detector"]').trigger('mouseenter')
+
+    const metrics = panel().querySelector('[data-testid="intelligence-round-data"]')!
+    expect(metrics.querySelector('[data-field="tooltipSamples"] strong')?.textContent).toBe('0')
+    expect(metrics.nextElementSibling?.getAttribute('data-field')).toBe('endingReason')
+    expect(metrics.nextElementSibling?.textContent).toBe(`结束原因: ${label}`)
+    expect(panel().querySelector('[data-testid="intelligence-start"]')?.textContent).toBe('重新检测')
+    await action('intelligence-view-details')
+    expect(wrapper.emitted('open-test')).toEqual([['member', recorded, 'member-route']])
   })
 
   it('keeps missing server scheduling state unknown without any history', async () => {
@@ -295,7 +348,7 @@ describe('recorded history and member details', () => {
     await wrapper.findAll('[data-testid="intelligence-model-name"]')[1]!.trigger('click'); await flushPromises()
     const rows = [...panel().querySelectorAll('[data-testid="intelligence-current-state"]')]
     expect(rows).toHaveLength(2)
-    expect(rows.map(row => row.querySelector('[data-field="models"]')!.textContent)).toEqual(['sourceshared-prediction', 'member'])
+    expect(rows.map(row => row.querySelector('[data-field="models"]')!.textContent)).toEqual(['membershared-prediction', 'member'])
     expect(rows.map(row => row.querySelector('[data-testid="intelligence-policy-state"]')!.textContent)).toEqual(['降智', '正常'])
     expect(rows[0]!.textContent).toContain('member-route')
     expect(rows[1]!.textContent).toContain('independent-route')
@@ -342,7 +395,9 @@ describe('recorded history and member details', () => {
         expect(panel().querySelector('[data-testid="intelligence-history-summary"]')?.textContent).toContain(`${comparison === 'match' ? '匹配' : '不匹配'}: 1`)
         expect(panel().querySelector('[data-testid="intelligence-policy-state"]')?.textContent).toBe(comparison === 'mismatch' ? '降智' : '正常')
         const header = panel().querySelector('[data-field="models"]')!
-        expect(comparison === 'match' ? header.classList : header.children[2]!.classList).toContain(comparison === 'match' ? 'bg-emerald-100' : 'bg-red-100')
+        const split = request === 'member' || comparison === 'mismatch'
+        expect(header.textContent).toBe(split ? `${request}new-prediction` : request)
+        expect(split ? header.children[2]!.classList : header.classList).toContain(comparison === 'match' ? 'bg-emerald-100' : 'bg-red-100')
         expect(panel().textContent).not.toContain('暂无检测历史')
         expect(panel().querySelector('[data-testid="intelligence-start"]')?.textContent).toBe('重新检测')
         await row.get('[data-testid="intelligence-model-name"]').trigger('click')
@@ -379,9 +434,9 @@ describe('recorded history and member details', () => {
     await member.get('[data-testid="intelligence-model-name"]').trigger('click'); await flushPromises()
     expect(panel().querySelector('[data-testid="intelligence-history-summary"]')?.textContent).toContain('最近 2 轮汇总')
     expect(panel().querySelector('[data-testid="intelligence-history-summary"]')?.textContent).toContain('匹配: 1')
-    const sourceRow = [...panel().querySelectorAll('[data-testid="intelligence-current-state"]')].find(row => row.querySelector('[data-field="models"]')!.textContent === 'source')!
+    const sourceRow = [...panel().querySelectorAll('[data-testid="intelligence-current-state"]')].find(row => row.querySelector('[data-field="models"]')!.textContent === 'membernew-prediction')!
     expect(sourceRow.querySelector('[data-testid="intelligence-policy-state"]')?.textContent).toBe(blocked ? '阻断' : '正常')
-    expect(sourceRow.querySelector('[data-field="models"]')!.classList).toContain('bg-emerald-100')
+    expect(sourceRow.querySelector('[data-field="models"]')!.children[2]!.classList).toContain('bg-emerald-100')
     expect(panel().querySelector('[data-testid="intelligence-scheduling-state"]')).toBeNull()
     expect(panel().querySelector('[data-testid="intelligence-policy-prediction"]')).toBeNull()
     expect(panel().querySelector('[data-testid="intelligence-current-result"]')!.textContent).toContain(new Date(attempt.checked_at).toLocaleString('zh'))
@@ -406,7 +461,10 @@ describe('recorded history and member details', () => {
     expect(rows).toHaveLength(2)
     expect(rows.map(row => row.querySelector('[data-testid="intelligence-policy-state"]')?.textContent)).toEqual(['正常', '正常'])
     expect(panel().querySelector('[data-testid="intelligence-policy-prediction"]')).toBeNull()
-    for (const row of rows) expect(row.querySelector('[data-field="models"]')!.classList).toContain('bg-emerald-100')
+    for (const row of rows) {
+      const header = row.querySelector('[data-field="models"]')!
+      expect(target === 'shared' ? header.children[2]!.classList : header.classList).toContain('bg-emerald-100')
+    }
     if (target === 'independent') for (const [index, row] of rows.entries()) expect(row.textContent).toContain(routes[index])
     expect(value).toEqual(before)
   })
@@ -428,7 +486,8 @@ describe('recorded history and member details', () => {
     const label = ending === 'failed' ? '执行失败' : ending === 'cancelled' ? '已取消' : '暂无结论'
     expect(panel().querySelector('[data-testid="intelligence-policy-state"]')?.textContent).toBe('正常')
     expect(panel().querySelector('[data-testid="intelligence-current-verdict"]')).toBeNull()
-    expect(panel().querySelector('[data-field="models"]')!.classList).toContain('bg-emerald-100')
+    const header = panel().querySelector('[data-field="models"]')!
+    expect(target === 'shared' ? header.children[2]!.classList : header.classList).toContain('bg-emerald-100')
     expect(panel().querySelector('[data-testid="intelligence-history-summary"]')?.textContent).toContain(`${label}: 1`)
     expect(panel().querySelector('[data-testid="intelligence-current-result"]')?.textContent).toContain(new Date(older.checked_at).toLocaleString('zh'))
     expect(value).toEqual(before)
@@ -453,7 +512,8 @@ describe('recorded history and member details', () => {
     await member.get('[data-testid="intelligence-model-name"]').trigger('click'); await flushPromises()
     const scored = invalid === 'foreign-evidence' || target === 'independent' && invalid === 'ambiguous-target'
     expect(panel().querySelector('[data-testid="intelligence-policy-state"]')?.textContent).toBe(scored ? '正常' : '未知')
-    expect(panel().querySelector('[data-field="models"]')!.classList).toContain(scored ? 'bg-emerald-100' : 'bg-gray-200')
+    const header = panel().querySelector('[data-field="models"]')!
+    expect(scored && target === 'shared' ? header.children[2]!.classList : header.classList).toContain(scored ? 'bg-emerald-100' : 'bg-gray-200')
     const checkedAt = panel().querySelector('[data-testid="intelligence-current-result"]')
     if (scored) expect(checkedAt?.textContent).toContain(new Date(recorded.checked_at).toLocaleString('zh'))
     else expect(checkedAt).toBeNull()
@@ -562,7 +622,7 @@ describe('completed linked task actions', () => {
     expect(terminal).toHaveBeenCalledTimes(1)
     expect(current.value).toBe(refreshed)
     expect(panel().querySelector('[data-testid="intelligence-policy-state"]')!.textContent).toBe(stillBlocked ? '阻断' : '正常')
-    expect(panel().querySelector('[data-field="models"]')!.textContent).toBe(identity.request_model)
+    expect(panel().querySelector('[data-field="models"]')!.textContent).toBe(target === 'shared' ? 'membernew-prediction' : 'member')
     expect(panel().querySelector('[data-testid="intelligence-current-result"]')!.textContent).toContain(new Date(match.checked_at).toLocaleString('zh'))
   })
 

@@ -93,7 +93,11 @@ const historyView = computed(() => modelSummary.value.historyView)
 const history = computed(() => historyView.value.entries)
 const historyCounts = computed(() => modelSummary.value.historyCounts)
 const currentModels = computed(() => modelSummary.value.models)
-const currentRows = computed(() => modelSummary.value.rows.map(item => ({ ...item, reason: intelligenceManualReason(item.reason) })))
+const currentRows = computed(() => modelSummary.value.rows.map(item => ({
+  ...item,
+  reason: intelligenceManualReason(item.reason),
+  compare: item.view?.conclusion === 'mismatch' || !!(item.source && item.view?.showPrediction && item.displayResult?.prediction),
+})))
 const splitCurrent = computed(() => currentRows.value.length > 1)
 const emptySummary = computed(() => !displayedResult.value && !selectedHistory.value && !running.value && !taskEnded.value && !history.value.length && !currentModels.value.some(item => item.displayResult || item.blocked) && target.value?.source !== 'model')
 const emptyState = computed(() => unsupported.value ? 'unsupported' : eligibility.value ? 'paused'
@@ -109,19 +113,27 @@ const taskColor = computed(() => taskConclusion.value ? intelligenceResultAppear
 const displayedResult = computed(() => result.value || ((target.value?.source !== 'model' || admittedTerminal.value) && taskEnded.value && !selectedHistory.value ? taskConclusion.value : undefined))
 const displayedView = computed(() => displayedResult.value ? intelligenceResultView(displayedResult.value, locale.value) : undefined)
 const displayedComparison = computed(() => !!displayedView.value && ['match', 'mismatch'].includes(displayedView.value.conclusion))
+const displayedConfidence = computed(() => displayedView.value?.confidence === '—' ? undefined : displayedView.value?.confidence)
+const roundEndingReason = computed(() => {
+  const view = displayedView.value
+  if (!view || displayedComparison.value) return undefined
+  if (view.reason) return diagnostic(view.reason)
+  return view.failed || view.conclusion === 'unknown' ? text(view.label) : undefined
+})
 const rows = computed(() => {
-  if (!displayedResult.value || !target.value) return []
   const value = displayedResult.value
-  const request = value.request_model || target.value.request
+  const selectedRequest = target.value?.request
+  if (!value || !selectedRequest) return []
+  const request = value.request_model || selectedRequest
   const rows = intelligenceTooltipRows(value, request, locale.value)
   const view = intelligenceResultView(value)
   if (view.showPrediction && value.prediction && !rows.some(row => row.key === 'prediction')) rows.splice(1, 0, { key: 'prediction', value: value.prediction })
   const state = view.conclusion
   const color = state === 'prediction_only' || state === 'unknown' ? neutralBlock : intelligenceResultAppearance(value).color
-  if (!displayedComparison.value && (view.reason || view.failed || view.conclusion === 'unknown')) rows.push({ key: 'endingReason', value: view.reason ? diagnostic(view.reason) : text(view.label) })
-  const compact = !['prediction_only', 'mismatch'].includes(state)
+  const linkedPrediction = request !== selectedRequest && view.showPrediction && value.prediction
+  const compact = !['prediction_only', 'mismatch'].includes(state) && !linkedPrediction
   const detected = value.prediction || '—'
-  return rows.filter(row => ['models', 'prediction', 'tooltipDuration', 'tooltipSamples', 'tooltipUsage', 'tooltipCheckedAt', 'endingReason'].includes(row.key)).map(row => ({ ...row, mapping: row.key === 'models' ? { expected: request, detected, compact, expectedClass: compact ? color : match, detectedClass: color } : undefined }))
+  return rows.filter(row => ['models', 'prediction', 'tooltipDuration', 'tooltipSamples', 'tooltipUsage', 'tooltipCheckedAt'].includes(row.key)).map(row => ({ ...row, mapping: row.key === 'models' ? { expected: selectedRequest, detected, compact, expectedClass: compact ? color : match, detectedClass: color } : undefined }))
 })
 const metrics = computed(() => rows.value.filter(row => !row.mapping))
 const title = computed(() => rows.value.find(row => row.mapping)?.mapping)
@@ -308,22 +320,23 @@ onBeforeUnmount(() => {
         <div class="intelligence-tip-content space-y-[6px]" data-testid="intelligence-tooltip-summary">
           <template v-if="title && displayedResult">
             <p :class="title.compact ? ['intelligence-model flex items-center justify-center gap-2 rounded px-2 py-[5px]', title.expectedClass] : 'intelligence-model intelligence-route grid'" class="font-semibold" data-field="models"><span class="whitespace-nowrap" :class="!title.compact && ['rounded-l px-2 py-[5px]', title.expectedClass]" data-model-name :title="title.expected" :aria-label="title.expected">{{ title.expected }}</span><span v-if="!title.compact" class="intelligence-model-arrow bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-400" role="img" :aria-label="text('predictionDirection')"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5.5 3.5L10 8L5.5 12.5" /></svg></span><span v-if="!title.compact" class="whitespace-nowrap" :class="['rounded-r px-2 py-[5px]', title.detectedClass]" :data-model-name="title.compact ? undefined : ''" :title="title.detected" :aria-label="title.detected">{{ title.detected }}</span></p>
-            <div class="intelligence-tip-data relative pr-24" data-testid="intelligence-round-data">
+            <div class="relative" :class="{ 'sm:pr-24': displayedComparison || displayedConfidence }" data-testid="intelligence-round-data">
               <div class="grid gap-[6px]">
-                <p v-for="row in metrics" :key="row.key" class="whitespace-nowrap" :data-field="row.key">{{ text(row.key) }}: <strong class="font-semibold">{{ row.value }}</strong></p>
+                <p v-for="row in metrics" :key="row.key" class="sm:whitespace-nowrap" :data-field="row.key">{{ text(row.key) }}: <strong class="font-semibold">{{ row.value }}</strong></p>
               </div>
               <span v-if="displayedComparison" class="intelligence-state absolute right-0 top-0" :class="intelligenceResultAppearance(displayedResult).color" data-testid="intelligence-round-verdict">{{ text(displayedView!.label) }}</span>
-              <span v-if="displayedView?.confidence && displayedView.confidence !== '—'" :key="displayedResult.round_id || displayedResult.checked_at" class="intelligence-confidence absolute bottom-0 right-0 rounded-[7px] bg-cyan-100 px-2 py-1 text-center text-sm font-semibold tabular-nums text-cyan-700 dark:bg-cyan-500/15 dark:text-cyan-300" :aria-label="confidenceDescription" :title="confidenceDescription" data-testid="intelligence-tooltip-confidence">{{ displayedView.confidence }}</span>
+              <span v-if="displayedConfidence" :key="displayedResult.round_id || displayedResult.checked_at" class="intelligence-confidence absolute bottom-0 right-0 rounded-[7px] bg-cyan-100 px-2 py-1 text-center text-sm font-semibold tabular-nums text-cyan-700 dark:bg-cyan-500/15 dark:text-cyan-300" :aria-label="confidenceDescription" :title="confidenceDescription" data-testid="intelligence-tooltip-confidence">{{ displayedConfidence }}</span>
             </div>
+            <p v-if="roundEndingReason" class="intelligence-diagnostic" data-field="endingReason">{{ text('endingReason') }}: <strong class="font-semibold">{{ roundEndingReason }}</strong></p>
           </template>
           <p v-if="!taskDiscarded && !displayedResult && (emptySummary || admittedTerminal || target.source === 'running' || target.source === 'waiting')" class="intelligence-model flex items-center justify-center gap-2 rounded px-2 py-[5px] text-center font-semibold" :class="taskEnded ? taskColor : running ? yellow : neutralBlock" data-field="models" :data-testid="emptySummary ? 'intelligence-empty-summary' : undefined"><span class="flex-initial whitespace-nowrap" data-model-name :title="snapshot?.request_model || target.request" :aria-label="snapshot?.request_model || target.request">{{ snapshot?.request_model || target.request }}</span><span class="min-w-0 shrink-0 whitespace-nowrap">{{ text(taskEnded ? taskState : running ? 'detecting' : emptySummary ? emptyState : waitingState) }}</span></p>
-          <p v-if="!emptySummary && !displayedResult && target.source === 'waiting' && !running && !taskEnded && waitingReason" data-testid="intelligence-model-reason">{{ text('reason') }}: {{ diagnostic(waitingReason) }}</p>
+          <p v-if="!emptySummary && !displayedResult && target.source === 'waiting' && !running && !taskEnded && waitingReason" class="intelligence-diagnostic" data-testid="intelligence-model-reason">{{ text('reason') }}: {{ diagnostic(waitingReason) }}</p>
           <template v-if="!emptySummary && !admittedTerminal && (target.source === 'model' || taskDiscarded)">
             <div v-for="(item, index) in currentRows" :key="`${item.request}:${item.model}`" class="intelligence-policy" data-testid="intelligence-current-state">
               <p v-if="splitCurrent" class="mb-[6px] whitespace-nowrap">{{ text('upstreamModel') }}: {{ item.model }}<template v-if="item.source"> · {{ t('admin.accounts.intelligence.linkedResult', { model: item.request }) }}</template></p>
-              <p v-if="item.view?.conclusion === 'mismatch'" class="intelligence-model intelligence-route grid font-semibold" data-field="models"><span class="whitespace-nowrap rounded-l px-2 py-[5px]" :class="match" data-model-name :title="item.request" :aria-label="item.request">{{ item.request }}</span><span class="intelligence-model-arrow bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-400" role="img" :aria-label="text('predictionDirection')"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5.5 3.5L10 8L5.5 12.5" /></svg></span><span class="whitespace-nowrap rounded-r px-2 py-[5px]" :class="item.color" data-model-name :title="item.displayResult?.prediction || '—'" :aria-label="item.displayResult?.prediction || '—'">{{ item.displayResult?.prediction || '—' }}</span></p>
-              <p v-else class="intelligence-model rounded px-2 py-[5px] text-center font-semibold" :class="item.color" data-field="models" data-model-name :title="item.request" :aria-label="item.request">{{ item.request }}</p>
-              <div class="intelligence-policy-data relative pr-24">
+              <p v-if="item.compare" class="intelligence-model intelligence-route grid font-semibold" data-field="models"><span class="whitespace-nowrap rounded-l px-2 py-[5px]" :class="match" data-model-name :title="target.request" :aria-label="target.request">{{ target.request }}</span><span class="intelligence-model-arrow bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-400" role="img" :aria-label="text('predictionDirection')"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5.5 3.5L10 8L5.5 12.5" /></svg></span><span class="whitespace-nowrap rounded-r px-2 py-[5px]" :class="item.color" data-model-name :title="item.displayResult?.prediction || '—'" :aria-label="item.displayResult?.prediction || '—'">{{ item.displayResult?.prediction || '—' }}</span></p>
+              <p v-else class="intelligence-model rounded px-2 py-[5px] text-center font-semibold" :class="item.color" data-field="models" data-model-name :title="target.request" :aria-label="target.request">{{ target.request }}</p>
+              <div class="intelligence-policy-data relative pr-24" :class="{ 'intelligence-policy-data-running': target.source === 'model' && running && !taskEnded && !selectedHistory }">
                 <span class="intelligence-state absolute right-0 top-0" :class="item.appearance.color" data-field="currentState" data-testid="intelligence-policy-state">{{ text(item.appearance.label) }}</span>
                 <p v-if="item.view && !['match', 'mismatch'].includes(item.view.conclusion)" class="mb-[6px] whitespace-nowrap" data-testid="intelligence-current-verdict">{{ text(item.view.label) }}</p>
                 <div v-if="index === 0 && history.length" class="grid gap-[6px]" data-testid="intelligence-history-summary">
@@ -332,29 +345,29 @@ onBeforeUnmount(() => {
                 </div>
                 <p v-else-if="index === 0 && historyView.available && !item.displayResult">{{ text('historyEmpty') }}</p>
                 <p v-if="item.displayResult" class="mt-[6px] whitespace-nowrap" data-testid="intelligence-current-result">{{ text('latestRound') }}: {{ new Date(item.displayResult.checked_at).toLocaleString(locale) }}</p>
-                <p v-if="!item.displayResult && !item.blocked && item.reason && item.reason !== 'no_history'" data-testid="intelligence-model-reason">{{ text('reason') }}: {{ diagnostic(item.reason) }}</p>
+                <p v-if="!item.displayResult && !item.blocked && item.reason && item.reason !== 'no_history'" class="intelligence-diagnostic" data-testid="intelligence-model-reason">{{ text('reason') }}: {{ diagnostic(item.reason) }}</p>
               </div>
             </div>
             <p v-if="!historyView.available" data-testid="intelligence-history-unavailable">{{ text('historyUnavailable') }}</p>
           </template>
           <p v-if="emptySummary && !historyView.available" data-testid="intelligence-history-unavailable">{{ text('historyUnavailable') }}</p>
-          <p v-if="emptySummary && unsupported && eligibility" data-testid="intelligence-model-reason">{{ text('reason') }}: {{ diagnostic(eligibility) }}</p>
+          <p v-if="emptySummary && unsupported && eligibility" class="intelligence-diagnostic" data-testid="intelligence-model-reason">{{ text('reason') }}: {{ diagnostic(eligibility) }}</p>
           <IntelligenceProgressSummary v-if="(running && !submitting && !local?.pending) || initialSnapshot" v-show="running && !taskEnded && !selectedHistory" :visible="true" :account-id="target.accountId" :request-model="observedRequest || target.request" :upstream-model="observedUpstream" :status="status" :snapshot-scope="target.scope()" :initial-snapshot="initialSnapshot" :task-id="activeTaskId || initialSnapshot?.task_id" @snapshot="receiveSnapshot" @refresh="target.refresh" @terminal-pending="target.pending" :terminal-callback="target.terminal" />
           <div v-if="taskEnded && !taskDiscarded && !selectedHistory && (admittedTerminal || target.source !== 'model') && !displayedComparison" role="status" class="space-y-1" data-testid="intelligence-terminal-progress">
             <p>{{ text(observationEnded ? 'progressEnded' : intelligenceTaskStatusLabel(snapshot)) }} · {{ text(intelligenceTaskSourceLabel(snapshot?.source)) }}</p>
             <p v-if="!taskConclusion && snapshot && snapshot.upstream_model !== snapshot.request_model" class="break-all" data-testid="intelligence-terminal-identity">{{ text('upstreamModel') }}: {{ snapshot.upstream_model }}<template v-if="snapshot.expected_model_id && ![snapshot.request_model, snapshot.upstream_model].includes(snapshot.expected_model_id)"> · {{ text('expectedModel') }}: {{ snapshot.expected_model_id }}</template></p>
             <p v-if="snapshot?.truncated" data-testid="intelligence-terminal-truncated">{{ text('outputTruncated') }}</p>
-            <p v-if="endingReason || (!taskConclusion && snapshot?.status !== 'completed')" data-testid="intelligence-terminal-reason">{{ text('endingReason') }}: {{ diagnostic(endingReason || (snapshot?.status === 'cancelled' ? 'cancelled' : 'unknown')) }}</p>
+            <p v-if="endingReason || (!taskConclusion && snapshot?.status !== 'completed')" class="intelligence-diagnostic" data-testid="intelligence-terminal-reason">{{ text('endingReason') }}: {{ diagnostic(endingReason || (snapshot?.status === 'cancelled' ? 'cancelled' : 'unknown')) }}</p>
             <p v-if="snapshot?.snapshot_expired" data-testid="intelligence-snapshot-expired">{{ text('linkedSnapshotExpired') }}</p>
             <p v-if="snapshot?.saved === false && !snapshot.snapshot_expired" data-testid="intelligence-terminal-save-status">{{ text('notSaved') }}</p>
           </div>
           <p v-if="!selectedHistory && !taskDiscarded && snapshot?.mapping_warning && snapshot.mapping_warning !== model?.mapping_warning">{{ diagnostic(snapshot.mapping_warning) }}</p>
-          <p v-if="failure">{{ diagnostic(failure) }}</p>
+          <p v-if="failure" class="intelligence-diagnostic">{{ diagnostic(failure) }}</p>
         </div>
         <div v-if="!unsupported || snapshot" class="intelligence-tip-content mt-[10px] border-t border-gray-200 pt-[10px] dark:border-dark-700">
           <p v-if="models.length > 1" class="mb-1" data-testid="intelligence-action-target">{{ text('progressActionTarget') }}: {{ model?.model }}</p>
           <div class="flex gap-2"><button type="button" class="btn btn-secondary flex-1 text-xs" data-testid="intelligence-view-details" :disabled="detailsUnavailable" @click.stop="details">{{ text('viewDetails') }}</button><button v-if="running" type="button" class="btn btn-danger flex-1 text-xs" data-testid="intelligence-cancel" :title="linkedSource ? text('linkedCancelHint') : text('cancelHint')" :disabled="cancelling || submitting || !cancellableTaskId" @click.stop="cancel">{{ text(cancelling ? 'cancelling' : linkedSource ? 'cancelRound' : 'cancel') }}</button><button v-else-if="!linkedSources.length || linkedSource || model?.mode" type="button" class="btn btn-primary flex-1 text-xs" data-testid="intelligence-start" :disabled="submitting || !!eligibility || !target.accountId" @click.stop="start">{{ text(result || taskEnded || history.length || period ? 'restart' : 'start') }}</button></div>
-          <p v-if="eligibility" class="mt-1" :data-testid="emptySummary ? 'intelligence-model-reason' : undefined">{{ diagnostic(eligibility) }}</p>
+          <p v-if="eligibility" class="intelligence-diagnostic mt-1" :data-testid="emptySummary ? 'intelligence-model-reason' : undefined">{{ diagnostic(eligibility) }}</p>
         </div>
       </template>
     </div>
@@ -366,9 +379,12 @@ onBeforeUnmount(() => {
 .intelligence-route { grid-template-columns: minmax(max-content, 1fr) 28px minmax(max-content, 1fr); align-items: stretch; gap: 0; text-align: center; }
 .intelligence-model-arrow { display: flex; align-items: center; justify-content: center; width: 28px; min-height: 30px; }
 .intelligence-state { min-width: 70px; padding: 5px 10px; border-radius: 7px; font-size: 17px; font-weight: 700; line-height: 22px; text-align: center; white-space: nowrap; }
-.intelligence-tip-data, .intelligence-policy-data { min-height: 100px; }
+.intelligence-policy-data { min-height: 100px; }
+/* Diagnostics follow the width set by the model, metrics and actions. */
+.intelligence-diagnostic { contain: inline-size; overflow-wrap: anywhere; }
 .intelligence-confidence { min-width: 64px; line-height: 20px; }
 .intelligence-policy + .intelligence-policy { padding-top: 12px; }
+.intelligence-policy-data-running { min-height: 72px; }
 @media (max-width: 639px) {
   .intelligence-tip { width: min(320px, calc(100vw - 24px)); }
   .intelligence-tip-content { width: 100%; min-width: 0; overflow-wrap: anywhere; }

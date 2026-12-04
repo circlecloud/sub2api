@@ -1517,13 +1517,13 @@ describe('linked result detection actions and model relationship', () => {
     expect(testIntelligence).not.toHaveBeenCalled()
   })
 
-  it.each((['overview', 'history'] as const).flatMap(tab => ['member-period', 'source-period', 'conflict', 'wrong-route', 'missing-current-ref'].flatMap(invalid => [false, true].map(ownBlocked => ({ tab, invalid, ownBlocked })))))('keeps native member policy in $tab for $invalid, own=$ownBlocked', async ({ tab, invalid, ownBlocked }) => {
+  it.each((['overview', 'history'] as const).flatMap(tab => ['member-period', 'source-period', 'conflict', 'wrong-route', 'missing-current-ref'].flatMap(changed => [false, true].map(ownBlocked => ({ tab, changed, ownBlocked })))))('keeps the current member restriction in $tab when $changed changes, own=$ownBlocked', async ({ tab, changed, ownBlocked }) => {
     const { value, native, primary, origin, shared } = restrictionAccount(ownBlocked)
-    if (invalid === 'member-period') shared.period.config_valid = false
-    if (invalid === 'source-period') origin.linked_sources![0]!.period!.config_valid = false
-    if (invalid === 'conflict') primary.linked_sources!.push({ ...shared, group_id: 'conflicting-group' })
-    if (invalid === 'wrong-route') shared.upstream_model = 'other-source-route'
-    if (invalid === 'missing-current-ref') {
+    if (changed === 'member-period') shared.period.config_valid = false
+    if (changed === 'source-period') origin.linked_sources![0]!.period!.config_valid = false
+    if (changed === 'conflict') primary.linked_sources!.push({ ...shared, group_id: 'conflicting-group' })
+    if (changed === 'wrong-route') shared.upstream_model = 'other-source-route'
+    if (changed === 'missing-current-ref') {
       primary.linked_sources = []
       value.intelligence_status!.models.push({ ...primary, model: 'other-member-route', linked_sources: [shared] })
     }
@@ -1532,9 +1532,11 @@ describe('linked result detection actions and model relationship', () => {
     const wrapper = render(value)
     await flushPromises()
     if (tab === 'history') { await wrapper.setProps({ selectedRound: native }); await flushPromises() }
-    expect(wrapper.find('[data-testid="intelligence-active-restriction"]').exists()).toBe(ownBlocked)
+    const sharedBlocked = changed === 'member-period' || changed === 'source-period'
+    const until = sharedBlocked ? shared.cooldown_until : ownBlocked ? primary.cooldown_until : undefined
+    expect(wrapper.find('[data-testid="intelligence-active-restriction"]').exists()).toBe(!!until)
     const restriction = wrapper.get('[data-testid="intelligence-restriction"]').text()
-    if (ownBlocked) expect(restriction).toContain(new Date(primary.cooldown_until!).toLocaleString('en'))
+    if (until) expect(restriction).toContain(new Date(until).toLocaleString('en'))
     else expect(restriction).toBe(en.accounts.intelligence.notDegradedRestricted)
     expect(value).toEqual(before)
   })
@@ -1586,19 +1588,43 @@ describe('linked result detection actions and model relationship', () => {
     expect(wrapper.get('[data-testid="intelligence-restriction"]').text()).toContain(new Date(shared.cooldown_until).toLocaleString('en'))
   })
 
-  it('keeps current restrictions independent of a historical published mismatch', async () => {
+  it('keeps source history and current restrictions separate after restoring inheritance', async () => {
     const { value, native, origin } = restrictionAccount(false, false)
-    const older: LMDetectorResult = { ...native, round_id: 'old-blocked-round', checked_at: '2025-01-01T00:00:00Z', comparison: { status: 'mismatch' }, policy: { applied: true, reason: 'applied' } }
+    value.intelligence_status!.global_enabled = true
+    const older: LMDetectorResult = { ...native, round_id: 'old-blocked-round', checked_at: '2025-01-01T00:00:00Z', evidence_key: 'old-evidence', comparison: { status: 'mismatch' }, policy: { applied: true, reason: 'applied' } }
+    origin.evidence_key = older.evidence_key
     origin.history = [older, native]
-    const before = structuredClone(value)
     vi.mocked(getById).mockResolvedValue(value)
     const wrapper = render(value)
-    await wrapper.setProps({ selectedRound: older }); await flushPromises()
+    await flushPromises()
+    expect(wrapper.getComponent(IntelligenceResultView).props('result')).toEqual(native)
+
+    const inherited = structuredClone(value)
+    Object.assign(inherited.intelligence_status!, { enabled: true, mode: 'inherit' })
+    for (const model of inherited.intelligence_status!.models) {
+      Object.assign(model, { mode: 'observe', paused_reason: 'no_history', latest_attempt: undefined })
+      for (const source of model.linked_sources!) {
+        Object.assign(source, { paused_reason: 'no_history', latest_attempt: undefined })
+        source.period!.config_valid = false
+      }
+    }
+    inherited.intelligence_status!.models[1]!.evidence_key = 'current-evidence'
+    const before = structuredClone(inherited)
+    vi.mocked(getById).mockResolvedValue(inherited)
+    await wrapper.setProps({ account: inherited }); await flushPromises()
+    expect(wrapper.getComponent(IntelligenceResultView).props('result')).toEqual(native)
+    expect(wrapper.find('[data-testid="intelligence-current-result"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="intelligence-active-restriction"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="intelligence-tab-history"]').trigger('click')
+    const history = wrapper.findAll('[data-testid="intelligence-history-item"]')
+    expect(history).toHaveLength(3)
+    await history.at(-1)!.trigger('click')
     expect(wrapper.get('[data-testid="lm-detector-conclusion"]').text()).toBe('Mismatch')
-    expect(wrapper.getComponent(IntelligenceResultView).props('result')).toMatchObject({ request_model: 'source-A', upstream_model: 'source-route', policy: { applied: true } })
+    expect(wrapper.getComponent(IntelligenceResultView).props('result')).toEqual(older)
     expect(wrapper.find('[data-testid="intelligence-active-restriction"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="intelligence-restriction"]').text()).toBe(en.accounts.intelligence.notDegradedRestricted)
-    expect(value).toEqual(before)
+    expect(inherited).toEqual(before)
   })
 
   it.each(['overview', 'history'] as const)('keeps the member unrestricted in %s when only the source native model is blocked', async tab => {

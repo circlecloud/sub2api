@@ -110,8 +110,9 @@ describe('shared intelligence tip', () => {
     const rows = [...panel().querySelectorAll('[data-testid="intelligence-current-state"]')]
     expect(rows).toHaveLength(1)
     expect(rows[0]!.querySelector('[data-testid="intelligence-policy-state"]')!.textContent).toBe('阻断')
-    expect(rows[0]!.querySelector('[data-field="models"]')!.textContent).toBe('source')
-    expect(rows[0]!.querySelector('[data-field="models"]')!.classList).toContain('bg-emerald-100')
+    const header = rows[0]!.querySelector('[data-field="models"]')!
+    expect(Array.from(header.children, child => child.textContent)).toEqual(['alias', '', 'source'])
+    expect(header.children[0]!.classList).toContain('bg-emerald-100')
     expect(panel().querySelector('[data-testid="intelligence-scheduling-state"]')).toBeNull()
   })
 
@@ -492,7 +493,9 @@ describe('shared intelligence tip', () => {
       expect(header.classList).not.toContain('grid')
       expect(header.querySelector('.rounded-l, .rounded-r')).toBeNull()
     }
-    if (source === 'history' || source === 'compact') expect(panel().querySelector('[data-field="tooltipCheckedAt"]')!.classList).toContain('whitespace-nowrap')
+    if (source === 'history' || source === 'compact') {
+      for (const name of names) expect(name.classList).toContain('whitespace-nowrap')
+    }
     if (source === 'running') {
       expect(panel().querySelector<HTMLButtonElement>('[data-testid="intelligence-view-details"]')!.disabled).toBe(true)
       await click('intelligence-view-details')
@@ -2303,12 +2306,54 @@ describe('linked sampling history', () => {
     await reference.trigger('click')
     expect(reference.attributes('aria-expanded')).toBe('true')
     expect(panel().querySelectorAll('[data-testid="intelligence-current-state"]')).toHaveLength(1)
-    expect(panel().querySelector('[data-field="models"]')!.textContent).toBe('Adetected')
+    expect(panel().querySelector('[data-field="models"]')!.textContent).toBe('Bdetected')
     expect(panel().querySelector('[data-testid="intelligence-policy-state"]')!.textContent).toBe('阻断')
     expect(wrapper.getComponent(IntelligenceTip).props('tip').target.value).toMatchObject({ request: 'B', upstreamModel: 'upstream-B' })
   })
 
-  it.each(['multiple-members', 'same-group-conflict', 'missing-source', 'wrong-upstream', 'invalid-period', 'invalid-source-period', 'source-multiple-groups'] as const)('retains own history and existing references for %s', async invalid => {
+  it.each(['account', 'global'] as const)('keeps the source chain after restoring %s detection before a new round', async disabledBy => {
+    const disabled = fixture()
+    const accountDisabled = disabledBy === 'account'
+    Object.assign(disabled, { enabled: false, global_enabled: accountDisabled, mode: accountDisabled ? 'disabled' : 'inherit', history_available: true, runtime_available: true })
+    const origin = disabled.models[0]!
+    const archived = { ...origin.history.at(-1)!, evidence_key: 'old-evidence', policy: { applied: true, reason: 'applied' } }
+    const period: NonNullable<IntelligenceLinkedSource['period']> = { group_id: 'group-A', task_id: 'archived-period', source: 'manual', trigger_request_model: 'B', request_model: 'A', upstream_model: 'upstream-A', status: 'running', started_at: '', next_allowed_at: '', config_valid: true }
+    const paused = accountDisabled ? 'account_disabled' : 'disabled'
+    for (const target of disabled.models) {
+      Object.assign(target, { blocked: false, scheduling_state: 'normal', paused_reason: paused })
+      Object.assign(target.linked_sources![0]!, { blocked: false, scheduling_state: 'normal', paused_reason: paused, latest: undefined, latest_attempt: archived, period: { ...period } })
+    }
+    Object.assign(origin, { history: [archived], evidence_key: archived.evidence_key, latest: undefined, latest_attempt: archived })
+    const wrapper = render(disabled, accountDisabled ? 16108 : 16109)
+    expect(wrapper.findAll('[data-testid="intelligence-linked-chain"]')).toHaveLength(4)
+
+    const inherited = structuredClone(disabled)
+    Object.assign(inherited, { enabled: true, global_enabled: true, mode: 'inherit' })
+    Object.assign(inherited.models[0]!, { evidence_key: 'current-evidence', latest_attempt: undefined })
+    for (const target of inherited.models) {
+      target.paused_reason = 'no_history'
+      const source = target.linked_sources![0]!
+      source.paused_reason = 'no_history'
+      source.latest_attempt = undefined
+      source.period!.config_valid = false
+    }
+    await wrapper.setProps({ status: inherited })
+
+    expect(wrapper.findAll('[data-testid="intelligence-linked-group"]')).toHaveLength(1)
+    for (const request of ['A', 'B', 'C', 'D']) {
+      expect(row(wrapper, request).get('[data-testid="intelligence-linked-chain"]').attributes('aria-label')).toBe('查看来源 A')
+      expect(history(wrapper, request)).toHaveLength(1)
+    }
+    expect(wrapper.find('[data-testid="intelligence-current-result"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="intelligence-running"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="intelligence-linked-source"]').exists()).toBe(false)
+    await history(wrapper, 'B')[0]!.trigger('click')
+    await click('intelligence-view-details')
+    expect(wrapper.emitted('open-test')![0]).toEqual(['A', archived, 'upstream-A'])
+    expect(observeIntelligence).not.toHaveBeenCalled()
+  })
+
+  it.each(['multiple-members', 'same-group-conflict', 'missing-source', 'wrong-upstream', 'source-multiple-groups'] as const)('retains own history and existing references for %s', async invalid => {
     const value = fixture()
     const member = value.models[1]!
     const own = { ...result(), round_id: 'own-B', request_model: 'B', upstream_model: 'upstream-B' }
@@ -2317,15 +2362,11 @@ describe('linked sampling history', () => {
     if (invalid === 'same-group-conflict') member.linked_sources!.push({ ...member.linked_sources![0]!, request_model: 'X', upstream_model: 'upstream-X' })
     if (invalid === 'missing-source') value.models.shift()
     if (invalid === 'wrong-upstream') member.linked_sources![0]!.upstream_model = 'missing-route'
-    if (invalid === 'invalid-period' || invalid === 'invalid-source-period') {
-      const target = invalid === 'invalid-period' ? member : value.models[0]!
-      target.linked_sources![0]!.period = { group_id: 'group-A', task_id: 'invalid-period', source: 'manual', trigger_request_model: 'B', request_model: 'A', upstream_model: 'upstream-A', status: 'failed', started_at: '2026-01-01T00:00:00Z', next_allowed_at: '', config_valid: false }
-    }
     if (invalid === 'source-multiple-groups') member.linked_sources![0]!.group_id = 'another-group'
     member.blocked = false
     member.scheduling_state = 'unknown'
     member.linked_sources!.forEach(source => { source.blocked = false; source.scheduling_state = 'unknown' })
-    const wrapper = render(value, 16110 + ['multiple-members', 'same-group-conflict', 'missing-source', 'wrong-upstream', 'invalid-period', 'invalid-source-period', 'source-multiple-groups'].indexOf(invalid))
+    const wrapper = render(value, 16110 + ['multiple-members', 'same-group-conflict', 'missing-source', 'wrong-upstream', 'source-multiple-groups'].indexOf(invalid))
     expect(row(wrapper, 'B').find('[data-testid="intelligence-linked-chain"]').exists()).toBe(false)
     expect(history(wrapper, 'B').map(item => item.text())).toEqual(['✓'])
     expect(history(wrapper, 'B')[0]!.attributes('aria-label')).toMatch(/^B:/)
@@ -2398,7 +2439,7 @@ describe('linked sampling history', () => {
     await flushPromises()
     const selected = wrapper.getComponent(IntelligenceTip).props('tip').target.value
     expect(selected).toMatchObject({ request: 'B', upstreamModel: 'upstream-B', source: 'history', round: value.models[0]!.history[0] })
-    expect(panel().querySelector('[data-field="models"]')!.textContent).toContain('A')
+    expect(panel().querySelector('[data-field="models"]')!.children[0]!.textContent).toBe('B')
     await click('intelligence-view-details')
     expect(wrapper.emitted('open-test')![0]).toEqual(['A', value.models[0]!.history[0], 'upstream-A'])
   })

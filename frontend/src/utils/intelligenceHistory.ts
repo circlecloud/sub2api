@@ -17,12 +17,12 @@ export function intelligenceLinkedSources(model?: IntelligenceModelStatus): Inte
   return (model?.linked_sources ?? []).filter(source => !!source.group_id && !!source.request_model)
 }
 
-export function intelligenceLinkedResult(source: IntelligenceLinkedSource | undefined, field: 'latest' | 'latest_attempt' = 'latest_attempt', status?: IntelligenceStatus, context?: IntelligenceHistoryContext) {
+export function intelligenceLinkedResult(source: IntelligenceLinkedSource | undefined, field: 'latest' | 'latest_attempt' = 'latest_attempt', status?: IntelligenceStatus) {
   let result = source?.[field]
   if (!source) return undefined
   if (source.period?.config_valid === false) {
     if (field !== 'latest' || !status) return undefined
-    const all = context?.visible || intelligenceRuntimeModels(status).filter(isVisibleIntelligenceModel)
+    const all = intelligenceRuntimeModels(status).filter(isVisibleIntelligenceModel)
     const targets = intelligenceCurrentModels(all.filter(model => (model.request_model || model.model) === source.request_model && model.model === source.upstream_model && !model.require_compact))
     const current = targets.length === 1 && targets[0]!.paused_reason !== 'configuration_changed' ? targets[0] : undefined
     const sources = all.flatMap(intelligenceLinkedSources)
@@ -34,7 +34,7 @@ export function intelligenceLinkedResult(source: IntelligenceLinkedSource | unde
   if (!result || !findIntelligenceEngine(result.engine)?.accepts(result)) return undefined
   if (status && result.engine !== status.engine) return undefined
   if (status && result.evidence_key) {
-    const models = intelligenceCurrentModels((context?.models || intelligenceRuntimeModels(status)).filter(model => (model.request_model || model.model) === source.request_model && model.model === source.upstream_model && !model.require_compact))
+    const models = intelligenceCurrentModels(intelligenceRuntimeModels(status).filter(model => (model.request_model || model.model) === source.request_model && model.model === source.upstream_model && !model.require_compact))
     if (models.length !== 1 || result.evidence_key !== models[0]!.evidence_key) return undefined
   }
   if (field === 'latest' && !publishedPolicy(result)) return undefined
@@ -61,8 +61,7 @@ type IntelligenceModelHistoryView = { entries: IntelligenceHistoryEntries; sourc
 
 /** One synchronous projection shares reads without retaining status between updates. */
 export function intelligenceHistoryContext(status?: IntelligenceStatus) {
-  const models = intelligenceRuntimeModels(status)
-  const visible = models.filter(isVisibleIntelligenceModel)
+  const visible = intelligenceRuntimeModels(status).filter(isVisibleIntelligenceModel)
   const grouped = new Map<string, IntelligenceModelStatus[]>()
   for (const model of visible) {
     const request = model.request_model || model.model
@@ -70,7 +69,7 @@ export function intelligenceHistoryContext(status?: IntelligenceStatus) {
     group.push(model); grouped.set(request, group)
   }
   const groups = new Map([...grouped].map(([request, group]) => [request, intelligenceCurrentModels(group)]))
-  return { models, visible, groups, sources: [...groups.values()].flatMap(group => group.flatMap(intelligenceLinkedSources)),
+  return { visible, groups, sources: [...groups.values()].flatMap(group => group.flatMap(intelligenceLinkedSources)),
     sharedSources: new Map<string, { source: IntelligenceLinkedSource; model: IntelligenceModelStatus } | undefined>(),
     historyViews: new Map<string, IntelligenceModelHistoryView>() }
 }
@@ -112,7 +111,7 @@ export function intelligenceSharedHistorySource(status: IntelligenceStatus | und
   const { groups, sources: all } = reads
   const sources = (models: IntelligenceModelStatus[]) => models.flatMap(intelligenceLinkedSources).filter(source => source.is_member)
   const key = (source: IntelligenceLinkedSource) => JSON.stringify([source.group_id, source.request_model, source.upstream_model])
-  const unique = (values: IntelligenceLinkedSource[]) => values.length > 0 && new Set(values.map(key)).size === 1 && values.every(source => !!source.upstream_model && (source.period?.config_valid !== false || !!intelligenceLinkedResult(source, 'latest', status, reads)))
+  const unique = (values: IntelligenceLinkedSource[]) => values.length > 0 && new Set(values.map(key)).size === 1 && values.every(source => !!source.upstream_model)
   const own = groups.get(request)
   const ownMembers = own ? sources(own) : []
   const members = ownMembers.length ? ownMembers : all.filter(source => source.is_member && source.request_model === request && own?.some(model => model.model === source.upstream_model))

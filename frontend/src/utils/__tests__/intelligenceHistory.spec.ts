@@ -157,7 +157,25 @@ describe('shared manual history views', () => {
     }
   })
 
-  it.each(['missing', 'unsupported', 'compact', 'changed-route', 'duplicate-route', 'group-conflict', 'source-conflict', 'invalid-period'])('does not borrow an ambiguous or unavailable source: %s', reason => {
+  it('shares archived source rounds when current evidence has no latest result', () => {
+    const { value, origin, source, attempt } = fixture()
+    const archived = { ...attempt, policy: { applied: true, reason: 'applied' } }
+    source.period = { group_id: 'group', task_id: 'old-task', request_model: 'A', upstream_model: 'upstream-A', trigger_request_model: 'B', source: 'manual', status: 'completed', started_at: '', next_allowed_at: '', config_valid: false }
+    source.latest_attempt = undefined
+    origin.history = [archived]
+    origin.evidence_key = 'current-evidence'
+    origin.latest_attempt = undefined
+    for (const request of ['A', 'B']) {
+      expect(intelligenceSharedHistorySource(value, request)?.model).toBe(origin)
+      const view = intelligenceModelHistoryView(value, request)
+      expect(view.sourceEntries.map(entry => entry.item)).toEqual([archived])
+      expect(view.available).toBe(true)
+    }
+    expect(intelligenceModelLatest(value, origin)).toBeUndefined()
+    expect(intelligenceLinkedResult(source, 'latest', value)).toBeUndefined()
+  })
+
+  it.each(['missing', 'unsupported', 'compact', 'changed-route', 'duplicate-route', 'group-conflict', 'source-conflict'])('does not borrow an ambiguous or unavailable source: %s', reason => {
     const { value, origin, member, source } = fixture()
     if (reason === 'missing') value.models = [member]
     if (reason === 'unsupported') origin.paused_reason = 'unsupported_model'
@@ -166,7 +184,6 @@ describe('shared manual history views', () => {
     if (reason === 'duplicate-route') value.models.push({ ...origin })
     if (reason === 'group-conflict') member.linked_sources!.push({ ...source, request_model: 'other-source', upstream_model: 'other-route' })
     if (reason === 'source-conflict') member.linked_sources!.push({ ...source, group_id: 'other-group' })
-    if (reason === 'invalid-period') source.period = { group_id: 'group', task_id: 'old-task', request_model: 'A', upstream_model: 'upstream-A', trigger_request_model: 'B', source: 'manual', status: 'completed', started_at: '', next_allowed_at: '', config_valid: false }
     expect(intelligenceSharedHistorySource(value, 'B')).toBeUndefined()
     expect(intelligenceModelHistoryView(value, 'B')).toMatchObject({ entries: [], available: false })
   })

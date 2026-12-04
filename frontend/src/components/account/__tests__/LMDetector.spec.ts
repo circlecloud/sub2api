@@ -448,17 +448,23 @@ describe('compact intelligence Tip', () => {
     const header = panel.querySelector('[data-field="models"]')!
     expect(summary.firstElementChild).toBe(header)
     const data = summary.querySelector('[data-testid="intelligence-round-data"]')!
-    expect(data.classList).toContain('relative')
-    expect(data.classList).toContain('pr-24')
+    expect([...data.classList]).toEqual(['relative', 'sm:pr-24'])
+    const metrics = data.firstElementChild!
+    expect([...metrics.classList]).toEqual(['grid', 'gap-[6px]'])
+    expect([...metrics.children].map(row => [row.tagName, row.getAttribute('data-field')])).toEqual([
+      ['P', 'prediction'], ['P', 'tooltipDuration'], ['P', 'tooltipSamples'], ['P', 'tooltipUsage'], ['P', 'tooltipCheckedAt'],
+    ])
     expect([...header.children].map(child => child.textContent)).toEqual(['alias', '', 'other'])
     expect(header.children[1]!.getAttribute('role')).toBe('img')
     expect(header.children[1]!.getAttribute('aria-label')).toBe('预测为')
     expect(header.children[1]!.querySelector('svg')?.getAttribute('width')).toBe('14')
     const verdict = data.querySelector('[data-testid="intelligence-round-verdict"]')!
     expect(verdict.textContent).toBe('不匹配')
+    expect(verdict.parentElement).toBe(data)
     expect([...verdict.classList]).toEqual(expect.arrayContaining(['absolute', 'right-0', 'top-0', 'bg-red-100', 'text-red-700', 'dark:text-red-400']))
     const confidence = data.querySelector('[data-testid="intelligence-tooltip-confidence"]')!
     expect(confidence.textContent).toBe('0%')
+    expect(confidence.parentElement).toBe(data)
     expect([...confidence.classList]).toEqual(expect.arrayContaining(['absolute', 'right-0', 'bottom-0', 'bg-cyan-100', 'dark:text-cyan-300']))
     expect(confidence.getAttribute('title')).toContain(zh.accounts.intelligence.lmDetector.confidenceInfo)
     expect(confidence.getAttribute('aria-label')).toBe(confidence.getAttribute('title'))
@@ -475,8 +481,7 @@ describe('compact intelligence Tip', () => {
     expect(header.querySelector('.truncate')).toBeNull()
     expect(panel.querySelector('[data-field="tooltipDuration"]')?.textContent).toContain('1.2s')
     expect(panel.querySelector('[data-field="tooltipSamples"]')?.textContent).toContain('3')
-    expect(panel.querySelector('[data-field="tooltipUsage"]')?.textContent).toContain('↑4 ↓5 $0')
-    expect(panel.querySelector('[data-field="tooltipCheckedAt"]')).not.toBeNull()
+    expect(metrics.querySelector('[data-field="tooltipUsage"]')?.textContent).toContain('↑4 ↓5 $0')
     expect(panel.querySelector('[data-field="responseModel"], [data-field="expectedModel"], [data-field="upstreamModel"]')).toBeNull()
     expect(panel.querySelector('[data-field="prediction"]')?.textContent).toContain('other')
     expect(panel.querySelector('[data-testid="intelligence-metrics"], [data-testid="intelligence-comparison"], table, dl')).toBeNull()
