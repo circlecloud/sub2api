@@ -37,7 +37,7 @@ func TestScopedAdminAccountListScopesCountAndPageInSQL(t *testing.T) {
 		where, _, _ = strings.Cut(where, " LIMIT ")
 		for _, condition := range []string{
 			`"platform"`, `"type"`, `"status"`, `"name"`, `"account_groups"`, " OR ",
-			`"deleted_at" IS NULL`, `COALESCE("accounts"."credentials" ->> '_siwc_creation_draft', '') = ''`,
+			`"deleted_at" IS NULL`,
 		} {
 			if !strings.Contains(where, condition) {
 				return fmt.Errorf("查询缺少账号过滤条件 %s: %s", condition, actual)
@@ -56,7 +56,12 @@ func TestScopedAdminAccountListScopesCountAndPageInSQL(t *testing.T) {
 		if !strings.Contains(clauses, " LIMIT ") || !strings.Contains(clauses, " OFFSET ") {
 			return fmt.Errorf("列表未应用分页: %s", actual)
 		}
-		// WHERE 可读取 SIWC 草稿标记，列表投影只允许读取 model_mapping 子字段。
+		for _, field := range []string{`"parent_account_id"`, `"upstream_protocol"`, `"quota_dimension"`} {
+			if !strings.Contains(projection, field) {
+				return fmt.Errorf("列表投影缺少影子账号关系字段 %s: %s", field, actual)
+			}
+		}
+		// 列表投影只允许从 credentials 读取 model_mapping。
 		fields := strings.TrimPrefix(strings.TrimPrefix(projection, "SELECT "), "DISTINCT ")
 		for _, field := range strings.Split(fields, ",") {
 			if strings.TrimSpace(field) != modelMapping && sensitiveProjection.MatchString(field) {

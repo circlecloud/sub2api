@@ -32,8 +32,14 @@ var (
 func newSIWCSQLiteTestClient(t *testing.T) *dbent.Client {
 	t.Helper()
 	// SQLite executes the row filters against real in-memory rows. These shims
-	// implement BTRIM and TRANSLATE, not PostgreSQL locking or JSONB.
+	// implement PostgreSQL scalar functions used by the account queries.
 	siwcSQLiteFunctionsOnce.Do(func() {
+		siwcSQLiteFunctionsErr = sqlite.RegisterScalarFunction("now", 0, func(_ *sqlite.FunctionContext, _ []driver.Value) (driver.Value, error) {
+			return time.Now().UTC().Format(time.DateTime), nil
+		})
+		if siwcSQLiteFunctionsErr != nil {
+			return
+		}
 		siwcSQLiteFunctionsErr = sqlite.RegisterDeterministicScalarFunction("btrim", 2, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
 			if args[0] == nil || args[1] == nil {
 				return nil, nil
@@ -132,9 +138,13 @@ func siwcTestAccountRows(t *testing.T, id int64, credentials map[string]any, sch
 		AddRow(id, "siwc-account", service.PlatformOpenAI, service.AccountTypeOAuth, siwcTestJSON(t, credentials), `{}`, service.StatusActive, enabled, time.Date(2026, time.November, 28, 12, 0, 0, 0, time.UTC))
 }
 
-func expectSIWCTryLock(mock sqlmock.Sqlmock, acquired bool) {
+func expectSIWCTryLock(mock sqlmock.Sqlmock, acquired bool, clientIDs ...string) {
+	clientID := "issued-client-27"
+	if len(clientIDs) > 0 {
+		clientID = clientIDs[0]
+	}
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT pg_try_advisory_xact_lock($1)")).
-		WithArgs(openAISiwcRegistrationLockID).
+		WithArgs(openAIRegistrationLockID(clientID)).
 		WillReturnRows(sqlmock.NewRows([]string{"acquired"}).AddRow(acquired))
 }
 
@@ -149,11 +159,10 @@ func expectSIWCOwnershipCheck(mock sqlmock.Sqlmock, id int64, clientID string, o
 }
 
 func expectSIWCTargetGuard(mock sqlmock.Sqlmock, id int64, clientID string, owned bool) {
-	expectSIWCTryLock(mock, true)
+	expectSIWCTryLock(mock, true, clientID)
 	mock.ExpectQuery(`(?s)SELECT .* FROM "accounts" .*`).
 		WithArgs(id, service.PlatformOpenAI).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(id))
-	expectSIWCTryLock(mock, true)
 	expectSIWCOwnershipCheck(mock, id, clientID, owned)
 }
 
@@ -377,6 +386,34 @@ func siwcOrdinaryWrite(repo *accountRepository, operation string) error {
 	}
 }
 
+func TestAccountRepositoryRejectsUnauthorizedSIWCCreation(t *testing.T) {
+	ctx := context.Background()
+	repo := &accountRepository{}
+	for _, scenario := range []struct {
+		name        string
+		accountType string
+		credentials map[string]any
+	}{
+		{name: "pending authorization", accountType: service.AccountTypeOAuth, credentials: map[string]any{"oauth_flow": "siwc"}},
+		{name: "unexpected type", accountType: service.AccountTypeAPIKey, credentials: map[string]any{"oauth_flow": " SiWC "}},
+		{name: "forged verification", accountType: service.AccountTypeOAuth, credentials: map[string]any{
+			"oauth_flow": "siwc", "siwc_authorization_status": "authorized", "client_id": "fixture-issued-client",
+			"ext_agent_host_id": "fixture-host", "verified_issuer": openai.SIWCIssuer, "verified_subject": "fixture-subject",
+			"scope": openai.SIWCScopes, "access_token": "fixture-access", "refresh_token": "fixture-refresh",
+		}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			account := &service.Account{Platform: service.PlatformOpenAI, Type: scenario.accountType, Credentials: scenario.credentials}
+			original := siwcTestJSON(t, account.Credentials)
+			require.ErrorIs(t, repo.Create(ctx, account), service.ErrOpenAISiwcCreationAuthorizationRequired)
+			require.ErrorIs(t, repo.CreateWithAccountGroups(ctx, account, nil), service.ErrOpenAISiwcCreationAuthorizationRequired)
+			require.ErrorIs(t, createAccountRecord(ctx, nil, account), service.ErrOpenAISiwcCreationAuthorizationRequired)
+			require.Zero(t, account.ID)
+			require.Equal(t, original, siwcTestJSON(t, account.Credentials))
+		})
+	}
+}
+
 func TestAccountRepositorySIWCOwnershipGuardsOrdinaryWrites(t *testing.T) {
 	for _, operation := range []string{"create", "create with groups", "update", "update credentials", "bulk"} {
 		for _, busy := range []bool{false, true} {
@@ -431,20 +468,74 @@ func TestAccountRepositorySIWCRegistrationBusyInsideLockedAccount(t *testing.T) 
 }
 
 func TestAccountRepositorySIWCRegistrationChecksAllOwnersUnderLock(t *testing.T) {
-	repo, mock, queries := newSIWCRepositoryMock(t)
-	current := map[string]any{"oauth_flow": "siwc"}
+	for _, tc := range []struct {
+		name       string
+		ownerFound bool
+	}{
+		{name: "client ID already in use", ownerFound: true},
+		{name: "first assignment rejected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, mock, queries := newSIWCRepositoryMock(t)
+			parentID := int64(19)
+			parentCredentials := map[string]any{"access_token": "opaque-parent-token"}
+			service.RecordOpenAIAuthorizedIdentity(parentCredentials, "synthetic@example.test")
+			identity, err := service.SIWCShadowParentIdentity(&service.Account{ID: parentID, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Credentials: parentCredentials})
+			require.NoError(t, err)
+			current := map[string]any{"oauth_flow": "siwc", "client_id": "", service.SIWCShadowParentIdentityCredentialKey: identity}
+			mock.ExpectBegin()
+			mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_xact_lock($1)")).
+				WithArgs(openAIRegistrationLockID("issued-client-27")).WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec("LOCK TABLE accounts IN ROW EXCLUSIVE MODE").WillReturnResult(sqlmock.NewResult(0, 0))
+			shadow := sqlmock.NewRows([]string{"id", "platform", "type", "credentials", "parent_account_id", "upstream_protocol", "quota_dimension"}).
+				AddRow(int64(27), service.PlatformOpenAI, service.AccountTypeOAuth, siwcTestJSON(t, current), parentID, service.UpstreamProtocolSIWC, service.QuotaDimensionGlobal)
+			mock.ExpectQuery(`(?s)SELECT .* FROM "accounts" .*FOR UPDATE`).WithArgs(int64(27)).WillReturnRows(shadow)
+			mock.ExpectQuery(`(?s)SELECT .* FROM "accounts" .*FOR UPDATE`).WithArgs(parentID).WillReturnRows(siwcTestAccountRows(t, parentID, parentCredentials))
+			owners := sqlmock.NewRows([]string{"id"})
+			if tc.ownerFound {
+				owners.AddRow(int64(99))
+			}
+			mock.ExpectQuery("capture:all-owner").WithArgs(service.PlatformOpenAI, int64(27), siwcWhitespaceArgument{}, "issued-client-27").
+				WillReturnRows(owners)
+			mock.ExpectRollback()
+
+			updated, err := repo.UpdateOpenAISIWCCredentialsIfUnchanged(context.Background(), 27, current, nil, map[string]any{"oauth_flow": "siwc", "client_id": "issued-client-27", service.SIWCShadowParentIdentityCredentialKey: identity})
+			require.False(t, updated)
+			if tc.ownerFound {
+				require.Equal(t, "OPENAI_SIWC_CLIENT_ID_IN_USE", infraerrors.Reason(err))
+			} else {
+				require.EqualError(t, err, "SIWC account registration cannot be replaced")
+			}
+			require.Len(t, queries["capture:all-owner"], 1)
+			assertSIWCOwnershipQuery(t, queries["capture:all-owner"][0], false)
+		})
+	}
+}
+
+func TestAccountRepositorySIWCShadowRequiresVerifiedCreationPermit(t *testing.T) {
+	repo, mock, _ := newSIWCRepositoryMock(t)
+	parentID := int64(19)
+	parentCredentials := map[string]any{"access_token": "opaque-parent-token"}
+	service.RecordOpenAIAuthorizedIdentity(parentCredentials, "synthetic@example.test")
+	identity, err := service.SIWCShadowParentIdentity(&service.Account{ID: parentID, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Credentials: parentCredentials})
+	require.NoError(t, err)
+	shadow := &service.Account{Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, ParentAccountID: &parentID,
+		UpstreamProtocol: service.UpstreamProtocolSIWC, QuotaDimension: service.QuotaDimensionGlobal,
+		Credentials: map[string]any{"oauth_flow": "siwc", "client_id": "issued-client-27", service.SIWCShadowParentIdentityCredentialKey: identity},
+	}
+	ctx := context.Background()
+	require.ErrorIs(t, repo.CreateShadowWithAccountGroups(ctx, parentID+1, shadow, nil), service.ErrOpenAISiwcCreationAuthorizationRequired)
+	require.ErrorIs(t, repo.Create(ctx, shadow), service.ErrOpenAISiwcCreationAuthorizationRequired)
+	require.ErrorIs(t, repo.CreateWithAccountGroups(ctx, shadow, nil), service.ErrOpenAISiwcCreationAuthorizationRequired)
+
 	mock.ExpectBegin()
 	mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_xact_lock($1)")).
-		WithArgs(openAISiwcRegistrationLockID).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery(`(?s)SELECT .* FROM "accounts" .*FOR UPDATE`).WillReturnRows(siwcTestAccountRows(t, 27, current))
-	mock.ExpectQuery("capture:all-owner").WithArgs(service.PlatformOpenAI, int64(27), siwcWhitespaceArgument{}, "issued-client-27").
-		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(99)))
+		WithArgs(openAIRegistrationLockID("issued-client-27")).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("LOCK TABLE accounts IN ROW EXCLUSIVE MODE").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`(?s)SELECT .* FROM "accounts" .*FOR UPDATE`).WithArgs(parentID).WillReturnRows(siwcTestAccountRows(t, parentID, parentCredentials))
 	mock.ExpectRollback()
-	updated, err := repo.UpdateOpenAISIWCCredentialsIfUnchanged(context.Background(), 27, current, nil, map[string]any{"oauth_flow": "siwc", "client_id": "issued-client-27"})
-	require.False(t, updated)
-	require.Equal(t, "OPENAI_SIWC_CLIENT_ID_IN_USE", infraerrors.Reason(err))
-	require.Len(t, queries["capture:all-owner"], 1)
-	assertSIWCOwnershipQuery(t, queries["capture:all-owner"][0], false)
+	require.ErrorIs(t, repo.CreateShadowWithAccountGroups(ctx, parentID, shadow, nil), service.ErrOpenAISiwcCreationAuthorizationRequired)
+	require.Zero(t, shadow.ID)
 }
 
 func TestAccountRepositorySIWCOwnershipIncludesInactiveCodexAndWebAccounts(t *testing.T) {
@@ -476,7 +567,7 @@ func TestAccountRepositorySIWCCustomClientsRemainShareableOutsideSIWC(t *testing
 	for i, accountType := range []string{service.AccountTypeOAuth, service.AccountTypeWeb} {
 		id := int64(41 + i)
 		mock.ExpectBegin()
-		expectSIWCTryLock(mock, true)
+		expectSIWCTryLock(mock, true, "shared-fixed-client")
 		expectSIWCOwnershipCheck(mock, 0, "shared-fixed-client", false)
 		mock.ExpectQuery(`(?s)INSERT INTO "accounts" .*`).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(id))

@@ -29,6 +29,21 @@ type SIWCIdentity struct {
 	EmailVerified   bool   `json:"email_verified"`
 }
 
+// OAuthAccessIdentity contains the identity claims verified on an OpenAI access token.
+type OAuthAccessIdentity struct {
+	Email            string
+	ChatGPTAccountID string
+	ChatGPTUserID    string
+}
+
+// ErrOAuthAccessTokenKeysUnavailable indicates that the issuer's signing keys could not be loaded.
+var ErrOAuthAccessTokenKeysUnavailable = errors.New("OpenAI access token signing keys unavailable")
+
+var (
+	errOAuthAccessTokenInvalid = errors.New("OpenAI access token verification failed")
+	errSIWCSigningKeyNotFound  = errors.New("SIWC signing key not found")
+)
+
 type SIWCOAuthError struct {
 	Status int
 	Code   string
@@ -210,7 +225,7 @@ func (c *SIWCClient) signingKey(ctx context.Context, kid, proxyURL string) (*rsa
 	c.keysAt = time.Now()
 	key := keys[kid]
 	if key == nil {
-		return nil, errors.New("SIWC signing key not found")
+		return nil, errSIWCSigningKeyNotFound
 	}
 	return key, nil
 }
@@ -252,4 +267,96 @@ func (c *SIWCClient) verifyOpenAIIDToken(ctx context.Context, raw, clientID, non
 		return nil, errors.New("SIWC ID token nonce mismatch")
 	}
 	return claims, nil
+}
+
+// VerifyOAuthAccessToken verifies an OpenAI access token for the given OAuth client.
+func (c *SIWCClient) VerifyOAuthAccessToken(ctx context.Context, raw, clientID, proxyURL string) (*OAuthAccessIdentity, error) {
+	if raw == "" || len(raw) > 32768 || strings.TrimSpace(clientID) == "" {
+		return nil, errOAuthAccessTokenInvalid
+	}
+	options := []jwt.ParserOption{
+		jwt.WithValidMethods([]string{"RS256"}), jwt.WithStrictDecoding(),
+		jwt.WithIssuer(SIWCIssuer), jwt.WithAudience(SIWCResource),
+		jwt.WithExpirationRequired(), jwt.WithIssuedAt(),
+	}
+	validator := jwt.NewValidator(options...)
+	claims := jwt.MapClaims{}
+	var identity *OAuthAccessIdentity
+	token, err := jwt.ParseWithClaims(raw, claims, func(t *jwt.Token) (any, error) {
+		kid, _ := t.Header["kid"].(string)
+		subject, _ := claims.GetSubject()
+		issuedAt, _ := claims.GetIssuedAt()
+		// Check claims before requesting keys. The parser rechecks validity after verifying the signature.
+		if kid == "" || len(kid) > 256 || strings.TrimSpace(subject) == "" || issuedAt == nil || validator.Validate(claims) != nil {
+			return nil, errOAuthAccessTokenInvalid
+		}
+		identity = oauthAccessIdentity(claims, clientID)
+		if identity == nil {
+			return nil, errOAuthAccessTokenInvalid
+		}
+		key, err := c.signingKey(ctx, kid, proxyURL)
+		if err != nil && !errors.Is(err, errSIWCSigningKeyNotFound) {
+			return nil, ErrOAuthAccessTokenKeysUnavailable
+		}
+		return key, err
+	}, options...)
+	if errors.Is(err, ErrOAuthAccessTokenKeysUnavailable) {
+		return nil, ErrOAuthAccessTokenKeysUnavailable
+	}
+	if err != nil || !token.Valid {
+		return nil, errOAuthAccessTokenInvalid
+	}
+	return identity, nil
+}
+
+func oauthAccessIdentity(claims jwt.MapClaims, clientID string) *OAuthAccessIdentity {
+	client, hasClient := claims["client_id"]
+	azp, hasAZP := claims["azp"]
+	if (!hasClient && !hasAZP) || (hasClient && client != clientID) || (hasAZP && azp != clientID) {
+		return nil
+	}
+	profile, profileOK := optionalOAuthAccessClaim[map[string]any](claims, "https://api.openai.com/profile")
+	auth, authOK := optionalOAuthAccessClaim[map[string]any](claims, "https://api.openai.com/auth")
+	accountID, accountOK := optionalOAuthAccessClaim[string](auth, "chatgpt_account_id")
+	userID, userOK := optionalOAuthAccessClaim[string](auth, "chatgpt_user_id")
+	if !profileOK || !authOK || !accountOK || !userOK {
+		return nil
+	}
+
+	var email string
+	var verified, unverified bool
+	for _, source := range [...]map[string]any{claims, profile} {
+		address, emailOK := optionalOAuthAccessClaim[string](source, "email")
+		if !emailOK {
+			return nil
+		}
+		address = strings.ToLower(strings.TrimSpace(address))
+		if address == "" {
+			continue
+		}
+		if email != "" && email != address {
+			return nil
+		}
+		email = address
+		switch source["email_verified"] {
+		case true:
+			verified = true
+		case false:
+			unverified = true
+		default:
+			if _, present := source["email_verified"]; present {
+				return nil
+			}
+		}
+	}
+	if !verified || unverified {
+		return nil
+	}
+	return &OAuthAccessIdentity{Email: email, ChatGPTAccountID: accountID, ChatGPTUserID: userID}
+}
+
+func optionalOAuthAccessClaim[T any](claims map[string]any, name string) (T, bool) {
+	raw, present := claims[name]
+	value, typed := raw.(T)
+	return value, !present || typed
 }

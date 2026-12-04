@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
@@ -18,7 +19,11 @@ func TestSIWCInventorySourceReaderHonorsGroupMembershipAndDeletion(t *testing.T)
 	require.NoError(t, err)
 	groupB, err := client.Group.Create().SetName("ordinary group").Save(ctx)
 	require.NoError(t, err)
-	account, err := client.Account.Create().SetName("paused SIWC source").SetPlatform(service.PlatformOpenAI).SetType(service.AccountTypeOAuth).SetStatus(service.StatusDisabled).SetSchedulable(false).SetCredentials(map[string]any{"oauth_flow": "siwc"}).SetExtra(map[string]any{}).Save(ctx)
+	parent, err := client.Account.Create().SetName("OAuth parent").SetPlatform(service.PlatformOpenAI).SetType(service.AccountTypeOAuth).Save(ctx)
+	require.NoError(t, err)
+	account, err := client.Account.Create().SetName("paused SIWC source").SetPlatform(service.PlatformOpenAI).SetType(service.AccountTypeOAuth).
+		SetStatus(service.StatusDisabled).SetSchedulable(false).SetParentAccountID(parent.ID).SetUpstreamProtocol(dbaccount.UpstreamProtocolSiwc).
+		SetCredentials(map[string]any{"oauth_flow": " \u2002SiWC\t"}).SetExtra(map[string]any{}).Save(ctx)
 	require.NoError(t, err)
 	_, err = client.AccountGroup.Create().SetAccountID(account.ID).SetGroupID(groupA.ID).Save(ctx)
 	require.NoError(t, err)
@@ -30,7 +35,16 @@ func TestSIWCInventorySourceReaderHonorsGroupMembershipAndDeletion(t *testing.T)
 		require.NoError(t, err)
 		require.Equal(t, tc.want, found)
 	}
+	shadows, err := repo.ListSIWCShadowsByParents(ctx, []int64{parent.ID, parent.ID, 0})
+	require.NoError(t, err)
+	require.Len(t, shadows, 1)
+	require.Equal(t, account.ID, shadows[0].ID)
+	require.True(t, shadows[0].IsSIWCShadow())
+
 	require.NoError(t, client.Account.UpdateOneID(account.ID).SetDeletedAt(time.Now()).Exec(ctx))
+	shadows, err = repo.ListSIWCShadowsByParents(ctx, []int64{parent.ID})
+	require.NoError(t, err)
+	require.Empty(t, shadows)
 	found, err := repo.HasOpenAISiwcModelInventorySource(ctx, &groupA.ID)
 	require.NoError(t, err)
 	require.False(t, found)

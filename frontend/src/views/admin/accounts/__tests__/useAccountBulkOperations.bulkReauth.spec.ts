@@ -125,7 +125,7 @@ describe('useAccountBulkOperations shadow creation', () => {
     getByIdMock.mockReset()
   })
 
-  it.each(['spark', 'excel'] as const)('keeps the SIWC flow marker in selection snapshots and skips %s shadows', async kind => {
+  it.each(['spark', 'excel'] as const)('rejects %s shadow creation for a malformed SIWC account', async kind => {
     const harness = mountHarness([makeAccount({ type: 'oauth', parent_account_id: null, credentials: { oauth_flow: 'siwc' } })])
     expect(harness.bulk.openShadowCreationSelected(kind)).toBe(true)
     await harness.bulk.confirmShadowCreation()
@@ -1921,7 +1921,7 @@ describe('useAccountBulkOperations bulk reauth', () => {
   })
 
   it.each(['authorized', 'scope_insufficient'])('binds SIWC batch reauthorization to its account and reports %s accurately', async status => {
-    const account = makeAccount({ type: 'oauth', credentials: { oauth_flow: 'siwc', email: 'login@example.com', client_id: 'own-registration' } })
+    const account = makeAccount({ type: 'oauth', parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', credentials: { oauth_flow: 'siwc', email: 'login@example.com', client_id: 'own-registration' } })
     const result = { ...account, credentials: { ...account.credentials, siwc_authorization_status: status }, openai_siwc_eligibility: { version: 1, eligible: status === 'authorized' } }
     runOpenAILoginFlowStreamMock.mockResolvedValue({ account: result })
     const harness = mountHarness([account])
@@ -1933,6 +1933,32 @@ describe('useAccountBulkOperations bulk reauth', () => {
     expect(runOpenAILoginFlowStreamMock.mock.calls[0][0].payload).not.toHaveProperty('client_id')
     expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: status === 'authorized' ? 1 : 0, failed: status === 'authorized' ? 0 : 1 })
     expect(harness.updated).toContainEqual(result)
+    harness.wrapper.unmount()
+  })
+
+  it.each(['selected', 'filtered'])('uses the selected child for SIWC reauthorization in the %s scope', async scope => {
+    const parent = makeAccount({ id: 17, type: 'oauth', siwc_shadow_id: 1, credentials: { email: 'parent@example.com' } })
+    const child = makeAccount({ type: 'oauth', parent_account_id: parent.id, upstream_protocol: 'siwc', quota_dimension: 'global', credentials: { oauth_flow: 'siwc', email: 'child@example.com' } })
+    const restricted = makeAccount({ ...child, id: 2, siwc_authorization_manageable: false })
+    const rows = [parent, child, restricted]
+    const authorized = { ...child, credentials: { ...child.credentials, siwc_authorization_status: 'authorized' }, openai_siwc_eligibility: { version: 1, eligible: true } }
+    const harness = mountHarness(scope === 'selected' ? rows : [], rows.map(row => row.id))
+    runOpenAILoginFlowStreamMock.mockResolvedValueOnce({ account: parent }).mockResolvedValueOnce({ account: authorized })
+    if (scope === 'selected') harness.bulk.openBulkReauthSelected()
+    else {
+      resolveBulkUpdateTargetsMock.mockResolvedValue({ total: rows.length, items: rows })
+      getByIdMock.mockImplementation(async id => rows.find(row => row.id === id))
+      await harness.bulk.openBulkReauthFiltered()
+    }
+    expect(harness.bulk.confirmBulkReauthOptions({ mailProviderId: 7, concurrency: 1 })).toBe(true)
+    await flushPromises()
+
+    expect(runOpenAILoginFlowStreamMock.mock.calls.map(([options]) => ({ path: options.path, payload: options.payload }))).toEqual([
+      { path: '/admin/openai/login/accounts/17/reauthorize-oauth/stream', payload: { email: 'parent@example.com', mail_provider_id: 7 } },
+      { path: '/admin/openai/login/accounts/1/reauthorize-oauth/stream', payload: { oauth_flow: 'siwc', account_id: 1, email: 'child@example.com', mail_provider_id: 7 } }
+    ])
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 2, skipped: 1, failed: 0 })
+    expect(harness.updated).toEqual([parent, authorized])
     harness.wrapper.unmount()
   })
 
@@ -2085,7 +2111,7 @@ describe('useAccountBulkOperations bulk reauth', () => {
     [{ version: 1, eligible: false, reason: 'OPENAI_SIWC_REGISTRATION_INVALID' }, 'registrationInvalid'],
     [{ version: 1, eligible: false, reason: 'OPENAI_SIWC_IDENTITY_UNVERIFIED' }, 'identityUnverified']
   ] as const)('preserves the SIWC result but reports failed batch reauthorization for eligibility %j', async (eligibility, reason) => {
-    const account = makeAccount({ type: 'oauth', credentials: { oauth_flow: 'siwc', email: 'login@example.com', client_id: 'own-registration' } })
+    const account = makeAccount({ type: 'oauth', parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', credentials: { oauth_flow: 'siwc', email: 'login@example.com', client_id: 'own-registration' } })
     const result = { ...account, credentials: { ...account.credentials, siwc_authorization_status: 'authorized' }, openai_siwc_eligibility: eligibility }
     runOpenAILoginFlowStreamMock.mockResolvedValue({ account: result })
     const harness = mountHarness([account])

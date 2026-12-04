@@ -3520,10 +3520,16 @@ func (a *Account) IsBasispointsExcelShadow() bool {
 }
 
 func (a *Account) IsSparkShadow() bool {
-	return a.IsShadow() && a.QuotaDimensionOrDefault() == QuotaDimensionSpark
+	return a.IsShadow() && a.UpstreamProtocolOrDefault() == UpstreamProtocolDefault && a.QuotaDimensionOrDefault() == QuotaDimensionSpark
 }
 
-// ResourceAccountID keeps the route identity separate from Excel's shared resources.
+// IsSIWCShadow identifies an independently authorized SIWC route with a resource parent.
+func (a *Account) IsSIWCShadow() bool {
+	return a.IsShadow() && *a.ParentAccountID > 0 && *a.ParentAccountID != a.ID &&
+		a.UpstreamProtocolOrDefault() == UpstreamProtocolSIWC && a.QuotaDimensionOrDefault() == QuotaDimensionGlobal && a.IsOpenAISiwc()
+}
+
+// ResourceAccountID returns the parent that owns resources shared by Excel and SIWC routes.
 func (a *Account) ResourceAccountID() int64 {
 	if a == nil {
 		return 0
@@ -3537,8 +3543,11 @@ func (a *Account) ResourceAccountID() int64 {
 // IsShadow 报告账号是否为影子账号（parent_account_id 非空）。
 func (a *Account) IsShadow() bool { return a != nil && a.ParentAccountID != nil }
 
-// IsCredentialShadow 语义别名，供「凭据消费者跳过影子」处使用（管理/后台 OAuth 路径）。
-func (a *Account) IsCredentialShadow() bool { return a.IsShadow() }
+// IsCredentialShadow reports Excel and Spark routes that inherit the parent's credentials.
+func (a *Account) IsCredentialShadow() bool {
+	protocol := a.UpstreamProtocolOrDefault()
+	return a.IsShadow() && (protocol == UpstreamProtocolDefault || protocol == UpstreamProtocolExcel)
+}
 
 // QuotaDimensionOrDefault 返回账号的用量维度，未设置时回退 "global"。
 func (a *Account) QuotaDimensionOrDefault() string {

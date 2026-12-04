@@ -198,11 +198,11 @@ func (Account) Fields() []ent.Field {
 			MaxLen(20),
 
 		field.Int64("parent_account_id").Optional().Nillable().
-			Comment("Parent account id for a linked spark shadow (NULL = normal)."),
+			Comment("Parent account ID for a linked Spark, Excel or SIWC shadow."),
 		field.Enum("quota_dimension").Values("global", "spark").Default("global").
 			Comment("'global' (default) or 'spark' (shadow reads codex_bengalfox)."),
-		field.Enum("upstream_protocol").Values("default", "excel").Default("default").
-			Comment("Upstream protocol adapter: 'default' (Codex/Platform) or 'excel'."),
+		field.Enum("upstream_protocol").Values("default", "excel", "siwc").Default("default").
+			Comment("Upstream protocol adapter: 'default' (Codex/Platform), 'excel' or 'siwc'."),
 	}
 }
 

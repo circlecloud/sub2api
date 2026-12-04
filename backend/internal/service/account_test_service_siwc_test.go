@@ -171,8 +171,6 @@ func newSIWCProbeTestService(t *testing.T, repo *siwcProbeTestRepo, handler http
 	return &AccountTestService{cfg: &config.Config{}, accountRepo: repo, openAITokenProvider: provider, openaiGatewayService: gateway, httpUpstream: upstream}, upstream
 }
 func siwcProbeTestAccount(id int64) *Account {
-	return &Account{ID: id, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: false, Concurrency: 1,
-		Credentials: map[string]any{"oauth_flow": "siwc", "client_id": fmt.Sprintf("fixture-siwc-client-%d", id), "ext_agent_host_id": "fixture-host", "verified_issuer": "https://auth.openai.com", "verified_subject": fmt.Sprintf("fixture-subject-%d", id), "siwc_authorization_status": "authorized", "scope": "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct", "access_token": fmt.Sprintf("fixture-siwc-token-%d", id), "refresh_token": "fixture-refresh", "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339), "token_type": "Bearer", "base_url": "https://private.invalid/backend-api/codex", "chatgpt_account_id": "private-account", "user_agent": "codex-private-client", "header_override_enabled": true, "header_overrides": map[string]any{"Cookie": "private-cookie", "Originator": "codex", "ChatGPT-Account-Id": "private-account", "Authorization": "Bearer forbidden", "X-Codex-Turn-State": "private-state"}}}
 }
 func serveSIWCProbeTestCatalog(w http.ResponseWriter, r *http.Request, models string) bool {
 	if r.Method != http.MethodGet || r.URL.Path != "/v1/models" {
@@ -184,6 +182,15 @@ func serveSIWCProbeTestCatalog(w http.ResponseWriter, r *http.Request, models st
 }
 func siwcProbeTestCatalog() string {
 	return `{"models":[{"id":"not-the-slug","slug":"siwc-text","display_name":"SIWC text","visibility":"list"},{"slug":"hidden-model","visibility":"hide"}]}`
+	account := siwcInferenceAccount(id)
+	account.Schedulable, account.Concurrency = false, 1
+	maps.Copy(account.Credentials, map[string]any{
+		"client_id": fmt.Sprintf("fixture-siwc-client-%d", id), "ext_agent_host_id": "fixture-host", "verified_subject": fmt.Sprintf("fixture-subject-%d", id),
+		"access_token": fmt.Sprintf("fixture-siwc-token-%d", id), "refresh_token": "fixture-refresh",
+		"base_url": "https://private.invalid/backend-api/codex", "chatgpt_account_id": "private-account", "user_agent": "codex-private-client", "header_override_enabled": true,
+		"header_overrides": map[string]any{"Cookie": "private-cookie", "Originator": "codex", "ChatGPT-Account-Id": "private-account", "Authorization": "Bearer forbidden", "X-Codex-Turn-State": "private-state"},
+	})
+	return account
 }
 func siwcProbeTestCompleted(text string) string {
 	raw, _ := json.Marshal(map[string]any{"type": "response.completed", "response": map[string]any{"id": "resp-siwc", "model": "siwc-text", "status": "completed", "output": []any{map[string]any{"id": "msg-siwc", "type": "message", "role": "assistant", "status": "completed", "content": []any{map[string]any{"type": "output_text", "text": text}}}}}})

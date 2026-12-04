@@ -373,6 +373,9 @@ type Account struct {
 	ParentPrivacyMode           string `json:"parent_privacy_mode,omitempty"`
 	ParentSubscriptionExpiresAt string `json:"parent_subscription_expires_at,omitempty"`
 	ParentChatGPTAccountID      string `json:"parent_chatgpt_account_id,omitempty"`
+	ParentOpenAICompactSupported *bool              `json:"parent_openai_compact_supported,omitempty"`
+	ParentOpenAICompactCheckedAt string             `json:"parent_openai_compact_checked_at,omitempty"`
+	SIWCShadowID                 *int64             `json:"siwc_shadow_id,omitempty"`
 
 	Proxy         *Proxy         `json:"proxy,omitempty"`
 	AccountGroups []AccountGroup `json:"account_groups,omitempty"`
@@ -481,6 +484,9 @@ type AccountListItem struct {
 	ParentPrivacyMode           string `json:"parent_privacy_mode,omitempty"`
 	ParentSubscriptionExpiresAt string `json:"parent_subscription_expires_at,omitempty"`
 	ParentChatGPTAccountID      string `json:"parent_chatgpt_account_id,omitempty"`
+	ParentOpenAICompactSupported *bool              `json:"parent_openai_compact_supported,omitempty"`
+	ParentOpenAICompactCheckedAt string             `json:"parent_openai_compact_checked_at,omitempty"`
+	SIWCShadowID                 *int64             `json:"siwc_shadow_id,omitempty"`
 
 	Proxy    *Proxy  `json:"proxy,omitempty"`
 	GroupIDs []int64 `json:"group_ids,omitempty"`

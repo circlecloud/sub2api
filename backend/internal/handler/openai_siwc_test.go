@@ -92,10 +92,21 @@ func (u *siwcHandlerUpstream) DoWithTLS(req *http.Request, proxy string, id int6
 	return u.Do(req, proxy, id, limit)
 }
 
+func siwcHandlerParentAccount(childID int64) service.Account {
+	credentials := map[string]any{"access_token": "parent-bearer", "refresh_token": "parent-refresh", "plan_type": "free"}
+	service.RecordOpenAIAuthorizedIdentity(credentials, "siwc-handler-parent@example.invalid")
+	return service.Account{ID: 100000 + childID, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusError, Credentials: credentials}
+}
+
 func siwcHandlerAccount(id int64, priority int) service.Account {
+	parent := siwcHandlerParentAccount(id)
+	identity, err := service.SIWCShadowParentIdentity(&parent)
+	if err != nil {
+		panic(err)
+	}
 	a := service.Account{ID: id, Name: fmt.Sprintf("siwc-%d", id), Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true, Concurrency: 2, Priority: priority, GroupIDs: []int64{1},
-		Credentials: map[string]any{"oauth_flow": "siwc", "client_id": fmt.Sprintf("offline_client_%d", id), "ext_agent_host_id": "urn:uuid:offline-host", "verified_issuer": openai.SIWCIssuer, "verified_subject": "offline-subject", "scope": openai.SIWCScopes, "siwc_authorization_status": "authorized", "access_token": "synthetic-siwc-at", "refresh_token": "synthetic-siwc-rt", "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339), "model_mapping": map[string]any{"public-model": "siwc-model"}}, Extra: map[string]any{}}
-	a.Extra[service.OpenAISiwcModelCatalogExtraKey] = service.OpenAISiwcModelCatalogSnapshot{Version: 1, CredentialEpoch: service.OpenAISiwcCredentialEpoch(&a), SyncedAt: time.Now().UTC().Format(time.RFC3339), Models: []string{"siwc-model"}}
+		ParentAccountID: &parent.ID, QuotaDimension: service.QuotaDimensionGlobal, UpstreamProtocol: service.UpstreamProtocolSIWC,
+		Credentials: map[string]any{service.SIWCShadowParentIdentityCredentialKey: identity, "oauth_flow": "siwc", "client_id": fmt.Sprintf("offline_client_%d", id), "ext_agent_host_id": "urn:uuid:offline-host", "verified_issuer": openai.SIWCIssuer, "verified_subject": "offline-subject", "scope": openai.SIWCScopes, "siwc_authorization_status": "authorized", "access_token": "synthetic-siwc-at", "refresh_token": "synthetic-siwc-rt", "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339), "model_mapping": map[string]any{"public-model": "siwc-model"}}, Extra: map[string]any{}}
 	return a
 }
 
@@ -352,6 +363,10 @@ func TestOpenAISiwcTokenCountRoutesUseLocalEstimate(t *testing.T) {
 				account := siwcHandlerAccount(2201, 1)
 				account.Credentials["model_mapping"] = map[string]any{"gpt-4o-mini": "gpt-4o-mini"}
 				account.Extra[service.OpenAISiwcModelCatalogExtraKey] = service.OpenAISiwcModelCatalogSnapshot{Version: 1, CredentialEpoch: service.OpenAISiwcCredentialEpoch(&account), SyncedAt: time.Now().UTC().Format(time.RFC3339), Models: []string{"gpt-4o-mini"}}
+				if kind != "siwc" {
+					account.ParentAccountID = nil
+					account.UpstreamProtocol = service.UpstreamProtocolDefault
+				}
 				if kind == "codex" {
 					account.Credentials = map[string]any{"access_token": "synthetic-codex-at", "refresh_token": "synthetic-codex-rt", "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339), "model_mapping": map[string]any{"gpt-4o-mini": "gpt-4o-mini"}}
 					account.Extra = nil

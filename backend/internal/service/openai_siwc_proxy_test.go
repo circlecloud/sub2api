@@ -62,6 +62,7 @@ func siwcProxyFixture(t *testing.T, mode string) (*OpenAIOAuthService, *OpenAIGa
 	base.accounts[10] = account
 	repo := &siwcModelRepo{siwcTestAccountRepo: base}
 	oauth.siwcAccountRepo, oauth.siwcRefreshAPI.accountRepo = repo, repo
+	repo.accounts[*account.ParentAccountID] = siwcInferenceParent(account.ID)
 	oauth.proxyRepo = &siwcAuthorizationProxyRepo{proxies: map[int64]*Proxy{8: account.Proxy}}
 	oauth.proxyResolver = NewProxyResolverWithAssignmentCache(members, nil, cache)
 	t.Cleanup(oauth.proxyResolver.Stop)

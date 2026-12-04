@@ -14,21 +14,34 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func siwcSchedulerFixture() service.Account {
-	account := service.Account{ID: 19, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{
-		"oauth_flow": "siwc", "client_id": "synthetic-issued-client", "ext_agent_host_id": "synthetic-host",
-		"verified_issuer": openai.SIWCIssuer, "verified_subject": "synthetic-subject", "siwc_authorization_status": "authorized",
-		"scope": openai.SIWCScopes, "access_token": "synthetic-secret-access", "refresh_token": "synthetic-secret-refresh", "id_token": "synthetic-secret-id",
-		"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339), "_token_version": int64(1),
+func siwcSchedulerParent() *service.Account {
+	parent := &service.Account{ID: 119, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Credentials: map[string]any{
+		"access_token": "synthetic-scheduler-parent-access", "plan_type": "free",
 	}}
 	account.Extra = map[string]any{service.OpenAISiwcModelCatalogExtraKey: service.OpenAISiwcModelCatalogSnapshot{Version: 1, CredentialEpoch: service.OpenAISiwcCredentialEpoch(&account), SyncedAt: time.Now().UTC().Format(time.RFC3339), Models: []string{"account-visible"}}}
+	service.RecordOpenAIAuthorizedIdentity(parent.Credentials, "parent@example.invalid")
+	return parent
+}
+
+func siwcSchedulerFixture(t *testing.T, parent *service.Account) service.Account {
+	t.Helper()
+	identity, err := service.SIWCShadowParentIdentity(parent)
+	require.NoError(t, err)
+	account := service.Account{ID: 19, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true,
+		ParentAccountID: &parent.ID, QuotaDimension: service.QuotaDimensionGlobal, UpstreamProtocol: service.UpstreamProtocolSIWC, Credentials: map[string]any{
+			service.SIWCShadowParentIdentityCredentialKey: identity,
+			"oauth_flow": "siwc", "client_id": "synthetic-issued-client", "ext_agent_host_id": "synthetic-host",
+			"verified_issuer": openai.SIWCIssuer, "verified_subject": "synthetic-subject", "siwc_authorization_status": "authorized",
+			"scope": openai.SIWCScopes, "access_token": "synthetic-secret-access", "refresh_token": "synthetic-secret-refresh", "id_token": "synthetic-secret-id",
+			"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339), "_token_version": int64(1),
+		}}
 	return account
 }
 
 func TestSIWCSchedulerOrdinaryAndCompactProjectionParity(t *testing.T) {
 	for _, state := range []string{"authorized", "revoked", "scope_insufficient", "pending", "unknown"} {
 		for _, enabled := range []bool{false, true} {
-			account := siwcSchedulerFixture()
+			account := siwcSchedulerFixture(t, siwcSchedulerParent())
 			account.Credentials["siwc_authorization_status"] = state
 			account.Schedulable = enabled
 			metadata := buildSchedulerMetadataAccount(account)
@@ -41,8 +54,9 @@ func TestSIWCSchedulerOrdinaryAndCompactProjectionParity(t *testing.T) {
 				require.Equal(t, enabled && state == "authorized", projected.IsSchedulable())
 				require.Equal(t, enabled, projected.Schedulable)
 				require.Equal(t, service.OpenAISiwcCredentialEpoch(&account), service.OpenAISiwcCredentialEpoch(projected))
+				require.Equal(t, account.ParentAccountID, projected.ParentAccountID)
 				require.False(t, projected.UsesOpenAICodexProtocol())
-				for _, key := range []string{"access_token", "refresh_token", "id_token", "client_id", "verified_issuer", "verified_subject", "scope"} {
+				for _, key := range []string{"access_token", "refresh_token", "id_token", "client_id", "ext_agent_host_id", "verified_issuer", "verified_subject", "scope", service.SIWCShadowParentIdentityCredentialKey} {
 					require.NotContains(t, projected.Credentials, key)
 				}
 				if state == "authorized" {

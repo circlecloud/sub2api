@@ -100,6 +100,10 @@ func NormalizeOpenAIOAuthFlow(flow string) (string, error) {
 // identity exclusively in the controlled SIWC authorization persistence path.
 func validateOpenAISiwcCredentialEdit(current *Account, platform, accountType string, incoming map[string]any, replace bool) error {
 	if platform != PlatformOpenAI {
+		marker, _ := incoming["oauth_flow"].(string)
+		if flow, _ := NormalizeOpenAIOAuthFlow(marker); flow == UpstreamProtocolSIWC {
+			return infraerrors.BadRequest("OPENAI_SIWC_ACCOUNT_INVALID", "SIWC requires an OpenAI OAuth account")
+		}
 		return nil
 	}
 	marker, hasMarker := incoming["oauth_flow"]
@@ -121,6 +125,9 @@ func validateOpenAISiwcCredentialEdit(current *Account, platform, accountType st
 		incoming["oauth_flow"] = flow
 	}
 	isSIWC := current.IsOpenAISiwc()
+	if _, hasBinding := incoming[SIWCShadowParentIdentityCredentialKey]; hasBinding && !isSIWC {
+		return infraerrors.BadRequest("OPENAI_SIWC_CREDENTIALS_MANAGED", "SIWC parent binding is managed by authorization")
+	}
 	if isSIWC && (accountType != AccountTypeOAuth || (hasMarker && flow != "siwc")) {
 		return infraerrors.BadRequest("OPENAI_SIWC_FLOW_IMMUTABLE", "SIWC account authorization flow is immutable")
 	}
@@ -128,10 +135,12 @@ func validateOpenAISiwcCredentialEdit(current *Account, platform, accountType st
 		if platform != PlatformOpenAI || accountType != AccountTypeOAuth {
 			return infraerrors.BadRequest("OPENAI_SIWC_ACCOUNT_INVALID", "SIWC requires an OpenAI OAuth account")
 		}
-		if current != nil && !isSIWC {
+		if current == nil {
+			return ErrOpenAISiwcCreationAuthorizationRequired
+		}
+		if !isSIWC {
 			return infraerrors.BadRequest("OPENAI_SIWC_FLOW_IMMUTABLE", "create a separate SIWC account for this authorization flow")
 		}
-		isSIWC = true
 	}
 	if !isSIWC {
 		return validateOpenAIAuthorizedIdentityEdit(current, incoming)
@@ -212,6 +221,17 @@ func (s *adminServiceImpl) GetAccountsByIDs(ctx context.Context, ids []int64) ([
 	}
 
 	return accounts, nil
+}
+
+// ListSIWCShadowsByParents supplies the account list and detail projections.
+func (s *adminServiceImpl) ListSIWCShadowsByParents(ctx context.Context, parentIDs []int64) ([]*Account, error) {
+	repo, ok := s.accountRepo.(interface {
+		ListSIWCShadowsByParents(context.Context, []int64) ([]*Account, error)
+	})
+	if !ok {
+		return nil, nil
+	}
+	return repo.ListSIWCShadowsByParents(ctx, parentIDs)
 }
 
 const maxAccountNameRunes = 100
@@ -407,7 +427,7 @@ func (s *adminServiceImpl) DuplicateAccount(ctx context.Context, id int64, actor
 	if err != nil {
 		return nil, err
 	}
-	if source.IsCredentialShadow() {
+	if hasRestrictedShadowSettings(source) {
 		return nil, infraerrors.BadRequest(
 			"ACCOUNT_DUPLICATE_SHADOW_UNSUPPORTED",
 			"linked credential shadow accounts cannot be duplicated; duplicate the parent account instead",
@@ -631,6 +651,10 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 	if err := validateOpenAISiwcCredentialEdit(nil, input.Platform, input.Type, input.Credentials, false); err != nil {
 		return nil, err
 	}
+	return buildAccountWithValidatedCredentials(input, accountExtra)
+}
+
+func buildAccountWithValidatedCredentials(input *CreateAccountInput, accountExtra map[string]any) (*Account, error) {
 	if err := ValidateAntigravityRequestMode(input.Platform, input.Type, accountExtra); err != nil {
 		return nil, err
 	}
@@ -691,10 +715,7 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 			account.Extra[UpstreamBillingGroupSyncEnabledExtraKey] = true
 		}
 	}
-	if err := EnsureOpenAISiwcCreationDraft(account, input.SIWCDraftKey); err != nil {
-		return nil, err
-	}
-	if account.IsOpenAISiwc() || (IsOpenAIWebAccount(account) && strings.TrimSpace(account.GetCredential("access_token")) == "") {
+	if IsOpenAIWebAccount(account) && strings.TrimSpace(account.GetCredential("access_token")) == "" {
 		account.Schedulable = false
 	}
 	// 预计算固定时间重置的下次重置时间
@@ -729,6 +750,14 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 	return account, nil
 }
 
+func orderedAccountGroups(groupIDs []int64) []AccountGroup {
+	groups := make([]AccountGroup, 0, len(groupIDs))
+	for i, groupID := range groupIDs {
+		groups = append(groups, AccountGroup{GroupID: groupID, Priority: i + 1})
+	}
+	return groups
+}
+
 func (s *adminServiceImpl) ensureAccountProxyPoolAssignmentBestEffort(ctx context.Context, operation string, account *Account) {
 	if s == nil || s.proxyResolver == nil || account == nil {
 		return
@@ -752,6 +781,16 @@ func (s *adminServiceImpl) ensureAccountProxyPoolAssignmentBestEffort(ctx contex
 }
 
 func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccountInput) (*Account, error) {
+	if input == nil {
+		return nil, ErrAccountNilInput
+	}
+	if err := validateOpenAISiwcCredentialEdit(nil, input.Platform, input.Type, input.Credentials, false); err != nil {
+		return nil, err
+	}
+	return s.createAccount(ctx, input)
+}
+
+func (s *adminServiceImpl) createAccount(ctx context.Context, input *CreateAccountInput) (*Account, error) {
 	if input.Type == AccountTypeFireFly {
 		if input.Platform != PlatformOpenAI {
 			return nil, infraerrors.BadRequest("FIREFLY_PLATFORM_UNSUPPORTED", "firefly accounts require openai platform")
@@ -792,7 +831,7 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	// 绑定分组
 	groupIDs := input.GroupIDs
 	// 如果没有指定分组,自动绑定对应平台的默认分组
-	if len(groupIDs) == 0 && !input.SkipDefaultGroupBind {
+	if len(groupIDs) == 0 && !input.SkipDefaultGroupBind && s.groupRepo != nil {
 		defaultGroupName := input.Platform + "-default"
 		groups, err := s.groupRepo.ListActiveByPlatform(ctx, input.Platform)
 		if err == nil {
@@ -826,7 +865,7 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 		Platform: input.Platform, Type: input.Type, Credentials: input.Credentials,
 	}))
 
-	account, err := buildAccountForCreate(input, accountExtra)
+	account, err := buildAccountWithValidatedCredentials(input, accountExtra)
 	if err != nil {
 		return nil, err
 	}
@@ -851,11 +890,7 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 		if s.accountDuplicateRepo == nil {
 			return nil, ErrFireFlyAdobeConfiguration
 		}
-		groups := make([]AccountGroup, 0, len(groupIDs))
-		for i, groupID := range groupIDs {
-			groups = append(groups, AccountGroup{GroupID: groupID, Priority: i + 1})
-		}
-		if err := s.accountDuplicateRepo.CreateWithAccountGroups(ctx, account, groups); err != nil {
+		if err := s.accountDuplicateRepo.CreateWithAccountGroups(ctx, account, orderedAccountGroups(groupIDs)); err != nil {
 			return nil, err
 		}
 		s.ensureAccountProxyPoolAssignmentBestEffort(ctx, "create", account)
@@ -920,7 +955,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if account.Platform == PlatformTypeSafe && input.Type != "" && input.Type != AccountTypeAPIKey {
 		return nil, errors.New("typesafe accounts only support apikey credentials")
 	}
-	if account.IsCredentialShadow() && ((input.Extra != nil && !isAllowedExcelShadowExtra(account, input.Extra)) || (input.ProxyPoolConfig != nil && !isExcelProxyEditable(account))) {
+	if hasRestrictedShadowSettings(account) && ((input.Extra != nil && !isAllowedExcelShadowExtra(account, input.Extra)) || (input.ProxyPoolConfig != nil && !isExcelProxyEditable(account))) {
 		return nil, infraerrors.Newf(http.StatusBadRequest, "SPARK_SHADOW_EXTRA_INHERITED",
 			"spark shadow account %d extra and proxy pool config are inherited from its parent", account.ID)
 	}
@@ -1075,7 +1110,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	previousOpenCodeUsageIdentity := openCodeGoUsageIdentity(account)
 	// 安全/身份不变量(影子账号):通用更新路径被 edit/re-auth/refresh/batch 共用,
 	// 必须在此守住,否则仅在创建时的保证可被这些路径绕过。
-	if account.IsCredentialShadow() {
+	if hasRestrictedShadowSettings(account) {
 		// 影子仅持有白名单本地配置，认证凭据只在母账号。
 		if !isAllowedShadowCredentialsUpdate(account, input.Credentials) {
 			return nil, infraerrors.Newf(http.StatusBadRequest, "SPARK_SHADOW_NO_CREDENTIALS",
@@ -1112,7 +1147,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if input.Notes != nil {
 		account.Notes = normalizeAccountNotes(input.Notes)
 	}
-	if account.IsCredentialShadow() && input.Credentials != nil {
+	if hasRestrictedShadowSettings(account) && input.Credentials != nil {
 		if err := NormalizeHeaderOverrideCredentials(input.Credentials); err != nil {
 			return nil, err
 		}
@@ -1289,7 +1324,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		account.Extra[UpstreamBillingGroupSyncEnabledExtraKey] = *groupSyncUpdate
 	}
 	// Excel owns business routing; other credential shadows remain parent-managed.
-	if input.ProxyID != nil && (!account.IsCredentialShadow() || isExcelProxyEditable(account)) {
+	if input.ProxyID != nil && (!hasRestrictedShadowSettings(account) || isExcelProxyEditable(account)) {
 		if *input.ProxyID < 0 {
 			return nil, infraerrors.BadRequest("PROXY_ID_INVALID", "proxy_id must be zero or positive")
 		}
@@ -1495,7 +1530,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 
 	// Parent proxy changes propagate only to Spark; Excel routing stays local.
 	// Updating a child never propagates its selection to the parent or siblings.
-	if input.ProxyID != nil && !account.IsCredentialShadow() {
+	if input.ProxyID != nil && !hasRestrictedShadowSettings(account) {
 		if err := s.propagateProxyToShadows(ctx, id, account.ProxyID); err != nil {
 			return nil, err
 		}
@@ -1507,7 +1542,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if account.ProxyID != nil {
 		currentProxyID = *account.ProxyID
 	}
-	if proxyPoolConfigChanged && !account.IsCredentialShadow() {
+	if proxyPoolConfigChanged && !hasRestrictedShadowSettings(account) {
 		if err := s.propagateProxyPoolConfigToShadows(ctx, id, currentProxyPoolCfg, currentProxyPoolConfigured); err != nil {
 			return nil, err
 		}
@@ -1773,7 +1808,7 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	if err := ValidateAntigravityRequestMode(account.Platform, account.Type, updates); err != nil {
 		return err
 	}
-	if account.IsCredentialShadow() && len(updates) > 0 && !isAllowedExcelShadowExtra(account, updates) {
+	if hasRestrictedShadowSettings(account) && len(updates) > 0 && !isAllowedExcelShadowExtra(account, updates) {
 		return infraerrors.Newf(http.StatusBadRequest, "SPARK_SHADOW_EXTRA_INHERITED",
 			"spark shadow account %d extra is inherited from its parent", account.ID)
 	}
@@ -2095,7 +2130,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 			if acc != nil && isExcelProxyEditable(acc) && (callerExtra == nil || isAllowedExcelShadowExtra(acc, callerExtra)) && input.ProbeEnabled == nil {
 				continue // Excel accepts route-local policy and typed proxy settings.
 			}
-			if acc != nil && acc.IsCredentialShadow() && (!shadowLongContextOnly || acc.IsBasispointsExcelShadow()) {
+			if hasRestrictedShadowSettings(acc) && (!shadowLongContextOnly || acc.IsBasispointsExcelShadow()) {
 				return nil, infraerrors.Newf(http.StatusBadRequest, "SPARK_SHADOW_EXTRA_INHERITED",
 					"spark shadow account %d extra and proxy pool config are inherited from its parent", acc.ID)
 			}
@@ -2117,7 +2152,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 			if err := validateOpenAISiwcCredentialEdit(acc, acc.Platform, acc.Type, input.Credentials, false); err != nil {
 				return nil, err
 			}
-			if acc.IsCredentialShadow() && !isAllowedShadowCredentialsUpdate(acc, input.Credentials) {
+			if hasRestrictedShadowSettings(acc) && !isAllowedShadowCredentialsUpdate(acc, input.Credentials) {
 				return nil, infraerrors.Newf(http.StatusBadRequest, "SPARK_SHADOW_NO_CREDENTIALS",
 					"shadow account %d only accepts supported route-local configuration; manage auth credentials on the parent account", acc.ID)
 			}
@@ -2167,7 +2202,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 			if acc == nil {
 				return nil, ErrAccountNotFound
 			}
-			if acc.IsCredentialShadow() && !isExcelProxyEditable(acc) {
+			if hasRestrictedShadowSettings(acc) && !isExcelProxyEditable(acc) {
 				return nil, infraerrors.Newf(http.StatusBadRequest, "SPARK_SHADOW_PROXY_INHERITED",
 					"shadow account %d proxy is inherited from its parent", acc.ID)
 			}

@@ -434,7 +434,7 @@ function mountModal(account: any = makeOpenAILoginAccount(), props: Record<strin
 
 describe('admin/account/ReAuthAccountModal', () => {
   it('forwards an SIWC state update while keeping the reauthorization dialog open', async () => {
-    const account = { ...makeOpenAIOAuthAccount(), credentials: { oauth_flow: 'siwc', client_id: 'own-registration' } }
+    const account = { ...makeOpenAIOAuthAccount(), parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', credentials: { oauth_flow: 'siwc', client_id: 'own-registration' } }
     const proxies = [{ id: 9, name: 'Authorization proxy', protocol: 'direct' }]
     const wrapper = mountModal(account, { proxies })
     expect(wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' }).props('proxies')).toEqual(proxies)
@@ -449,7 +449,7 @@ describe('admin/account/ReAuthAccountModal', () => {
   })
 
   it('forwards hosted startup and progress requests only through its explicit opt-in', async () => {
-    const account = { ...makeOpenAIOAuthAccount(), credentials: { oauth_flow: 'siwc' } }
+    const account = { ...makeOpenAIOAuthAccount(), parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', credentials: { oauth_flow: 'siwc' } }
     const wrapper = mountModal(account, { managedSIWC: true, siwcLoginActive: true, siwcLoginRunning: true, siwcLoginAccountId: account.id })
     const panel = wrapper.getComponent({ name: 'OpenAISiwcAuthorizationPanel' })
     expect(panel.props()).toMatchObject({ managed: true, managedActive: true, managedRunning: true, managedAccountId: account.id })

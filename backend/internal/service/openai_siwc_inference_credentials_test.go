@@ -13,14 +13,44 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const siwcRuntimeFixtureParentIDBase = 100000
+
+func siwcInferenceParent(childID int64) *Account {
+	parent := siwcTestParent(siwcRuntimeFixtureParentIDBase+childID, "synthetic@example.invalid")
+	parent.Status = StatusError
+	parent.Credentials["access_token"] = "parent-bearer"
+	parent.Credentials["refresh_token"] = "parent-refresh"
+	RecordOpenAIAuthorizedIdentity(parent.Credentials, "synthetic@example.invalid")
+	return parent
+}
+
 func siwcInferenceAccount(id int64) *Account {
-	return &Account{ID: id, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Credentials: map[string]any{
-		"oauth_flow": "siwc", "client_id": fmt.Sprintf("synthetic-issued-%d", id), "ext_agent_host_id": "synthetic-host",
-		"verified_issuer": openai.SIWCIssuer, "verified_subject": fmt.Sprintf("synthetic-subject-%d", id),
-		"siwc_authorization_status": "authorized", "scope": openai.SIWCScopes, "token_type": "Bearer",
-		"access_token": fmt.Sprintf("synthetic-access-%d", id), "refresh_token": fmt.Sprintf("synthetic-refresh-%d", id),
-		"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339), "_token_version": int64(1),
-	}}
+	parent := siwcInferenceParent(id)
+	identity, err := SIWCShadowParentIdentity(parent)
+	if err != nil {
+		panic(err)
+	}
+	return &Account{ID: id, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true,
+		ParentAccountID: &parent.ID, UpstreamProtocol: UpstreamProtocolSIWC, QuotaDimension: QuotaDimensionGlobal, Credentials: map[string]any{
+			SIWCShadowParentIdentityCredentialKey: identity,
+			"oauth_flow":                          "siwc", "client_id": fmt.Sprintf("synthetic-issued-%d", id), "ext_agent_host_id": "synthetic-host",
+			"verified_issuer": openai.SIWCIssuer, "verified_subject": fmt.Sprintf("synthetic-subject-%d", id),
+			"siwc_authorization_status": "authorized", "scope": openai.SIWCScopes, "token_type": "Bearer",
+			"access_token": fmt.Sprintf("synthetic-access-%d", id), "refresh_token": fmt.Sprintf("synthetic-refresh-%d", id),
+			"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339), "_token_version": int64(1),
+		}}
+}
+
+func siwcRuntimeTestAccounts(accounts ...*Account) map[int64]*Account {
+	rows := make(map[int64]*Account, len(accounts)*2)
+	for _, account := range accounts {
+		rows[account.ID] = account
+		if account.IsSIWCShadow() && *account.ParentAccountID == siwcRuntimeFixtureParentIDBase+account.ID {
+			parent := siwcInferenceParent(account.ID)
+			rows[parent.ID] = parent
+		}
+	}
+	return rows
 }
 
 func TestSIWCInferenceEligibilityAndAdministratorSwitch(t *testing.T) {
@@ -104,7 +134,7 @@ func TestSIWCCredentialEpochIsolatedAndConfigurationIndependent(t *testing.T) {
 
 func TestSIWCTokenProviderAuthoritativeSnapshotsRejectRevocationRotationAndCancel(t *testing.T) {
 	account := siwcInferenceAccount(10)
-	repo := &siwcTestAccountRepo{accounts: map[int64]*Account{10: account}}
+	repo := &siwcTestAccountRepo{accounts: siwcRuntimeTestAccounts(account)}
 	provider := NewOpenAITokenProvider(repo, nil, nil)
 	snapshot, err := provider.GetSIWCAuthSnapshot(context.Background(), account)
 	require.NoError(t, err)
@@ -128,9 +158,40 @@ func TestSIWCTokenProviderAuthoritativeSnapshotsRejectRevocationRotationAndCance
 	require.ErrorIs(t, err, context.Canceled)
 }
 
+func TestSIWCShadowRequiresMatchingParentIdentityAcrossDispatch(t *testing.T) {
+	ctx := context.Background()
+	account := siwcInferenceAccount(10)
+	repo := &siwcTestAccountRepo{accounts: siwcRuntimeTestAccounts(account)}
+	parent := repo.accounts[*account.ParentAccountID]
+	provider := NewOpenAITokenProvider(repo, nil, nil)
+
+	// A disabled parent and expired parent token still supply the bound identity.
+	parent.Schedulable = false
+	parent.Credentials["expires_at"] = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	lookup := func(int64) *Account { t.Fatal("SIWC has independent scheduling health"); return nil }
+	require.True(t, parentHealthyForShadow(account, lookup))
+	unknown := *account
+	unknown.UpstreamProtocol = "unknown"
+	require.False(t, parentHealthyForShadow(&unknown, lookup))
+	require.Equal(t, account.ID, openAIAccountResourceID(account))
+	require.Equal(t, account.ID, account.ProxyPoolBindingAccountID())
+	snapshot, err := provider.GetSIWCAuthSnapshot(ctx, account)
+	require.NoError(t, err)
+	require.Equal(t, account.GetCredential("access_token"), snapshot.AccessToken)
+	_, err = provider.RevalidateSIWCAuthSnapshot(ctx, snapshot, true)
+	require.NoError(t, err)
+
+	RecordOpenAIAuthorizedIdentity(parent.Credentials, "changed@example.invalid")
+	_, err = provider.RevalidateSIWCAuthSnapshot(ctx, snapshot, true)
+	require.Equal(t, "OPENAI_SIWC_PARENT_IDENTITY_MISMATCH", infraerrors.Reason(err))
+	delete(repo.accounts, parent.ID)
+	_, err = provider.GetSIWCAuthSnapshot(ctx, account)
+	require.Equal(t, "OPENAI_SIWC_PARENT_IDENTITY_MISMATCH", infraerrors.Reason(err))
+}
+
 func TestSIWCTokenProviderSeparatesRealRateLimitAndHealthCooldown(t *testing.T) {
 	account := siwcInferenceAccount(10)
-	repo := &siwcTestAccountRepo{accounts: map[int64]*Account{10: account}}
+	repo := &siwcTestAccountRepo{accounts: siwcRuntimeTestAccounts(account)}
 	provider := NewOpenAITokenProvider(repo, nil, nil)
 	snapshot, err := provider.GetSIWCAuthSnapshot(context.Background(), account)
 	require.NoError(t, err)
@@ -213,7 +274,7 @@ func TestSIWCRefreshCatalogCallbackRunsAfterLocksAndFailurePreservesChoice(t *te
 func TestSIWCTokenProviderRefreshFailsClosedWithoutOwnedLock(t *testing.T) {
 	account := siwcInferenceAccount(10)
 	account.Credentials["expires_at"] = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
-	repo := &siwcTestAccountRepo{accounts: map[int64]*Account{10: account}}
+	repo := &siwcTestAccountRepo{accounts: siwcRuntimeTestAccounts(account)}
 	provider := NewOpenAITokenProvider(repo, nil, nil)
 	_, err := provider.GetAccessToken(context.Background(), account)
 	require.Equal(t, "OPENAI_SIWC_REFRESH_NOT_CONFIGURED", infraerrors.Reason(err))

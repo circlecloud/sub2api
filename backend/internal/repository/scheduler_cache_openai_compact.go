@@ -137,7 +137,7 @@ func inheritSchedulerSubscriptionMetadata(accounts []service.Account) []service.
 	var projected []service.Account
 	for i := range accounts {
 		account := &accounts[i]
-		if !account.IsShadow() {
+		if !account.IsCredentialShadow() {
 			continue
 		}
 		parent := parents[*account.ParentAccountID]

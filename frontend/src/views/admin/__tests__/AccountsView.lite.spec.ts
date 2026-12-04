@@ -328,7 +328,7 @@ describe('admin AccountsView lite account list', () => {
     wrapper.unmount()
   })
 
-  it('refreshes proxy counts and clears the SIWC copy draft after creation while keeping the dialog open', async () => {
+  it('refreshes proxy counts after creation while keeping the dialog open', async () => {
     const before = [{ id: 2, name: 'Shared proxy', account_count: 7 }]
     const after = [{ id: 2, name: 'Shared proxy', account_count: 9 }]
     getAllProxies.mockResolvedValueOnce(before).mockResolvedValueOnce(before).mockResolvedValueOnce(after)
@@ -338,23 +338,16 @@ describe('admin AccountsView lite account list', () => {
     await flushPromises()
     const createModal = wrapper.findComponent({ name: 'CreateAccountModal' })
     expect(createModal.props('proxies')).toEqual(before)
-    const state = wrapper.vm as any
-    const copyConfig = { name: 'SIWC copy', platform: 'openai', type: 'oauth', credentials: { oauth_flow: 'siwc' } }
-    state.siwcCopyConfig = copyConfig
-    await flushPromises()
-    expect(createModal.props('siwcCopyConfig')).toEqual(copyConfig)
-
     createModal.vm.$emit('created')
     await flushPromises()
     expect(getAllProxies).toHaveBeenCalledTimes(3)
     expect(createModal.props('proxies')).toEqual(after)
-    expect(createModal.props('siwcCopyConfig')).toBeNull()
     expect(createModal.props('show')).toBe(true)
     wrapper.unmount()
   })
 
   it.each(['authorized', 'pending', 'scope_insufficient', 'revoked', 'unknown'])('keeps SIWC %s authorization separate from explicit scheduling', async status => {
-    const account = { ...listRow, schedulable: false, openai_siwc_eligibility: { version: 1, eligible: status === 'authorized' }, credentials: { oauth_flow: 'siwc', siwc_authorization_status: status } }
+    const account = { ...listRow, parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', schedulable: false, openai_siwc_eligibility: { version: 1, eligible: status === 'authorized' }, credentials: { oauth_flow: 'siwc', siwc_authorization_status: status } }
     listAccounts.mockResolvedValue({ items: [account], total: 1, page: 1, page_size: 20, pages: 1 })
     setSchedulable.mockImplementation(async (_id, schedulable) => ({ ...account, schedulable }))
     const wrapper = mountView()
@@ -386,7 +379,7 @@ describe('admin AccountsView lite account list', () => {
     { version: 1, eligible: false, reason: 'OPENAI_SIWC_IDENTITY_UNVERIFIED' },
     { version: 1, eligible: false, reason: 'OPENAI_SIWC_SCOPE_INSUFFICIENT' }
   ])('keeps enabling closed for an authorized SIWC account with eligibility %j', async eligibility => {
-    const account = { ...listRow, schedulable: false, openai_siwc_eligibility: eligibility, credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' } }
+    const account = { ...listRow, parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', schedulable: false, openai_siwc_eligibility: eligibility, credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' } }
     listAccounts.mockResolvedValue({ items: [account], total: 1, page: 1, page_size: 20, pages: 1 })
     const wrapper = mountView()
     await flushPromises()
@@ -397,19 +390,19 @@ describe('admin AccountsView lite account list', () => {
   })
 
   it.each([{}, { openai_compact_mode: 'force_on', openai_compact_supported: true }])('keeps SIWC compact capability independent of legacy options: %j', async extra => {
-    const account = { ...listRow, credentials: { oauth_flow: 'siwc' }, extra }
+    const account = { ...listRow, parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', credentials: { oauth_flow: 'siwc' }, extra }
     listAccounts.mockResolvedValue({ items: [account], total: 1, page: 1, page_size: 20, pages: 1 })
     const wrapper = mountView()
     await flushPromises()
-    expect((wrapper.vm as any).getOpenAICompactState(account)).toBeNull()
-    expect((wrapper.vm as any).getOpenAICompactState({ ...account, credentials: {}, extra: { openai_compact_mode: 'force_on' } })).toBe('supported')
+    expect((wrapper.vm as any).getOpenAICompactState(account)).toBe('unknown')
+    expect((wrapper.vm as any).getOpenAICompactState({ ...account, parent_openai_compact_supported: true })).toBe('supported')
+    expect((wrapper.vm as any).getOpenAICompactState({ ...account, parent_openai_compact_supported: false })).toBe('unsupported')
     expect(wrapper.text()).not.toContain('admin.accounts.openai.compactSupported')
-    expect(wrapper.text()).not.toContain('admin.accounts.openai.compactAuto')
     wrapper.unmount()
   })
 
   it('sends every selected scheduling target to backend and retains rejected SIWC targets', async () => {
-    const account = { ...listRow, schedulable: false, openai_siwc_eligibility: { version: 1, eligible: true }, credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' } }
+    const account = { ...listRow, parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', schedulable: false, openai_siwc_eligibility: { version: 1, eligible: true }, credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' } }
     listAccounts.mockResolvedValue({ items: [account], total: 2, page: 1, page_size: 20, pages: 1 })
     bulkUpdate.mockResolvedValue({ success_ids: [42], failed_ids: [99], success: 1, failed: 1 })
     const wrapper = mountView()
@@ -428,8 +421,8 @@ describe('admin AccountsView lite account list', () => {
     const wrapper = mountView()
     await flushPromises()
     const state = wrapper.vm as any
-    state.edAcc = { ...fullAccount, notes: 'Saved notes', credentials: { oauth_flow: 'siwc', client_id: 'own-registration', model_mapping: { alias: 'slug' }, siwc_authorization_status: 'authorized' }, extra: { saved: true } }
-    state.syncAccountRefs({ ...listRow, current_concurrency: 3, credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'revoked' } })
+    state.edAcc = { ...fullAccount, parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', notes: 'Saved notes', credentials: { oauth_flow: 'siwc', client_id: 'own-registration', model_mapping: { alias: 'slug' }, siwc_authorization_status: 'authorized' }, extra: { saved: true } }
+    state.syncAccountRefs({ ...listRow, parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', current_concurrency: 3, credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'revoked' } })
     expect(state.edAcc).toMatchObject({ notes: 'Saved notes', current_concurrency: 3, credentials: { client_id: 'own-registration', model_mapping: { alias: 'slug' }, siwc_authorization_status: 'revoked' }, extra: { saved: true } })
     wrapper.unmount()
   })

@@ -21,7 +21,7 @@ import {
 import { extractApiErrorMessage } from '@/utils/apiError'
 import { codexOAuthProgressKey } from '@/utils/openaiLoginFlowProgress'
 import { isOpenAIWebAccount } from '@/utils/openaiWebAccount'
-import { isOpenAISiwcAccount, siwcAuthorizationStatus, siwcInferenceHintKey, canUseAccountInference } from '@/utils/openaiSiwc'
+import { canManageSIWCAuthorization, canUseAccountInference, isOpenAISiwcAccount, isOpenAISiwcShadow, isUnboundSIWCAccount, siwcAuthorizationStatus, siwcInferenceHintKey } from '@/utils/openaiSiwc'
 import { matchOpenAIWorkspaceSelection, resolveOpenAIWorkspaceSelection, type OpenAIWorkspaceSelection } from '@/utils/openaiWorkspace'
 import { useAppStore } from '@/stores/app'
 import type { Account, AccountPlatform, AccountType } from '@/types'
@@ -664,7 +664,7 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
           const account = !metadata.platform || !metadata.type || !metadata.name || metadata.parent_account_id === undefined || metadata.platform === 'openai' && metadata.type === 'oauth' && !metadata.credentials
             ? await adminAPI.accounts.getById(accountId) : metadata
           accountName = account.name
-          const eligible = account.platform === 'openai' && !isOpenAISiwcAccount(account) && !account.parent_account_id &&
+          const eligible = account.platform === 'openai' && !isOpenAISiwcAccount(account) && !isUnboundSIWCAccount(account) && !account.parent_account_id &&
             account.upstream_protocol !== 'excel' && account.quota_dimension !== 'spark' &&
             (account.type === 'oauth' || (kind === 'excel' && isOpenAIWebAccount(account)))
           if (!eligible) {

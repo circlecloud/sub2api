@@ -63,15 +63,15 @@
         <span>{{ webClientBadge.label }}</span>
       </span>
       <span
-        v-if="isExcelProtocol"
-        data-testid="excel-protocol-badge"
+        v-if="protocolBadge"
+        :data-testid="protocolBadge.testId"
         :class="[
           'inline-flex items-center gap-1 px-1.5 py-1 bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400',
-          primaryBadgeRoundClass('excel')
+          primaryBadgeRoundClass('protocol')
         ]"
       >
-        <Icon name="excel" size="xs" aria-hidden="true" />
-        <span>{{ t('admin.accounts.excelShadow') }}</span>
+        <Icon :name="protocolBadge.icon" size="xs" aria-hidden="true" />
+        <span>{{ protocolBadge.label }}</span>
       </span>
     </div>
     <!-- Row 2: Plan type + Account attributes -->
@@ -182,7 +182,6 @@ interface Props {
   platform: AccountPlatform
   type: AccountType
   authMode?: string
-  oauthFlow?: string
   clientId?: string | null
   planType?: string
   privacyMode?: string
@@ -197,9 +196,6 @@ interface Props {
 
 const props = defineProps<Props>()
 
-const isExcelProtocol = computed(
-  () => (props.upstreamProtocol || '').trim().toLowerCase() === 'excel'
-)
 const compactAppearance = computed(() => props.compactState ? OPENAI_COMPACT_BADGE_APPEARANCE[props.compactState] : null)
 const compactProbeTitle = computed(() => {
   if (!compactAppearance.value) return ''
@@ -208,9 +204,19 @@ const compactProbeTitle = computed(() => {
   return `${label} | ${t('admin.accounts.openai.compactLastChecked')}: ${formatDateTime(props.compactCheckedAt)}`
 })
 
+const protocolBadge = computed(() => {
+  switch (props.upstreamProtocol?.trim().toLowerCase()) {
+    case 'excel':
+      return { testId: 'excel-protocol-badge', icon: 'excel' as const, label: t('admin.accounts.excelShadow') }
+    case 'siwc':
+      return { testId: 'siwc-protocol-badge', icon: 'chat' as const, label: 'SIWC' }
+    default:
+      return null
+  }
+})
 
 const webClientBadge = computed(() => {
-  if (!isOpenAIWebAccount(props) || isExcelProtocol.value) return null
+  if (!isOpenAIWebAccount(props) || protocolBadge.value) return null
   const clientId = props.clientId?.trim() || OPENAI_WEB_PLATFORM_CLIENT_ID
   switch (clientId) {
     case OPENAI_WEB_PLATFORM_CLIENT_ID:
@@ -224,12 +230,12 @@ const webClientBadge = computed(() => {
   }
 })
 
-type PrimaryBadgeKey = 'platform' | 'type' | 'client' | 'excel'
+type PrimaryBadgeKey = 'platform' | 'type' | 'client' | 'protocol'
 
 const primaryBadgeKeys = computed<PrimaryBadgeKey[]>(() => {
   const keys: PrimaryBadgeKey[] = ['platform', 'type']
   if (webClientBadge.value) keys.push('client')
-  if (isExcelProtocol.value) keys.push('excel')
+  if (protocolBadge.value) keys.push('protocol')
   return keys
 })
 
@@ -249,7 +255,7 @@ const normalizedAuthMode = computed(() =>
 
 const typeLabel = computed(() => {
   if (props.platform === 'openai' && props.type === 'oauth') {
-    if (props.oauthFlow === 'siwc') return 'SIWC'
+    if (protocolBadge.value?.testId === 'siwc-protocol-badge') return 'OAuth'
     if (normalizedAuthMode.value === 'agentidentity') return 'Agent Identity'
     if (normalizedAuthMode.value === 'personalaccesstoken') return 'PAT'
   }

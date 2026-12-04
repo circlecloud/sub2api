@@ -65,6 +65,14 @@ vi.mock('@/api/admin', () => ({
   }
 }))
 
+vi.mock('@/api/admin/settings', async importOriginal => ({
+  ...(await importOriginal<typeof import('@/api/admin/settings')>()),
+  getOpenAISettings: vi.fn().mockResolvedValue({
+    openai_intelligence_detection: { rules: [{ model: 'gpt-5.2', mode: 'enable' }] }
+  }),
+  getIntelligenceBank: vi.fn().mockResolvedValue({ available: false })
+}))
+
 vi.mock('@/api/admin/accounts', () => ({
   getAntigravityDefaultModelMapping: vi.fn(),
   getKiroDefaultModelMapping: vi.fn()
@@ -253,9 +261,15 @@ function buildAccount(overrides: Record<string, unknown> = {}) {
     auto_pause_on_expired: false
   }
 
+  const credentials = overrides.credentials as Record<string, unknown> | undefined
   return {
     ...base,
-    ...((overrides.credentials as Record<string, unknown> | undefined)?.oauth_flow === 'siwc' ? { openai_siwc_eligibility: { version: 1, eligible: (overrides.credentials as Record<string, unknown>).siwc_authorization_status === 'authorized' } } : {}),
+    ...(credentials?.oauth_flow === 'siwc' ? {
+      parent_account_id: 70,
+      quota_dimension: 'global',
+      upstream_protocol: 'siwc',
+      openai_siwc_eligibility: { version: 1, eligible: credentials.siwc_authorization_status === 'authorized' }
+    } : {}),
     ...overrides,
     credentials: overrides.credentials ?? base.credentials,
     extra: overrides.extra ?? base.extra
@@ -432,20 +446,100 @@ describe('EditAccountModal', () => {
     listTLSFingerprintProfilesMock.mockResolvedValue([])
   })
 
-  it('edits SIWC model configuration through a patch while preserving administrator scheduling', async () => {
-    const account = buildAccount({ type: 'oauth', credentials: { oauth_flow: 'siwc', client_id: 'own-registration', verified_subject: 'verified-subject', siwc_authorization_status: 'authorized' } })
-    updateAccountMock.mockResolvedValue(account)
+  it('renders the same section order for Excel and SIWC account editing', async () => {
+    const siwc = buildAccount({ type: 'oauth', credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' } })
+    const excel = { ...buildOpenAISparkShadowAccount(), upstream_protocol: 'excel', quota_dimension: 'global' }
+    const wrapper = mountModal(excel)
+    const sharedSections = [
+      '[data-testid="shadow-inheritance-info"]', '#edit-account-name', '#edit-account-notes',
+      '[data-testid="openai-model-settings"]', 'proxy-selector-stub',
+      '[data-testid="account-billing-input-grid"]', 'input[type="datetime-local"]',
+      '[aria-label="admin.accounts.autoPauseOnExpired"]', '[data-testid="intelligence-account-settings"]',
+      '[data-testid="account-status"]', '[data-testid="group-selector"]'
+    ]
+    for (const account of [excel, siwc]) {
+      await wrapper.setProps({ account })
+      await flushPromises()
+      const sections = sharedSections.map(selector => wrapper.get(`#edit-account-form ${selector}`).element)
+      for (let index = 1; index < sections.length; index++) {
+        expect(sections[index - 1].compareDocumentPosition(sections[index]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      }
+    }
+    wrapper.unmount()
+  })
+
+  it('round-trips SIWC operations settings and clears the mapping through a credential patch', async () => {
+    const configKey = 'intelligence_detection_lm_detector_config'
+    const account = buildAccount({
+      type: 'oauth', parent_plan_type: 'plus', parent_privacy_mode: 'training_off', parent_email: 'parent@example.invalid',
+      parent_subscription_expires_at: '2027-01-01T00:00:00Z', parent_openai_compact_supported: true,
+      parent_openai_compact_checked_at: '2026-11-30T00:00:00Z',
+      notes: 'Stored notes', concurrency: 16, load_factor: 8, priority: 2, rate_multiplier: 7,
+      expires_at: 1796083200, auto_pause_on_expired: true, schedulable: false,
+      extra: { [configKey]: { mode: 'disabled' }, unrelated: 'preserve' },
+      credentials: {
+        oauth_flow: 'siwc', plan_type: 'free', siwc_authorization_status: 'authorized',
+        model_mapping: { saved: 'saved' }, header_overrides: { 'x-legacy': 'preserve' }
+      }
+    })
+    updateAccountMock.mockImplementation(async (_id, patch) => ({
+      ...account, ...patch, credentials: { ...account.credentials, ...patch.credentials }
+    }))
     const wrapper = mountModal(account)
     await flushPromises()
-    expect(wrapper.find('[data-testid="siwc-edit-form"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="raw-account-credentials-preview"]').exists()).toBe(false)
     expect(getAvailableModelsMock).toHaveBeenCalledWith(account.id)
-    await wrapper.get('#siwc-edit-name').setValue('Renamed SIWC')
+    expect(wrapper.get('[data-testid="shadow-inheritance-info"]').text()).toContain('parent@example.invalid')
+    const parentAttributes = wrapper.get('[data-testid="siwc-parent-attributes"]')
+    expect(parentAttributes.get('[data-testid="plan-badge"]').text()).toBe('Plus')
+    expect(parentAttributes.get('[aria-label="Compact"]').attributes('title')).toContain('admin.accounts.openai.compactLastChecked')
+    expect(parentAttributes.get('[data-testid="subscription-expires-badge"]').attributes('title')).toBe('2027-01-01T00:00:00Z')
+    expect(wrapper.text()).not.toContain('admin.accounts.siwc.status.authorized')
+    expect(wrapper.text()).not.toContain('admin.accounts.headerOverride.title')
+    for (const setting of ['account-compact-mode', 'raw-account-credentials-preview', 'account-rate-multiplier', 'shadow-runtime-settings', 'shadow-openai-settings']) {
+      expect(wrapper.find(`[data-testid="${setting}"]`).exists()).toBe(false)
+    }
+    expect(wrapper.get<HTMLTextAreaElement>('#edit-account-notes').element.value).toBe('Stored notes')
+    expect(wrapper.get<HTMLInputElement>('[data-testid="account-concurrency"]').element.value).toBe('16')
+    expect(wrapper.get<HTMLInputElement>('[data-testid="account-load-factor"]').element.value).toBe('8')
+    expect(wrapper.get<HTMLInputElement>('[data-tour="account-form-priority"]').element.value).toBe('2')
+    expect(wrapper.get<HTMLInputElement>('input[type="datetime-local"]').element.value).toBeTruthy()
+    expect(wrapper.get('[aria-label="admin.accounts.autoPauseOnExpired"]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get<HTMLSelectElement>('[data-testid="intelligence-account-mode"]').element.value).toBe('disabled')
+    await wrapper.get('#edit-account-name').setValue('Renamed SIWC')
+    await wrapper.get('#edit-account-notes').setValue('Edited notes')
+    await wrapper.get('[data-testid="account-concurrency"]').setValue('24')
+    await wrapper.get('[data-testid="account-load-factor"]').setValue('12')
+    await wrapper.get('[data-tour="account-form-priority"]').setValue('5')
+    await wrapper.get('input[type="datetime-local"]').setValue('')
+    await wrapper.get('[aria-label="admin.accounts.autoPauseOnExpired"]').trigger('click')
+    await wrapper.get('[data-testid="intelligence-account-mode"]').setValue('enabled')
+    await wrapper.get('[data-testid="account-status"]').setValue('inactive')
+    await wrapper.get('[data-testid="set-shadow-group"]').trigger('click')
+    wrapper.findComponent(ModelWhitelistSelectorStub).vm.$emit('update:modelValue', [])
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(updateAccountMock).toHaveBeenCalledWith(1, expect.objectContaining({ name: 'Renamed SIWC' }))
-    expect(updateAccountMock.mock.calls[0][1].credentials).toEqual({ model_mapping: {} })
-    expect(updateAccountMock.mock.calls[0][1]).not.toHaveProperty('schedulable')
+    const patch = updateAccountMock.mock.calls[0][1]
+    expect(patch).toMatchObject({
+      name: 'Renamed SIWC', notes: 'Edited notes', concurrency: 24, load_factor: 12, priority: 5,
+      expires_at: 0, auto_pause_on_expired: false, status: 'inactive', group_ids: [7],
+      extra: { [configKey]: { mode: 'enabled', rules: [{ model: 'gpt-5.2', mode: 'enable' }] }, unrelated: 'preserve' }
+    })
+    expect(patch.credentials).toEqual({ model_mapping: {} })
+    expect(patch).not.toHaveProperty('schedulable')
+    expect(patch).not.toHaveProperty('rate_multiplier')
+    const saved = wrapper.emitted('updated')?.[0]?.[0] as typeof account
+    expect(saved.schedulable).toBe(false)
+    expect(saved.credentials.header_overrides).toEqual({ 'x-legacy': 'preserve' })
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true, account: { ...saved, expires_at: null } })
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('[data-testid="account-load-factor"]').element.value).toBe('12')
+    expect(wrapper.get<HTMLInputElement>('input[type="datetime-local"]').element.value).toBe('')
+    expect(wrapper.get('[aria-label="admin.accounts.autoPauseOnExpired"]').attributes('aria-pressed')).toBe('false')
+    expect(wrapper.get<HTMLSelectElement>('[data-testid="account-status"]').element.value).toBe('inactive')
+    expect(wrapper.get<HTMLSelectElement>('[data-testid="intelligence-account-mode"]').element.value).toBe('enabled')
+    expect(wrapper.findComponent(ModelWhitelistSelectorStub).props('modelValue')).toEqual([])
+    expect(wrapper.findComponent(GroupSelectorStub).props('modelValue')).toEqual([7])
     wrapper.unmount()
   })
 
@@ -455,13 +549,18 @@ describe('EditAccountModal', () => {
     expect(getAvailableModelsMock).not.toHaveBeenCalled()
     expect(wrapper.get('[data-testid="siwc-sync-models"]').attributes()).toHaveProperty('disabled')
     expect(wrapper.get('[data-testid="siwc-model-config"] fieldset').attributes()).toHaveProperty('disabled')
-    expect(wrapper.text()).toContain(`admin.accounts.siwc.status.${status}`)
+    expect(wrapper.find('[data-testid="intelligence-account-settings"]').exists()).toBe(false)
+    if (status === 'pending') {
+      expect(wrapper.text()).not.toContain('admin.accounts.siwc.status.pending')
+    } else {
+      expect(wrapper.text()).toContain(`admin.accounts.siwc.status.${status}`)
+    }
     wrapper.unmount()
   })
 
   it.each(['error', 'empty'])('preserves the SIWC mapping draft on %s discovery', async outcome => {
     const credentials = { oauth_flow: 'siwc', client_id: 'own-registration', siwc_authorization_status: 'authorized', model_mapping: { alias: 'slug-a', 'slug-b': 'slug-b' } }
-    const account = buildAccount({ type: 'oauth', credentials })
+    const account = buildAccount({ type: 'oauth', credentials, extra: { intelligence_detection_lm_detector_config: { mode: 'disabled' } } })
     getAvailableModelsMock.mockResolvedValue([{ id: 'slug-b', display_name: 'Second in alphabet' }, { id: 'slug-a', display_name: 'First in alphabet' }])
     if (outcome === 'error') syncUpstreamModelsMock.mockRejectedValue(new Error('catalog unavailable'))
     else syncUpstreamModelsMock.mockResolvedValue({ models: [], metadata: {} })
@@ -480,6 +579,7 @@ describe('EditAccountModal', () => {
     await flushPromises()
     expect(updateAccountMock.mock.calls[0][1].credentials).toEqual({ model_mapping: credentials.model_mapping })
     expect(updateAccountMock.mock.calls[0][1]).not.toHaveProperty('schedulable')
+    expect(updateAccountMock.mock.calls[0][1]).not.toHaveProperty('extra')
     wrapper.unmount()
   })
 
@@ -495,6 +595,7 @@ describe('EditAccountModal', () => {
     expect(getAvailableModelsMock).not.toHaveBeenCalled()
     expect(wrapper.get('[data-testid="siwc-sync-models"]').attributes()).toHaveProperty('disabled')
     expect(wrapper.get('[data-testid="siwc-model-config"] fieldset').attributes()).toHaveProperty('disabled')
+    expect(wrapper.find('[data-testid="intelligence-account-settings"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -513,7 +614,7 @@ describe('EditAccountModal', () => {
     const nextAccount = { ...account, id: sameAccount ? account.id : 2, name: 'New editor' }
     await wrapper.setProps({ show: true, account: nextAccount })
     await flushPromises()
-    await wrapper.get('#siwc-edit-name').setValue('New draft')
+    await wrapper.get('#edit-account-name').setValue('New draft')
     const newSave = state.handleSubmit()
     if (outcome === 'success') finishOld({ ...account, name: 'Old saved name' })
     else failOld(new Error('old request failure'))
@@ -522,7 +623,7 @@ describe('EditAccountModal', () => {
     expect(wrapper.emitted('close')).toBeUndefined()
     expect(showErrorMock).not.toHaveBeenCalled()
     expect(state.submitting).toBe(true)
-    expect((wrapper.get('#siwc-edit-name').element as HTMLInputElement).value).toBe('New draft')
+    expect((wrapper.get('#edit-account-name').element as HTMLInputElement).value).toBe('New draft')
     expect(wrapper.emitted('updated')?.length ?? 0).toBe(outcome === 'success' ? 1 : 0)
     finishNew({ ...nextAccount, name: 'New draft' })
     await newSave
@@ -535,21 +636,26 @@ describe('EditAccountModal', () => {
     updateAccountMock.mockImplementation(async (_id, patch) => ({ ...account, ...patch }))
     const wrapper = mountModal(account)
     await flushPromises()
-    await wrapper.get('#siwc-edit-name').setValue('Draft name')
+    await wrapper.get('#edit-account-name').setValue('Draft name')
     wrapper.findComponent(ModelWhitelistSelectorStub).vm.$emit('update:modelValue', ['draft-slug'])
-    ;(wrapper.vm as any).modelMappings = [{ from: 'draft-alias', to: 'draft-upstream' }]
+    const modelSettings = wrapper.get('[data-testid="openai-model-settings"]')
+    await modelSettings.findAll('button').find(button => button.text() === 'admin.accounts.modelMapping')!.trigger('click')
+    await modelSettings.findAll('button').find(button => button.text().includes('admin.accounts.addMapping'))!.trigger('click')
+    await modelSettings.get('[placeholder="admin.accounts.requestModel"]').setValue('draft-alias')
+    await modelSettings.get('[placeholder="admin.accounts.actualModel"]').setValue('draft-upstream')
     await wrapper.setProps({ account: { ...account, name: 'Server name', current_concurrency: 4, credentials: { ...account.credentials, siwc_authorization_status: 'revoked' } } })
     await flushPromises()
-    expect((wrapper.get('#siwc-edit-name').element as HTMLInputElement).value).toBe('Draft name')
+    expect((wrapper.get('#edit-account-name').element as HTMLInputElement).value).toBe('Draft name')
     expect(wrapper.findComponent(ModelWhitelistSelectorStub).props('modelValue')).toEqual(['draft-slug'])
     expect((wrapper.vm as any).modelMappings).toEqual([{ from: 'draft-alias', to: 'draft-upstream' }])
     expect(wrapper.get('[data-testid="siwc-sync-models"]').attributes()).toHaveProperty('disabled')
+    expect(wrapper.find('[data-testid="intelligence-account-settings"]').exists()).toBe(false)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(updateAccountMock.mock.calls[0][1]).toMatchObject({ name: 'Draft name', credentials: { model_mapping: { 'draft-slug': 'draft-slug', 'draft-alias': 'draft-upstream' } } })
     await wrapper.setProps({ account: { ...account, id: 2, name: 'Other account', credentials: { ...account.credentials, model_mapping: { other: 'other' } } } })
     await flushPromises()
-    expect((wrapper.get('#siwc-edit-name').element as HTMLInputElement).value).toBe('Other account')
+    expect((wrapper.get('#edit-account-name').element as HTMLInputElement).value).toBe('Other account')
     expect(wrapper.findComponent(ModelWhitelistSelectorStub).props('modelValue')).toEqual(['other'])
     expect((wrapper.vm as any).modelMappings).toEqual([])
     wrapper.unmount()

@@ -2,17 +2,85 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"strings"
+
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
 
+const SIWCShadowParentIdentityCredentialKey = "siwc_parent_identity"
+
+// ValidateSIWCShadowParent checks the account's identity independently of its scheduling and token health.
+func ValidateSIWCShadowParent(parent *Account) error {
+	_, err := SIWCShadowParentEmail(parent)
+	return err
+}
+
+var (
+	errSIWCInvalidParent          = infraerrors.BadRequest("SIWC_SHADOW_INVALID_PARENT", "SIWC shadow requires a Codex or Web OAuth parent account")
+	errSIWCParentIdentityMismatch = infraerrors.BadRequest("SIWC_SHADOW_PARENT_IDENTITY_MISMATCH", "SIWC shadow parent has conflicting authorized emails or upstream account identities")
+	errSIWCParentIdentityRequired = infraerrors.BadRequest("SIWC_SHADOW_PARENT_IDENTITY_REQUIRED", "SIWC shadow parent requires a verified email. Reauthorize the Codex or Web account with OpenAI.")
+)
+
+func validateSIWCShadowParentKind(parent *Account) error {
+	if parent == nil || parent.ID <= 0 || parent.IsShadow() || !parent.IsOpenAIOAuth() ||
+		parent.UpstreamProtocolOrDefault() != UpstreamProtocolDefault || parent.QuotaDimensionOrDefault() != QuotaDimensionGlobal ||
+		parent.IsOpenAIPersonalAccessToken() || parent.IsOpenAIAgentIdentity() ||
+		strings.TrimSpace(parent.GetCredential("client_id")) == openai.ExcelWebOAuthClientID {
+		return errSIWCInvalidParent
+	}
+	marker := parent.Credentials["oauth_flow"]
+	rawFlow, isString := marker.(string)
+	flow, err := NormalizeOpenAIOAuthFlow(rawFlow)
+	if err != nil || flow == UpstreamProtocolSIWC || (marker != nil && !isString) {
+		return errSIWCInvalidParent
+	}
+	return nil
+}
+
+// SIWCShadowParentEmail returns the email recorded by the parent's successful authorization.
+func SIWCShadowParentEmail(parent *Account) (string, error) {
+	if err := validateSIWCShadowParentKind(parent); err != nil {
+		return "", err
+	}
+	email := openAITrustedAuthorizedEmail(parent)
+	if !openAIAuthorizedEmailClaimsMatch(parent.Credentials, email) {
+		return "", errSIWCParentIdentityMismatch
+	}
+	if email == "" {
+		return "", errSIWCParentIdentityRequired
+	}
+	return email, nil
+}
+
+// SIWCShadowParentIdentity binds a shadow to its parent's approved email and workspace.
+func SIWCShadowParentIdentity(parent *Account) (string, error) {
+	email, err := SIWCShadowParentEmail(parent)
+	if err != nil {
+		return "", err
+	}
+	workspace := strings.TrimSpace(parent.GetCredential("chatgpt_account_id"))
+	organization := strings.TrimSpace(parent.GetCredential("organization_id"))
+	identity, _ := json.Marshal([...]string{fmt.Sprint(parent.ID), email, workspace, organization})
+	sum := sha256.Sum256(identity)
+	return hex.EncodeToString(sum[:]), nil
+}
+
 // resolveCredentialAccount 解析影子账号到其母账号，用于凭据/Token 透传。
-// - 普通账号（非影子）：直接返回自身。
-// - 影子账号：通过 repo 取母账号，校验母账号存在且为 OpenAI OAuth 类型，否则返回错误。
+// - 自持凭据的账号：直接返回自身。
+// - 继承凭据的账号：通过 repo 获取并校验 OpenAI OAuth 母账号。
 // 设计为包级函数（非任何 service 的方法），以便 OpenAIGatewayService / OpenAIQuotaService /
 // AccountUsageService 等不同接收者共享同一实现。
 func resolveCredentialAccount(ctx context.Context, repo AccountRepository, account *Account) (*Account, error) {
-	if account == nil || !account.IsShadow() {
+	if !account.IsShadow() || account.IsSIWCShadow() {
 		return account, nil
+	}
+	if !account.IsCredentialShadow() {
+		return nil, fmt.Errorf("account %d has an unsupported shadow credential route", account.ID)
 	}
 	kind := "shadow"
 	// Legacy shadows may omit the quota dimension; retain their Spark error wording.
@@ -36,11 +104,11 @@ func resolveCredentialAccount(ctx context.Context, repo AccountRepository, accou
 	if parent.ID != *account.ParentAccountID {
 		return nil, fmt.Errorf("%s parent identity mismatch", kind)
 	}
-	if parent.IsShadow() {
-		return nil, fmt.Errorf("%s parent %d is itself a shadow", kind, parent.ID)
-	}
 	if parent.IsOpenAISiwc() {
 		return nil, ErrOpenAISiwcInferenceUnavailable
+	}
+	if parent.IsShadow() {
+		return nil, fmt.Errorf("%s parent %d is itself a shadow", kind, parent.ID)
 	}
 	if !parent.IsOpenAIOAuth() || (!account.IsBasispointsExcelShadow() && parent.Type != AccountTypeOAuth) {
 		return nil, fmt.Errorf("%s parent %d is not OpenAI OAuth", kind, parent.ID)

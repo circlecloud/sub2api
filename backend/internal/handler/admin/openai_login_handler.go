@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -85,6 +86,11 @@ func (h *OpenAILoginHandler) CreateOAuth(c *gin.Context) {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
+	flow, _ := service.NormalizeOpenAIOAuthFlow(req.OAuthFlow)
+	if (req.CreateShadow != nil || flow == "siwc") && adminaccess.RestrictedFromContext(c.Request.Context()) != nil {
+		response.Error(c, http.StatusForbidden, "SIWC authorization requires an administrator")
+		return
+	}
 	req.AdminID = openAILoginAdminID(c)
 	account, err := h.openAILoginToOAuthService.CreateOAuthFromEmailOTP(openAILoginRequestContext(c), req)
 	if err != nil {
@@ -98,6 +104,11 @@ func (h *OpenAILoginHandler) CreateOAuthStream(c *gin.Context) {
 	var req service.OpenAILoginCreateOAuthInput
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeOpenAILoginStreamError(c, infraerrors.New(http.StatusBadRequest, "INVALID_REQUEST", "Invalid request: "+err.Error()))
+		return
+	}
+	flow, _ := service.NormalizeOpenAIOAuthFlow(req.OAuthFlow)
+	if (req.CreateShadow != nil || flow == "siwc") && adminaccess.RestrictedFromContext(c.Request.Context()) != nil {
+		writeOpenAILoginStreamError(c, infraerrors.Forbidden("OPENAI_SIWC_ADMIN_REQUIRED", "SIWC authorization requires an administrator"))
 		return
 	}
 	req.AdminID = openAILoginAdminID(c)

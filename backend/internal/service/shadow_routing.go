@@ -2,7 +2,7 @@ package service
 
 // parentHealthyForShadow checks the shared parent credentials and protocol-specific resource health.
 //
-// 非影子账号直接返回 true（不受此检查约束）。
+// 自持凭据的账号直接返回 true，包括 SIWC 影子。
 // lookup 将母账号 ID 解析为当前 Account（来自调度快照 map 或 repo）。
 //
 // 关键语义(F1 决策 A + 外审 D):母账号须仍是 OpenAI OAuth(fail-closed——否则透传凭据解析必失败,
@@ -16,8 +16,11 @@ package service
 //
 // Excel 只复用合法母账号凭据，业务调度状态属于影子自身。
 func parentHealthyForShadow(account *Account, lookup func(int64) *Account) bool {
-	if account == nil || !account.IsShadow() {
+	if !account.IsShadow() || account.IsSIWCShadow() {
 		return true
+	}
+	if !account.IsCredentialShadow() {
+		return false
 	}
 	parent := lookup(*account.ParentAccountID)
 	if parent == nil || !parent.IsOpenAIOAuth() {

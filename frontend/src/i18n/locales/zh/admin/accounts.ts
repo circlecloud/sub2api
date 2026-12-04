@@ -2,12 +2,31 @@ export default {
     accounts: {
       siwc: {
         title: 'Sign in with ChatGPT',
+        createShadow: '创建 SIWC 影子账号',
+        shadowAlreadyExists: '该母账号已有 SIWC 影子账号。请刷新列表后重新授权。',
+        parentAuthorizationRequired: '现有凭证无法验证母账号邮箱。请先尝试刷新母账号凭证。',
+        parentIdentityMismatch: '母账号身份不匹配。请核对账号。',
+        parentVerificationUnavailable: '母账号身份验证暂不可用。请稍后重试。',
+        parentChanged: '母账号状态已变化。请刷新账号列表后重试。',
         clientId: 'Issued Client ID',
         clientIdLocked: '使用本账号已签发的 Client ID',
         startAuthorization: '开始授权',
         viewProgress: '查看授权进度',
         collapse: '收起',
-        regenerateCallback: '此链接已失效，请重新生成授权链接。',
+        callbackErrors: {
+          invalidSession: '授权链接已过期或失效，请重新生成链接并完成授权。',
+          invalidCallback: '回调 URL 与本次授权不匹配或格式有误。请检查后重新粘贴完整 URL。',
+          accountChanged: '账号已发生变化。请检查账号状态并重新生成授权链接。',
+          exchangeRejected: 'OpenAI 拒绝换取授权凭证。请重新生成授权链接并完成授权。',
+          upstreamUnavailable: '暂时无法与 OpenAI 完成本次授权。请稍后重新生成授权链接。',
+          authorizationUnverified: 'OpenAI 返回的授权信息不完整或无法验证。请重新生成授权链接，并核对登录账号。',
+          temporarilyUnavailable: '系统暂时无法处理本次授权。请稍后重新生成授权链接。',
+          saveUnconfirmed: '授权信息的保存结果尚未确认。请检查账号状态，如需重试请重新生成授权链接。',
+          credentialsReadbackFailed: '授权凭证已保存，但暂时无法读取账号状态。请稍后刷新账号状态。',
+          credentialsCacheInvalidationFailed: '授权凭证已保存，但凭证缓存清理失败。请检查账号状态。',
+          outcomeUnknown: '本次授权结果尚未确认。请检查账号状态，如需重试请重新生成授权链接。'
+        },
+        createOutcomeUnknown: '暂时无法确认账号是否已创建。请先到账号列表检查，再尝试创建。',
         authorizationComplete: 'SIWC 授权完成',
         capabilityLimits: '支持账号目录内模型的推理；生图、Files 上传、音视频、compact 和官方额度查询不可用。',
         localUsage: '本系统用量',
@@ -17,11 +36,11 @@ export default {
         privacyUnavailable: 'SIWC 不支持此隐私设置。',
         eligibility: {
           unavailable: '推理资格尚未确认，请刷新账号状态。',
-          registrationInvalid: '账号注册无效，请重新授权。',
+          registrationInvalid: '本账号缺少有效的已签发注册信息。',
           identityUnverified: '账号身份尚未验证，请重新授权。',
           refreshRequired: '账号缺少可刷新凭证，请重新授权。',
           tokenTypeInvalid: '账号凭证类型不受支持，请重新授权。',
-          accountMismatch: '需要独立的 SIWC OAuth 账号。'
+          accountMismatch: 'SIWC 账号与本次授权目标不匹配。'
         },
         manualAuthRequired: '此 Refresh Token 缺少可信身份验证，请切换到手动授权。',
         scopeInsufficient: '身份已验证，但授权权限不足，请重新授权。',
@@ -1306,7 +1325,7 @@ export default {
       revertProxyFailed: '切回原代理失败',
       shadowFilter: {
         allAccounts: '全部账号', regular: '普通账号', allShadows: '所有影子账号',
-        spark: 'Spark 影子账号', excel: 'Excel 影子账号'
+        spark: 'Spark 影子账号', excel: 'Excel 影子账号', siwc: 'SIWC 影子账号'
       },
       bulkShadow: {
         confirm: '为已选的 {count} 个账号创建 {kind} 影子账号？不符合条件或已存在的账号会跳过。',

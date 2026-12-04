@@ -214,11 +214,20 @@ func (s *ProxyRepoSuite) TestGetAccountCountsForProxies() {
 	s.mustInsertAccount("a1", &p1.ID)
 	s.mustInsertAccount("a2", &p1.ID)
 	s.mustInsertAccount("a3", &p2.ID)
+	s.mustInsertAccount("a-deleted", &p1.ID)
+	_, err := s.tx.ExecContext(s.ctx, "UPDATE accounts SET deleted_at = NOW() WHERE proxy_id = $1 AND name = $2", p1.ID, "a-deleted")
+	s.Require().NoError(err)
 
 	counts, err := s.repo.GetAccountCountsForProxies(s.ctx)
 	s.Require().NoError(err, "GetAccountCountsForProxies")
 	s.Require().Equal(int64(2), counts[p1.ID])
 	s.Require().Equal(int64(1), counts[p2.ID])
+
+	summaries, err := s.repo.ListAccountSummariesByProxyID(s.ctx, p1.ID)
+	s.Require().NoError(err)
+	s.Require().Len(summaries, 2)
+	s.Require().Equal("a2", summaries[0].Name)
+	s.Require().Equal("a1", summaries[1].Name)
 }
 
 func (s *ProxyRepoSuite) TestGetAccountCountsForProxies_Empty() {

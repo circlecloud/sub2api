@@ -627,6 +627,89 @@ func TestAccountLoginCredentialsLegacyJWTIdentityInitializationAndRefresh(t *tes
 	require.Equal(t, "rotated-first-refresh", got.Credentials["refresh_token"])
 }
 
+func TestSIWCParentIdentityCASPostgres(t *testing.T) {
+	const email = "synthetic@example.invalid"
+	tx := testEntTx(t)
+	ctx := dbent.NewTxContext(context.Background(), tx)
+	repo := newAccountRepositoryWithSQL(tx.Client(), tx, nil)
+	for _, tc := range []struct {
+		name    string
+		edit    func(map[string]any)
+		applies bool
+		stale   bool
+	}{
+		{name: "stale proof can be replaced using the current snapshot", applies: true, stale: true, edit: func(map[string]any) {}},
+		{name: "unrelated settings and pending login inputs", applies: true, edit: func(current map[string]any) {
+			current["email"] = "pending@example.invalid"
+			current["password"] = "synthetic-new-password"
+			current["model_mapping"] = map[string]any{"synthetic-model": "synthetic-current-model"}
+			current["session"].(map[string]any)["totp_secret"] = "SYNTHETICNEWSEED"
+		}},
+		{name: "changed nested access token", edit: func(current map[string]any) {
+			current["session"].(map[string]any)["access_token"] = "synthetic-rotated-access"
+		}},
+		{name: "changed refresh token", edit: func(current map[string]any) {
+			current["refresh_token"] = "synthetic-rotated-refresh"
+		}},
+		{name: "added top-level access token takes precedence", edit: func(current map[string]any) {
+			current["access_token"] = "synthetic-new-access"
+		}},
+		{name: "changed nested client ID", edit: func(current map[string]any) {
+			current["session"].(map[string]any)["client_id"] = "synthetic-other-client"
+		}},
+		{name: "changed authorized email", edit: func(current map[string]any) {
+			current["authorized_email"] = "other@example.invalid"
+		}},
+		{name: "already initialized", edit: func(current map[string]any) {
+			service.RecordOpenAIAuthorizedIdentity(current, email)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := mustCreateAccount(t, tx.Client(), &service.Account{
+				Name: "synthetic legacy parent", Platform: service.PlatformOpenAI, Type: service.AccountTypeWeb,
+				Credentials: map[string]any{
+					"email": email, "password": "synthetic-old-password", "refresh_token": "synthetic-old-refresh",
+					"session": map[string]any{"access_token": "synthetic-signed-access", "totp_secret": "SYNTHETICOLDSEED"},
+				},
+			})
+			if tc.stale {
+				stale := copyJSONMap(account.Credentials)
+				service.RecordOpenAIAuthorizedIdentity(stale, email)
+				stale["refresh_token"] = "synthetic-rotated-refresh"
+				require.NoError(t, tx.Client().Account.UpdateOneID(account.ID).SetCredentials(stale).Exec(ctx))
+			}
+			snapshot, err := repo.GetByID(ctx, account.ID)
+			require.NoError(t, err)
+			verified := copyJSONMap(snapshot.Credentials)
+			service.RecordOpenAIAuthorizedIdentity(verified, email)
+			marker, ok := verified[service.OpenAIAuthorizedIdentityCredentialKey].(string)
+			require.True(t, ok)
+			updated := copyJSONMap(snapshot.Credentials)
+			updated["session"] = copyJSONMap(snapshot.Credentials["session"].(map[string]any))
+			tc.edit(updated)
+			require.NoError(t, tx.Client().Account.UpdateOneID(account.ID).SetCredentials(updated).SetName("synthetic concurrent name").Exec(ctx))
+
+			applied, err := repo.InitializeSIWCShadowParentIdentity(ctx, snapshot, email, marker)
+			require.NoError(t, err)
+			require.Equal(t, tc.applies, applied)
+			if tc.applies {
+				updated["authorized_email"] = email
+				updated[service.OpenAIAuthorizedIdentityCredentialKey] = marker
+			}
+			current, err := repo.GetByID(ctx, account.ID)
+			require.NoError(t, err)
+			require.Equal(t, "synthetic concurrent name", current.Name)
+			require.Equal(t, updated, current.Credentials)
+			if tc.applies {
+				require.NoError(t, service.ValidateSIWCShadowParent(current))
+				applied, err = repo.InitializeSIWCShadowParentIdentity(ctx, current, "other@example.invalid", "synthetic-replacement-marker")
+				require.NoError(t, err)
+				require.False(t, applied)
+			}
+		})
+	}
+}
+
 func TestAccountLoginCredentialsRefreshUsesAuthorizedIdentity(t *testing.T) {
 	tx := testEntTx(t)
 	ctx := dbent.NewTxContext(context.Background(), tx)

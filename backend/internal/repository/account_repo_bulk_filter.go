@@ -66,14 +66,9 @@ func buildOpenAIPlanTypePredicate(planType string) dbpredicate.Account {
 		chatGPTPlanTypeExpression := jsonStringValueExpression(s.Dialect(), credentialsColumn, "chatgpt_plan_type")
 		parentPlanTypeExpression := jsonStringValueExpression(s.Dialect(), `parent."credentials"`, "plan_type")
 		parentChatGPTPlanTypeExpression := jsonStringValueExpression(s.Dialect(), `parent."credentials"`, "chatgpt_plan_type")
-		effectivePlanExpression := fmt.Sprintf(
-			`COALESCE(%s, %s, (SELECT COALESCE(%s, %s) FROM "accounts" AS parent WHERE parent."id" = %s))`,
-			planTypeExpression,
-			chatGPTPlanTypeExpression,
-			parentPlanTypeExpression,
-			parentChatGPTPlanTypeExpression,
-			parentAccountIDColumn,
-		)
+		parentPlan := fmt.Sprintf(`SELECT COALESCE(%s, %s) FROM "accounts" AS parent WHERE parent."id" = %s`,
+			parentPlanTypeExpression, parentChatGPTPlanTypeExpression, parentAccountIDColumn)
+		localPlan := fmt.Sprintf(`COALESCE(%s, %s, (%s))`, planTypeExpression, chatGPTPlanTypeExpression, parentPlan)
 
 		plans := []any{normalized}
 		if normalized == "pro" {
@@ -82,7 +77,9 @@ func buildOpenAIPlanTypePredicate(planType string) dbpredicate.Account {
 			plans = append(plans, "chatgptprolite")
 		}
 		s.Where(entsql.P(func(b *entsql.Builder) {
-			b.WriteString(effectivePlanExpression)
+			b.WriteString("(CASE WHEN ").Join(openAISiwcShadowCondition(s)).WriteString(" THEN (").WriteString(parentPlan).
+				WriteString(` AND parent."deleted_at" IS NULL AND parent."parent_account_id" IS NULL AND parent."platform" = 'openai' AND parent."type" IN ('oauth', 'web')) ELSE `).
+				WriteString(localPlan).WriteString(" END)")
 			if len(plans) == 1 {
 				b.WriteString(" = ").Arg(plans[0])
 				return
@@ -92,13 +89,40 @@ func buildOpenAIPlanTypePredicate(planType string) dbpredicate.Account {
 	})
 }
 
+func buildAccountPrivacyModePredicate(privacyMode string) dbpredicate.Account {
+	return func(s *entsql.Selector) {
+		privacyMatches := func(extraColumn string) *entsql.Predicate {
+			path := sqljson.Path("privacy_mode")
+			if privacyMode == service.AccountPrivacyModeUnsetFilter {
+				return entsql.Or(entsql.Not(sqljson.HasKey(extraColumn, path)), sqljson.ValueIsNull(extraColumn, path), sqljson.ValueEQ(extraColumn, "", path))
+			}
+			return sqljson.ValueEQ(extraColumn, privacyMode, path)
+		}
+		parent := entsql.Table(dbaccount.Table).As("privacy_parent")
+		parentQuery := entsql.Dialect(s.Dialect()).Select(parent.C(dbaccount.FieldID)).From(parent).
+			Where(entsql.And(
+				entsql.ColumnsEQ(parent.C(dbaccount.FieldID), s.C(dbaccount.FieldParentAccountID)),
+				entsql.IsNull(parent.C(dbaccount.FieldDeletedAt)),
+				entsql.IsNull(parent.C(dbaccount.FieldParentAccountID)),
+				entsql.EQ(parent.C(dbaccount.FieldPlatform), service.PlatformOpenAI),
+				entsql.In(parent.C(dbaccount.FieldType), service.AccountTypeOAuth, service.AccountTypeWeb),
+				privacyMatches(parent.C(dbaccount.FieldExtra)),
+			))
+		siwcShadow := openAISiwcShadowCondition(s)
+		s.Where(entsql.Or(
+			entsql.And(siwcShadow, entsql.Exists(parentQuery)),
+			entsql.And(entsql.Not(siwcShadow), privacyMatches(s.C(dbaccount.FieldExtra))),
+		))
+	}
+}
+
 // buildAccountRefreshTokenPredicate checks the credential owner in the same SQL
 // query. Shadows never fall back to residual credentials on their own row.
 func buildAccountRefreshTokenPredicate(hasToken bool) dbpredicate.Account {
 	return func(s *entsql.Selector) {
 		tokenPresent := func(column string) *entsql.Predicate {
 			path := sqljson.Path("refresh_token")
-			return entsql.And(sqljson.HasKey(column, path), entsql.Not(sqljson.ValueEQ(column, "", path)))
+			return entsql.And(sqljson.HasKey(column, path), sqljson.ValueIsNotNull(column, path), entsql.Not(sqljson.ValueEQ(column, "", path)))
 		}
 		parent := entsql.Table(dbaccount.Table).As("credential_parent")
 		parentQuery := entsql.Dialect(s.Dialect()).Select(parent.C(dbaccount.FieldID)).From(parent).
@@ -137,12 +161,14 @@ func buildAccountRefreshTokenPredicate(hasToken bool) dbpredicate.Account {
 			path := sqljson.Path("refresh_token")
 			localToken = entsql.Or(
 				entsql.Not(sqljson.HasKey(s.C(dbaccount.FieldCredentials), path)),
+				sqljson.ValueIsNull(s.C(dbaccount.FieldCredentials), path),
 				sqljson.ValueEQ(s.C(dbaccount.FieldCredentials), "", path),
 			)
 		}
+		siwcShadow := openAISiwcShadowCondition(s)
 		s.Where(entsql.Or(
-			entsql.And(entsql.IsNull(s.C(dbaccount.FieldParentAccountID)), localToken),
-			entsql.And(entsql.NotNull(s.C(dbaccount.FieldParentAccountID)), sharedToken),
+			entsql.And(entsql.Or(entsql.IsNull(s.C(dbaccount.FieldParentAccountID)), siwcShadow), localToken),
+			entsql.And(entsql.NotNull(s.C(dbaccount.FieldParentAccountID)), entsql.Not(siwcShadow), sharedToken),
 		))
 	}
 }
@@ -163,8 +189,7 @@ func accountGroupIDInPredicate(groupIDs []int64) dbpredicate.AccountGroup {
 }
 
 func buildAccountFilterPredicates(filters service.AccountListFilters) ([]dbpredicate.Account, error) {
-	predicates := make([]dbpredicate.Account, 0, 9)
-	predicates = append(predicates, formalAccountPredicate())
+	predicates := make([]dbpredicate.Account, 0, 8)
 
 	shadowType, err := service.ParseAccountShadowTypeFilter(filters.ShadowType)
 	if err != nil {
@@ -186,6 +211,8 @@ func buildAccountFilterPredicates(filters service.AccountListFilters) ([]dbpredi
 			dbaccount.ParentAccountIDNotNil(),
 			dbaccount.UpstreamProtocolEQ(dbaccount.UpstreamProtocolExcel),
 		)
+	case service.UpstreamProtocolSIWC:
+		predicates = append(predicates, openAISiwcShadowPredicate)
 	}
 
 	if platform := strings.TrimSpace(filters.Platform); platform != "" {
@@ -236,18 +263,7 @@ func buildAccountFilterPredicates(filters service.AccountListFilters) ([]dbpredi
 	}
 
 	if privacyMode := strings.TrimSpace(filters.PrivacyMode); privacyMode != "" {
-		predicates = append(predicates, dbpredicate.Account(func(s *entsql.Selector) {
-			path := sqljson.Path("privacy_mode")
-			switch privacyMode {
-			case service.AccountPrivacyModeUnsetFilter:
-				s.Where(entsql.Or(
-					entsql.Not(sqljson.HasKey(dbaccount.FieldExtra, path)),
-					sqljson.ValueEQ(dbaccount.FieldExtra, "", path),
-				))
-			default:
-				s.Where(sqljson.ValueEQ(dbaccount.FieldExtra, privacyMode, path))
-			}
-		}))
+		predicates = append(predicates, buildAccountPrivacyModePredicate(privacyMode))
 	}
 
 	if hasRefreshToken := strings.TrimSpace(filters.HasRefreshToken); hasRefreshToken != "" {

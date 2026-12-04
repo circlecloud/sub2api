@@ -5,7 +5,7 @@
 
 import { apiClient, buildApiUrl } from '../client'
 import { ADMIN_UI_REQUEST_HEADER } from '@/api/adminUIRequest'
-import type { IntelligenceTestEvent } from '@/types'
+import type { IntelligenceTestEvent, OpenAISiwcCreateShadowOptions } from '@/types'
 
 /** Streaming requests use the server's bounded deadline, not the JSON client's timeout. */
 export async function testIntelligence(id: number, requestModel: string, signal: AbortSignal, onEvent: (event: IntelligenceTestEvent) => void, upstreamModel?: string): Promise<void> {
@@ -188,7 +188,7 @@ export interface AccountBatchDeletePreviewAccount {
   platform: string
   type: string
   parent_account_id?: number | null
-  upstream_protocol?: 'default' | 'excel'
+  upstream_protocol?: Account['upstream_protocol']
   is_shadow: boolean
 }
 
@@ -369,6 +369,11 @@ export async function getById(id: number, signal?: AbortSignal): Promise<Account
   const { data } = signal
     ? await apiClient.get<Account>(`/admin/accounts/${id}`, { signal })
     : await apiClient.get<Account>(`/admin/accounts/${id}`)
+  return data
+}
+
+export async function prepareOpenAISiwcParent(id: number): Promise<Account> {
+  const { data } = await apiClient.get<Account>(`/admin/accounts/${id}`, { params: { prepare_siwc_parent: 1 } })
   return data
 }
 
@@ -712,40 +717,39 @@ export interface OpenAISiwcAuthURL {
   client_id: string
   redirect_uri: string
   oauth_flow: 'siwc'
-  account_id: number
+  account_id?: number
   agent_name: string
 }
 
-export interface OpenAISiwcRefreshRequest {
+type OpenAISiwcAccountTarget =
+  | { account_id: number; create_shadow?: never }
+  | { create_shadow: OpenAISiwcCreateShadowOptions; account_id?: never }
+
+export type OpenAISiwcRefreshRequest = OpenAISiwcAccountTarget & {
   oauth_flow: 'siwc'
-  account_id: number
   refresh_token: string
   client_id?: string
-  id_token?: string
   proxy_id?: number | null
 }
 
-export async function generateOpenAISiwcAuthUrl(accountId: number, proxyId?: number | null): Promise<OpenAISiwcAuthURL> {
+export async function generateOpenAISiwcAuthUrl(target: number | OpenAISiwcCreateShadowOptions, proxyId?: number | null): Promise<OpenAISiwcAuthURL> {
+  const accountTarget: OpenAISiwcAccountTarget = typeof target === 'number' ? { account_id: target } : { create_shadow: target }
   const { data } = await apiClient.post<OpenAISiwcAuthURL>('/admin/openai/generate-auth-url', {
-    oauth_flow: 'siwc', account_id: accountId, ...(proxyId ? { proxy_id: proxyId } : {})
+    oauth_flow: 'siwc', ...accountTarget, ...(proxyId ? { proxy_id: proxyId } : {})
   })
   return data
 }
 
-export async function exchangeOpenAISiwcCode(accountId: number, sessionId: string, callbackUrl: string): Promise<Account> {
+export async function exchangeOpenAISiwcCode(accountId: number | undefined, sessionId: string, callbackUrl: string, signal?: AbortSignal): Promise<Account> {
   const { data } = await apiClient.post<Account>('/admin/openai/exchange-code', {
-    oauth_flow: 'siwc', account_id: accountId, session_id: sessionId, callback_url: callbackUrl
-  })
+    oauth_flow: 'siwc', ...(accountId !== undefined ? { account_id: accountId } : {}), session_id: sessionId, callback_url: callbackUrl
+  }, signal ? { signal } : undefined)
   return data
 }
 
-export async function importOpenAISiwcRefreshToken(payload: OpenAISiwcRefreshRequest): Promise<Account> {
-  const { data } = await apiClient.post<Account>('/admin/openai/refresh-token', payload)
+export async function importOpenAISiwcRefreshToken(payload: OpenAISiwcRefreshRequest, signal?: AbortSignal): Promise<Account> {
+  const { data } = await apiClient.post<Account>('/admin/openai/refresh-token', payload, signal ? { signal } : undefined)
   return data
-}
-
-export async function cancelOpenAISiwcDraft(accountId: number, token: string): Promise<void> {
-  await apiClient.post(`/admin/openai/accounts/${accountId}/cancel-siwc-draft`, { siwc_draft_token: token })
 }
 
 export async function revokeOpenAISiwcAuthorization(accountId: number): Promise<Account> {
@@ -1557,6 +1561,7 @@ export const accountsAPI = {
   listWithEtag,
   getUpstreamBillingRatesWithEtag,
   getById,
+  prepareOpenAISiwcParent,
   create,
   duplicate,
   update,
@@ -1592,7 +1597,6 @@ export const accountsAPI = {
   exchangeOpenAISiwcCode,
   importOpenAISiwcRefreshToken,
   revokeOpenAISiwcAuthorization,
-  cancelOpenAISiwcDraft,
   refreshOpenAIToken,
   batchCreate,
   batchUpdateCredentials,

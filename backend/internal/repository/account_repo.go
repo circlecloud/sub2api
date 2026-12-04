@@ -135,7 +135,10 @@ func newAccountRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor, schedul
 }
 
 func (r *accountRepository) Create(ctx context.Context, account *service.Account) error {
-	if account != nil && needsOpenAIRegistrationGuard(account.Platform, account.Credentials) && ctx.Value(openAIRegistrationTransactionKey{}) != true && dbent.TxFromContext(ctx) == nil {
+	if err := validateOrdinaryAccountCreation(ctx, account); err != nil {
+		return err
+	}
+	if needsOpenAIRegistrationGuard(account.Platform, account.Credentials) && ctx.Value(openAIRegistrationTransactionKey{}) != true && dbent.TxFromContext(ctx) == nil {
 		return r.withOpenAIRegistrationTransaction(ctx, func(txCtx context.Context, scoped *accountRepository) error { return scoped.Create(txCtx, account) })
 	}
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
@@ -150,19 +153,51 @@ func (r *accountRepository) Create(ctx context.Context, account *service.Account
 	return nil
 }
 
-func createAccountRecord(ctx context.Context, client *dbent.Client, account *service.Account) error {
+func validateOrdinaryAccountCreation(ctx context.Context, account *service.Account) error {
 	if account == nil {
 		return service.ErrAccountNilInput
 	}
-	if err := service.EnsureOpenAISiwcCreationDraft(account, ""); err != nil {
+	if hasSIWCFlow(account.Credentials) || account.UpstreamProtocolOrDefault() == service.UpstreamProtocolSIWC {
+		return service.ErrOpenAISiwcCreationAuthorizationRequired
+	}
+	if err := service.ValidateOpenAISiwcAccountCreation(ctx, account); err != nil {
 		return err
 	}
+	return validateAccountRouteShape(account)
+}
 
+func validateAccountRouteShape(account *service.Account) error {
+	dimension := account.QuotaDimensionOrDefault()
+	switch account.UpstreamProtocolOrDefault() {
+	case service.UpstreamProtocolDefault:
+		if account.IsShadow() && dimension == service.QuotaDimensionSpark || !account.IsShadow() && dimension == service.QuotaDimensionGlobal {
+			return nil
+		}
+	case service.UpstreamProtocolExcel:
+		if account.IsShadow() && dimension == service.QuotaDimensionGlobal {
+			return nil
+		}
+	case service.UpstreamProtocolSIWC:
+		if account.IsSIWCShadow() {
+			return nil
+		}
+	}
+	return infraerrors.BadRequest("ACCOUNT_ROUTE_INVALID", "account protocol, quota dimension and parent account are inconsistent")
+}
+
+func createAccountRecord(ctx context.Context, client *dbent.Client, account *service.Account) error {
+	if err := validateOrdinaryAccountCreation(ctx, account); err != nil {
+		return err
+	}
 	if account.Platform == service.PlatformOpenAI {
 		if err := lockOpenAIRegistrationWrite(ctx, client, account.ID, account.Credentials); err != nil {
 			return err
 		}
 	}
+	return insertAccountRecord(ctx, client, account)
+}
+
+func insertAccountRecord(ctx context.Context, client *dbent.Client, account *service.Account) error {
 	builder := client.Account.Create().
 		SetName(account.Name).
 		SetNillableNotes(account.Notes).
@@ -231,22 +266,18 @@ func createAccountRecord(ctx context.Context, client *dbent.Client, account *ser
 
 // CreateWithAccountGroups atomically persists an account, its exact per-group priorities,
 // and the scheduler outbox event used to publish the new routing snapshot.
-func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account *service.Account, groups []service.AccountGroup) error {
-	if account == nil {
-		return service.ErrAccountNilInput
+func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account *service.Account, groups []service.AccountGroup) (err error) {
+	if err := validateOrdinaryAccountCreation(ctx, account); err != nil {
+		return err
 	}
-	tx, err := r.client.Tx(ctx)
+	txClient := clientFromContext(ctx, r.client)
+	tx, err := txClient.Tx(ctx)
 	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
 		return err
 	}
-
-	var txClient *dbent.Client
-	if err == nil {
+	if tx != nil {
 		defer func() { _ = tx.Rollback() }()
 		txClient = tx.Client()
-	} else {
-		// Reuse a caller-owned transaction when this repository is already transactional.
-		txClient = r.client
 	}
 	groupIDs := make([]int64, 0, len(groups))
 	for i := range groups {
@@ -256,9 +287,16 @@ func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account
 		return err
 	}
 
+	id, createdAt, updatedAt := account.ID, account.CreatedAt, account.UpdatedAt
+	defer func() {
+		if err != nil {
+			account.ID, account.CreatedAt, account.UpdatedAt = id, createdAt, updatedAt
+		}
+	}()
 	if err := createAccountRecord(ctx, txClient, account); err != nil {
 		return err
 	}
+	groups = append([]service.AccountGroup(nil), groups...)
 	if len(groups) > 0 {
 		builders := make([]*dbent.AccountGroupCreate, 0, len(groups))
 		for i := range groups {
@@ -273,8 +311,6 @@ func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account
 			return err
 		}
 	}
-	account.GroupIDs = groupIDs
-	account.AccountGroups = append([]service.AccountGroup(nil), groups...)
 	if err := enqueueSchedulerOutbox(ctx, txClient, service.SchedulerOutboxEventAccountChanged, &account.ID, nil, buildSchedulerGroupPayload(groupIDs)); err != nil {
 		return err
 	}
@@ -287,6 +323,8 @@ func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account
 			r.syncSchedulerAccountSnapshotDetached(ctx, account.ID)
 		}
 	}
+	account.GroupIDs = groupIDs
+	account.AccountGroups = groups
 	return nil
 }
 
@@ -594,6 +632,12 @@ func (r *accountRepository) updateAccount(
 	if account == nil {
 		return nil
 	}
+	if err := validateAccountRouteShape(account); err != nil {
+		return err
+	}
+	if hasSIWCFlow(account.Credentials) && !account.IsSIWCShadow() && (!account.IsOpenAISiwc() || account.IsShadow()) {
+		return service.ErrOpenAISiwcCreationAuthorizationRequired
+	}
 
 	baseCtx := ctx
 	contextTx := dbent.TxFromContext(ctx)
@@ -625,7 +669,9 @@ func (r *accountRepository) updateAccount(
 			return translatePersistenceError(err, service.ErrAccountNotFound, nil)
 		}
 		latest := accountEntityToService(current)
-		if !latest.IsOpenAISiwc() {
+		if !latest.IsOpenAISiwc() || latest.UpstreamProtocolOrDefault() != account.UpstreamProtocolOrDefault() ||
+			latest.IsShadow() != account.IsShadow() ||
+			(account.IsSIWCShadow() && (!latest.IsSIWCShadow() || *latest.ParentAccountID != *account.ParentAccountID)) {
 			return infraerrors.Conflict("OPENAI_SIWC_ACCOUNT_CHANGED", "SIWC account changed during editing")
 		}
 		account.Credentials = mergeOpenAISiwcConfiguration(latest.Credentials, account.Credentials)
@@ -803,7 +849,15 @@ func (r *accountRepository) updateLockedAccount(
 	}
 	builder.SetQuotaDimension(dbaccount.QuotaDimension(account.QuotaDimensionOrDefault()))
 	builder.SetUpstreamProtocol(dbaccount.UpstreamProtocol(account.UpstreamProtocolOrDefault()))
-	builder.SetNillableParentAccountID(account.ParentAccountID)
+	if account.ParentAccountID == nil {
+		builder.Where(dbaccount.ParentAccountIDIsNil())
+	} else {
+		builder.SetParentAccountID(*account.ParentAccountID)
+		builder.Where(dbaccount.ParentAccountIDEQ(*account.ParentAccountID))
+	}
+	if !account.IsSIWCShadow() {
+		builder.Where(func(s *entsql.Selector) { s.Where(entsql.ExprP("upstream_protocol <> 'siwc'")) })
+	}
 
 	// lockAndMergeAccountProbeExtra already holds the parent row lock. Evaluate
 	// children in the UPDATE statement's fresh snapshot, not the admin preflight.
@@ -1399,6 +1453,10 @@ func mergeCurrentOpenAILoginFields(current, next map[string]any) map[string]any 
 // UpdateCredentials checks the authorized token identity independently of saved
 // login inputs. Legacy rows without a token identity use their observed email.
 func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, credentials map[string]any) error {
+	siwcTarget := ""
+	if hasSIWCFlow(credentials) {
+		siwcTarget = " AND (platform = 'openai' AND " + openAISiwcFlowSQL + ")"
+	}
 	payload, err := json.Marshal(normalizeJSONMap(credentials))
 	if err != nil {
 		return err
@@ -1514,8 +1572,7 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 					OR `+openAILoginEmailSQL+`
 						= lower(btrim(COALESCE(NULLIF(btrim($1::jsonb ->> 'authorized_email'), ''),
 							$1::jsonb ->> 'email', $1::jsonb #>> '{session,email}', '')))
-				END)
-	`, string(payload), id)
+				END)`+siwcTarget, string(payload), id)
 	if err != nil {
 		return err
 	}
@@ -1753,7 +1810,7 @@ func (r *accountRepository) ListOpsAccountsForStats(ctx context.Context, platfor
 		return []service.Account{}, nil
 	}
 
-	q := r.client.Account.Query().Where(formalAccountPredicate())
+	q := r.client.Account.Query()
 	if platformFilter = strings.TrimSpace(platformFilter); platformFilter != "" {
 		q = q.Where(dbaccount.PlatformEQ(platformFilter))
 	}
@@ -1888,7 +1945,7 @@ func (r *accountRepository) ListByGroup(ctx context.Context, groupID int64) ([]s
 
 func (r *accountRepository) ListActive(ctx context.Context) ([]service.Account, error) {
 	accounts, err := r.client.Account.Query().
-		Where(dbaccount.StatusEQ(service.StatusActive), formalAccountPredicate()).
+		Where(dbaccount.StatusEQ(service.StatusActive)).
 		Order(dbent.Asc(dbaccount.FieldPriority)).
 		All(ctx)
 	if err != nil {
@@ -1930,6 +1987,7 @@ func (r *accountRepository) ListOAuthRefreshCandidatePage(ctx context.Context, o
 		WHERE deleted_at IS NULL
 			AND platform = ANY($1)
 			AND id > $2
+			AND (parent_account_id IS NULL OR (` + openAISiwcShadowSQL + `))
 	`)
 	if options.ActiveOnly {
 		query.WriteString(" AND status = 'active'\n")
@@ -2035,7 +2093,6 @@ func (r *accountRepository) ListOAuthRefreshCandidatePage(ctx context.Context, o
 func (r *accountRepository) ListByPlatform(ctx context.Context, platform string) ([]service.Account, error) {
 	accounts, err := r.client.Account.Query().
 		Where(
-			formalAccountPredicate(),
 			dbaccount.PlatformEQ(platform),
 			dbaccount.StatusEQ(service.StatusActive),
 		).
@@ -4148,6 +4205,9 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	whereClause := " WHERE id = ANY($" + itoa(idx) + ") AND deleted_at IS NULL"
 	args = append(args, pq.Array(ids))
 	idx++
+	if hasSIWCFlow(updates.Credentials) {
+		whereClause += " AND (platform = 'openai' AND " + openAISiwcFlowSQL + ")"
+	}
 	if updates.PatchOpenAILoginInputs {
 		whereClause += " AND platform = 'openai' AND type IN ('oauth', 'web') AND parent_account_id IS NULL AND NOT (" + openAISiwcFlowSQL + ")"
 	}

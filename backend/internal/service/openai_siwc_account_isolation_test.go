@@ -70,19 +70,16 @@ func (r *siwcIsolationRepo) Update(_ context.Context, account *Account) error {
 }
 
 func siwcIsolationAccount() *Account {
-	return &Account{
-		ID: 71, Name: "SIWC fixture", Platform: PlatformOpenAI, Type: AccountTypeOAuth,
-		Status: StatusActive, Schedulable: true,
-		Credentials: map[string]any{
-			"oauth_flow": "siwc", "client_id": "fixture-issued-client-71",
-			"ext_agent_host_id": "fixture-host", "access_token": "fixture-access",
-			"refresh_token": "fixture-refresh", "id_token": "fixture-id-token",
-			"verified_issuer": "https://auth.example.invalid", "verified_subject": "fixture-subject",
-			"scope": "openid profile", "granted_scopes": []string{"openid", "profile"},
-			"siwc_authorization_status": "authorized", "email": "fixture@example.invalid",
-			"expires_at": "2099-01-01T00:00:00Z", "token_type": "Bearer", "expires_in": 3600,
-		},
-	}
+	account := siwcInferenceAccount(71)
+	account.Name = "SIWC fixture"
+	maps.Copy(account.Credentials, map[string]any{
+		"client_id": "fixture-issued-client-71", "ext_agent_host_id": "fixture-host",
+		"access_token": "fixture-access", "refresh_token": "fixture-refresh", "id_token": "fixture-id-token",
+		"verified_issuer": "https://auth.example.invalid", "verified_subject": "fixture-subject",
+		"scope": "openid profile", "granted_scopes": []string{"openid", "profile"}, "email": "fixture@example.invalid",
+		"expires_at": "2099-01-01T00:00:00Z", "expires_in": 3600,
+	})
+	return account
 }
 
 func TestOpenAISiwcFlowAndSchedulingIsolation(t *testing.T) {
@@ -124,12 +121,12 @@ func TestOpenAISiwcFlowNormalizationAtCRUDEntrypoints(t *testing.T) {
 		t.Run(raw, func(t *testing.T) {
 			repo := &siwcIsolationRepo{}
 			svc := &adminServiceImpl{accountRepo: repo}
-			account, err := svc.CreateAccount(ctx, &CreateAccountInput{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"oauth_flow": raw}, SkipDefaultGroupBind: true})
-			require.NoError(t, err)
-			require.Equal(t, "siwc", account.Credentials["oauth_flow"])
-			require.False(t, account.Schedulable)
-			account.Credentials["oauth_flow"] = raw
-			require.True(t, account.IsOpenAISiwc(), "stored whitespace/case variants remain isolated")
+			credentials := map[string]any{"oauth_flow": raw}
+			account := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: credentials}
+			require.True(t, account.IsOpenAISiwc())
+			_, err := svc.CreateAccount(ctx, &CreateAccountInput{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: credentials, SkipDefaultGroupBind: true})
+			require.Equal(t, "OPENAI_SIWC_AUTHORIZATION_REQUIRED", infraerrors.Reason(err))
+			require.Zero(t, repo.writes)
 		})
 	}
 	for _, raw := range []string{"ſiwc", "sİwc", "unknown-flow"} {
@@ -161,28 +158,24 @@ func TestOpenAISiwcFlowNormalizationAtCRUDEntrypoints(t *testing.T) {
 	require.Empty(t, flow)
 }
 
-func TestOpenAISiwcCreateCredentialsAreManaged(t *testing.T) {
-	input := &CreateAccountInput{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Name: "draft", Credentials: map[string]any{"oauth_flow": "siwc"}}
-	account, err := buildAccountForCreate(input, nil)
-	require.NoError(t, err)
-	require.False(t, account.Schedulable, "the draft must be paused before persistence")
-	require.True(t, account.IsOpenAISiwc())
-	require.NotEmpty(t, account.GetCredential("_siwc_creation_draft"), "an unauthenticated create must remain an internal draft")
-
-	for key, value := range siwcIsolationAccount().Credentials {
-		if key == "oauth_flow" {
-			continue
-		}
-		t.Run(key, func(t *testing.T) {
-			copy := *input
-			copy.Credentials = map[string]any{"oauth_flow": "siwc", key: value}
-			_, err := buildAccountForCreate(&copy, nil)
-			require.Error(t, err, "ordinary create/import cannot establish verified credentials")
-		})
+func TestOpenAISiwcOrdinaryCreateRejectsClientSuppliedAuthorization(t *testing.T) {
+	forged := siwcInferenceAccount(71)
+	require.NoError(t, ValidateOpenAISiwcInferenceAccount(forged))
+	repo := &siwcIsolationRepo{}
+	svc := &adminServiceImpl{accountRepo: repo}
+	input := &CreateAccountInput{
+		Platform: forged.Platform, Type: forged.Type, Name: "SIWC fixture",
+		Credentials: forged.Credentials, SkipDefaultGroupBind: true,
 	}
+	_, err := svc.CreateAccount(context.Background(), input)
+	require.Equal(t, "OPENAI_SIWC_CREDENTIALS_MANAGED", infraerrors.Reason(err))
+	delete(input.Credentials, SIWCShadowParentIdentityCredentialKey)
+	_, err = svc.CreateAccount(context.Background(), input)
+	require.ErrorIs(t, err, ErrOpenAISiwcCreationAuthorizationRequired)
 	input.Type = AccountTypeAPIKey
-	_, err = buildAccountForCreate(input, nil)
+	_, err = svc.CreateAccount(context.Background(), input)
 	require.Error(t, err)
+	require.Zero(t, repo.writes)
 }
 
 func TestOpenAISiwcOrdinaryEditPreservesManagedFields(t *testing.T) {
@@ -198,24 +191,6 @@ func TestOpenAISiwcOrdinaryEditPreservesManagedFields(t *testing.T) {
 	}
 	require.True(t, updated.IsOpenAISiwc())
 	require.False(t, updated.Schedulable)
-}
-
-func TestOpenAISiwcDraftMarkerCannotBePublishedByOrdinaryEdits(t *testing.T) {
-	ctx := context.Background()
-	repo := &siwcIsolationRepo{account: &Account{ID: 71, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Credentials: map[string]any{"oauth_flow": "siwc", OpenAISiwcCreationDraftKey: "synthetic-owner-hash"}}}
-	admin := &adminServiceImpl{accountRepo: repo}
-	updated, err := admin.UpdateAccount(ctx, 71, &UpdateAccountInput{Credentials: map[string]any{"model_mapping": map[string]any{"public": "upstream"}}})
-	require.NoError(t, err)
-	require.Equal(t, "synthetic-owner-hash", updated.GetCredential(OpenAISiwcCreationDraftKey))
-	for _, marker := range []any{nil, "", "forged-owner"} {
-		before := repo.writes
-		credentials := map[string]any{OpenAISiwcCreationDraftKey: marker}
-		_, err := admin.UpdateAccount(ctx, 71, &UpdateAccountInput{Credentials: credentials})
-		require.Error(t, err)
-		_, err = admin.BulkUpdateAccounts(ctx, &BulkUpdateAccountsInput{AccountIDs: []int64{71}, Credentials: credentials})
-		require.Error(t, err)
-		require.Equal(t, before, repo.writes)
-	}
 }
 
 func TestOpenAISiwcOrdinaryEditRejectsCredentialAndFlowChanges(t *testing.T) {

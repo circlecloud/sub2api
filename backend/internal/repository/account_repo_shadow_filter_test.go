@@ -182,6 +182,16 @@ func TestAccountRepository_ShadowRefreshTokenFilterTargets(t *testing.T) {
 	add("ordinary-token", service.PlatformAnthropic, service.AccountTypeOAuth, nil, dbaccount.UpstreamProtocolDefault, token, true)
 	add("ordinary-empty", service.PlatformOpenAI, service.AccountTypeOAuth, nil, dbaccount.UpstreamProtocolDefault, empty, false)
 	add("ordinary-empty-string", service.PlatformOpenAI, service.AccountTypeOAuth, nil, dbaccount.UpstreamProtocolDefault, map[string]any{"refresh_token": ""}, false)
+	siwcWithToken := add("siwc-local-token", service.PlatformOpenAI, service.AccountTypeOAuth, &parentEmpty, dbaccount.UpstreamProtocolSiwc,
+		map[string]any{"oauth_flow": "\u2002SiWC\t", "refresh_token": "child-refresh"}, true)
+	siwcWithoutToken := add("siwc-no-local-token", service.PlatformOpenAI, service.AccountTypeOAuth, &parent, dbaccount.UpstreamProtocolSiwc,
+		map[string]any{"oauth_flow": "siwc"}, false)
+	siwcNullToken := add("siwc-null-local-token", service.PlatformOpenAI, service.AccountTypeOAuth, &parentWeb, dbaccount.UpstreamProtocolSiwc,
+		map[string]any{"oauth_flow": "siwc", "refresh_token": nil}, false)
+	add("siwc-missing-flow", service.PlatformOpenAI, service.AccountTypeOAuth, &parent, dbaccount.UpstreamProtocolSiwc, token, false)
+	shadows, err := repo.ListAllWithFilters(ctx, service.AccountListFilters{ShadowType: service.UpstreamProtocolSIWC})
+	require.NoError(t, err)
+	require.ElementsMatch(t, []int64{siwcWithToken, siwcWithoutToken, siwcNullToken}, accountIDsFromList(shadows))
 	// This isolated in-memory fixture also covers historical dangling references.
 	_, err = client.ExecContext(ctx, "PRAGMA foreign_keys = OFF")
 	require.NoError(t, err)
@@ -229,6 +239,44 @@ func TestAccountRepository_ShadowRefreshTokenFilterTargets(t *testing.T) {
 			require.ElementsMatch(t, expected, updated)
 		})
 	}
+}
+
+func TestAccountRepository_SIWCPlanAndPrivacyFiltersUseParent(t *testing.T) {
+	ctx := context.Background()
+	client := newSecuritySecretTestClient(t)
+	repo := newAccountRepositoryWithSQL(client, nil, nil)
+	parent, err := client.Account.Create().SetName("web-parent").SetPlatform(service.PlatformOpenAI).SetType(service.AccountTypeWeb).
+		SetCredentials(map[string]any{"chatgpt_plan_type": "plus"}).SetExtra(map[string]any{"privacy_mode": "training_off"}).Save(ctx)
+	require.NoError(t, err)
+	for _, protocol := range []dbaccount.UpstreamProtocol{dbaccount.UpstreamProtocolExcel, dbaccount.UpstreamProtocolSiwc} {
+		credentials := map[string]any{"plan_type": "free"}
+		if protocol == dbaccount.UpstreamProtocolSiwc {
+			credentials["oauth_flow"] = "SiWC"
+		}
+		_, err := client.Account.Create().SetName("child-" + string(protocol)).SetPlatform(service.PlatformOpenAI).SetType(service.AccountTypeOAuth).
+			SetParentAccountID(parent.ID).SetUpstreamProtocol(protocol).SetCredentials(credentials).SetExtra(map[string]any{"privacy_mode": "training_on"}).Save(ctx)
+		require.NoError(t, err)
+	}
+	for _, tc := range []struct {
+		filter service.AccountListFilters
+		want   string
+	}{
+		{service.AccountListFilters{Search: "child-", OpenAIPlanType: "plus"}, "child-siwc"},
+		{service.AccountListFilters{Search: "child-", OpenAIPlanType: "free"}, "child-excel"},
+		{service.AccountListFilters{Search: "child-", PrivacyMode: "training_off"}, "child-siwc"},
+		{service.AccountListFilters{Search: "child-", PrivacyMode: "training_on"}, "child-excel"},
+	} {
+		rows, err := repo.ListAllWithFilters(ctx, tc.filter)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		require.Equal(t, tc.want, rows[0].Name)
+	}
+	_, err = client.Account.UpdateOneID(parent.ID).SetExtra(map[string]any{"privacy_mode": nil}).Save(ctx)
+	require.NoError(t, err)
+	rows, err := repo.ListAllWithFilters(ctx, service.AccountListFilters{Search: "child-", PrivacyMode: service.AccountPrivacyModeUnsetFilter})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "child-siwc", rows[0].Name)
 }
 
 func TestAccountRefreshTokenFilterOwnerSQL(t *testing.T) {
@@ -307,8 +355,8 @@ func TestAccountShadowTypeFilterCanonicalSQL(t *testing.T) {
 				query, args := accountFilterSQL(t, dialectName, service.AccountListFilters{ShadowType: value})
 				switch value {
 				case "":
-					require.Contains(t, query, service.OpenAISiwcCreationDraftKey)
 					require.NotContains(t, query, "parent_account_id")
+					require.Empty(t, args)
 				case "none":
 					require.Contains(t, query, "IS NULL")
 				case "all":

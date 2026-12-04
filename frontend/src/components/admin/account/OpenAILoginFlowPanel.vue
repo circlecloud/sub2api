@@ -35,7 +35,7 @@
     <div v-if="credentialsChallenge" class="rounded-lg border border-amber-200 p-4" data-testid="openai-credentials-required">
       <h4 class="mb-3 text-sm font-semibold">{{ t('admin.accounts.openaiLogin.passwordTotp.required') }}</h4>
       <OpenAILoginCredentialFields v-model="credentials" :presence="credentialsChallenge.credentials_status" :existing="existingAccount" :disabled="credentialsSubmitting" />
-      <button type="button" class="btn btn-primary mt-3" :disabled="credentialsSubmitting" @click="emit('submit-credentials', { ...credentials })">{{ t('admin.accounts.openaiLogin.passwordTotp.submit') }}</button>
+      <button type="button" class="btn btn-primary mt-3" :disabled="credentialsSubmitting || missingCredentials" @click="emit('submit-credentials', { ...credentials })">{{ t('admin.accounts.openaiLogin.passwordTotp.submit') }}</button>
       <p v-if="credentialsError" class="mt-2 text-sm text-red-600">{{ credentialsError }}</p>
     </div>
 
@@ -158,6 +158,7 @@ type FlowStatus = 'idle' | 'running' | 'success' | 'failed' | 'canceled'
 
 const props = defineProps<{
   credentialsChallenge?: OpenAILoginChallenge | null
+  credentialsEmail?: string
   credentialsSubmitting?: boolean
   credentialsError?: string
   existingAccount?: boolean
@@ -191,11 +192,15 @@ const emit = defineEmits<{
 const { t } = useI18n()
 const { copyToClipboard } = useClipboard()
 const otpCode = ref('')
-const credentials = ref<OpenAILoginCredentials>({ totp_mode: props.totpMode || 'auto' })
+const credentials = ref<OpenAILoginCredentials>({})
+const missingCredentials = computed(() => props.credentialsEmail !== undefined &&
+  props.credentialsChallenge?.required_fields?.some(field => field === 'password'
+    ? !credentials.value.password
+    : !credentials.value[field]?.trim()))
 watch(() => [props.credentialsChallenge?.session_id, props.credentialsChallenge?.challenge_id, props.interactionKey], () => {
-  credentials.value = { totp_mode: props.totpMode || 'auto' }
+  credentials.value = { email: props.credentialsEmail, totp_mode: props.totpMode || 'auto' }
   otpCode.value = ''
-})
+}, { immediate: true })
 watch(() => props.status, (status) => {
   if (status !== 'running') {
     credentials.value = { totp_mode: props.totpMode || 'auto' }

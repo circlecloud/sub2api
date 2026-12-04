@@ -253,7 +253,10 @@ func (s *OpenAILoginToOAuthService) CreateOAuthFromEmailOTP(ctx context.Context,
 			TOTPSecret: input.TOTPSecret, TOTPMode: input.TOTPMode, MailProviderID: input.MailProviderID,
 			MailboxID: input.MailboxID, ProxyID: input.ProxyID, OAuthProxyID: input.OAuthProxyID,
 			Profile: input.Profile,
-		})
+		}, input.CreateShadow)
+	}
+	if input.CreateShadow != nil {
+		return nil, siwcBadRequest("FLOW_MISMATCH", "create_shadow requires the SIWC authorization flow")
 	}
 	emitOpenAILoginServiceFlowPhase(ctx, "oauth_create", "start_login", "start openai login for oauth account", map[string]string{"email": normalizeOpenAILoginEmail(input.Email)})
 	defer func() {
@@ -368,7 +371,7 @@ func (s *OpenAILoginToOAuthService) ReauthorizeOAuthFromEmailOTP(ctx context.Con
 		if input.OAuthFlow != "" && input.OAuthFlow != "siwc" {
 			return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_FLOW_MISMATCH", "authorization flow does not match the account")
 		}
-		return s.authorizeSIWCFromLogin(ctx, input)
+		return s.authorizeSIWCFromLogin(ctx, input, nil)
 	}
 	if account.IsShadow() {
 		return nil, infraerrors.New(http.StatusBadRequest, OpenAILoginToOAuthInvalidAccountReason, "reauthorization requires an account with its own OAuth credentials")

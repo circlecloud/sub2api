@@ -22,7 +22,7 @@ describe('admin account query helpers', () => {
     ['list and export filters', buildAccountListFilters],
     ['bulk filters', buildBulkAccountFilters]
   ] as const)('%s shadow category validation', (_name, buildFilters) => {
-    it.each(['', 'none', 'all', 'spark', 'excel'])('preserves the supported category %j', shadow_type => {
+    it.each(['', 'none', 'all', 'spark', 'excel', 'siwc'])('preserves the supported category %j', shadow_type => {
       expect(buildFilters({ shadow_type })).toEqual(shadow_type === '' ? {} : { shadow_type })
     })
 

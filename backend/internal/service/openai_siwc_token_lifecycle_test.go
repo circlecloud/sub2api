@@ -63,7 +63,7 @@ func TestSIWCCancelledRotationPersistsNewCredentialWithoutReturningOldToken(t *t
 
 func TestSIWCTokenCacheCannotOverrideAuthoritativeBearer(t *testing.T) {
 	account := siwcInferenceAccount(1)
-	repo := &siwcTestAccountRepo{accounts: map[int64]*Account{1: account}}
+	repo := &siwcTestAccountRepo{accounts: siwcRuntimeTestAccounts(account)}
 	key := OpenAITokenCacheKey(account)
 	cache := &siwcTestTokenCache{tokens: map[string]string{key: "synthetic-poisoned-cache"}}
 	token, err := NewOpenAITokenProvider(repo, cache, nil).GetAccessToken(context.Background(), account)

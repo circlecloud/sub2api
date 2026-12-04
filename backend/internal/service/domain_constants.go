@@ -917,6 +917,7 @@ func SettingKeyAuthSourcePlatformQuotas(source string) string {
 const (
 	UpstreamProtocolDefault = "default"
 	UpstreamProtocolExcel   = "excel"
+	UpstreamProtocolSIWC    = "siwc"
 )
 
 // QuotaDimension constants for shadow accounts.

@@ -49,7 +49,7 @@ func (a *Account) ProxyPoolBindingAccountID() int64 {
 	if a == nil {
 		return 0
 	}
-	if !a.IsBasispointsExcelShadow() && a.ParentAccountID != nil && *a.ParentAccountID > 0 {
+	if a.IsCredentialShadow() && !a.IsBasispointsExcelShadow() && *a.ParentAccountID > 0 {
 		return *a.ParentAccountID
 	}
 	return a.ID

@@ -26,6 +26,7 @@ type OpenAIOAuthService struct {
 	identityGrantCache   GeminiTokenCache
 	privacyClientFactory PrivacyClientFactory // 用于调用 chatgpt.com/backend-api（ImpersonateChrome）
 	siwcClient           SIWCOAuthClient
+	siwcAccountCreator   siwcAccountCreator
 	siwcAccountRepo      AccountRepository
 	siwcSettingRepo      SettingRepository
 	siwcTokenCache       GeminiTokenCache
@@ -117,15 +118,18 @@ type OpenAIAuthURLResult struct {
 }
 
 type OpenAIAuthURLInput struct {
-	ProxyID     *int64
-	RedirectURI string
-	Platform    string
-	AccountType string
-	Mode        string
-	ClientID    string
-	OAuthFlow   string
-	AccountID   int64
-	AdminID     int64
+	ProxyID                 *int64
+	RedirectURI             string
+	Platform                string
+	AccountType             string
+	Mode                    string
+	ClientID                string
+	OAuthFlow               string
+	AccountID               int64
+	AdminID                 int64
+	CreateShadow            *SIWCCreateShadowInput
+	siwcLoginEmail          string
+	siwcLoginParentIdentity string
 }
 
 // GenerateAuthURL generates an OpenAI OAuth authorization URL
@@ -142,6 +146,9 @@ func (s *OpenAIOAuthService) GenerateAuthURLForContext(ctx context.Context, inpu
 	input.OAuthFlow = flow
 	if flow == openai.SIWCFlow {
 		return s.generateSIWCAuthURL(ctx, input)
+	}
+	if input.CreateShadow != nil {
+		return nil, siwcBadRequest("FLOW_MISMATCH", "SIWC account creation requires oauth_flow=siwc")
 	}
 	if err := s.ValidateLegacyOAuthContext(ctx, input.OAuthFlow, input.AccountID, input.ClientID); err != nil {
 		return nil, err

@@ -1,7 +1,8 @@
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
-import type { Account, Proxy } from '@/types'
+import type { Account, OpenAISiwcCreateShadowOptions, Proxy } from '@/types'
+import zhAccounts from '@/i18n/locales/zh/admin/accounts'
 import OpenAISiwcAuthorizationPanel from '../OpenAISiwcAuthorizationPanel.vue'
 import OAuthAuthorizationFlow from '../OAuthAuthorizationFlow.vue'
 
@@ -12,20 +13,35 @@ vi.mock('vue-i18n', async importOriginal => {
   const { default: zhAccounts } = await import('@/i18n/locales/zh/admin/accounts')
   return {
     ...await importOriginal<typeof import('vue-i18n')>(),
-    useI18n: () => ({ t: (key: string) => key === 'admin.accounts.oauth.authMethod' ? zhAccounts.accounts.oauth.authMethod : key })
+    useI18n: () => ({ t: (key: string) => {
+      if (key === 'admin.accounts.oauth.authMethod') return zhAccounts.accounts.oauth.authMethod
+      const siwc = zhAccounts.accounts.siwc
+      if (key === 'admin.accounts.siwc.parentAuthorizationRequired') return siwc.parentAuthorizationRequired
+      if (key === 'admin.accounts.siwc.parentIdentityMismatch') return siwc.parentIdentityMismatch
+      if (key === 'admin.accounts.siwc.parentVerificationUnavailable') return siwc.parentVerificationUnavailable
+      if (key === 'admin.accounts.siwc.parentChanged') return siwc.parentChanged
+      const prefix = 'admin.accounts.siwc.callbackErrors.'
+      if (key.startsWith(prefix)) {
+        const messages = zhAccounts.accounts.siwc.callbackErrors
+        return messages[key.slice(prefix.length) as keyof typeof messages] ?? key
+      }
+      return key
+    } })
   }
 })
 vi.mock('@/composables/useClipboard', () => ({ useClipboard: () => ({ copied: false, copyToClipboard: vi.fn() }) }))
 
 enableAutoUnmount(afterEach)
-const account = (credentials: Record<string, unknown> = {}): Account => ({ id: 41, name: 'SIWC account', platform: 'openai', type: 'oauth', schedulable: false, concurrency: 10, priority: 1, proxy_id: 3, credentials: { oauth_flow: 'siwc', ...credentials }, openai_siwc_eligibility: { version: 1, eligible: credentials.siwc_authorization_status === 'authorized' } }) as Account
+const callbackErrors = zhAccounts.accounts.siwc.callbackErrors
+const account = (credentials: Record<string, unknown> = {}): Account => ({ id: 41, name: 'SIWC account', platform: 'openai', type: 'oauth', parent_account_id: 21, upstream_protocol: 'siwc', quota_dimension: 'global', schedulable: false, concurrency: 10, priority: 1, proxy_id: 3, credentials: { oauth_flow: 'siwc', client_id: 'issued-test', ...credentials }, openai_siwc_eligibility: { version: 1, eligible: credentials.siwc_authorization_status === 'authorized' } }) as Account
 const proxies = [
   { id: 3, name: 'Account proxy', protocol: 'http', host: 'account.invalid', port: 8080 },
   { id: 9, name: 'Authorization proxy', protocol: 'http', host: 'authorization.invalid', port: 8080 },
   { id: 10, name: 'Direct', protocol: 'direct', host: '', port: 0 }
 ] as Proxy[]
-const mountPanel = (credentials: Record<string, unknown> = {}, isNew = true) => mount(OpenAISiwcAuthorizationPanel, {
-  props: { account: account(credentials), proxies, isNew },
+const createShadow: OpenAISiwcCreateShadowOptions = { parent_account_id: 21, proxy_id: 3, group_ids: [11] }
+const mountPanel = (credentials: Record<string, unknown> = {}, isNew = false) => mount(OpenAISiwcAuthorizationPanel, {
+  props: { ...(isNew ? { createShadow } : { account: account(credentials) }), proxies },
   global: {
     stubs: {
       Icon: true,
@@ -48,13 +64,16 @@ beforeEach(() => {
   api.mailboxes.mockResolvedValue([])
   api.generate.mockResolvedValue({ auth_url: 'https://auth.openai.com/api/accounts/authorize?state=synthetic', session_id: 'synthetic-session', account_id: 41 })
   api.exchange.mockResolvedValue(account({ client_id: 'issued-test', siwc_authorization_status: 'authorized' }))
-  api.importRT.mockResolvedValue(account({ client_id: 'issued-test', siwc_authorization_status: 'authorized' }))
+  api.importRT.mockImplementation(async payload => ({
+    ...account({ client_id: 'issued-test', siwc_authorization_status: 'authorized' }),
+    ...(payload.create_shadow ? { parent_account_id: payload.create_shadow.parent_account_id } : {})
+  }))
 })
 
 describe('OpenAISiwcAuthorizationPanel', () => {
-  it('keeps a correctable callback on the same session and retries without generating a link', async () => {
+  it.each([false, true])('keeps a correctable callback on the same session for isNew=%s', async isNew => {
     api.exchange.mockRejectedValueOnce({ status: 400, code: 400, reason: 'OPENAI_SIWC_INVALID_CALLBACK', message: 'Invalid state' })
-    const wrapper = mountPanel()
+    const wrapper = mountPanel({}, isNew)
     await wrapper.get('input[value="manual"]').setValue(true)
     const flow = wrapper.findComponent(OAuthAuthorizationFlow)
     flow.vm.$emit('generate-url')
@@ -63,24 +82,39 @@ describe('OpenAISiwcAuthorizationPanel', () => {
     flow.vm.$emit('exchange-code', '  incorrect callback  ')
     await flushPromises()
     expect(api.getById).not.toHaveBeenCalled()
+    expect(wrapper.get('[role="alert"]').text()).toBe(callbackErrors.invalidCallback)
     expect(flow.props('sessionId')).toBe('synthetic-session')
+    expect(flow.props('authUrl')).toContain('state=synthetic')
     expect((flow.get('textarea').element as HTMLTextAreaElement).value).toBe('  incorrect callback  ')
     const corrected = 'http://127.0.0.1:1455/auth/callback?code=corrected&state=synthetic&client_id=issued-test'
     await flow.get('textarea').setValue(corrected)
     flow.vm.$emit('exchange-code', corrected)
     await flushPromises()
-    expect(api.exchange).toHaveBeenLastCalledWith(41, 'synthetic-session', corrected)
+    expect(api.exchange).toHaveBeenLastCalledWith(isNew ? undefined : 41, 'synthetic-session', corrected, isNew ? expect.any(AbortSignal) : undefined)
     expect(api.generate).toHaveBeenCalledTimes(1)
-    expect(wrapper.emitted('authorized')).toHaveLength(1)
+    expect(wrapper.emitted(isNew ? 'created' : 'authorized')).toHaveLength(1)
   })
 
   it.each([
-    { status: 400, reason: 'OPENAI_SIWC_INVALID_SESSION' },
-    { status: 0, message: 'connection lost' },
-    { status: 504, message: 'timeout' }
-  ])('invalidates a consumed or uncertain callback link while retaining raw input: %j', async failure => {
-    api.exchange.mockRejectedValueOnce(failure)
-    api.getById.mockResolvedValue(account({ client_id: 'registered-after-consumption' }))
+    { status: 400, reason: 'INVALID_SESSION', expected: 'invalidSession' },
+    { status: 400, reason: 'ACCOUNT_CHANGED', expected: 'accountChanged' },
+    { status: 400, reason: 'OAUTH_ERROR', expected: 'exchangeRejected' },
+    { status: 502, reason: 'OAUTH_ERROR', expected: 'upstreamUnavailable' },
+    { status: 502, reason: 'EXCHANGE_UNAVAILABLE', expected: 'upstreamUnavailable' },
+    { status: 400, reason: 'INVALID_IDENTITY', expected: 'authorizationUnverified' },
+    { status: 503, reason: 'ACCOUNT_READ_FAILED', expected: 'temporarilyUnavailable' },
+    { status: 503, reason: 'AUTHORIZATION_LOCK_TIMEOUT', expected: 'temporarilyUnavailable' },
+    { status: 503, reason: 'CREDENTIAL_SAVE_FAILED', persistedStatus: 'pending', expected: 'saveUnconfirmed' },
+    { status: 503, reason: 'CREDENTIAL_READBACK_FAILED', persistedStatus: 'authorized', expected: 'credentialsReadbackFailed' },
+    { status: 503, reason: 'CACHE_INVALIDATION_FAILED', persistedStatus: 'authorized', expected: 'credentialsCacheInvalidationFailed' },
+    { status: 500, expected: 'outcomeUnknown' },
+    { status: 0, expected: 'outcomeUnknown' },
+    { status: 504, expected: 'outcomeUnknown' }
+  ] as const)('shows $expected and blocks reuse of the submitted callback', async failure => {
+    const reason = 'reason' in failure ? `OPENAI_SIWC_${failure.reason}` : undefined
+    const persisted = account({ siwc_authorization_status: 'persistedStatus' in failure ? failure.persistedStatus : 'pending' })
+    api.exchange.mockRejectedValueOnce({ status: failure.status, reason, message: 'internal error: private-callback-token' })
+    api.getById.mockResolvedValue(persisted)
     const wrapper = mountPanel()
     await wrapper.get('input[value="manual"]').setValue(true)
     const flow = wrapper.findComponent(OAuthAuthorizationFlow)
@@ -90,37 +124,43 @@ describe('OpenAISiwcAuthorizationPanel', () => {
     await flow.get('textarea').setValue(raw)
     flow.vm.$emit('exchange-code', raw)
     await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toBe(callbackErrors[failure.expected])
     expect(flow.props('sessionId')).toBe('')
     expect(flow.props('authUrl')).toBe('')
     expect((flow.get('textarea').element as HTMLTextAreaElement).value).toBe(raw)
-    if (failure.reason) expect(api.getById).not.toHaveBeenCalled()
-    else expect(api.getById).toHaveBeenCalledWith(41)
+    flow.vm.$emit('exchange-code', raw)
+    await flushPromises()
+    expect(api.exchange).toHaveBeenCalledTimes(1)
+    expect(wrapper.emitted('authorized')).toBeUndefined()
+    if (reason === 'OPENAI_SIWC_INVALID_SESSION') {
+      expect(api.getById).not.toHaveBeenCalled()
+      expect(wrapper.emitted('updated')).toBeUndefined()
+    } else {
+      expect(api.getById).toHaveBeenCalledWith(41)
+      expect(wrapper.emitted('updated')).toEqual([[persisted]])
+    }
   })
 
-  it('syncs the latest persisted registration after an uncertain exchange without authorizing it', async () => {
-    const persisted = account({ client_id: 'persisted-client-B', siwc_authorization_status: 'authorized' })
-    api.exchange.mockRejectedValueOnce({ status: 502, code: 502, reason: 'OPENAI_SIWC_EXCHANGE_FAILED', message: 'Uncertain exchange' })
+  it('reads back the existing account after the callback response is lost', async () => {
+    const persisted = account({ siwc_authorization_status: 'authorized' })
+    api.exchange.mockRejectedValueOnce({ status: 0, code: 'ERR_NETWORK' })
     api.getById.mockResolvedValueOnce(persisted)
-    const wrapper = mountPanel({ client_id: 'original-client-A' })
+    const wrapper = mountPanel({ siwc_authorization_status: 'reauthorization_required' })
     await wrapper.get('input[value="manual"]').setValue(true)
     const flow = wrapper.findComponent(OAuthAuthorizationFlow)
     flow.vm.$emit('generate-url')
     await flushPromises()
-    const raw = '  callback submitted with original registration  '
+    const raw = '  submitted callback  '
     await flow.get('textarea').setValue(raw)
     flow.vm.$emit('exchange-code', raw)
     await flushPromises()
     expect(api.getById).toHaveBeenCalledWith(41)
     expect(wrapper.emitted('updated')).toEqual([[persisted]])
     expect(wrapper.emitted('authorized')).toBeUndefined()
-    expect(wrapper.get('[role="alert"]').text()).toContain('Uncertain exchange')
-    expect(wrapper.get('[role="alert"]').text()).toContain('admin.accounts.siwc.regenerateCallback')
+    expect(wrapper.get('[role="alert"]').text()).toBe(callbackErrors.outcomeUnknown)
     expect(flow.props('sessionId')).toBe('')
     expect(flow.props('authUrl')).toBe('')
     expect((flow.get('textarea').element as HTMLTextAreaElement).value).toBe(raw)
-    await wrapper.get('input[value="refresh_token"]').setValue(true)
-    expect(wrapper.get('[data-testid="siwc-client-id"]').element).toHaveProperty('value', 'persisted-client-B')
-    expect(wrapper.get('[data-testid="siwc-client-id"]').attributes()).toHaveProperty('readonly')
   })
 
   it.each(['account', 'registration', 'type'] as const)('recovers an untrusted successful callback result with a mismatched %s and prevents replay', async mismatch => {
@@ -150,7 +190,14 @@ describe('OpenAISiwcAuthorizationPanel', () => {
     flow.vm.$emit('exchange-code', raw)
     await flushPromises()
     expect(api.exchange).toHaveBeenCalledTimes(1)
-    expect(wrapper.get('[role="alert"]').text()).toContain('admin.accounts.siwc.regenerateCallback')
+    expect(wrapper.get('[role="alert"]').text()).toBe(callbackErrors.outcomeUnknown)
+    api.generate.mockResolvedValueOnce({ auth_url: 'https://fixture.invalid/new', session_id: 'fresh-session' })
+    flow.vm.$emit('generate-url')
+    await flushPromises()
+    expect(flow.props('sessionId')).toBe('fresh-session')
+    expect((flow.get('textarea').element as HTMLTextAreaElement).value).toBe('')
+    expect(submit().attributes()).toHaveProperty('disabled')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   })
 
   it.each([
@@ -175,6 +222,7 @@ describe('OpenAISiwcAuthorizationPanel', () => {
     expect(api.getById).toHaveBeenCalledWith(41)
     expect(wrapper.emitted('updated')).toEqual([[persisted]])
     expect(wrapper.emitted('authorized')).toBeUndefined()
+    expect(wrapper.get('[role="alert"]').text()).toBe(callbackErrors.outcomeUnknown)
     expect(flow.props('sessionId')).toBe('')
     expect(flow.props('authUrl')).toBe('')
     expect((flow.get('textarea').element as HTMLTextAreaElement).value).toBe(raw)
@@ -292,12 +340,12 @@ describe('OpenAISiwcAuthorizationPanel', () => {
       const callback = 'http://127.0.0.1:1455/auth/callback?code=synthetic&state=synthetic&client_id=issued-test'
       flow.vm.$emit('exchange-code', callback)
       await flushPromises()
-      expect(api.exchange).toHaveBeenCalledWith(41, 'synthetic-session', callback)
+      expect(api.exchange).toHaveBeenCalledWith(41, 'synthetic-session', callback, undefined)
     } else if (method === 'refresh_token') {
       expect(wrapper.find('[data-testid="siwc-oauth-proxy-selector"]').exists()).toBe(false)
       flow.vm.$emit('validate-refresh-token', 'synthetic-refresh')
       await flushPromises()
-      expect(api.importRT).toHaveBeenCalledWith({ oauth_flow: 'siwc', account_id: 41, refresh_token: 'synthetic-refresh', client_id: 'issued-test' })
+      expect(api.importRT).toHaveBeenCalledWith({ oauth_flow: 'siwc', account_id: 41, refresh_token: 'synthetic-refresh', client_id: 'issued-test' }, undefined)
     } else {
       if (method === 'password_totp') await wrapper.get('[data-testid="fill-password"]').trigger('click')
       else await wrapper.get('[data-testid="siwc-email"]').setValue('demo@example.invalid')
@@ -355,10 +403,10 @@ describe('OpenAISiwcAuthorizationPanel', () => {
     expect(modal.props('payload')).not.toHaveProperty('proxy_id')
   })
 
-  it('ignores a pending manual-link response after switching to automatic login', async () => {
+  it.each([true, false])('ignores a pending manual-link response after switching to automatic login with isNew=%s', async isNew => {
     let resolve!: (value: unknown) => void
     api.generate.mockImplementation(() => new Promise(done => { resolve = done }))
-    const wrapper = mountPanel()
+    const wrapper = mountPanel({}, isNew)
     await wrapper.get('input[value="manual"]').setValue(true)
     const flow = wrapper.findComponent(OAuthAuthorizationFlow)
     flow.vm.$emit('generate-url')
@@ -407,7 +455,7 @@ describe('OpenAISiwcAuthorizationPanel', () => {
     expect(api.generate).toHaveBeenLastCalledWith(41)
     flow.vm.$emit('validate-refresh-token', 'synthetic-refresh')
     await flushPromises()
-    expect(api.importRT).toHaveBeenLastCalledWith({ oauth_flow: 'siwc', account_id: 41, refresh_token: 'synthetic-refresh', client_id: 'issued-test' })
+    expect(api.importRT).toHaveBeenLastCalledWith({ oauth_flow: 'siwc', account_id: 41, refresh_token: 'synthetic-refresh', client_id: 'issued-test' }, undefined)
   })
 
   it('retries manual authorization through the account proxy and clears errors on method change', async () => {
@@ -473,25 +521,8 @@ describe('OpenAISiwcAuthorizationPanel', () => {
     const button = flow.findAll('button').find(item => item.text().includes('admin.accounts.siwc.validateAndCreate'))!
     await button.trigger('click')
     await flushPromises()
-    expect(api.exchange).toHaveBeenCalledWith(41, 'synthetic-session', callback)
+    expect(api.exchange).toHaveBeenCalledWith(41, 'synthetic-session', callback, undefined)
     expect(wrapper.emitted('authorized')?.[0]?.[0]).toMatchObject({ id: 41, credentials: { siwc_authorization_status: 'authorized' } })
-  })
-
-  it('reloads and locks the saved registration when exchange fails after the first callback', async () => {
-    api.exchange.mockRejectedValue({ message: 'Synthetic exchange failure' })
-    api.getById.mockResolvedValue(account({ client_id: 'saved-after-callback' }))
-    const wrapper = mountPanel()
-    const flow = wrapper.findComponent(OAuthAuthorizationFlow)
-    flow.vm.$emit('generate-url')
-    await flushPromises()
-    flow.vm.$emit('exchange-code', 'http://127.0.0.1:1455/auth/callback?code=synthetic&state=synthetic&client_id=saved-after-callback')
-    await flushPromises()
-    expect(wrapper.get('[role="alert"]').text()).toContain('Synthetic exchange failure')
-    await wrapper.get('input[value="refresh_token"]').setValue(true)
-    expect(wrapper.get('[data-testid="siwc-client-id"]').attributes()).toHaveProperty('readonly')
-    expect((wrapper.get('[data-testid="siwc-client-id"]').element as HTMLInputElement).value).toBe('saved-after-callback')
-    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
-    expect(wrapper.emitted('authorized')).toBeUndefined()
   })
 
   it('preserves an authorization request and callback when the same account object is refreshed', async () => {
@@ -513,7 +544,7 @@ describe('OpenAISiwcAuthorizationPanel', () => {
     expect((flow.vm as unknown as { authCode: string }).authCode).toBe(callback)
     flow.vm.$emit('exchange-code', callback)
     await flushPromises()
-    expect(api.exchange).toHaveBeenCalledWith(41, 'kept-session', callback)
+    expect(api.exchange).toHaveBeenCalledWith(41, 'kept-session', callback, undefined)
     expect(wrapper.emitted('authorized')).toHaveLength(1)
   })
 
@@ -557,20 +588,24 @@ describe('OpenAISiwcAuthorizationPanel', () => {
     wrapper.unmount()
   })
 
-  it('requires a first issued client ID and locks an existing account registration', async () => {
-    const wrapper = mountPanel()
+  it('shows the registration diagnosis when an existing account has no issued client ID', () => {
+    const wrapper = mountPanel({ client_id: undefined })
+    expect(wrapper.get('[role="alert"]').text()).toBe('admin.accounts.siwc.eligibility.registrationInvalid')
+    expect(wrapper.findComponent(OAuthAuthorizationFlow).exists()).toBe(false)
+  })
+
+  it('locks the issued client ID and uses it for an existing account refresh token', async () => {
+    const wrapper = mountPanel({ client_id: 'own-registration' })
+    api.importRT.mockResolvedValueOnce(account({ client_id: 'own-registration', siwc_authorization_status: 'authorized' }))
     await wrapper.get('input[value="refresh_token"]').setValue(true)
-    const flow = wrapper.findComponent(OAuthAuthorizationFlow)
-    expect(flow.props('refreshTokenSubmitDisabled')).toBe(true)
-    await wrapper.get('[data-testid="siwc-client-id"]').setValue('issued-test')
-    expect(flow.props('refreshTokenSubmitDisabled')).toBe(false)
-    await wrapper.setProps({ account: account({ client_id: 'own-registration' }) })
-    await wrapper.get('input[value="refresh_token"]').setValue(true)
-    expect(wrapper.get('[data-testid="siwc-client-id"]').attributes()).toHaveProperty('readonly')
-    expect((wrapper.get('[data-testid="siwc-client-id"]').element as HTMLInputElement).value).toBe('own-registration')
-    flow.vm.$emit('validate-refresh-token', 'synthetic-refresh')
+    const clientField = wrapper.get('[data-testid="siwc-client-id"]')
+    expect(clientField.attributes()).toHaveProperty('readonly')
+    expect(clientField.element).toHaveProperty('value', 'own-registration')
+    await clientField.setValue('other-registration')
+    wrapper.getComponent(OAuthAuthorizationFlow).vm.$emit('validate-refresh-token', 'synthetic-refresh')
     await flushPromises()
-    expect(api.importRT).toHaveBeenCalledWith({ oauth_flow: 'siwc', account_id: 41, refresh_token: 'synthetic-refresh', client_id: 'own-registration' })
+    expect(api.importRT).toHaveBeenCalledWith({ oauth_flow: 'siwc', account_id: 41, refresh_token: 'synthetic-refresh', client_id: 'own-registration' }, undefined)
+    expect(wrapper.emitted('authorized')).toHaveLength(1)
   })
 
   it('submits RT through the real component and keeps identity verification failures pending', async () => {
@@ -582,7 +617,7 @@ describe('OpenAISiwcAuthorizationPanel', () => {
     const submit = wrapper.findComponent(OAuthAuthorizationFlow).findAll('button').find(button => button.text().includes('admin.accounts.siwc.validateAndCreate'))!
     await submit.trigger('click')
     await flushPromises()
-    expect(api.importRT).toHaveBeenCalledWith(expect.objectContaining({ refresh_token: 'synthetic-refresh', client_id: 'own-registration' }))
+    expect(api.importRT).toHaveBeenCalledWith(expect.objectContaining({ refresh_token: 'synthetic-refresh', client_id: 'own-registration' }), undefined)
     expect(api.importRT.mock.calls[0][0]).not.toHaveProperty('id_token')
     expect(wrapper.text()).toContain('admin.accounts.siwc.manualAuthRequired')
     expect(wrapper.emitted('authorized')).toBeUndefined()
@@ -649,8 +684,8 @@ describe('OpenAISiwcAuthorizationPanel', () => {
     await wrapper.get('[data-testid="siwc-email"]').setValue('demo@example.invalid')
     await wrapper.get('[data-testid="siwc-login-start"]').trigger('click')
     const modal = wrapper.findComponent({ name: 'OpenAILoginFlowLogModal' })
-    expect(modal.props()).toMatchObject({ show: true, mode: 'create-oauth', accountId: 41, payload: { oauth_flow: 'siwc', account_id: 41, email: 'demo@example.invalid' } })
-    expect(modal.props('payload')).not.toHaveProperty('oauth_proxy_id')
+    expect(modal.props()).toMatchObject({ show: true, mode: 'reauthorize-oauth', accountId: 41 })
+    expect(modal.props('payload')).toStrictEqual({ oauth_flow: 'siwc', account_id: 41, email: 'demo@example.invalid' })
     expect(wrapper.findComponent({ name: 'ProxySelector' }).props('modelValue')).toBeNull()
     await wrapper.setProps({ account: { ...account(), name: 'List refresh' } })
     expect(modal.props('show')).toBe(true)
@@ -677,6 +712,138 @@ describe('OpenAISiwcAuthorizationPanel', () => {
     expect(wrapper.emitted('authorized')).toBeUndefined()
     await wrapper.setProps({ account: { ...result, name: 'Refreshed account' } })
     expect(wrapper.get('[role="alert"]').text()).toBe('admin.accounts.siwc.scopeInsufficient')
+  })
+
+  it('sends an automatic authorization proxy separately from the new account proxy', async () => {
+    const wrapper = mountPanel({}, true)
+    await wrapper.get('[data-testid="siwc-oauth-proxy-selector"]').setValue('9')
+    await wrapper.get('[data-testid="siwc-email"]').setValue('new@example.invalid')
+    await wrapper.get('[data-testid="siwc-login-start"]').trigger('click')
+    const modal = wrapper.findComponent({ name: 'OpenAILoginFlowLogModal' })
+    expect(modal.props('accountId')).toBeUndefined()
+    expect(modal.props('mode')).toBe('create-oauth')
+    expect(modal.props('payload')).toEqual({
+      oauth_flow: 'siwc', create_shadow: createShadow, oauth_proxy_id: 9, login_method: 'email_otp', email: 'new@example.invalid'
+    })
+    expect(createShadow.proxy_id).toBe(3)
+  })
+
+  it('requires both RT and client ID for first authorization and creates from the returned account', async () => {
+    const wrapper = mountPanel({}, true)
+    await wrapper.get('input[value="refresh_token"]').setValue(true)
+    const flow = wrapper.getComponent(OAuthAuthorizationFlow)
+    const submit = flow.findAll('button').find(button => button.text().includes('admin.accounts.siwc.validateAndCreate'))!
+    expect(submit.attributes()).toHaveProperty('disabled')
+    await flow.get('textarea').setValue(' synthetic-refresh ')
+    expect(submit.attributes()).toHaveProperty('disabled')
+    await wrapper.get('[data-testid="siwc-client-id"]').setValue(' issued-test ')
+    expect(submit.attributes()).not.toHaveProperty('disabled')
+    await submit.trigger('click')
+    await flushPromises()
+    expect(api.importRT).toHaveBeenCalledOnce()
+    expect(api.importRT).toHaveBeenCalledWith({
+      oauth_flow: 'siwc', create_shadow: createShadow, refresh_token: 'synthetic-refresh', client_id: 'issued-test'
+    }, expect.any(AbortSignal))
+    expect(wrapper.emitted('created')).toEqual([[{
+      ...account({ client_id: 'issued-test', siwc_authorization_status: 'authorized' }),
+      parent_account_id: createShadow.parent_account_id
+    }, createShadow]])
+    expect(wrapper.emitted('updated')).toBeUndefined()
+    expect(api.getById).not.toHaveBeenCalled()
+  })
+
+  it.each([21, 22])('publishes a manual authorization only for the selected parent: %d', async parentId => {
+    api.exchange.mockResolvedValueOnce({
+      ...account({ siwc_authorization_status: 'authorized' }), parent_account_id: parentId
+    })
+    const wrapper = mountPanel({}, true)
+    await wrapper.get('input[value="manual"]').setValue(true)
+    const flow = wrapper.getComponent(OAuthAuthorizationFlow)
+    flow.vm.$emit('generate-url')
+    await flushPromises()
+    expect(api.generate).toHaveBeenCalledWith(createShadow)
+    flow.vm.$emit('exchange-code', 'synthetic callback')
+    await flushPromises()
+    if (parentId === createShadow.parent_account_id) expect(wrapper.emitted('created')).toHaveLength(1)
+    else expect(wrapper.emitted('created')).toBeUndefined()
+  })
+
+  it('creates a shadow account using a new link and callback after the first session is rejected', async () => {
+    api.generate.mockResolvedValueOnce({ auth_url: 'https://fixture.invalid/authorize?state=old', session_id: 'old-session' })
+    api.exchange.mockRejectedValueOnce({ status: 400, reason: 'OPENAI_SIWC_INVALID_SESSION' })
+    const wrapper = mountPanel({}, true)
+    await wrapper.get('input[value="manual"]').setValue(true)
+    const flow = wrapper.getComponent(OAuthAuthorizationFlow)
+    const form = flow.element
+    const generate = () => flow.findAll('button').find(button => button.text() === 'admin.accounts.oauth.openai.generateAuthUrl')!
+    const submit = () => flow.findAll('button').find(button => button.text() === 'admin.accounts.siwc.validateAndCreate')!
+    await generate().trigger('click')
+    await flushPromises()
+
+    const oldCallback = 'http://127.0.0.1:1455/auth/callback?code=old&state=old'
+    await flow.get('textarea').setValue(oldCallback)
+    await submit().trigger('click')
+    await flushPromises()
+    expect(api.exchange).toHaveBeenNthCalledWith(1, undefined, 'old-session', oldCallback, expect.any(AbortSignal))
+    expect(wrapper.get('[role="alert"]').text()).toBe('授权链接已过期或失效，请重新生成链接并完成授权。')
+    expect(wrapper.getComponent(OAuthAuthorizationFlow).element).toBe(form)
+    expect(wrapper.get<HTMLInputElement>('input[value="manual"]').element.checked).toBe(true)
+    expect(flow.props('sessionId')).toBe('')
+    expect(flow.props('authUrl')).toBe('')
+    expect(submit().attributes()).toHaveProperty('disabled')
+    await submit().trigger('click')
+    expect(api.exchange).toHaveBeenCalledOnce()
+    expect(wrapper.emitted('created')).toBeUndefined()
+
+    const freshUrl = 'https://fixture.invalid/authorize?state=fresh'
+    api.generate.mockResolvedValueOnce({ auth_url: freshUrl, session_id: 'fresh-session' })
+    await generate().trigger('click')
+    await flushPromises()
+    expect(api.generate.mock.calls).toEqual([[createShadow], [createShadow]])
+    expect(flow.props('sessionId')).toBe('fresh-session')
+    expect(flow.props('authUrl')).toBe(freshUrl)
+    expect(flow.get('textarea').element.value).toBe('')
+    expect(submit().attributes()).toHaveProperty('disabled')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+
+    const freshCallback = 'http://127.0.0.1:1455/auth/callback?code=fresh&state=fresh'
+    await flow.get('textarea').setValue(freshCallback)
+    await submit().trigger('click')
+    await flushPromises()
+    expect(api.exchange).toHaveBeenCalledTimes(2)
+    expect(api.exchange).toHaveBeenNthCalledWith(2, undefined, 'fresh-session', freshCallback, expect.any(AbortSignal))
+    expect(wrapper.emitted('created')).toEqual([[account({ siwc_authorization_status: 'authorized' }), createShadow]])
+    expect(api.getById).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [{ status: 0, code: 'ERR_NETWORK' }, 'admin.accounts.siwc.createOutcomeUnknown', false],
+    [{ code: 'ECONNABORTED' }, 'admin.accounts.siwc.createOutcomeUnknown', false],
+    [{ status: 504, reason: 'OPENAI_SIWC_INVALID_SESSION' }, 'admin.accounts.siwc.createOutcomeUnknown', false],
+    [{ status: 400, reason: 'OPENAI_SIWC_SCOPE_INSUFFICIENT' }, 'admin.accounts.siwc.scopeInsufficient', true],
+    [{ status: 502, reason: 'OPENAI_SIWC_EXCHANGE_UNAVAILABLE' }, callbackErrors.upstreamUnavailable, true],
+    [{ status: 400, reason: 'SIWC_SHADOW_PARENT_IDENTITY_REQUIRED' }, '现有凭证无法验证母账号邮箱。请先尝试刷新母账号凭证。', true],
+    [{ status: 400, reason: 'SIWC_SHADOW_PARENT_IDENTITY_MISMATCH' }, '母账号身份不匹配。请核对账号。', true],
+    [{ status: 503, reason: 'OPENAI_SIWC_PARENT_VERIFICATION_UNAVAILABLE' }, '母账号身份验证暂不可用。请稍后重试。', true],
+    [{ status: 409, reason: 'OPENAI_SIWC_PARENT_CHANGED' }, '母账号状态已变化。请刷新账号列表后重试。', true]
+  ] as const)('reports a failed first callback without loading or publishing an account: %j', async (failure, message, canRetry) => {
+    api.exchange.mockRejectedValueOnce(failure)
+    const wrapper = mountPanel({}, true)
+    await wrapper.get('input[value="manual"]').setValue(true)
+    const flow = wrapper.getComponent(OAuthAuthorizationFlow)
+    flow.vm.$emit('generate-url')
+    await flushPromises()
+    flow.vm.$emit('exchange-code', 'synthetic callback')
+    await flushPromises()
+    expect(api.exchange).toHaveBeenCalledOnce()
+    expect(api.exchange).toHaveBeenCalledWith(undefined, 'synthetic-session', 'synthetic callback', expect.any(AbortSignal))
+    expect(wrapper.get('[role="alert"]').text()).toBe(message)
+    expect(wrapper.emitted('created')).toBeUndefined()
+    expect(api.getById).not.toHaveBeenCalled()
+    expect(wrapper.findComponent(OAuthAuthorizationFlow).exists()).toBe(canRetry)
+    flow.vm.$emit('exchange-code', 'synthetic callback')
+    await flushPromises()
+    expect(api.exchange).toHaveBeenCalledOnce()
   })
 
   it('binds password/TOTP reauthorization and clears secrets on completion', async () => {

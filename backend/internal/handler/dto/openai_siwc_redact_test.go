@@ -10,14 +10,15 @@ import (
 )
 
 func TestSIWCAccountDTORedactsTokensAndLoginCredentials(t *testing.T) {
-	account := &service.Account{ID: 10, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Credentials: map[string]any{
-		service.OpenAISiwcCreationDraftKey: "synthetic-draft-owner-hash",
-		"oauth_flow":                       "siwc", "client_id": "app_synthetic_registered", "access_token": "synthetic-secret-access", "refresh_token": "synthetic-secret-refresh", "id_token": "synthetic-secret-id", "password": "synthetic-secret-password", "totp_secret": "synthetic-secret-totp", "verified_issuer": "https://auth.openai.com", "verified_subject": "synthetic-subject", "siwc_authorization_status": "authorized", "scope": "openid email", "granted_scopes": []string{"openid", "email"},
-	}}
+	account := siwcDTOEligibleAccount()
+	account.Credentials["client_id"] = "app_synthetic_registered"
+	account.Credentials["id_token"] = "synthetic-secret-id"
+	account.Credentials["password"] = "synthetic-secret-password"
+	account.Credentials["totp_secret"] = "synthetic-secret-totp"
 	for _, value := range []any{AccountFromService(account), AccountFromServiceShallow(account)} {
 		encoded, err := json.Marshal(value)
 		require.NoError(t, err)
-		for _, secret := range []string{"synthetic-secret-access", "synthetic-secret-refresh", "synthetic-secret-id", "synthetic-secret-password", "synthetic-secret-totp", "synthetic-draft-owner-hash", service.OpenAISiwcCreationDraftKey} {
+		for _, secret := range []string{"synthetic-secret-access", "synthetic-secret-refresh", "synthetic-secret-id", "synthetic-secret-password", "synthetic-secret-totp"} {
 			require.NotContains(t, string(encoded), secret)
 		}
 		require.Contains(t, string(encoded), `"oauth_flow":"siwc"`)
@@ -98,10 +99,9 @@ func TestSIWCAccountDTOEligibility(t *testing.T) {
 }
 
 func TestSIWCAccountDTOEligibilityIncompleteAccount(t *testing.T) {
-	account := &service.Account{
-		Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
-		Credentials: map[string]any{"oauth_flow": "siwc", "siwc_authorization_status": "authorized"},
-	}
+	account := siwcDTOEligibleAccount()
+	delete(account.Credentials, "client_id")
+	delete(account.Credentials, "refresh_token")
 	for name, value := range siwcDTOAccountResponses(account) {
 		t.Run(name, func(t *testing.T) {
 			encoded, err := json.Marshal(value)
@@ -182,7 +182,7 @@ func TestSIWCAccountDTOEligibilityJSONRedactsInternalState(t *testing.T) {
 			}
 			require.NoError(t, json.Unmarshal(encoded, &decoded))
 			require.Equal(t, map[string]any{"version": float64(1), "eligible": true}, decoded.Eligibility)
-			for _, key := range []string{"access_token", "refresh_token", "id_token", "verified_issuer", "verified_subject", service.OpenAISiwcEligibilityCredentialKey} {
+			for _, key := range []string{"access_token", "refresh_token", "id_token", "verified_issuer", "verified_subject", service.SIWCShadowParentIdentityCredentialKey, service.OpenAISiwcEligibilityCredentialKey} {
 				require.NotContains(t, decoded.Credentials, key)
 			}
 			require.Equal(t, "siwc", decoded.Credentials["oauth_flow"])
@@ -211,6 +211,8 @@ func TestSIWCAccountDTOEligibilityNonSIWCOmitsField(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			account := siwcDTOEligibleAccount()
 			account.Platform, account.Type = tc.platform, tc.accountType
+			account.ParentAccountID, account.UpstreamProtocol = nil, service.UpstreamProtocolDefault
+			delete(account.Credentials, service.SIWCShadowParentIdentityCredentialKey)
 			account.Credentials["oauth_flow"] = tc.flow
 			account.Extra = map[string]any{"ordinary": "preserved"}
 			for name, value := range siwcDTOAccountResponses(account) {
@@ -228,7 +230,8 @@ func TestSIWCAccountDTOEligibilityNonSIWCOmitsField(t *testing.T) {
 }
 
 func TestSIWCAccountDTOEligibilityLitePreservesMissingProjection(t *testing.T) {
-	account := &Account{Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Credentials: map[string]any{
+	parentID := int64(1)
+	account := &Account{Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, ParentAccountID: &parentID, UpstreamProtocol: service.UpstreamProtocolSIWC, Credentials: map[string]any{
 		"oauth_flow": "siwc", "siwc_authorization_status": "authorized",
 	}}
 	item := AccountListItemFromAccount(account)
@@ -239,10 +242,13 @@ func TestSIWCAccountDTOEligibilityLitePreservesMissingProjection(t *testing.T) {
 }
 
 func siwcDTOEligibleAccount() *service.Account {
+	parentID := int64(1)
 	return &service.Account{
 		ID: 10, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		ParentAccountID: &parentID, QuotaDimension: service.QuotaDimensionGlobal, UpstreamProtocol: service.UpstreamProtocolSIWC,
 		Status: service.StatusActive, Schedulable: true,
 		Credentials: map[string]any{
+			service.SIWCShadowParentIdentityCredentialKey: "synthetic-parent-binding",
 			"oauth_flow": "siwc", "client_id": "synthetic-issued-id", "ext_agent_host_id": "synthetic-host",
 			"verified_issuer": openai.SIWCIssuer, "verified_subject": "synthetic-verified-subject",
 			"siwc_authorization_status": "authorized", "scope": openai.SIWCScopes,

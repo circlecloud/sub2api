@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -52,9 +51,15 @@ func (d *siwcWSTestDialer) Dial(ctx context.Context, target string, headers http
 }
 
 func siwcWSAccount(id int64) *Account {
-	return &Account{ID: id, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 2,
-		Credentials: map[string]any{"oauth_flow": "siwc", "client_id": fmt.Sprintf("siwc_offline_%d", id), "ext_agent_host_id": "urn:uuid:offline-host", "verified_issuer": openai.SIWCIssuer, "verified_subject": fmt.Sprintf("offline-subject-%d", id), "scope": openai.SIWCScopes, "siwc_authorization_status": "authorized", "access_token": "synthetic-siwc-access", "refresh_token": "synthetic-siwc-refresh", "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)},
-		Extra:       map[string]any{"openai_oauth_responses_websockets_v2_mode": OpenAIWSIngressModeOff}}
+	account := siwcInferenceAccount(id)
+	account.Concurrency = 2
+	account.Credentials["client_id"] = fmt.Sprintf("siwc_offline_%d", id)
+	account.Credentials["ext_agent_host_id"] = "urn:uuid:offline-host"
+	account.Credentials["verified_subject"] = fmt.Sprintf("offline-subject-%d", id)
+	account.Credentials["access_token"] = "synthetic-siwc-access"
+	account.Credentials["refresh_token"] = "synthetic-siwc-refresh"
+	account.Extra = map[string]any{"openai_oauth_responses_websockets_v2_mode": OpenAIWSIngressModeOff}
+	return account
 }
 
 func newSIWCWSService(t *testing.T, upstream http.HandlerFunc, accounts ...*Account) (*OpenAIGatewayService, *siwcWSAccountRepo, *siwcWSTestDialer, *atomic.Int32) {
@@ -62,10 +67,7 @@ func newSIWCWSService(t *testing.T, upstream http.HandlerFunc, accounts ...*Acco
 	server := httptest.NewServer(upstream)
 	t.Cleanup(server.Close)
 	dialer := &siwcWSTestDialer{localURL: "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"}
-	repo := &siwcWSAccountRepo{siwcModelRepo: &siwcModelRepo{siwcTestAccountRepo: &siwcTestAccountRepo{accounts: map[int64]*Account{}}}}
-	for _, account := range accounts {
-		repo.accounts[account.ID] = account
-	}
+	repo := &siwcWSAccountRepo{siwcModelRepo: &siwcModelRepo{siwcTestAccountRepo: &siwcTestAccountRepo{accounts: siwcRuntimeTestAccounts(accounts...)}}}
 	models := &atomic.Int32{}
 	cfg := passthroughLifecycleConfig()
 	cfg.Gateway.OpenAIWS.OAuthEnabled = true
@@ -637,7 +639,7 @@ func TestOpenAISiwcWarmPoolEnabledSelectsWithoutUsageProbe(t *testing.T) {
 			siwc.Groups = []*Group{group}
 			siwc.GroupIDs = []int64{group.ID}
 			siwc.Extra[OpenAISiwcModelCatalogExtraKey] = OpenAISiwcModelCatalogSnapshot{Version: 1, CredentialEpoch: OpenAISiwcCredentialEpoch(siwc), SyncedAt: time.Now().UTC().Format(time.RFC3339), Models: []string{"siwc-model"}}
-			accounts := []Account{*siwc}
+			accounts := []Account{*siwc, *siwcInferenceParent(siwc.ID)}
 			excluded := map[int64]struct{}{}
 			if mixed {
 				accounts = append(accounts, Account{ID: 81282, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Groups: []*Group{group}, GroupIDs: []int64{group.ID}, Credentials: map[string]any{"refresh_token": "synthetic-codex-rt"}})

@@ -1982,20 +1982,25 @@ export interface Account {
   // 影子账号关系与上游协议（缺省为 default，与额度维度独立）
   parent_account_id?: number | null
   quota_dimension?: string
-  upstream_protocol?: 'default' | 'excel'
+  upstream_protocol?: 'default' | 'excel' | 'siwc'
+  readonly siwc_shadow_id?: number
+  readonly siwc_authorization_manageable?: boolean
+  readonly siwc_parent_login?: OpenAISiwcParentLogin
   // 影子账号回填的母账号信息（仅影子非空）
   parent_email?: string
   parent_plan_type?: string
   parent_privacy_mode?: string
   parent_subscription_expires_at?: string
   parent_chatgpt_account_id?: string
+  parent_openai_compact_supported?: boolean
+  parent_openai_compact_checked_at?: string
 
   grok_model_diagnostics?: GrokModelDiagnostics
 }
 
 // The admin account list may return this compact shape when lite=1. Detail
 // operations still use Account from /admin/accounts/:id.
-export type AccountListItem = Omit<Account, 'groups'>
+export type AccountListItem = Omit<Account, 'groups' | 'siwc_parent_login'>
 
 export interface AccountSchedulerGroupScore {
   group_id?: number | null
@@ -2249,7 +2254,6 @@ export interface OpenAIResponsesState {
 }
 
 export interface CreateAccountRequest {
-  siwc_draft_token?: string
   schedulable?: boolean
   name: string
   notes?: string | null
@@ -2270,6 +2274,18 @@ export interface CreateAccountRequest {
   upstream_billing_group_sync_enabled?: boolean
   confirm_mixed_channel_risk?: boolean
 }
+
+export interface OpenAISiwcParentLogin {
+  email: string
+  has_password: boolean
+  has_totp_secret: boolean
+}
+
+export type OpenAISiwcCreateShadowOptions = { parent_account_id: number } & Partial<Pick<CreateAccountRequest,
+  'name' | 'notes' | 'proxy_id' | 'proxy_pool_config' | 'concurrency' | 'priority' |
+  'rate_multiplier' | 'load_factor' | 'group_ids' | 'expires_at' | 'auto_pause_on_expired' |
+  'confirm_mixed_channel_risk'
+>>
 
 export interface UpdateAccountRequest {
   name?: string

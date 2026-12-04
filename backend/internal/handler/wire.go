@@ -394,6 +394,9 @@ func ProvideAdminOpenAIOAuthHandler(
 	tokenCacheInvalidator service.TokenCacheInvalidator,
 	rateLimitService *service.RateLimitService,
 ) *admin.OpenAIOAuthHandler {
+	if openaiOAuthService != nil {
+		openaiOAuthService.SetSIWCAccountCreator(adminService)
+	}
 	return admin.NewOpenAIOAuthHandlerWithTokenCache(
 		openaiOAuthService,
 		adminService,

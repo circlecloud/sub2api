@@ -227,6 +227,7 @@ import { getOpenAIWebClientId, isOpenAIWebAccount, readOpenAIOAuthResourceSnapsh
 import { formatCountdown, formatDateTime, formatDateTimeToMinute, formatCountdownWithSuffix, formatTime } from '@/utils/format'
 import { intelligenceModelCooldowns } from '@/utils/intelligencePresentation'
 import { findIntelligenceEngine } from '@/utils/intelligenceEngine'
+import { isOpenAISiwcAccount } from '@/utils/openaiSiwc'
 
 const { t } = useI18n()
 const now = useNow({ interval: 1000 })
@@ -241,7 +242,7 @@ const emit = defineEmits<{
 
 // Credential ownership is independent of this row's routing status.
 const parentCredentialWarning = computed(() => {
-  if (props.account.parent_account_id == null) return ''
+  if (props.account.parent_account_id == null || isOpenAISiwcAccount(props.account)) return ''
   const state = props.account.parent_credential_status
   if (!state?.resolved) return t('admin.accounts.status.parentCredentialUnavailable')
   if (state.needs_reauth) return t('admin.accounts.status.parentCredentialNeedsReauth')

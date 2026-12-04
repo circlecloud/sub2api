@@ -112,12 +112,12 @@ func (r *OpenAITokenRefresher) CacheKey(account *Account) string {
 func (r *OpenAITokenRefresher) CanRefresh(account *Account) bool {
 	if account != nil && account.IsOpenAISiwc() {
 		status := account.GetCredential("siwc_authorization_status")
-		return !account.IsCredentialShadow() && (status == "authorized" || status == "scope_insufficient") &&
+		return account.IsSIWCShadow() && (status == "authorized" || status == "scope_insufficient") &&
 			openai.ValidSIWCIssuedClientID(account.GetCredential("client_id")) && account.GetCredential("verified_issuer") == openai.SIWCIssuer &&
 			strings.TrimSpace(account.GetCredential("verified_subject")) != "" && strings.TrimSpace(account.GetCredential("refresh_token")) != ""
 	}
 	return account != nil &&
-		!account.IsCredentialShadow() &&
+		!account.IsShadow() &&
 		account.Platform == PlatformOpenAI &&
 		(account.Type == AccountTypeOAuth || IsOpenAIWebAccount(account))
 }

@@ -38,6 +38,45 @@ func TestSIWCSessionCallbackValidationPreservesAttempt(t *testing.T) {
 	require.ErrorIs(t, err, ErrSIWCInvalidSession)
 }
 
+func TestSIWCCreateSessionsAreIndependentAndBoundToAdministrator(t *testing.T) {
+	store := NewSessionStore()
+	defer store.Stop()
+	first, second, third := siwcTestSession(), siwcTestSession(), siwcTestSession()
+	first.AccountID, second.AccountID, third.AccountID = 0, 0, 0
+	first.AdminID, second.AdminID, third.AdminID = 20, 20, 21
+	first.SIWCCreateShadow = json.RawMessage(`{"name":"first"}`)
+	second.SIWCCreateShadow = json.RawMessage(`{"name":"second"}`)
+	third.SIWCCreateShadow = json.RawMessage(`{"name":"third"}`)
+	store.Set("first", first)
+	store.Set("second", second)
+	store.Set("third", third)
+	first.SIWCCreateShadow[0] = '['
+	stored, ok := store.Get("first")
+	require.True(t, ok)
+	require.JSONEq(t, `{"name":"first"}`, string(stored.SIWCCreateShadow))
+	stored.SIWCCreateShadow[0] = '['
+	valid := SIWCRedirectURI + "?state=synthetic-state&code=synthetic-code&client_id=app_synthetic_registered"
+	_, _, err := store.ConsumeSIWC("first", 10, 20, valid, nil)
+	require.ErrorIs(t, err, ErrSIWCInvalidSession)
+	_, _, err = store.ConsumeSIWC("first", 0, 21, valid, nil)
+	require.ErrorIs(t, err, ErrSIWCInvalidSession)
+	for _, item := range []struct {
+		id      string
+		adminID int64
+	}{{"first", 20}, {"second", 20}, {"third", 21}} {
+		consumed, _, err := store.ConsumeSIWC(item.id, 0, item.adminID, valid, nil)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"name":"`+item.id+`"}`, string(consumed.SIWCCreateShadow))
+		_, _, err = store.ConsumeSIWC(item.id, 0, item.adminID, valid, nil)
+		require.ErrorIs(t, err, ErrSIWCInvalidSession)
+	}
+	unbound := siwcTestSession()
+	unbound.AccountID = 0
+	store.Set("unbound", unbound)
+	_, _, err = store.ConsumeSIWC("unbound", 0, 20, valid, nil)
+	require.ErrorIs(t, err, ErrSIWCInvalidSession)
+}
+
 func TestSIWCSessionCallbackReplacementRace(t *testing.T) {
 	store := NewSessionStore()
 	defer store.Stop()

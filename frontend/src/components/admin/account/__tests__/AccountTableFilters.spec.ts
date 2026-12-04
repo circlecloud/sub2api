@@ -83,7 +83,7 @@ describe('AccountTableFilters', () => {
       ['platform', 0, ['', ...CONCRETE_PLATFORM_OPTIONS.map(option => option.value)]],
       ['type', 1, ['', 'oauth', 'setup-token', 'apikey', 'bedrock', 'web', 'firefly']],
       ['openai_plan_type', 2, ['', 'free', 'k12', 'team', 'self_serve_business_prolite', 'self_serve_business_pro', 'plus', 'prolite', 'pro', 'abnormal']],
-      ['shadow_type', 3, ['', 'none', 'all', 'spark', 'excel']],
+      ['shadow_type', 3, ['', 'none', 'all', 'spark', 'excel', 'siwc']],
       ['status', 4, ['', 'active', 'inactive', 'error', 'rate_limited', 'temp_unschedulable', 'unschedulable']],
       ['privacy_mode', 5, ['', '__unset__', 'training_off', 'training_set_cf_blocked', 'training_set_failed']],
       ['has_refresh_token', 6, ['', 'yes', 'no']]
@@ -217,19 +217,19 @@ describe('AccountTableFilters bulk workflow integration', () => {
     }
   })
 
-  it('offers five shadow categories with bilingual labels and preserves filters on reset', async () => {
+  it('offers all shadow categories with bilingual labels and preserves filters on reset', async () => {
     const wrapper = mountFilters()
     const select = wrapper.findAllComponents(SelectStub).find(component =>
       component.props('options').some((option: { value: string }) => option.value === 'spark'))!
-    expect(select.props('options').map((option: { value: string }) => option.value)).toEqual(['', 'none', 'all', 'spark', 'excel'])
-    expect(Object.values(zh.admin.accounts.shadowFilter)).toEqual(['全部账号', '普通账号', '所有影子账号', 'Spark 影子账号', 'Excel 影子账号'])
-    expect(Object.values(en.admin.accounts.shadowFilter)).toEqual(['All accounts', 'Regular accounts', 'All shadow accounts', 'Spark shadow accounts', 'Excel shadow accounts'])
-    for (const shadow_type of ['none', 'all', 'spark', 'excel', '']) {
+    expect(select.props('options').map((option: { value: string }) => option.value)).toEqual(['', 'none', 'all', 'spark', 'excel', 'siwc'])
+    expect(Object.values(zh.admin.accounts.shadowFilter)).toEqual(['全部账号', '普通账号', '所有影子账号', 'Spark 影子账号', 'Excel 影子账号', 'SIWC 影子账号'])
+    expect(Object.values(en.admin.accounts.shadowFilter)).toEqual(['All accounts', 'Regular accounts', 'All shadow accounts', 'Spark shadow accounts', 'Excel shadow accounts', 'SIWC shadow accounts'])
+    for (const shadow_type of ['none', 'all', 'spark', 'excel', 'siwc', '']) {
       await select.vm.$emit('update:modelValue', shadow_type)
       await select.vm.$emit('change')
       expect(wrapper.emitted('update:filters')?.at(-1)?.[0]).toEqual({ ...baseFilters, shadow_type })
     }
-    expect(wrapper.emitted('change')).toHaveLength(5)
+    expect(wrapper.emitted('change')).toHaveLength(6)
     wrapper.unmount()
   })
 

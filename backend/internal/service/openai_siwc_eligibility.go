@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -28,8 +29,8 @@ type OpenAISiwcEligibilityProjection struct {
 // ValidateOpenAISiwcInferenceAccount validates authorization independently of
 // the administrator's scheduling switch and transient account health.
 func ValidateOpenAISiwcInferenceAccount(account *Account) error {
-	if account == nil || !account.IsOpenAISiwc() || account.IsCredentialShadow() {
-		return siwcBadRequest("ACCOUNT_MISMATCH", "a standalone SIWC OAuth account is required")
+	if !account.IsSIWCShadow() {
+		return siwcBadRequest("ACCOUNT_MISMATCH", "a SIWC shadow account is required")
 	}
 	switch account.GetCredential("siwc_authorization_status") {
 	case "authorized":
@@ -60,6 +61,9 @@ func ValidateOpenAISiwcInferenceAccount(account *Account) error {
 	if tokenType := account.GetCredential("token_type"); tokenType != "" && !strings.EqualFold(tokenType, "Bearer") {
 		return siwcBadRequest("TOKEN_TYPE_INVALID", "SIWC requires a Bearer credential")
 	}
+	if strings.TrimSpace(account.GetCredential(SIWCShadowParentIdentityCredentialKey)) == "" {
+		return siwcBadRequest("PARENT_IDENTITY_MISMATCH", "SIWC parent account identity must be authorized")
+	}
 	return nil
 }
 
@@ -67,7 +71,7 @@ func ValidateOpenAISiwcInferenceAccount(account *Account) error {
 // Configuration and scheduling edits do not rotate it. It must never be used as
 // proof of authorization without checking the authoritative account.
 func OpenAISiwcCredentialEpoch(account *Account) string {
-	if account == nil || !account.IsOpenAISiwc() {
+	if !account.IsSIWCShadow() {
 		return ""
 	}
 	if projection, ok := openAISiwcEligibilityProjection(account); ok {
@@ -81,9 +85,10 @@ func OpenAISiwcCredentialEpoch(account *Account) string {
 	}
 	body, err := json.Marshal(struct {
 		ID          int64
+		ParentID    int64
 		Credentials map[string]any
 		ProxyID     *int64
-	}{account.ID, credentials, account.ProxyID})
+	}{account.ID, *account.ParentAccountID, credentials, account.ProxyID})
 	if err != nil {
 		return ""
 	}
@@ -95,7 +100,7 @@ func openAISiwcEligibilityProjection(account *Account) (OpenAISiwcEligibilityPro
 	var projection OpenAISiwcEligibilityProjection
 	// Authoritative rows are evaluated from their protected credentials, even
 	// if an old projection happens to be present in their JSON.
-	if account == nil || account.GetCredential("client_id") != "" || account.GetCredential("refresh_token") != "" {
+	if !account.IsSIWCShadow() || account.GetCredential("client_id") != "" || account.GetCredential("refresh_token") != "" {
 		return projection, false
 	}
 	raw, ok := account.Credentials[OpenAISiwcEligibilityCredentialKey]
@@ -155,7 +160,7 @@ func validateSIWCExpectedCredentialEpoch(ctx context.Context, account *Account) 
 // GetSIWCAuthSnapshotForExpected permits only this accepted credential epoch to
 // undergo a controlled refresh. Another refresh or reauthorization is rejected.
 func (p *OpenAITokenProvider) GetSIWCAuthSnapshotForExpected(ctx context.Context, accepted *Account) (*OpenAISiwcAuthSnapshot, error) {
-	if accepted == nil || !accepted.IsOpenAISiwc() {
+	if !accepted.IsSIWCShadow() {
 		return nil, siwcBadRequest("ACCOUNT_MISMATCH", "an accepted SIWC account is required")
 	}
 	return p.GetSIWCAuthSnapshot(context.WithValue(ctx, siwcExpectedCredentialEpochContextKey{}, OpenAISiwcCredentialEpoch(accepted)), accepted)
@@ -167,12 +172,15 @@ func (p *OpenAITokenProvider) GetSIWCAuthSnapshot(ctx context.Context, account *
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if p == nil || p.accountRepo == nil || account == nil || !account.IsOpenAISiwc() {
+	if p == nil || p.accountRepo == nil || !account.IsSIWCShadow() {
 		return nil, siwcBadRequest("ACCOUNT_MISMATCH", "SIWC token provider requires an account repository and SIWC account")
 	}
 	fresh, err := p.accountRepo.GetByID(ctx, account.ID)
 	if err != nil {
 		return nil, err
+	}
+	if fresh == nil || fresh.ID != account.ID {
+		return nil, siwcBadRequest("ACCOUNT_MISMATCH", "SIWC credential owner changed")
 	}
 	if err := ValidateOpenAISiwcInferenceAccount(fresh); err != nil {
 		return nil, err
@@ -214,6 +222,11 @@ func (p *OpenAITokenProvider) GetSIWCAuthSnapshot(ctx context.Context, account *
 	if token == "" || expiresAt == nil || !time.Now().Before(*expiresAt) {
 		return nil, siwcBadRequest("TOKEN_EXPIRED", "SIWC access token is missing or expired")
 	}
+	snapshot := &OpenAISiwcAuthSnapshot{Account: fresh, AccessToken: token, CredentialEpoch: OpenAISiwcCredentialEpoch(fresh)}
+	// A rotation/revocation may have raced the refresh or the authoritative read.
+	if _, err := p.RevalidateSIWCAuthSnapshot(ctx, snapshot, false); err != nil {
+		return nil, err
+	}
 	if p.tokenCache != nil {
 		cacheKey := OpenAITokenCacheKey(fresh)
 		// A cache value is only reusable when it equals the authoritative AT
@@ -226,17 +239,44 @@ func (p *OpenAITokenProvider) GetSIWCAuthSnapshot(ctx context.Context, account *
 			_ = p.tokenCache.SetAccessToken(ctx, cacheKey, token, ttl)
 		}
 	}
-	snapshot := &OpenAISiwcAuthSnapshot{Account: fresh, AccessToken: token, CredentialEpoch: OpenAISiwcCredentialEpoch(fresh)}
-	// A rotation/revocation may have raced the refresh or the authoritative read.
-	if _, err := p.RevalidateSIWCAuthSnapshot(ctx, snapshot, false); err != nil {
-		return nil, err
-	}
 	return snapshot, nil
 }
 
 // RevalidateSIWCAuthSnapshot must run immediately before outbound I/O and on
 // every WS turn. An epoch change requires acquiring a new authentication ticket.
 func (p *OpenAITokenProvider) RevalidateSIWCAuthSnapshot(ctx context.Context, snapshot *OpenAISiwcAuthSnapshot, requireSchedulable bool) (*Account, error) {
+	fresh, _, err := p.revalidateSIWCAuthSnapshot(ctx, snapshot, requireSchedulable)
+	return fresh, err
+}
+
+func (p *OpenAITokenProvider) revalidateSIWCAuthSnapshot(ctx context.Context, snapshot *OpenAISiwcAuthSnapshot, requireSchedulable bool) (*Account, *Account, error) {
+	fresh, err := p.revalidateSIWCChildAuthSnapshot(ctx, snapshot, requireSchedulable)
+	if err != nil {
+		return nil, nil, err
+	}
+	// The parent's identity backs the shared ledger. Its operational state is
+	// independent from the child's grant and scheduling switch.
+	parent, err := p.accountRepo.GetByID(ctx, *fresh.ParentAccountID)
+	if err != nil && !errors.Is(err, ErrAccountNotFound) {
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		return nil, nil, infraerrors.ServiceUnavailable("OPENAI_SIWC_PARENT_IDENTITY_UNAVAILABLE", "SIWC parent account identity could not be verified").WithCause(err)
+	}
+	if parent == nil || parent.ID != *fresh.ParentAccountID {
+		return nil, nil, siwcBadRequest("PARENT_IDENTITY_MISMATCH", "SIWC parent account identity is unavailable")
+	}
+	identity, err := SIWCShadowParentIdentity(parent)
+	if err != nil || identity != fresh.GetCredential(SIWCShadowParentIdentityCredentialKey) {
+		return nil, nil, siwcBadRequest("PARENT_IDENTITY_MISMATCH", "SIWC parent account identity changed; complete SIWC authorization again")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	return fresh, parent, nil
+}
+
+func (p *OpenAITokenProvider) revalidateSIWCChildAuthSnapshot(ctx context.Context, snapshot *OpenAISiwcAuthSnapshot, requireSchedulable bool) (*Account, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -265,9 +305,6 @@ func (p *OpenAITokenProvider) RevalidateSIWCAuthSnapshot(ctx context.Context, sn
 			return nil, infraerrors.New(http.StatusServiceUnavailable, "OPENAI_SIWC_ACCOUNT_COOLDOWN", "SIWC account is temporarily unavailable for scheduling")
 		}
 		return nil, infraerrors.New(http.StatusForbidden, "OPENAI_SIWC_SCHEDULING_DISABLED", "SIWC account scheduling is disabled")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
 	}
 	return fresh, nil
 }

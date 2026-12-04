@@ -40,11 +40,15 @@ vi.mock('@/components/icons/Icon.vue', () => ({
 }))
 
 describe('PlatformTypeBadge', () => {
-  it('identifies SIWC by flow while preserving OAuth for existing Codex accounts', async () => {
-    const wrapper = mount(PlatformTypeBadge, { props: { platform: 'openai', type: 'oauth', oauthFlow: 'siwc', clientId: 'issued-client' } })
-    expect(wrapper.get('[data-testid="type-badge"]').text()).toBe('SIWC')
-    await wrapper.setProps({ oauthFlow: undefined })
+  it('uses the Excel protocol segment for SIWC alongside OAuth', async () => {
+    const wrapper = mount(PlatformTypeBadge, { props: { platform: 'openai', type: 'oauth', upstreamProtocol: 'excel' } })
+    const excelClass = wrapper.get('[data-testid="excel-protocol-badge"]').classes()
+    await wrapper.setProps({ upstreamProtocol: 'siwc' })
     expect(wrapper.get('[data-testid="type-badge"]').text()).toBe('OAuth')
+    expect(wrapper.get('[data-testid="siwc-protocol-badge"]').text()).toBe('SIWC')
+    expect(wrapper.get('[data-testid="siwc-protocol-badge"]').classes()).toEqual(excelClass)
+    await wrapper.setProps({ upstreamProtocol: 'default' })
+    expect(wrapper.find('[data-testid="siwc-protocol-badge"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

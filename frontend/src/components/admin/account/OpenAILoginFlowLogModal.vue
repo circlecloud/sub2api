@@ -16,6 +16,7 @@
       :error-message="errorMessage"
       :logs="logs"
       :credentials-challenge="credentialsChallenge"
+      :credentials-email="runCredentialsEmail"
       :credentials-submitting="credentialsSubmitting"
       :credentials-error="credentialsError"
       :existing-account="!!accountId"
@@ -53,7 +54,7 @@
           {{ t('admin.accounts.openaiLogin.flowLog.close') }}
         </button>
         <button
-          v-if="status === 'failed' || status === 'canceled'"
+          v-if="!retryDisabled && (status === 'failed' || status === 'canceled')"
           type="button"
           class="btn btn-primary"
           data-testid="openai-login-flow-start"
@@ -94,7 +95,9 @@ const props = defineProps<{
   credentialsStatus?: Record<string, boolean>
   managed?: boolean
   runKey?: number
-  validateAccount?: (account: Account) => string | undefined
+  retryDisabled?: boolean
+  formatRunError?: (error: unknown) => string
+  validateAccount?: (account: Account | undefined) => string | undefined
 }>()
 
 const emit = defineEmits<{
@@ -154,13 +157,17 @@ const canStart = computed(() => {
 })
 
 // Keep only presentation metadata after the host clears the request's secrets.
-const runLoginMethod = ref(props.payload?.login_method)
-const runTotpMode = ref<'auto' | 'manual'>(props.payload?.totp_mode === 'manual' ? 'manual' : 'auto')
+const runLoginMethod = ref<unknown>()
+const runTotpMode = ref<'auto' | 'manual'>('auto')
+const runCredentialsEmail = ref<string>()
 watch(() => props.payload, payload => {
   if (!payload) return
   runLoginMethod.value = payload.login_method
   runTotpMode.value = payload.totp_mode === 'manual' ? 'manual' : 'auto'
-})
+  runCredentialsEmail.value = props.mode === 'create-oauth' && payload.oauth_flow === 'siwc'
+    ? (typeof payload.email === 'string' ? payload.email : '')
+    : undefined
+}, { immediate: true })
 const titleForMode = computed(() => {
   if (runLoginMethod.value === 'password_totp') {
     if (props.mode === 'create-oauth') return t('admin.accounts.openaiLogin.passwordTotp.titleCreateOAuth')
@@ -331,7 +338,7 @@ function httpFlowLogKey(event: OpenAILoginFlowLogEvent) {
 }
 
 async function startRun() {
-  if (!canStart.value || status.value === 'running') return
+  if (!canStart.value || status.value === 'running' || (props.retryDisabled && status.value !== 'idle')) return
 
   const generation = ++runGeneration
   credentialsChallenge.value = null
@@ -356,14 +363,23 @@ async function startRun() {
         activeSessionIds.add(challenge.session_id)
         hideOTPInput()
         showWorkspaceInput.value = false
-        credentialsChallenge.value = { ...challenge, credentials_status: challenge.credentials_status || props.credentialsStatus }
+        const presence = challenge.credentials_status || props.credentialsStatus
+        credentialsChallenge.value = {
+          ...challenge,
+          credentials_status: runCredentialsEmail.value === undefined ? presence : {
+            ...presence,
+            ...(challenge.required_fields?.includes('password') ? { has_password: false } : {}),
+            ...(challenge.required_fields?.includes('totp_secret') ? { has_totp_secret: false } : {})
+          }
+        }
         credentialsError.value = ''
         credentialsSubmitting.value = false
       },
       onWorkspaceRequired: (sessionId, workspaces, challenge) => { if (generation === runGeneration) handleWorkspaceRequired(sessionId, workspaces, challenge) }
     })
     if (generation !== runGeneration) return
-    const validationError = result.account ? props.validateAccount?.(result.account) : props.managed ? t('admin.accounts.oauth.authFailed') : undefined
+    const validationError = props.validateAccount?.(result.account) ??
+      (!result.account && props.managed ? t('admin.accounts.oauth.authFailed') : undefined)
     status.value = validationError ? 'failed' : 'success'
     activeSessionIds.clear()
     errorMessage.value = validationError || ''
@@ -381,7 +397,7 @@ async function startRun() {
       return
     }
     status.value = 'failed'
-    errorMessage.value = flowErrorMessage(error)
+    errorMessage.value = props.formatRunError?.(error) ?? flowErrorMessage(error)
     currentMessage.value = errorMessage.value
     appStore.showError(errorMessage.value)
   } finally {
@@ -401,7 +417,7 @@ async function startRun() {
       workspaceSubmitting.value = false
       selectedWorkspaceId.value = ''
       workspaceOptions.value = []
-      if (props.managed) emit('settled', status.value, props.runKey)
+      if (props.managed || props.retryDisabled) emit('settled', status.value, props.runKey)
     }
   }
 }
@@ -506,7 +522,7 @@ function cancelRun() {
   selectedWorkspaceId.value = ''
   status.value = 'canceled'
   currentMessage.value = t('admin.accounts.openaiLogin.flowLog.canceled')
-  if (props.managed) emit('settled', 'canceled', props.runKey)
+  if (props.managed || props.retryDisabled) emit('settled', 'canceled', props.runKey)
 }
 
 function handleClose() {

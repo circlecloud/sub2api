@@ -30,7 +30,7 @@ func accountTestOutputTokens(opts AccountTestOptions, fallback int) int {
 func intelligenceUsesNativeOpenAIProbe(account *Account) bool {
 	return account != nil && account.Platform == PlatformOpenAI && !account.IsOpenAIAgentIdentity() &&
 		(account.IsOpenAIOAuth() || account.Type == AccountTypeAPIKey) &&
-		(!account.IsShadow() || account.IsBasispointsExcelShadow())
+		(!account.IsShadow() || account.IsBasispointsExcelShadow() || account.IsSIWCShadow())
 }
 
 func (s *AccountTestService) intelligenceAccountRuntimeBlocked(ctx context.Context, account *Account, model string, compact bool) bool {

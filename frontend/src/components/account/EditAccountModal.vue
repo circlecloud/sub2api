@@ -74,20 +74,39 @@
     @close="handleClose"
   >
     <form
-      v-if="account && !isSIWC"
+      v-if="account"
       id="edit-account-form"
       @submit.prevent="handleSubmit"
       class="space-y-5"
     >
       <div v-if="isShadow" data-testid="shadow-inheritance-info" class="rounded-lg border border-blue-200 bg-blue-50 p-4 text-sm dark:border-blue-800 dark:bg-blue-900/20">
-        <p>{{ t('admin.accounts.parentAccount') }}: #{{ account.parent_account_id }}</p>
-        <p>{{ t('admin.accounts.upstreamProtocol') }}: {{ isExcelShadow ? t('admin.accounts.excelShadow') : t('admin.accounts.defaultProtocol') }}</p>
+        <p>
+          {{ t('admin.accounts.parentAccount') }}: #{{ account.parent_account_id }}
+          <span v-if="isSIWC && account.parent_email" class="ml-1">{{ account.parent_email }}</span>
+        </p>
+        <div v-if="isSIWC" class="flex flex-wrap items-center gap-2" data-testid="siwc-parent-attributes">
+          <span>{{ t('admin.accounts.upstreamProtocol') }}:</span>
+          <PlatformTypeBadge
+            :platform="account.platform"
+            :type="account.type"
+            :upstream-protocol="account.upstream_protocol"
+            :plan-type="account.parent_plan_type"
+            :privacy-mode="account.parent_privacy_mode"
+            :subscription-expires-at="account.parent_subscription_expires_at"
+            :compact-state="getOpenAIParentCompactState(account)"
+            :compact-checked-at="account.parent_openai_compact_checked_at"
+          />
+        </div>
+        <p v-else>{{ t('admin.accounts.upstreamProtocol') }}: {{ isExcelShadow ? t('admin.accounts.excelShadow') : t('admin.accounts.defaultProtocol') }}</p>
         <p v-if="isSparkShadow">{{ t('admin.accounts.sparkShadow') }}</p>
-        <p v-if="!isExcelShadow" class="mt-2">{{ t('admin.accounts.shadowCredentialInheritance') }}</p>
+        <p v-if="!isExcelShadow && !isSIWC" class="mt-2">{{ t('admin.accounts.shadowCredentialInheritance') }}</p>
+        <p v-if="siwcAuthorizationWarning" role="status" class="mt-2 text-amber-700 dark:text-amber-300">
+          {{ t(siwcAuthorizationWarning) }}
+        </p>
       </div>
       <div>
         <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
-          <label class="input-label mb-0">{{ t('common.name') }}</label>
+          <label for="edit-account-name" class="input-label mb-0">{{ t('common.name') }}</label>
           <UpstreamGroupSyncButton
             v-if="account.type === 'apikey' || (account.platform === 'antigravity' && account.type === 'upstream')"
             v-model:name="form.name"
@@ -98,14 +117,15 @@
             @update:auto="setUpstreamGroupSync"
           />
         </div>
-        <input v-model="form.name" type="text" required class="input" data-tour="edit-account-form-name" />
+        <input id="edit-account-name" v-model="form.name" type="text" required class="input" data-tour="edit-account-form-name" />
         <p v-if="account.type === 'apikey' && upstreamGroupSyncEnabled" class="input-hint">
           {{ t('admin.accounts.upstreamBilling.autoSyncGroupHint') }}
         </p>
       </div>
       <div>
-        <label class="input-label">{{ t('admin.accounts.notes') }}</label>
+        <label for="edit-account-notes" class="input-label">{{ t('admin.accounts.notes') }}</label>
         <textarea
+          id="edit-account-notes"
           v-model="form.notes"
           rows="3"
           class="input"
@@ -1825,7 +1845,7 @@
         </div>
       </div>
 
-      <fieldset :disabled="isShadow && !isExcelShadow" class="min-w-0 space-y-5" data-testid="shadow-runtime-settings">
+      <fieldset v-if="!isSIWC" :disabled="isShadow && !isExcelShadow" class="min-w-0 space-y-5" data-testid="shadow-runtime-settings">
       <ExcelFastBillingFields v-if="isExcelShadow" v-model="excelFastBillingConfig" />
       <!-- Temp Unschedulable Rules -->
       <div class="border-t border-gray-200 pt-4 dark:border-dark-600 space-y-4">
@@ -2114,7 +2134,7 @@
           <input
             v-model.number="form.priority"
             type="number"
-            min="1"
+            :min="isSIWC ? undefined : 1"
             class="input"
             data-tour="account-form-priority"
           />
@@ -2122,7 +2142,9 @@
         </div>
         <div>
           <label class="input-label">{{ t('admin.accounts.billingRateMultiplier') }}</label>
+          <p v-if="isSIWC" class="input-hint">{{ t('admin.accounts.parentAccount') }}</p>
           <input
+            v-else
             v-model.number="form.rate_multiplier"
             type="number"
             min="0"
@@ -2131,7 +2153,7 @@
             data-testid="account-rate-multiplier"
             :disabled="upstreamBillingRateSyncEnabled"
           />
-          <p v-if="!upstreamBillingRateSyncEnabled" class="input-hint">
+          <p v-if="!isSIWC && !upstreamBillingRateSyncEnabled" class="input-hint">
             {{ t(isShadow ? 'admin.accounts.shadowBillingRateMultiplierHint' : 'admin.accounts.billingRateMultiplierHint') }}
           </p>
         </div>
@@ -2179,7 +2201,7 @@
 
       <!-- OpenAI images: account-local size tier routing -->
       <div
-        v-if="account?.platform === 'openai'"
+        v-if="account?.platform === 'openai' && !isSIWC"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <OpenAIImageSizeTiersField
@@ -2188,7 +2210,7 @@
         />
       </div>
 
-      <fieldset v-if="!isExcelShadow" :disabled="isShadow" class="min-w-0 space-y-5" data-testid="shadow-openai-settings">
+      <fieldset v-if="!isExcelShadow && !isSIWC" :disabled="isShadow" class="min-w-0 space-y-5" data-testid="shadow-openai-settings">
       <!-- OpenAI 自动透传开关（OAuth/API Key） -->
       <div
         v-if="showOpenAICompatibilityControls"
@@ -2845,7 +2867,7 @@
 
       </fieldset>
 
-      <template v-if="!isExcelShadow">
+      <template v-if="!isExcelShadow && !isSIWC">
       <div
         v-if="supportsOpenAICompactConfig"
         class="border-t border-gray-200 pt-4 dark:border-dark-600 space-y-4"
@@ -2917,6 +2939,8 @@
           </div>
           <button
             type="button"
+            :aria-label="t('admin.accounts.autoPauseOnExpired')"
+            :aria-pressed="autoPauseOnExpired"
             @click="autoPauseOnExpired = !autoPauseOnExpired"
             :class="[
               'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
@@ -3463,7 +3487,7 @@
       <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <div>
           <label class="input-label">{{ t('common.status') }}</label>
-          <Select v-model="form.status" :options="statusOptions" />
+          <Select v-model="form.status" :options="statusOptions" :aria-label="t('common.status')" data-testid="account-status" />
         </div>
 
         <!-- Mixed Scheduling (only for antigravity accounts, read-only in edit mode) -->
@@ -3551,7 +3575,7 @@
         data-tour="account-form-groups"
       />
 
-      <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
+      <div v-if="!isSIWC" class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <div class="mb-3">
           <h3 class="input-label mb-1 text-base font-semibold">{{ t('admin.accounts.rawAccountPreview.title') }}</h3>
           <p class="text-xs text-gray-500 dark:text-gray-400">
@@ -3584,36 +3608,6 @@
         </div>
       </div>
 
-    </form>
-    <form v-else-if="account && isSIWC" id="edit-account-form" class="space-y-5" data-testid="siwc-edit-form" @submit.prevent="handleSubmit">
-      <div role="status" class="text-sm text-gray-600 dark:text-gray-300" :title="t(siwcInferenceHintKey(account))">SIWC · {{ t(`admin.accounts.siwc.status.${siwcAuthorizationStatus(account)}`) }}</div>
-      <div><label for="siwc-edit-name" class="input-label">{{ t('common.name') }}</label><input id="siwc-edit-name" v-model="form.name" required class="input" /></div>
-      <div><label for="siwc-edit-notes" class="input-label">{{ t('admin.accounts.notes') }}</label><textarea id="siwc-edit-notes" v-model="form.notes" rows="3" class="input" /></div>
-      <ReuseProxyFields />
-      <div class="grid grid-cols-2 gap-4">
-        <div><label for="siwc-edit-concurrency" class="input-label">{{ t('admin.accounts.concurrency') }}</label><input id="siwc-edit-concurrency" v-model.number="form.concurrency" type="number" min="1" class="input" /></div>
-        <div><label for="siwc-edit-priority" class="input-label">{{ t('admin.accounts.priority') }}</label><input id="siwc-edit-priority" v-model.number="form.priority" type="number" class="input" /></div>
-      </div>
-      <div><label for="siwc-edit-status" class="input-label">{{ t('common.status') }}</label><Select id="siwc-edit-status" v-model="form.status" :options="statusOptions" /></div>
-      <GroupSelector v-model="form.group_ids" :groups="selectableGroups" platform="openai" />
-      <section class="space-y-3" data-testid="siwc-model-config">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <span id="siwc-model-config-label" class="input-label mb-0">{{ t('admin.accounts.modelRestriction') }}</span>
-          <button type="button" class="btn btn-secondary btn-sm" data-testid="siwc-sync-models" :disabled="!canUseAccountInference(account) || siwcModelsLoading" :title="t(siwcInferenceHintKey(account))" @click="loadSIWCModels(true)">{{ siwcModelsLoading ? t('common.loading') : t('admin.accounts.syncUpstreamModels') }}</button>
-        </div>
-        <div v-if="siwcModelsError" role="alert" class="text-sm text-red-600">{{ siwcModelsError }}</div>
-        <div v-else-if="!siwcModelsLoading && canUseAccountInference(account) && siwcModelOptions.length === 0" role="status" class="text-sm text-gray-500">{{ t('admin.accounts.syncUpstreamModelsEmpty') }}</div>
-        <fieldset :disabled="!canUseAccountInference(account)" class="space-y-3" aria-labelledby="siwc-model-config-label">
-        <ModelWhitelistSelector v-model="allowedModels" :model-mappings="modelMappings" :available-models="siwcModelOptions" :show-sync-button="false" :allow-custom-models="false" :model-draft-key="`siwc-${account.id}-${show}`" />
-        <div v-for="(mapping, index) in modelMappings" :key="getModelMappingKey(mapping)" class="flex flex-wrap items-center gap-2">
-          <input v-model="mapping.from" class="input min-w-0 flex-1" :aria-label="t('admin.accounts.requestModel')" :placeholder="t('admin.accounts.requestModel')" />
-          <Select v-model="mapping.to" :options="siwcMappingOptions(mapping.to)" searchable class="min-w-0 flex-1" :aria-label="t('admin.accounts.actualModel')" :placeholder="t('admin.accounts.actualModel')" />
-          <button type="button" class="btn btn-secondary btn-sm" :aria-label="t('common.delete')" @click="removeModelMapping(index)"><Icon name="trash" size="sm" /></button>
-        </div>
-        <button type="button" class="btn btn-secondary btn-sm" @click="addModelMapping">{{ t('admin.accounts.addMapping') }}</button>
-        </fieldset>
-      </section>
-      <IntelligenceDetectionFields v-if="isIntelligenceEligible(account)" v-model="intelligenceConfig" :account-id="account.id" />
     </form>
 
     <template #footer>
@@ -3812,7 +3806,8 @@ import {
   commonErrorCodes,
 } from '@/composables/useModelWhitelist'
 import { isOpenAIWebAccount, isOpenAIBackendOnlyWebAccount, supportsOpenAICredits } from '@/utils/openaiWebAccount'
-import { isOpenAISiwcAccount, canUseAccountInference, siwcAuthorizationStatus, siwcInferenceHintKey } from '@/utils/openaiSiwc'
+import { isOpenAISiwcAccount, getOpenAIParentCompactState, getSIWCAuthorizationWarningKey } from '@/utils/openaiSiwc'
+import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
 import {
   OPENAI_WS_MODE_CTX_POOL,
   OPENAI_WS_MODE_OFF,
@@ -3862,9 +3857,10 @@ const selectableGroups = computed(() => {
   return Array.from(groups.values())
 })
 
-// 所有影子继承母账号凭证和代理；Excel 还共享母账号资源与用量。
 const isShadow = computed(() => props.account?.parent_account_id != null)
 const isExcelShadow = computed(() => isExcelAccount(props.account))
+const isSIWC = computed(() => isOpenAISiwcAccount(props.account))
+const siwcAuthorizationWarning = computed(() => getSIWCAuthorizationWarningKey(props.account))
 const canEditOpenAIImageSizeTiers = computed(() => isOpenAIImageSizeTiersEditable(props.account))
 const canEditProxy = computed(() => getAccountEditCapabilities(props.account ? [props.account] : []).can_edit_proxy)
 const isSparkShadow = computed(() => isShadow.value && props.account?.quota_dimension === 'spark')
@@ -4199,7 +4195,6 @@ const siwcMappingOptions = (saved: string) => saved && !siwcModelOptions.value.s
 const siwcModelsLoading = ref(false)
 const siwcModelsError = ref('')
 let siwcModelsGeneration = 0
-let siwcEditSession = 0
 const loadSIWCModels = async (refresh = false) => {
   const account = props.account
   if (!props.show || !isOpenAISiwcAccount(account) || !canUseAccountInference(account) || !account) return
@@ -4226,6 +4221,7 @@ const loadSIWCModels = async (refresh = false) => {
     if (current()) siwcModelsLoading.value = false
   }
 }
+let editSession = 0
 const DEFAULT_POOL_MODE_RETRY_COUNT = 3
 const MAX_POOL_MODE_RETRY_COUNT = 10
 const DEFAULT_POOL_MODE_RETRY_STATUS_CODES = [401, 403, 429]
@@ -4276,7 +4272,7 @@ const headerOverrideRows = ref<HeaderOverrideRow[]>([])
 // 身份上报变量仅 api_key 账号可用：OAuth 订阅上游不能收到网关用户身份
 const headerOverrideAllowVariables = computed(() => props.account?.type === 'apikey')
 const headerOverrideCapable = computed(
-  () => !!props.account && isHeaderOverrideCapable(props.account.platform, props.account.type)
+  () => !!props.account && !isSIWC.value && isHeaderOverrideCapable(props.account.platform, props.account.type)
 )
 
 // Grok OAuth 自定义上游地址（仅转发端点；OAuth 授权/令牌刷新不受影响）
@@ -4427,7 +4423,7 @@ watch(
 onBeforeUnmount(() => {
   resetGrokDiagnostics()
   siwcModelsGeneration++
-  siwcEditSession++
+  editSession++
 })
 
 // Grok Free OAuth accounts use client-tool prompt caching by default. Keep an
@@ -4863,7 +4859,7 @@ const showOpenAICompatibilityControls = computed(
 const supportsOpenAICompactConfig = computed(() => showOpenAICompatibilityControls.value)
 const effectiveOpenAIPassthroughEnabled = computed(
   () => props.account?.platform === 'openai' &&
-    !isExcelShadow.value &&
+    !isExcelShadow.value && !isSIWC.value &&
     openaiPassthroughEnabled.value &&
     !usesOpenAIChatCompletionsUpstreamProtocol.value
 )
@@ -5074,10 +5070,13 @@ const form = reactive({
 const selectedProxy = computed(() => props.proxies.find(proxy => proxy.id === form.proxy_id) ?? null)
 const excelFastBillingConfig = ref<ExcelFastBillingConfig | null>(null)
 const intelligenceConfig = ref<IntelligenceAccountConfig | null>(null)
-watch(activeIntelligenceEngine, () => {
-  const saved = props.account?.extra?.[intelligenceAccountConfigKey()]
+let initialIntelligenceConfig = JSON.stringify(null)
+const loadIntelligenceConfig = (account: Account | null) => {
+  const saved = account?.extra?.[intelligenceAccountConfigKey()]
   intelligenceConfig.value = saved ? intelligenceAccountPayload(saved) : null
-})
+  initialIntelligenceConfig = JSON.stringify(intelligenceConfig.value)
+}
+watch(activeIntelligenceEngine, () => loadIntelligenceConfig(props.account))
 const currentProxyPoolAssignment = computed(() => {
   if (form.proxy_id !== props.account?.proxy_id) return null
   return props.account?.proxy_pool_assignment ?? null
@@ -5304,8 +5303,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   // Load mixed scheduling setting (only for antigravity accounts)
   mixedScheduling.value = false
   allowOverages.value = false
-  const savedIntelligenceConfig = newAccount.extra?.[intelligenceAccountConfigKey()]
-  intelligenceConfig.value = savedIntelligenceConfig ? intelligenceAccountPayload(savedIntelligenceConfig) : null
+  loadIntelligenceConfig(newAccount)
   excelFastBillingConfig.value = normalizeExcelFastBilling(newAccount.credentials?.excel_fast_billing)
 	const extra = newAccount.extra as Record<string, unknown> | undefined
   upstreamRequestIdHeader.value = readUpstreamRequestIdHeader(extra)
@@ -5490,7 +5488,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   // Load header override state for eligible account platforms/types
   headerOverrideEnabled.value = false
   headerOverrideRows.value = []
-  if (newAccount.credentials && isHeaderOverrideCapable(newAccount.platform, newAccount.type)) {
+  if (newAccount.credentials && headerOverrideCapable.value) {
     const overrideCreds = newAccount.credentials as Record<string, unknown>
     headerOverrideEnabled.value = overrideCreds[HEADER_OVERRIDE_ENABLED_CREDENTIAL_KEY] === true
     headerOverrideRows.value = splitHeaderOverridesObject(
@@ -5722,11 +5720,10 @@ watch(
     if (!show || !newAccount) {
       siwcModelsGeneration++
       siwcModelsLoading.value = false
-      siwcEditSession++
-      if (isOpenAISiwcAccount(newAccount) || isOpenAISiwcAccount(previousAccount)) submitting.value = false
+      editSession++
+      submitting.value = false
       return
     }
-    if (wasShow && previousAccount?.id === newAccount.id && isOpenAISiwcAccount(previousAccount) && isOpenAISiwcAccount(newAccount)) {
       const authorizationChanged = previousAccount.credentials?.client_id !== newAccount.credentials?.client_id || siwcAuthorizationStatus(previousAccount) !== siwcAuthorizationStatus(newAccount) || JSON.stringify(previousAccount.openai_siwc_eligibility) !== JSON.stringify(newAccount.openai_siwc_eligibility)
       if (authorizationChanged) {
         siwcModelsGeneration++
@@ -5735,15 +5732,18 @@ watch(
         siwcModelOptions.value = []
       }
       if (authorizationChanged || previousAccount.updated_at !== newAccount.updated_at) void loadSIWCModels()
-      return
+    const sameAccount = wasShow && previousAccount?.id === newAccount.id &&
+      previousAccount?.upstream_protocol === newAccount.upstream_protocol
+    if (sameAccount && isOpenAISiwcAccount(newAccount)) return
+    if (!sameAccount) {
+      editSession++
+      submitting.value = false
     }
     if (!wasShow || newAccount !== previousAccount) {
-      siwcEditSession++
-      if (isOpenAISiwcAccount(newAccount) || isOpenAISiwcAccount(previousAccount)) submitting.value = false
       syncFormFromAccount(newAccount)
-      loadTLSProfiles()
       if (isOpenAISiwcAccount(newAccount)) void loadSIWCModels()
       else loadOpenAIOAuthAvailableModels(newAccount)
+      if (!isOpenAISiwcAccount(newAccount)) loadTLSProfiles()
       if (newAccount.platform === 'antigravity') {
         void googleSettingsStore.load({ force: true }).catch(() => {})
         void loadAntigravitySupportedModels().catch(error => {
@@ -6197,7 +6197,8 @@ const parseDateTimeLocal = parseDateTimeLocalInput
 
 // Methods
 const handleClose = () => {
-  if (isOpenAISiwcAccount(props.account)) { siwcEditSession++; submitting.value = false }
+  editSession++
+  submitting.value = false
   fireflyCookie.value = ''
   antigravityMixedChannelConfirmed.value = false
   clearMixedChannelDialog()
@@ -6243,15 +6244,20 @@ const persistGrokMediaEligibility = async (accountID: number, updatedAccount: Ac
 
 const submitUpdateAccount = async (accountID: number, updatePayload: Record<string, unknown>) => {
   if (antigravityModelsPending.value) return
+  const session = editSession
+  const current = () => session === editSession && props.show && props.account?.id === accountID
   submitting.value = true
   try {
     let updatedAccount = await adminAPI.accounts.update(accountID, withAntigravityConfirmFlag(updatePayload))
-    updatedAccount = await persistGrokMediaEligibility(accountID, updatedAccount)
-    appStore.showSuccess(t('admin.accounts.accountUpdated'))
+    if (current()) updatedAccount = await persistGrokMediaEligibility(accountID, updatedAccount)
     emit('updated', updatedAccount)
-    handleClose()
+    if (current()) {
+      appStore.showSuccess(t('admin.accounts.accountUpdated'))
+      handleClose()
+    }
   } catch (error: any) {
-    if (error.status === 409 && error.error === 'mixed_channel_warning' && needsMixedChannelCheck()) {
+    if (!current()) return
+    if (error?.status === 409 && error.error === 'mixed_channel_warning' && needsMixedChannelCheck()) {
       openMixedChannelDialog({
         message: error.message,
         onConfirm: async () => {
@@ -6261,9 +6267,9 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
       })
       return
     }
-    appStore.showError(error.message || t('admin.accounts.failedToUpdate'))
+    appStore.showError(extractApiErrorMessage(error, t('admin.accounts.failedToUpdate')))
   } finally {
-    submitting.value = false
+    if (current()) submitting.value = false
   }
 }
 
@@ -6277,34 +6283,8 @@ const normalizeConcurrency = () => {
   form.concurrency = normalizeNonNegativeFinite(form.concurrency)
 }
 
-const isSIWC = computed(() => isOpenAISiwcAccount(props.account))
 const handleSubmit = async () => {
-  if (isSIWC.value && props.account) {
-    if (submitting.value) return
-    const intelligenceError = isIntelligenceEligible(props.account) && validateIntelligenceAccount(intelligenceConfig.value)
-    if (intelligenceError) { appStore.showError(t(`admin.settings.openaiIntelligenceDetection.${intelligenceError}`)); return }
-    normalizeConcurrency()
-    const accountId = props.account.id
-    const session = siwcEditSession
-    const current = () => session === siwcEditSession && props.show && props.account?.id === accountId
-    const updatePayload = {
-      name: form.name.trim(), notes: form.notes,
-      concurrency: form.concurrency,
-      priority: form.priority, group_ids: [...form.group_ids], status: form.status as 'active' | 'inactive' | 'error',
-      credentials: { model_mapping: buildModelRestrictionMapping() ?? {} },
-      ...(isIntelligenceEligible(props.account) && intelligenceConfig.value ? { extra: { ...props.account.extra, [intelligenceAccountConfigKey()]: intelligenceAccountPayload(intelligenceConfig.value) } } : {})
-    }
-    if (!applyProxySettings(updatePayload)) return
-    submitting.value = true
-    try {
-      const updated = await adminAPI.accounts.update(accountId, updatePayload)
-      emit('updated', updated)
-      if (current()) { appStore.showSuccess(t('admin.accounts.accountUpdated')); handleClose() }
-    } catch (error) { if (current()) appStore.showError(extractApiErrorMessage(error, t('admin.accounts.failedToUpdate'))) }
-    finally { if (current()) submitting.value = false }
-    return
-  }
-  if (antigravityModelsPending.value) return
+  if (submitting.value || antigravityModelsPending.value) return
   const intelligenceError = isIntelligenceEligible(props.account) && validateIntelligenceAccount(intelligenceConfig.value)
   if (intelligenceError) {
     appStore.showError(t(`admin.settings.openaiIntelligenceDetection.${intelligenceError}`))
@@ -6328,7 +6308,7 @@ const handleSubmit = async () => {
 		}
 	}
 
-  const updatePayload: Record<string, unknown> = { ...form }
+  const updatePayload: Record<string, unknown> = { ...form, group_ids: [...form.group_ids] }
   try {
     if (!applyProxySettings(updatePayload)) return
     if (form.expires_at === null) {
@@ -6343,6 +6323,19 @@ const handleSubmit = async () => {
       delete updatePayload.auto_pause_on_expired
     } else {
       updatePayload.auto_pause_on_expired = autoPauseOnExpired.value
+    }
+    if (isSIWC.value) {
+      updatePayload.name = form.name.trim()
+      delete updatePayload.rate_multiplier
+      updatePayload.credentials = { model_mapping: buildModelRestrictionMapping() ?? {} }
+      if (isIntelligenceEligible(props.account) && intelligenceConfig.value) {
+        const config = intelligenceAccountPayload(intelligenceConfig.value)
+        if (JSON.stringify(config) !== initialIntelligenceConfig) {
+          updatePayload.extra = { ...props.account.extra, [intelligenceAccountConfigKey()]: config }
+        }
+      }
+      await submitUpdateAccount(accountID, updatePayload)
+      return
     }
     if (props.account.type === 'apikey') {
       if (form.name === props.account.name) delete updatePayload.name

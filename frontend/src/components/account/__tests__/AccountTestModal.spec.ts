@@ -120,7 +120,7 @@ describe('AccountTestModal', () => {
 
   it.each(['pending', 'scope_insufficient', 'revoked', 'unknown', 'reauthorization_required'])('blocks SIWC %s tests without loading a catalog', async authorization => {
     const wrapper = mount(AccountTestModal, {
-      props: { show: false, account: { ...buildAccount(), openai_siwc_eligibility: { version: 1, eligible: false }, credentials: { oauth_flow: 'siwc', siwc_authorization_status: authorization, access_token: 'synthetic' } } },
+      props: { show: false, account: { ...buildAccount(), parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', openai_siwc_eligibility: { version: 1, eligible: false }, credentials: { oauth_flow: 'siwc', siwc_authorization_status: authorization, access_token: 'synthetic' } } },
       global: { stubs: { BaseDialog: BaseDialogStub, Select: SelectStub, TextArea: TextAreaStub, Icon: true } }
     })
     await wrapper.setProps({ show: true })
@@ -136,7 +136,7 @@ describe('AccountTestModal', () => {
   it('uses the ordered SIWC catalog and sends a slug with default test mode', async () => {
     getAvailableModelsMock.mockResolvedValue([{ id: 'slug-z', display_name: 'Display Z' }, { id: 'slug-a', display_name: 'Display A' }])
     const wrapper = mount(AccountTestModal, {
-      props: { show: false, account: { ...buildAccount(), schedulable: false, openai_siwc_eligibility: { version: 1, eligible: true }, credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' } } },
+      props: { show: false, account: { ...buildAccount(), parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', schedulable: false, openai_siwc_eligibility: { version: 1, eligible: true }, credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' } } },
       global: { stubs: { BaseDialog: BaseDialogStub, Select: SelectStub, TextArea: TextAreaStub, Icon: true } }
     })
     await wrapper.setProps({ show: true })
@@ -156,7 +156,7 @@ describe('AccountTestModal', () => {
   it('does not expose image generation for an SIWC catalog entry', async () => {
     getAvailableModelsMock.mockResolvedValue([{ id: 'gpt-image-synthetic', display_name: 'Synthetic' }])
     const wrapper = mount(AccountTestModal, {
-      props: { show: false, account: { ...buildAccount(), openai_siwc_eligibility: { version: 1, eligible: true }, credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' } } },
+      props: { show: false, account: { ...buildAccount(), parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', openai_siwc_eligibility: { version: 1, eligible: true }, credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' } } },
       global: { stubs: { BaseDialog: BaseDialogStub, Select: SelectStub, TextArea: TextAreaStub, Icon: true } }
     })
     await wrapper.setProps({ show: true })

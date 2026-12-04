@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -364,4 +365,145 @@ func TestSIWCIDTokenJWKSVerification(t *testing.T) {
 	raw = fmt.Sprintf("%s.%s.", base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","kid":"synthetic-key"}`)), base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"synthetic"}`)))
 	_, err = client.VerifyIDToken(context.Background(), raw, "app_synthetic_registered", "synthetic-nonce", "")
 	require.Error(t, err)
+}
+
+func TestOAuthAccessTokenJWKSVerification(t *testing.T) {
+	const (
+		kid          = "synthetic-access-key"
+		email        = "parent@example.invalid"
+		profileClaim = "https://api.openai.com/profile"
+		authClaim    = "https://api.openai.com/auth"
+	)
+	ctx := context.Background()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	wrongKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	jwks := map[string]any{"keys": []any{map[string]string{
+		"kty": "RSA", "kid": kid, "alg": "RS256", "use": "sig",
+		"n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
+		"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
+	}}}
+	var calls int
+	client := &SIWCClient{httpClient: &http.Client{Transport: siwcRoundTrip(func(r *http.Request) (*http.Response, error) {
+		calls++
+		require.Equal(t, http.MethodGet, r.Method)
+		require.Equal(t, SIWCJWKSURL, r.URL.String())
+		require.Nil(t, r.Body)
+		require.Equal(t, http.Header{"Accept": {"application/json"}}, r.Header)
+		return siwcJSONResponse(jwks), nil
+	})}}
+	now := time.Now()
+	validClaims := func() jwt.MapClaims {
+		return jwt.MapClaims{
+			"iss": SIWCIssuer, "sub": "synthetic-subject", "aud": []string{SIWCResource},
+			"exp": now.Add(time.Hour).Unix(), "iat": now.Add(-time.Minute).Unix(), "client_id": ClientID,
+			profileClaim:         map[string]any{"email": email, "email_verified": true},
+			authClaim:            map[string]any{"chatgpt_account_id": "signed-account", "chatgpt_user_id": "signed-user"},
+			"chatgpt_account_id": "root-account", "chatgpt_user_id": "root-user",
+		}
+	}
+	sign := func(t *testing.T, claims jwt.MapClaims, signingMethod jwt.SigningMethod, signingKey any, keyID string) string {
+		t.Helper()
+		token := jwt.NewWithClaims(signingMethod, claims)
+		token.Header["kid"] = keyID
+		token.Header["jku"] = "https://untrusted.invalid/keys"
+		raw, err := token.SignedString(signingKey)
+		require.NoError(t, err)
+		return raw
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(jwt.MapClaims)
+		valid  bool
+	}{
+		{name: "verified profile and client_id", valid: true},
+		{name: "verified root and azp", valid: true, mutate: func(c jwt.MapClaims) {
+			delete(c, profileClaim)
+			delete(c, "client_id")
+			c["email"], c["email_verified"], c["azp"], c["aud"] = email, true, ClientID, SIWCResource
+		}},
+		{name: "matching verified emails and client claims", valid: true, mutate: func(c jwt.MapClaims) {
+			c["email"], c["email_verified"], c["azp"] = "Parent@EXAMPLE.INVALID", true, ClientID
+		}},
+		{name: "ID token audience", mutate: func(c jwt.MapClaims) { c["aud"] = []string{ClientID} }},
+		{name: "wrong issuer", mutate: func(c jwt.MapClaims) { c["iss"] = "https://wrong.invalid" }},
+		{name: "wrong client_id", mutate: func(c jwt.MapClaims) { c["client_id"] = WebOAuthClientID }},
+		{name: "conflicting azp", mutate: func(c jwt.MapClaims) { c["azp"] = WebOAuthClientID }},
+		{name: "null azp", mutate: func(c jwt.MapClaims) { c["azp"] = nil }},
+		{name: "missing client claim", mutate: func(c jwt.MapClaims) { delete(c, "client_id") }},
+		{name: "expired", mutate: func(c jwt.MapClaims) { c["exp"] = now.Add(-time.Minute).Unix() }},
+		{name: "missing expiry", mutate: func(c jwt.MapClaims) { delete(c, "exp") }},
+		{name: "missing subject", mutate: func(c jwt.MapClaims) { delete(c, "sub") }},
+		{name: "missing iat", mutate: func(c jwt.MapClaims) { delete(c, "iat") }},
+		{name: "future iat", mutate: func(c jwt.MapClaims) { c["iat"] = now.Add(time.Minute).Unix() }},
+		{name: "future nbf", mutate: func(c jwt.MapClaims) { c["nbf"] = now.Add(time.Minute).Unix() }},
+		{name: "past nbf", valid: true, mutate: func(c jwt.MapClaims) { c["nbf"] = now.Add(-time.Minute).Unix() }},
+		{name: "conflicting emails", mutate: func(c jwt.MapClaims) { c["email"] = "another@example.invalid" }},
+		{name: "conflicting verification", mutate: func(c jwt.MapClaims) { c["email"], c["email_verified"] = email, false }},
+		{name: "unverified email", mutate: func(c jwt.MapClaims) {
+			c[profileClaim] = map[string]any{"email": email, "email_verified": false}
+		}},
+		{name: "verification on separate claim", mutate: func(c jwt.MapClaims) {
+			c[profileClaim] = map[string]any{"email": email}
+			c["email_verified"] = true
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := validClaims()
+			if tc.mutate != nil {
+				tc.mutate(claims)
+			}
+			raw := sign(t, claims, jwt.SigningMethodRS256, key, kid)
+			identity, err := client.VerifyOAuthAccessToken(ctx, raw, ClientID, "")
+			if !tc.valid {
+				require.ErrorIs(t, err, errOAuthAccessTokenInvalid)
+				require.Nil(t, identity)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, &OAuthAccessIdentity{Email: email, ChatGPTAccountID: "signed-account", ChatGPTUserID: "signed-user"}, identity)
+		})
+	}
+	for _, raw := range []string{
+		sign(t, validClaims(), jwt.SigningMethodRS256, wrongKey, kid),
+		sign(t, validClaims(), jwt.SigningMethodHS256, []byte("synthetic-hmac"), kid),
+		sign(t, validClaims(), jwt.SigningMethodNone, jwt.UnsafeAllowNoneSignatureType, kid),
+	} {
+		identity, err := client.VerifyOAuthAccessToken(ctx, raw, ClientID, "")
+		require.ErrorIs(t, err, errOAuthAccessTokenInvalid)
+		require.Nil(t, identity)
+	}
+	require.Equal(t, 1, calls)
+	unknownKeyToken := sign(t, validClaims(), jwt.SigningMethodRS256, key, "unknown-key")
+	identity, err := client.VerifyOAuthAccessToken(ctx, unknownKeyToken, ClientID, "")
+	require.ErrorIs(t, err, errOAuthAccessTokenInvalid)
+	require.Nil(t, identity)
+	require.Equal(t, 2, calls)
+
+	t.Run("temporary network or JWKS failure", func(t *testing.T) {
+		for _, failure := range []siwcRoundTrip{
+			func(*http.Request) (*http.Response, error) {
+				return nil, errors.New("synthetic-sensitive-network-error")
+			},
+			func(*http.Request) (*http.Response, error) {
+				response := siwcJSONResponse(map[string]string{"error": "synthetic-sensitive-upstream-error"})
+				response.StatusCode = http.StatusServiceUnavailable
+				return response, nil
+			},
+		} {
+			unavailable := &SIWCClient{httpClient: &http.Client{Transport: failure}}
+			raw := sign(t, validClaims(), jwt.SigningMethodRS256, key, kid)
+			identity, err := unavailable.VerifyOAuthAccessToken(ctx, raw, ClientID, "")
+			require.ErrorIs(t, err, ErrOAuthAccessTokenKeysUnavailable)
+			require.EqualError(t, err, "OpenAI access token signing keys unavailable")
+			require.Nil(t, identity)
+
+			identity, err = unavailable.VerifyOAuthAccessToken(ctx, raw, WebOAuthClientID, "")
+			require.ErrorIs(t, err, errOAuthAccessTokenInvalid)
+			require.EqualError(t, err, "OpenAI access token verification failed")
+			require.Nil(t, identity)
+		}
+	})
 }

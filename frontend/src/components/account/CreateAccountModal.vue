@@ -546,19 +546,6 @@
 
           <button
             type="button"
-            data-testid="openai-siwc-type-option"
-            @click="accountCategory = 'siwc'"
-            :class="['flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all', accountCategory === 'siwc' ? 'border-green-500 bg-green-50 dark:bg-green-900/20' : 'border-gray-200 hover:border-green-300 dark:border-dark-600']"
-          >
-            <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-green-100 text-green-600 dark:bg-green-900/30"><Icon name="link" size="sm" /></div>
-            <div class="min-w-0 flex-1">
-              <span class="block text-sm font-medium text-gray-900 dark:text-white">SIWC</span>
-              <span class="text-xs text-gray-500 dark:text-gray-400">Sign in with ChatGPT</span>
-            </div>
-          </button>
-
-          <button
-            type="button"
             @click="accountCategory = 'apikey'"
             :class="[
               'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
@@ -2861,7 +2848,7 @@
 
       <!-- OpenAI OAuth Model Mapping (仅 OpenAI OAuth) -->
       <div
-        v-if="form.platform === 'openai' && isOAuthFlow && !isOpenAISiwcCreateFlow"
+        v-if="form.platform === 'openai' && isOAuthFlow"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <OpenAIOAuthDefaultsFields
@@ -3593,7 +3580,7 @@
 
       <!-- OpenAI Codex namespace 工具摊平（兼容开关，仅 OAuth） -->
       <div
-        v-if="form.platform === 'openai' && form.type === 'oauth' && !isOpenAISiwcCreateFlow"
+        v-if="form.platform === 'openai' && form.type === 'oauth'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <div class="flex items-center justify-between">
@@ -3934,7 +3921,7 @@
 
       <!-- OpenAI images: size tier routing -->
       <div
-        v-if="form.platform === 'openai' && !isOpenAISiwcCreateFlow"
+        v-if="form.platform === 'openai'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <OpenAIImageSizeTiersField
@@ -4024,20 +4011,12 @@
         />
       </div>
 
-      <IntelligenceDetectionFields v-if="!isOpenAISiwcCreateFlow" v-model="intelligenceConfig" />
+      <IntelligenceDetectionFields v-model="intelligenceConfig" />
     </form>
 
     <!-- Step 2: OAuth Authorization -->
     <div v-else class="space-y-5">
-      <OpenAISiwcAuthorizationPanel
-        v-if="isOpenAISiwcCreateFlow && siwcPendingAccount"
-        :account="siwcPendingAccount"
-        :proxies="props.proxies"
-        is-new
-        @updated="handleSIWCUpdated"
-        @authorized="handleSIWCAuthorized"
-      />
-      <template v-else-if="form.platform === 'kiro'">
+      <template v-if="form.platform === 'kiro'">
         <KiroOAuthPanel
           v-model:credentials="form.credentials"
           :proxy-id="form.proxy_id"
@@ -4357,7 +4336,7 @@
         </button>
       </div>
       <div v-else class="flex justify-between gap-3">
-        <button @click="step = 1" type="button" class="btn btn-secondary" data-testid="account-oauth-step-back">
+        <button @click="handleBack" type="button" class="btn btn-secondary" data-testid="account-oauth-step-back">
           {{ t('common.back') }}
         </button>
         <button @click="handleClose" type="button" class="btn btn-secondary">
@@ -4606,8 +4585,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch, onBeforeUnmount } from 'vue'
-import { canUseAccountInference, isOpenAISiwcAccount } from '@/utils/openaiSiwc'
+import { ref, reactive, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { useGoogleSettingsStore } from '@/stores/googleSettings'
@@ -4755,9 +4733,6 @@ import {
   type OpenAIWSMode
 } from '@/utils/openaiWsMode'
 import OAuthAuthorizationFlow from './OAuthAuthorizationFlow.vue'
-import OpenAISiwcAuthorizationPanel from './OpenAISiwcAuthorizationPanel.vue'
-import type { Account } from '@/types'
-import { extractApiErrorMessage } from '@/utils/apiError'
 
 // Type for exposed OAuthAuthorizationFlow component
 // Note: defineExpose automatically unwraps refs, so we use the unwrapped types
@@ -4889,7 +4864,6 @@ interface Props {
   proxies: Proxy[]
   groups: AdminGroup[]
   bulkOperationRunning?: boolean
-  siwcCopyConfig?: CreateAccountRequest | null
 }
 
 const props = withDefaults(defineProps<Props>(), { bulkOperationRunning: false })
@@ -4967,7 +4941,7 @@ interface TempUnschedRuleForm {
 // State
 const step = ref(1)
 const submitting = ref(false)
-const accountCategory = ref<'oauth-based' | 'siwc' | 'apikey' | 'bedrock' | 'service_account' | 'web' | 'firefly'>('oauth-based') // UI selection for account category
+const accountCategory = ref<'oauth-based' | 'apikey' | 'bedrock' | 'service_account' | 'web' | 'firefly'>('oauth-based') // UI selection for account category
 const addMethod = ref<AddMethod>('oauth') // For oauth-based: 'oauth' or 'setup-token'
 const apiKeyBaseUrl = ref('https://api.anthropic.com')
 const apiKeyValue = ref('')
@@ -5844,83 +5818,6 @@ const tempUnschedPresets = computed(() => [
 ])
 
 // Helper to check if current type needs OAuth/import second step
-const isOpenAISiwcCreateFlow = computed(() => form.platform === 'openai' && accountCategory.value === 'siwc')
-const siwcPendingAccount = ref<Account | null>(null)
-let siwcDraftGeneration = 0
-let siwcOwnedDraft: { id: number; token: string } | null = null
-let siwcCreationPublished = false
-const cancelSIWCDraft = (draft: { id: number; token: string }) => {
-  // Expiry maintenance also reclaims drafts if the browser cannot finish cleanup.
-  void adminAPI.accounts.cancelOpenAISiwcDraft(draft.id, draft.token).catch(() => {})
-}
-const releaseSIWCDraft = () => {
-  const draft = siwcOwnedDraft
-  siwcOwnedDraft = null
-  if (draft) cancelSIWCDraft(draft)
-}
-const publishSIWCCreation = () => {
-  if (siwcCreationPublished || !siwcPendingAccount.value || !isOpenAISiwcAccount(siwcPendingAccount.value) || !canUseAccountInference(siwcPendingAccount.value)) return
-  siwcCreationPublished = true
-  emit('created')
-}
-watch([() => props.show, () => form.platform, accountCategory], (_, previous) => {
-  siwcDraftGeneration++
-  if (previous?.[1] === 'openai' && previous?.[2] === 'siwc') {
-    publishSIWCCreation()
-    releaseSIWCDraft()
-    siwcPendingAccount.value = null
-    submitting.value = false
-  }
-}, { flush: 'sync' })
-onBeforeUnmount(() => { siwcDraftGeneration++; publishSIWCCreation(); releaseSIWCDraft() })
-let siwcNameGeneration = 0
-let siwcNameUpdate: { account: Account; promise: Promise<boolean> } | null = null
-let siwcNameWrite: { accountId: number; promise: Promise<unknown> } | null = null
-watch(step, () => { siwcNameGeneration++; siwcNameUpdate = null }, { flush: 'sync' })
-const handleSIWCUpdated = (account: Account): Promise<boolean> => {
-  if (!props.show || !isOpenAISiwcCreateFlow.value || step.value !== 2 || account.id !== siwcPendingAccount.value?.id || !isOpenAISiwcAccount(account)) return Promise.resolve(false)
-  if (siwcNameUpdate?.account === account) return siwcNameUpdate.promise
-  siwcPendingAccount.value = account
-  if (canUseAccountInference(account)) siwcOwnedDraft = null
-  const generation = siwcDraftGeneration
-  const nameGeneration = ++siwcNameGeneration
-  const enteredName = form.name
-  const isCurrent = () => generation === siwcDraftGeneration && nameGeneration === siwcNameGeneration &&
-    props.show && isOpenAISiwcCreateFlow.value && step.value === 2 &&
-    siwcPendingAccount.value?.id === account.id && form.name === enteredName
-  const promise = (async () => {
-    if (enteredName.trim()) return true
-    const emailName = resolveAccountCreateName('', { email: account.credentials?.email })
-    if (!emailName) return true
-    try {
-      if (account.name !== emailName) {
-        if (siwcNameWrite?.accountId === account.id) await siwcNameWrite.promise.catch(() => {})
-        if (!isCurrent()) return false
-        const write = adminAPI.accounts.update(account.id, { name: emailName })
-        siwcNameWrite = { accountId: account.id, promise: write }
-        await write
-      }
-      if (!isCurrent()) return false
-      siwcPendingAccount.value = { ...account, name: emailName }
-      form.name = emailName
-      return true
-    } catch (error) {
-      if (isCurrent()) appStore.showError(`${t('admin.accounts.accountName')}: ${extractApiErrorMessage(error, t('admin.accounts.failedToUpdate'))}`)
-      return false
-    }
-  })()
-  siwcNameUpdate = { account, promise }
-  return promise
-}
-const handleSIWCAuthorized = async (account: Account) => {
-  if (!isOpenAISiwcAccount(account) || !canUseAccountInference(account)) return
-  const generation = siwcDraftGeneration
-  if (!await handleSIWCUpdated(account) || generation !== siwcDraftGeneration || !props.show ||
-    !isOpenAISiwcCreateFlow.value || step.value !== 2 || siwcPendingAccount.value?.id !== account.id) return
-  appStore.showSuccess(t('admin.accounts.siwc.authorizationComplete'))
-  publishSIWCCreation()
-  handleClose()
-}
 const isOpenAILoginCreateFlow = computed(() => form.platform === 'openai' && accountCategory.value === 'web')
 const oauthFlowKey = computed(() =>
   isOpenAILoginCreateFlow.value
@@ -5966,7 +5863,7 @@ const isOAuthFlow = computed(() => {
   if (isOpenAIFireFlyFlow.value) {
     return false
   }
-  if (isOpenAILoginCreateFlow.value || isOpenAISiwcCreateFlow.value) {
+  if (isOpenAILoginCreateFlow.value) {
     return true
   }
   // Antigravity upstream 类型不需要 OAuth 流程
@@ -5995,7 +5892,7 @@ watch([isOpenAIFireFlyFlow, fireflyAuthMode, () => props.show], ([firefly, mode,
   if (!firefly || mode !== 'adobe' || !show) fireflyCookie.value = ''
 })
 const isAccountNameRequiredOnStep1 = computed(
-  () => !(isOpenAIOAuthCreateFlow.value || isOpenAILoginCreateFlow.value || isOpenAISiwcCreateFlow.value || isGrokSSOInputMethod.value)
+  () => !(isOpenAIOAuthCreateFlow.value || isOpenAILoginCreateFlow.value || isGrokSSOInputMethod.value)
 )
 
 const resolveDefaultAllowedModels = (platform: string) => {
@@ -6026,23 +5923,6 @@ const loadOpenAIOAuthAvailableModels = async () => {
 }
 
 const initializeFormOnOpen = () => {
-  const copy = props.siwcCopyConfig
-  if (copy && isOpenAISiwcAccount(copy)) {
-    form.platform = 'openai'
-    accountCategory.value = 'siwc'
-    form.type = 'oauth'
-    form.name = copy.name
-    form.notes = copy.notes ?? ''
-    form.proxy_id = copy.proxy_id ?? null
-    form.proxy_pool_config = copy.proxy_pool_config ? JSON.parse(JSON.stringify(copy.proxy_pool_config)) : null
-    form.concurrency = copy.concurrency ?? 10
-    form.load_factor = copy.load_factor ?? null
-    form.priority = copy.priority ?? 1
-    form.rate_multiplier = copy.rate_multiplier ?? 1
-    form.group_ids = [...(copy.group_ids ?? [])]
-    form.expires_at = copy.expires_at ?? null
-    autoPauseOnExpired.value = copy.auto_pause_on_expired ?? true
-  }
   // Load TLS fingerprint profiles
   adminAPI.tlsFingerprintProfiles.list()
     .then(profiles => { tlsFingerprintProfiles.value = profiles.map(p => ({ id: p.id, name: p.name })) })
@@ -6101,7 +5981,7 @@ watch(
     }
     if ((form.platform === 'gemini' || form.platform === 'anthropic') && category === 'service_account') {
       form.type = 'service_account' as AccountType
-    } else if (category === 'oauth-based' || category === 'siwc') {
+    } else if (category === 'oauth-based') {
       form.type = form.platform === 'anthropic' ? method as AccountType : 'oauth'
     } else {
       form.type = 'apikey'
@@ -6163,7 +6043,7 @@ watch(
     if (newPlatform !== 'gemini' && newPlatform !== 'anthropic' && accountCategory.value === 'service_account') {
       accountCategory.value = 'oauth-based'
     }
-    if (newPlatform !== 'openai' && (accountCategory.value === 'web' || accountCategory.value === 'firefly' || accountCategory.value === 'siwc')) {
+    if (newPlatform !== 'openai' && (accountCategory.value === 'web' || accountCategory.value === 'firefly')) {
       accountCategory.value = 'oauth-based'
     }
     if (newPlatform !== 'anthropic' && accountCategory.value === 'bedrock') {
@@ -6736,9 +6616,6 @@ const submitCreateAccount = async (payload: CreateAccountRequest, isCurrentConte
 
 // Methods
 const resetForm = () => {
-  releaseSIWCDraft()
-  siwcPendingAccount.value = null
-  siwcCreationPublished = false
   intelligenceConfig.value = null
   upstreamRequestIdHeader.value = ''
   openAIImagesUrlToB64JsonEnabled.value = false
@@ -6903,11 +6780,11 @@ if (props.show) {
   initializeFormOnOpen()
 }
 
+const handleBack = () => {
+  step.value = 1
+}
+
 const handleClose = () => {
-  siwcDraftGeneration++
-  publishSIWCCreation()
-  releaseSIWCDraft()
-  if (isOpenAISiwcCreateFlow.value) submitting.value = false
   resetOpenAIPasswordLoginDrafts()
   fireflyCookie.value = ''
   antigravityMixedChannelConfirmed.value = false
@@ -7283,52 +7160,6 @@ const handleSubmit = async () => {
       return
     }
     await createAccountAndFinish('openai', 'firefly', { auth_mode: 'anonymous', anonymous_credential_count: count })
-    return
-  }
-
-  if (isOpenAISiwcCreateFlow.value) {
-    if (submitting.value) return
-    const accountName = resolveAccountCreateName(form.name.trim(), { email: siwcPendingAccount.value?.credentials?.email }) || 'OpenAI OAuth Account'
-    const requestGeneration = siwcDraftGeneration
-    const accountId = siwcPendingAccount.value?.id
-    const isCurrent = () => requestGeneration === siwcDraftGeneration && props.show && isOpenAISiwcCreateFlow.value && siwcPendingAccount.value?.id === accountId
-    submitting.value = true
-    try {
-      let account: Account
-      if (!accountId) {
-        const token = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, '0')).join('')
-        account = await adminAPI.accounts.create({
-          name: accountName, notes: form.notes, platform: 'openai', type: 'oauth',
-          siwc_draft_token: token,
-          credentials: { oauth_flow: 'siwc' }, schedulable: false,
-          proxy_id: form.proxy_id, proxy_pool_config: effectiveProxyPoolConfig.value,
-          concurrency: form.concurrency, load_factor: form.load_factor, priority: form.priority,
-          rate_multiplier: form.rate_multiplier, group_ids: [...form.group_ids],
-          expires_at: form.expires_at, auto_pause_on_expired: autoPauseOnExpired.value
-        })
-        if (!isCurrent()) {
-          cancelSIWCDraft({ id: account.id, token })
-          return
-        }
-        siwcOwnedDraft = { id: account.id, token }
-        siwcCreationPublished = false
-      } else {
-        if (siwcNameWrite?.accountId === accountId) await siwcNameWrite.promise.catch(() => {})
-        if (!isCurrent()) return
-        account = await adminAPI.accounts.update(accountId, {
-          name: accountName, notes: form.notes, proxy_id: form.proxy_id ?? 0,
-          proxy_pool_config: effectiveProxyPoolConfig.value,
-          concurrency: form.concurrency, load_factor: form.load_factor, priority: form.priority,
-          rate_multiplier: form.rate_multiplier, group_ids: [...form.group_ids],
-          expires_at: form.expires_at, auto_pause_on_expired: autoPauseOnExpired.value
-        })
-      }
-      if (!isCurrent()) return
-      siwcPendingAccount.value = account
-      step.value = 2
-    } catch (error) {
-      if (isCurrent()) appStore.showError(extractApiErrorMessage(error, t('admin.accounts.failedToCreate')))
-    } finally { if (requestGeneration === siwcDraftGeneration) submitting.value = false }
     return
   }
 

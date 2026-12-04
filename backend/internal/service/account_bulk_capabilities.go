@@ -33,7 +33,8 @@ func SummarizeBulkAccountCapabilities(accounts []*Account) *BulkAccountTargetCap
 	hasPrimary := false
 	for _, account := range accounts {
 		excel := isExcelProxyEditable(account)
-		otherShadow := account.IsCredentialShadow() && !excel
+		otherShadow := account.IsShadow() && !excel
+		siwc := account.UpstreamProtocolOrDefault() == UpstreamProtocolSIWC && bulkAccountIdentityComplete(account)
 		c.HasExcel = c.HasExcel || excel
 		c.HasOtherShadow = c.HasOtherShadow || otherShadow
 		if !bulkAccountIdentityComplete(account) {
@@ -42,9 +43,9 @@ func SummarizeBulkAccountCapabilities(accounts []*Account) *BulkAccountTargetCap
 			continue
 		}
 		c.AllExcel = c.AllExcel && excel
-		c.CanEditProxy = c.CanEditProxy && !otherShadow
+		c.CanEditProxy = c.CanEditProxy && (!otherShadow || siwc)
 		c.CanEditTempUnschedulable = c.CanEditTempUnschedulable && !otherShadow
-		c.CanEditCompact = c.CanEditCompact && !account.IsBasispointsExcelShadow() && account.Platform == PlatformOpenAI && supportsOpenAILongContextBilling(account.Type)
+		c.CanEditCompact = c.CanEditCompact && !excel && !siwc && account.Platform == PlatformOpenAI && supportsOpenAILongContextBilling(account.Type)
 		hasPrimary = hasPrimary || !account.IsShadow()
 		// Ordinary accounts own this setting; default-protocol OAuth shadows
 		// participate through the existing inherited_count contract.
@@ -67,6 +68,10 @@ func bulkAccountIdentityComplete(account *Account) bool {
 		return false
 	}
 	protocol, quota := account.UpstreamProtocolOrDefault(), account.QuotaDimensionOrDefault()
+	if protocol == UpstreamProtocolSIWC {
+		return account.Platform == PlatformOpenAI && account.Type == AccountTypeOAuth &&
+			account.ParentAccountID != nil && *account.ParentAccountID > 0 && *account.ParentAccountID != account.ID && quota == QuotaDimensionGlobal
+	}
 	if account.ParentAccountID == nil {
 		return protocol != UpstreamProtocolExcel && quota != QuotaDimensionSpark
 	}
@@ -91,9 +96,9 @@ func validateBulkAccountCapabilities(input *BulkUpdateAccountsInput, targets map
 		switch {
 		case fast && !excel:
 			message = "Excel Fast billing requires all targets to be valid Excel accounts"
-		case compact && account.IsBasispointsExcelShadow():
-			message = "Compact mapping is not editable for Excel accounts"
-		case (rules || enabled) && account.IsCredentialShadow() && !excel:
+		case compact && (account.IsBasispointsExcelShadow() || account.UpstreamProtocolOrDefault() == UpstreamProtocolSIWC):
+			message = "Compact mapping is not editable for Excel or SIWC accounts"
+		case (rules || enabled) && account.IsShadow() && !excel:
 			message = "temporary rules require ordinary or valid Excel accounts"
 		case input.Concurrency != nil && (*input.Concurrency < 0 || (*input.Concurrency == 0 && !excel)):
 			message = "zero concurrency requires all targets to be valid Excel accounts"

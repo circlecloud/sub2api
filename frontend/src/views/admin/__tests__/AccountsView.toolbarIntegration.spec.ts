@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { createI18n } from 'vue-i18n'
+import { useAppStore } from '@/stores/app'
+import enAccounts from '@/i18n/locales/en/admin/accounts'
 import AccountsView from '../AccountsView.vue'
 import AccountTableActions from '@/components/admin/account/AccountTableActions.vue'
 import AccountTableFilters from '@/components/admin/account/AccountTableFilters.vue'
@@ -22,6 +24,7 @@ const { get, post, del, runLoginStream, bulkHarness } = vi.hoisted(() => ({
   bulkHarness: { current: undefined as ReturnType<typeof import('@/views/admin/accounts/useAccountBulkOperations').useAccountBulkOperations> | undefined }
 }))
 vi.mock('@/api/client', () => ({
+  API_BASE_URL: '/api/v1',
   apiClient: { get, post, put: vi.fn(), patch: vi.fn(), delete: del },
   default: { get, post },
   buildApiUrl: (path: string) => path
@@ -107,11 +110,20 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+const {
+  parentAuthorizationRequired, parentIdentityMismatch, parentVerificationUnavailable, parentChanged
+} = enAccounts.accounts.siwc
+
 async function mountPage() {
   wrapper = mount(AccountsView, {
     attachTo: document.body,
     global: {
-      plugins: [createPinia(), createI18n({ legacy: false, locale: 'en', messages: {}, missingWarn: false, fallbackWarn: false })],
+      plugins: [createPinia(), createI18n({
+        legacy: false, locale: 'en', missingWarn: false, fallbackWarn: false,
+        messages: { en: { admin: { accounts: { siwc: {
+          parentAuthorizationRequired, parentIdentityMismatch, parentVerificationUnavailable, parentChanged
+        } } } } }
+      })],
       stubs
     }
   })
@@ -161,23 +173,44 @@ async function completeCreateBatchWithOneFailure(page: ReturnType<typeof mount>)
   return bulk
 }
 
+const siwcParent = { ...account, id: 17, name: 'Codex parent', platform: 'openai', type: 'oauth' }
+const siwcParentDetailPath = `/admin/accounts/${siwcParent.id}`
+const prepareSiwcParentConfig = { params: { prepare_siwc_parent: 1 } }
+const savedParentLogin = { email: 'parent@example.invalid', has_password: true, has_totp_secret: false }
 const savedSIWC = (id = 42) => ({
   ...account, id, name: `Saved SIWC ${id}`, platform: 'openai', type: 'oauth',
+  parent_account_id: siwcParent.id, upstream_protocol: 'siwc', quota_dimension: 'global',
   credentials: { oauth_flow: 'siwc', client_id: `fixture-client-${id}`, siwc_authorization_status: 'pending' },
   openai_siwc_eligibility: { version: 1, eligible: false }
 }) as unknown as Account
 const pageState = (page: ReturnType<typeof mount>) => (page.vm as any).$.setupState
-async function startSavedSIWC(page: ReturnType<typeof mount>, target = savedSIWC()) {
-  await pageState(page).handleReAuth(target)
-  await flushPromises()
+async function startSavedSIWC(page: ReturnType<typeof mount>) {
+  await clickText('common.more')
+  expect(body().find('[data-testid="siwc-shadow-action"]').exists()).toBe(false)
+  await clickText('admin.accounts.reAuthorize')
   const reauth = page.getComponent(ReAuthAccountModal)
+  expect(reauth.props('account')).toMatchObject({ id: listedAccount.id, parent_account_id: siwcParent.id })
   expect(reauth.props('managedSIWC')).toBe(true)
   const panel = reauth.getComponent(OpenAISiwcAuthorizationPanel)
   expect(panel.props('managed')).toBe(true)
   await body().get('[data-testid="siwc-email"]').setValue('saved@example.invalid')
   await click('[data-testid="siwc-login-start"]')
+  expect(runLoginStream).toHaveBeenCalledWith(expect.objectContaining({
+    path: `/admin/openai/login/accounts/${listedAccount.id}/reauthorize-oauth/stream`,
+    payload: { oauth_flow: 'siwc', account_id: listedAccount.id, email: 'saved@example.invalid' }
+  }))
   expect(reauth.props('show')).toBe(false)
   return page.findAllComponents(OpenAILoginFlowLogModal).find(modal => modal.props('managed'))!
+}
+
+async function openNewSIWC(page: ReturnType<typeof mount>) {
+  expect(get).not.toHaveBeenCalledWith(siwcParentDetailPath, prepareSiwcParentConfig)
+  await clickText('common.more')
+  expect(body().get('[data-testid="siwc-shadow-action"]').text()).toBe('admin.accounts.siwc.createShadow')
+  expect(get).not.toHaveBeenCalledWith(siwcParentDetailPath, prepareSiwcParentConfig)
+  await click('[data-testid="siwc-shadow-action"]')
+  expect(get.mock.calls.filter(([url]) => url === siwcParentDetailPath)).toEqual([[siwcParentDetailPath, prepareSiwcParentConfig]])
+  return page.getComponent(OpenAISiwcAuthorizationPanel)
 }
 
 describe('AccountsView hosted SIWC authorization', () => {
@@ -337,32 +370,278 @@ describe('AccountsView hosted SIWC authorization', () => {
     expect(pageState(page).siwcLogin.active).toBe(false)
   })
 
-  it('keeps draft authorization local and aborts, cancels and reclaims it when creation closes', async () => {
-    const fallbackPost = post.getMockImplementation()!
-    post.mockImplementation((url: string, ...args: unknown[]) => url === '/admin/accounts'
-      ? Promise.resolve({ data: { ...savedSIWC(91), credentials: { oauth_flow: 'siwc' } } })
-      : fallbackPost(url, ...args))
+  it.each([
+    { name: 'saved password and seed', method: 'password_totp', hasPassword: true, hasSeed: true },
+    { name: 'saved password and manual TOTP', method: 'password_totp', hasPassword: true, hasSeed: false },
+    { name: 'saved password and entered seed', method: 'password_totp', hasPassword: true, hasSeed: false, enteredSeed: 'GEZDGNBVGY3TQOJQ' },
+    { name: 'entered password and manual TOTP', method: 'password_totp', hasPassword: false, hasSeed: false },
+    { name: 'email OTP switched from saved password', method: 'email_otp', hasPassword: true, hasSeed: true },
+    { name: 'default email OTP on a legacy Web parent', method: 'email_otp', hasPassword: false, hasSeed: false, parentType: 'web' }
+  ])('creates a first SIWC account with $name', async ({ method, hasPassword, hasSeed, enteredSeed, parentType = 'oauth' }) => {
+    const parentEmail = savedParentLogin.email
+    const parentLogin = { email: parentEmail, has_password: hasPassword, has_totp_secret: hasSeed }
+    listedAccount = { ...siwcParent, type: parentType }
+    const fallbackGet = get.getMockImplementation()!
+    get.mockImplementation((url: string, ...args: unknown[]) => url === siwcParentDetailPath
+      ? Promise.resolve({ data: {
+        ...listedAccount, siwc_parent_login: parentLogin,
+        credentials: { authorized_email: 'raw@example.invalid', email: 'raw@example.invalid' },
+        credentials_status: { has_password: true, has_totp_secret: true, has_refresh_token: true }
+      } })
+      : fallbackGet(url, ...args))
+    const result = savedSIWC(91)
+    result.credentials!.siwc_authorization_status = 'authorized'
+    result.openai_siwc_eligibility!.eligible = true
+    runLoginStream.mockResolvedValueOnce({ account: result })
     const page = await mountPage()
-    await clickText('admin.accounts.createAccount')
-    await body().get('[data-tour="account-form-platform"]').findAll('button').find(button => button.text() === 'OpenAI')!.trigger('click')
+    const panel = await openNewSIWC(page)
+    const options = panel.props('createShadow')
+    expect(options).toEqual({ parent_account_id: siwcParent.id })
+    expect(panel.props('account')).toBeUndefined()
+    expect(panel.props('parentLogin')).toEqual(parentLogin)
+    expect((body().get('input[value="password_totp"]').element as HTMLInputElement).checked).toBe(hasPassword)
+    const loginOptions: Record<string, unknown> = { login_method: method }
+    if (method === 'password_totp') {
+      await body().get('input[value="password_totp"]').setValue(true)
+      expect((body().get('[data-testid="openai-password-email"]').element as HTMLInputElement).value).toBe(parentEmail)
+      const password = body().get<HTMLInputElement>('[data-testid="openai-password-input"]')
+      expect(password.element.value).toBe('')
+      const totpMode = hasSeed ? 'auto' : 'manual'
+      expect(body().get<HTMLSelectElement>('[data-testid="openai-totp-mode"]').element.value).toBe(totpMode)
+      expect(body().find('[data-testid="openai-totp-secret"]').exists()).toBe(hasSeed)
+      if (hasSeed) expect(body().get<HTMLInputElement>('[data-testid="openai-totp-secret"]').element.value).toBe('')
+      loginOptions.totp_mode = totpMode
+      if (enteredSeed) {
+        await body().get('[data-testid="openai-totp-mode"]').setValue('auto')
+        await body().get('[data-testid="openai-totp-secret"]').setValue(enteredSeed)
+        loginOptions.totp_mode = 'auto'
+        loginOptions.totp_secret = enteredSeed
+      }
+      if (!hasPassword) {
+        expect(body().get('[data-testid="siwc-login-start"]').attributes()).toHaveProperty('disabled')
+        await password.setValue('fixture-password')
+        loginOptions.password = { password: 'fixture-password' }
+      }
+    } else {
+      await body().get('input[value="email_otp_oauth"]').setValue(true)
+      expect((body().get('[data-testid="siwc-email"]').element as HTMLInputElement).value).toBe(parentEmail)
+    }
+    expect(body().get('[data-testid="siwc-login-start"]').attributes()).not.toHaveProperty('disabled')
+    await click('[data-testid="siwc-login-start"]')
+    expect(runLoginStream).toHaveBeenCalledOnce()
+    const stream = runLoginStream.mock.calls[0][0] as RunOpenAILoginFlowStreamOptions
+    expect(stream.path).toBe('/admin/openai/login/create-oauth/stream')
+    expect(stream.payload).toEqual({ oauth_flow: 'siwc', create_shadow: options, email: parentEmail, ...loginOptions })
+    expect(panel.emitted('created')).toHaveLength(1)
+    expect(pageState(page).siwcShadowTarget).toBeNull()
+    expect(post.mock.calls.some(([url]) => url === '/admin/accounts')).toBe(false)
+  })
+
+  it('continues a first-frame SIWC credentials challenge through the real stream parser and manual TOTP', async () => {
+    const parentEmail = savedParentLogin.email
+    listedAccount = { ...siwcParent }
+    const fallbackGet = get.getMockImplementation()!
+    get.mockImplementation((url: string, ...args: unknown[]) => url === `/admin/accounts/${siwcParent.id}`
+      ? Promise.resolve({ data: { ...siwcParent, siwc_parent_login: savedParentLogin } })
+      : fallbackGet(url, ...args))
+    const actualStream = await vi.importActual<typeof import('@/composables/useOpenAILoginFlowStream')>('@/composables/useOpenAILoginFlowStream')
+    runLoginStream.mockImplementationOnce(actualStream.runOpenAILoginFlowStream)
+    let response!: ReadableStreamDefaultController<Uint8Array>
+    const fetchStream = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
+      start(controller) { response = controller }
+    })))
+    const send = (event: string, data: Record<string, unknown>) => {
+      response.enqueue(new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`))
+    }
+    send('log', {
+      type: 'phase', phase: 'credentials_required', session_id: 'fixture-credentials', challenge_id: 'challenge-password', required_fields: ['password']
+    })
+
+    const page = await mountPage()
+    const panel = await openNewSIWC(page)
+    await click('[data-testid="siwc-login-start"]')
+    expect(fetchStream).toHaveBeenCalledWith('/api/v1/admin/openai/login/create-oauth/stream', expect.objectContaining({ method: 'POST' }))
+    expect(JSON.parse(fetchStream.mock.calls[0][1]!.body as string)).toEqual({
+      oauth_flow: 'siwc', create_shadow: { parent_account_id: siwcParent.id }, login_method: 'password_totp', email: parentEmail, totp_mode: 'manual'
+    })
+    const challenge = body().get('[data-testid="openai-credentials-required"]')
+    expect(challenge.get<HTMLInputElement>('[data-testid="openai-password-email"]').element.value).toBe(parentEmail)
+    const password = challenge.get<HTMLInputElement>('[data-testid="openai-password-input"]')
+    expect(password.attributes('placeholder')).toBe('')
+    expect(challenge.get('button').attributes()).toHaveProperty('disabled')
+    await password.setValue('fixture-fallback-password')
+    await challenge.get('button').trigger('click')
     await flushPromises()
-    await click('[data-testid="openai-siwc-type-option"]')
-    await body().get('[data-tour="account-form-name"]').setValue('Fixture draft')
-    await body().get('form#create-account-form').trigger('submit')
+    expect(post).toHaveBeenCalledWith('/admin/openai/login/sessions/fixture-credentials/submit-credentials', {
+      email: parentEmail, password: { password: 'fixture-fallback-password' }, totp_mode: 'manual', challenge_id: 'challenge-password'
+    }, { signal: expect.any(AbortSignal) })
+
+    send('log', { type: 'phase', phase: 'totp_required', session_id: 'fixture-totp', challenge_id: 'challenge-totp', verification_type: 'totp' })
     await flushPromises()
-    const create = page.getComponent(CreateAccountModal)
-    const panel = create.getComponent(OpenAISiwcAuthorizationPanel)
-    expect(panel.props()).toMatchObject({ isNew: true, managed: false })
-    await body().get('[data-testid="siwc-email"]').setValue('draft@example.invalid')
+    expect(body().find('[data-testid="openai-credentials-required"]').exists()).toBe(false)
+    await body().get('input[autocomplete="one-time-code"]').setValue('123456')
+    await click('[data-testid="openai-login-otp-submit"]')
+    expect(post).toHaveBeenCalledWith('/admin/openai/login/sessions/fixture-totp/submit-otp', {
+      code: '123456', challenge_id: 'challenge-totp', verification_type: 'totp'
+    }, { signal: expect.any(AbortSignal) })
+
+    const result = savedSIWC(91)
+    result.credentials!.siwc_authorization_status = 'authorized'
+    result.openai_siwc_eligibility!.eligible = true
+    send('result', { type: 'result', account: result })
+    send('done', { type: 'done' })
+    response.close()
+    await flushPromises()
+    expect(panel.emitted('created')).toHaveLength(1)
+    expect(pageState(page).siwcShadowTarget).toBeNull()
+  })
+
+  it.each([
+    {},
+    { credentials: { authorized_email: 'unverified@example.invalid', email: 'unverified@example.invalid' }, credentials_status: { has_password: true, has_totp_secret: true } }
+  ])('requires a verified SIWC parent login projection even if raw credentials are present: %j', async detail => {
+    listedAccount = siwcParent
+    const fallbackGet = get.getMockImplementation()!
+    get.mockImplementation((url: string, ...args: unknown[]) => url === `/admin/accounts/${siwcParent.id}`
+      ? Promise.resolve({ data: { ...siwcParent, ...detail } })
+      : fallbackGet(url, ...args))
+    const page = await mountPage()
+    await clickText('common.more')
+    await click('[data-testid="siwc-shadow-action"]')
+    expect(useAppStore().toasts).toContainEqual(expect.objectContaining({ type: 'error', message: parentAuthorizationRequired }))
+    expect(page.findComponent(OpenAISiwcAuthorizationPanel).exists()).toBe(false)
+    expect(runLoginStream).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [{ status: 400, reason: 'SIWC_SHADOW_PARENT_IDENTITY_REQUIRED' }, 'The current credentials could not verify the parent account email. Try refreshing the parent account credentials first.'],
+    [{ status: 400, reason: 'SIWC_SHADOW_PARENT_IDENTITY_MISMATCH' }, 'The parent account identity does not match. Check the account.'],
+    [{ status: 503, reason: 'OPENAI_SIWC_PARENT_VERIFICATION_UNAVAILABLE' }, 'Parent account verification is temporarily unavailable. Try again later.'],
+    [{ status: 409, reason: 'OPENAI_SIWC_PARENT_CHANGED' }, 'The parent account changed. Refresh the account list and try again.'],
+    [{ status: 0, code: 'ERR_NETWORK' }, 'Parent account verification is temporarily unavailable. Try again later.'],
+    [{ status: 403, reason: 'FORBIDDEN', message: 'Account access denied' }, 'Account access denied']
+  ] as const)('shows the preparation failure without opening the SIWC panel: %j', async (failure, message) => {
+    listedAccount = siwcParent
+    const fallbackGet = get.getMockImplementation()!
+    get.mockImplementation((url: string, ...args: unknown[]) => url === siwcParentDetailPath
+      ? Promise.reject({ message: 'Verification failed', ...failure })
+      : fallbackGet(url, ...args))
+    const page = await mountPage()
+    await clickText('common.more')
+    await click('[data-testid="siwc-shadow-action"]')
+
+    expect(get).toHaveBeenCalledWith(siwcParentDetailPath, prepareSiwcParentConfig)
+    expect(useAppStore().toasts).toContainEqual(expect.objectContaining({ type: 'error', message }))
+    expect(page.findComponent(OpenAISiwcAuthorizationPanel).exists()).toBe(false)
+    expect(runLoginStream).not.toHaveBeenCalled()
+  })
+
+  it('keeps the newest SIWC parent selection when an earlier detail request finishes late', async () => {
+    listedAccount = siwcParent
+    const fallbackGet = get.getMockImplementation()!
+    let finishEarlier!: (value: unknown) => void
+    const second = { ...siwcParent, id: 18, siwc_parent_login: { email: 'second@example.invalid', has_password: false, has_totp_secret: false } }
+    get.mockImplementation((url: string, ...args: unknown[]) => {
+      if (url === `/admin/accounts/${siwcParent.id}`) return new Promise(resolve => { finishEarlier = resolve })
+      if (url === `/admin/accounts/${second.id}`) return Promise.resolve({ data: second })
+      return fallbackGet(url, ...args)
+    })
+    const page = await mountPage()
+    await clickText('common.more')
+    await click('[data-testid="siwc-shadow-action"]')
+    expect(page.findComponent(OpenAISiwcAuthorizationPanel).exists()).toBe(false)
+    await pageState(page).handleCreateSIWCShadow(second)
+    await flushPromises()
+    finishEarlier({ data: { ...siwcParent, siwc_parent_login: savedParentLogin } })
+    await flushPromises()
+    expect(page.getComponent(OpenAISiwcAuthorizationPanel).props('createShadow')).toEqual({ parent_account_id: second.id })
+    expect((body().get('[data-testid="siwc-email"]').element as HTMLInputElement).value).toBe('second@example.invalid')
+  })
+
+  it.each(['list', 'detail'])('hides SIWC creation when the existing child is discovered in parent %s', async source => {
+    const child = savedSIWC(91)
+    const parent = { ...siwcParent, siwc_shadow_id: child.id }
+    listedAccount = source === 'list' ? parent : siwcParent
+    const fallbackGet = get.getMockImplementation()!
+    get.mockImplementation((url: string, ...args: unknown[]) => url === siwcParentDetailPath
+      ? Promise.resolve({ data: parent })
+      : fallbackGet(url, ...args))
+    const page = await mountPage()
+    await clickText('common.more')
+    if (source === 'detail') {
+      await click('[data-testid="siwc-shadow-action"]')
+      await clickText('common.more')
+    } else {
+      await pageState(page).handleCreateSIWCShadow(parent)
+    }
+    expect(body().find('[data-testid="siwc-shadow-action"]').exists()).toBe(false)
+    expect(get.mock.calls.filter(([url]) => url === siwcParentDetailPath)).toEqual(
+      source === 'list' ? [] : [[siwcParentDetailPath, prepareSiwcParentConfig]]
+    )
+    expect(get).not.toHaveBeenCalledWith(`/admin/accounts/${child.id}`)
+    expect(page.getComponent(ReAuthAccountModal).props('show')).toBe(false)
+    expect(pageState(page).siwcShadowTarget).toBeNull()
+    expect(runLoginStream).not.toHaveBeenCalled()
+  })
+
+  it.each(['parent', 'child'])('keeps SIWC authorization unavailable on a restricted %s', async target => {
+    const restricted = { ...(target === 'parent' ? siwcParent : savedSIWC()), siwc_authorization_manageable: false }
+    listedAccount = restricted
+    const page = await mountPage()
+    await clickText('common.more')
+    expect(body().find('[data-testid="siwc-shadow-action"]').exists()).toBe(false)
+
+    if (target === 'parent') await pageState(page).handleCreateSIWCShadow(restricted)
+    else {
+      expect(body().get('.action-menu-content').text()).not.toContain('admin.accounts.reAuthorize')
+      await pageState(page).handleReAuth(restricted)
+    }
+    await flushPromises()
+    expect(get).not.toHaveBeenCalledWith(siwcParentDetailPath, prepareSiwcParentConfig)
+    expect(page.getComponent(ReAuthAccountModal).props('show')).toBe(false)
+    expect(pageState(page).siwcShadowTarget).toBeNull()
+    expect(runLoginStream).not.toHaveBeenCalled()
+  })
+
+  it.each(['close', 'cancel', 'disconnect'])('isolates a first SIWC stream after %s', async action => {
+    let rejectRun!: (error: Error) => void
+    if (action === 'disconnect') runLoginStream.mockImplementationOnce(() => new Promise((_, reject) => { rejectRun = reject }))
+    listedAccount = siwcParent
+    const fallbackGet = get.getMockImplementation()!
+    get.mockImplementation((url: string, ...args: unknown[]) => url === `/admin/accounts/${siwcParent.id}`
+      ? Promise.resolve({ data: { ...siwcParent, siwc_parent_login: savedParentLogin } })
+      : fallbackGet(url, ...args))
+    const page = await mountPage()
+    const panel = await openNewSIWC(page)
+    await body().get('input[value="email_otp_oauth"]').setValue(true)
     await click('[data-testid="siwc-login-start"]')
     const stream = runLoginStream.mock.calls[0][0] as RunOpenAILoginFlowStreamOptions
-    stream.onOTPRequired?.('draft-session', { session_id: 'draft-session', challenge_id: 'draft-fixture' })
+    stream.onOTPRequired?.('new-session', { session_id: 'new-session', challenge_id: 'new-fixture' })
     await flushPromises()
-    create.vm.$emit('close')
-    await flushPromises()
-    expect(stream.signal?.aborted).toBe(true)
-    expect(post).toHaveBeenCalledWith('/admin/openai/login/sessions/draft-session/cancel', {})
-    expect(post).toHaveBeenCalledWith('/admin/openai/accounts/91/cancel-siwc-draft', { siwc_draft_token: expect.any(String) })
+    if (action === 'close') {
+      pageState(page).closeSIWCShadowDialog()
+      await flushPromises()
+      expect(stream.signal?.aborted).toBe(true)
+      expect(post).toHaveBeenCalledWith('/admin/openai/login/sessions/new-session/cancel', {})
+    } else {
+      if (action === 'cancel') {
+        await click('[data-testid="openai-login-cancel-task"]')
+        expect(stream.signal?.aborted).toBe(true)
+        expect(post).toHaveBeenCalledWith('/admin/openai/login/sessions/new-session/cancel', {})
+      } else {
+        rejectRun(Object.assign(new Error('Connection dropped'), { reason: 'OPENAI_LOGIN_CONNECTION_INTERRUPTED' }))
+        await flushPromises()
+      }
+      expect(body().find('[data-testid="openai-login-flow-start"]').exists()).toBe(false)
+      expect(panel.getComponent(OpenAILoginFlowLogModal).props('payload')).toBeNull()
+      await clickText('admin.accounts.openaiLogin.flowLog.close')
+      expect(body().get('[data-testid="siwc-authorization-panel"]').text()).toContain('admin.accounts.siwc.createOutcomeUnknown')
+      expect(body().find('[data-testid="siwc-login-start"]').exists()).toBe(false)
+    }
+    expect(runLoginStream).toHaveBeenCalledOnce()
+    expect(panel.emitted('created')).toBeUndefined()
+    expect(post.mock.calls.some(([url]) => url === '/admin/accounts')).toBe(false)
+    expect(get).not.toHaveBeenCalledWith('/admin/accounts/0')
     expect(pageState(page).siwcLogin.active).toBe(false)
   })
 

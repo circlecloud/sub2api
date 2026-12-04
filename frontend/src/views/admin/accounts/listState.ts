@@ -1,11 +1,13 @@
 import type { Account } from '@/types'
 import { getAccountOpenAIPlanType, normalizeOpenAIPlanType } from './localFilters'
+import { isOpenAISiwcAccount } from '@/utils/openaiSiwc'
 
 export interface AccountListFilters {
   platform?: string
   type?: string
   status?: string
   openai_plan_type?: string
+  shadow_type?: string
   group?: string
   group_exclude?: string
   group_match?: string
@@ -164,7 +166,7 @@ const getAccountGroupIds = (account: Account) => {
 }
 
 const getAccountPrivacyMode = (account: Account) => {
-  const mode = account.extra?.privacy_mode
+  const mode = isOpenAISiwcAccount(account) ? account.parent_privacy_mode : account.extra?.privacy_mode
   return typeof mode === 'string' ? mode : ''
 }
 
@@ -232,6 +234,7 @@ export function accountMatchesListFilters(
 ): boolean {
   if (filters.platform && account.platform !== filters.platform) return false
   if (filters.type && account.type !== filters.type) return false
+  if (filters.shadow_type === 'siwc' && !isOpenAISiwcAccount(account)) return false
 
   const openAIPlanType = normalizeOpenAIPlanType(filters.openai_plan_type)
   if (openAIPlanType) {

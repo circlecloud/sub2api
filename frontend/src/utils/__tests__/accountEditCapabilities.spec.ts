@@ -16,6 +16,15 @@ describe('account edit capabilities', () => {
     expect(getAccountEditCapabilities([parent, { ...shadow, upstream_protocol: 'excel' }]).can_edit_long_context).toBe(false)
     expect(getAccountEditCapabilities([parent, { ...shadow, type: 'apikey' }]).can_edit_long_context).toBe(false)
   })
+  it('keeps the proxy editable on a bound SIWC route with independent concurrency', () => {
+    const siwc = { ...excel, upstream_protocol: 'siwc' }
+    expect(getAccountEditCapabilities([siwc])).toMatchObject({
+      identity_complete: true, can_edit_proxy: true, min_concurrency: 1,
+      can_edit_compact: false, can_edit_temp_unschedulable: false, can_edit_excel_fast_billing: false
+    })
+    expect(isAccountIdentityReliable({ ...siwc, parent_account_id: siwc.id })).toBe(false)
+  })
+
   it('recognizes Excel children independently of their parent login method', () => {
     expect(isExcelAccount(excel)).toBe(true)
     expect(isExcelAccount({ ...excel, quota_dimension: undefined })).toBe(true)

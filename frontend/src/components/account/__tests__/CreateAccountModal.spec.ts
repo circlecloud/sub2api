@@ -940,8 +940,8 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
 
     await selectButtonByText(wrapper, 'OpenAI')
     const accountTypes = wrapper.get('[data-tour="account-form-type"]')
-    expect(accountTypes.findAll('button')).toHaveLength(5)
     expect(accountTypes.classes()).toEqual(expect.arrayContaining(['grid-cols-1', 'sm:grid-cols-2', 'lg:grid-cols-4']))
+    expect(accountTypes.findAll('button')).toHaveLength(4)
     expect(accountTypes.get('[data-testid="openai-firefly-type-option"]').exists()).toBe(true)
     wrapper.unmount()
   })

@@ -490,7 +490,7 @@ func (s *OpenAIGatewayService) proxyOpenAISiwcWebSocket(ctx context.Context, c *
 	defer readTimeout.Stop()
 	timeoutC := readTimeout.C
 	// Bound the lifetime of idle authenticated sockets after revoke/rotation.
-	// This only revalidates the existing ticket and never refreshes or redials.
+	// Each new turn separately checks its ledger binding before sending.
 	authCheck := time.NewTicker(5 * time.Second)
 	defer authCheck.Stop()
 	resetTimeout := func(duration time.Duration) {
@@ -512,7 +512,7 @@ func (s *OpenAIGatewayService) proxyOpenAISiwcWebSocket(ctx context.Context, c *
 			finish(current.result(nil, responseHeaders, false), ctx.Err())
 			return ctx.Err()
 		case <-authCheck.C:
-			if _, err := s.openAITokenProvider.RevalidateSIWCAuthSnapshot(ctx, current.snapshot, true); err != nil {
+			if _, err := s.openAITokenProvider.revalidateSIWCChildAuthSnapshot(ctx, current.snapshot, true); err != nil {
 				return fail(err)
 			}
 		case <-timeoutC:

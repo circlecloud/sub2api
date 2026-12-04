@@ -32,8 +32,7 @@ func (s *OpenAIGatewayService) buildOpenAISiwcUpstreamRequest(ctx context.Contex
 	if err != nil {
 		return nil, err
 	}
-	// The snapshot, account catalog and final epoch check all use authoritative
-	// credentials. No token retained by a scheduler snapshot reaches inference.
+	// Final credential and relationship admission uses repository records.
 	snapshot, err := s.openAITokenProvider.GetSIWCAuthSnapshot(ctx, account)
 	if err != nil {
 		return nil, err
@@ -47,6 +46,7 @@ func (s *OpenAIGatewayService) buildOpenAISiwcUpstreamRequest(ctx context.Contex
 		}
 	}
 	slug, err := s.ValidateSIWCModel(ctx, snapshot.Account, requested)
+	fresh, parent, err := s.openAITokenProvider.revalidateSIWCAuthSnapshot(ctx, snapshot, true)
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +54,6 @@ func (s *OpenAIGatewayService) buildOpenAISiwcUpstreamRequest(ctx context.Contex
 	if err != nil {
 		return nil, err
 	}
-	fresh, err := s.openAITokenProvider.RevalidateSIWCAuthSnapshot(ctx, snapshot, true)
 	if err != nil {
 		return nil, err
 	}

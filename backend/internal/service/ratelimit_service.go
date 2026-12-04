@@ -600,7 +600,7 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			if err := s.accountRepo.SetTempUnschedulable(ctx, authAccount.ID, until, msg); err != nil {
 				slog.Warn("oauth_401_set_temp_unschedulable_failed", "account_id", authAccount.ID, "error", err)
 			}
-			if authAccount.Platform == PlatformOpenAI && authAccount.Type == AccountTypeOAuth && s.openAIOAuthRecovery != nil && !recoveryEnqueued {
+			if authAccount.Platform == PlatformOpenAI && authAccount.Type == AccountTypeOAuth && !authAccount.IsOpenAISiwc() && s.openAIOAuthRecovery != nil && !recoveryEnqueued {
 				if err := s.openAIOAuthRecovery.TryEnqueueOpenAIOAuthRecovery(authAccount.ID, "oauth_401"); err != nil {
 					slog.Warn("openai_oauth_401_recovery_enqueue_failed", "account_id", authAccount.ID, "error", err)
 				}

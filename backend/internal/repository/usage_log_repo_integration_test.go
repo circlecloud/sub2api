@@ -1023,6 +1023,8 @@ func (s *UsageLogRepoSuite) TestDashboardStats_TodayTotalsAndPerformance() {
 	mustCreateAccount(s.T(), s.client, &service.Account{Name: "a-error", Status: service.StatusError, Schedulable: true})
 	mustCreateAccount(s.T(), s.client, &service.Account{Name: "a-rl", RateLimitedAt: &now, RateLimitResetAt: &resetAt, Schedulable: true})
 	mustCreateAccount(s.T(), s.client, &service.Account{Name: "a-ov", OverloadUntil: &resetAt, Schedulable: true})
+	deleted := mustCreateAccount(s.T(), s.client, &service.Account{Name: "a-deleted", Status: service.StatusError, Schedulable: true})
+	s.Require().NoError(s.client.Account.UpdateOneID(deleted.ID).SetDeletedAt(now).Exec(s.ctx))
 
 	d1, d2, d3 := 100, 200, 300
 	logToday := &service.UsageLog{

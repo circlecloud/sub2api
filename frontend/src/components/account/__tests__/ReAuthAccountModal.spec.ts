@@ -78,7 +78,7 @@ function makeAccount(overrides: Partial<Account>): Account {
 
 describe('ReAuthAccountModal', () => {
   it('forwards saved SIWC state without closing an incomplete authorization', async () => {
-    const account = makeAccount({ platform: 'openai', credentials: { oauth_flow: 'siwc' } })
+    const account = makeAccount({ platform: 'openai', parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', credentials: { oauth_flow: 'siwc' } })
     const proxies = [{ id: 9, name: 'Authorization proxy', protocol: 'direct' }] as any
     const wrapper = mount(ReAuthAccountModal, { props: { show: true, account, proxies }, global: { stubs: { BaseDialog: { template: '<div><slot /></div>' }, OpenAISiwcAuthorizationPanel: true } } })
     expect(wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' }).props('proxies')).toEqual(proxies)

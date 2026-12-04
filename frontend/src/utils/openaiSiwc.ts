@@ -1,9 +1,38 @@
-import type { Account, CreateAccountRequest } from '@/types'
+import type { Account } from '@/types'
 
-type SIWCAccount = Pick<Account, 'openai_siwc_eligibility'> & { platform?: string; type?: string; credentials?: Record<string, unknown> | null }
+type SIWCAccount = Pick<Account, 'openai_siwc_eligibility'> & {
+  id?: number
+  platform?: string
+  type?: string
+  parent_account_id?: number | null
+  upstream_protocol?: string | null
+  quota_dimension?: string | null
+  siwc_authorization_manageable?: boolean
+  credentials?: Record<string, unknown> | null
+}
 
 export function isOpenAISiwcAccount(account: SIWCAccount | null | undefined): boolean {
-  return account?.platform === 'openai' && account.type === 'oauth' && account.credentials?.oauth_flow === 'siwc'
+  return account?.platform === 'openai' && account.type === 'oauth' && account.upstream_protocol === 'siwc'
+}
+
+export function isOpenAISiwcShadow(account: SIWCAccount | null | undefined): boolean {
+  return !!account && isOpenAISiwcAccount(account) && Number.isInteger(account.parent_account_id) &&
+    (account.parent_account_id ?? 0) > 0 && account.parent_account_id !== account.id && account.quota_dimension === 'global'
+}
+
+export function canManageSIWCAuthorization(account: SIWCAccount | null | undefined): boolean {
+  return isOpenAISiwcShadow(account) && account?.siwc_authorization_manageable !== false
+}
+
+export function isUnboundSIWCAccount(account: SIWCAccount | null | undefined): boolean {
+  const flow = account?.credentials?.oauth_flow
+  return (account?.upstream_protocol === 'siwc' ||
+    (account?.platform === 'openai' && typeof flow === 'string' && flow.trim().toLowerCase() === 'siwc')) && !isOpenAISiwcShadow(account)
+}
+
+export function getOpenAIParentCompactState(account: Pick<Account, 'parent_openai_compact_supported'>) {
+  const supported = account.parent_openai_compact_supported
+  return typeof supported !== 'boolean' ? 'unknown' : supported ? 'supported' : 'unsupported'
 }
 
 export function siwcAuthorizationStatus(account: SIWCAccount | null | undefined): string {
@@ -15,9 +44,19 @@ export function siwcAuthorizationStatus(account: SIWCAccount | null | undefined)
 
 /** Admission uses the versioned server projection, independently of administrator switches. */
 export function canUseAccountInference(account: SIWCAccount | null | undefined): boolean {
-  if (!account) return false
+  if (!account || isUnboundSIWCAccount(account)) return false
   if (!isOpenAISiwcAccount(account)) return true
   return siwcAuthorizationStatus(account) === 'authorized' && account.openai_siwc_eligibility?.version === 1 && account.openai_siwc_eligibility.eligible === true
+}
+
+export function getSIWCAuthorizationWarningKey(account: SIWCAccount | null | undefined): string | undefined {
+  const status = siwcAuthorizationStatus(account)
+  if (['scope_insufficient', 'revoked', 'reauthorization_required', 'unknown'].includes(status)) {
+    return `admin.accounts.siwc.status.${status}`
+  }
+  if (status === 'authorized' && account?.openai_siwc_eligibility?.version === 1 && !canUseAccountInference(account)) {
+    return siwcInferenceHintKey(account)
+  }
 }
 
 const eligibilityReasons: Record<string, string> = {
@@ -41,23 +80,29 @@ export function siwcInferenceHintKey(account: SIWCAccount | null | undefined): s
   return eligibilityReasons[account.openai_siwc_eligibility.reason || ''] || 'admin.accounts.siwc.eligibility.unavailable'
 }
 
-/** A copied SIWC account receives its own registration through authorization. */
-export function buildSIWCAccountCopy(account: Account, name: string): CreateAccountRequest {
-  return {
-    name,
-    notes: account.notes,
-    platform: 'openai',
-    type: 'oauth',
-    credentials: { oauth_flow: 'siwc' },
-    schedulable: false,
-    proxy_id: account.proxy_id,
-    proxy_pool_config: account.proxy_pool_config,
-    concurrency: account.concurrency,
-    load_factor: account.load_factor,
-    priority: account.priority,
-    rate_multiplier: account.rate_multiplier,
-    group_ids: [...(account.group_ids ?? account.groups?.map(group => group.id) ?? [])],
-    expires_at: account.expires_at,
-    auto_pause_on_expired: account.auto_pause_on_expired
+export function siwcParentErrorKey(reason: string | undefined): string | undefined {
+  switch (reason) {
+    case 'SIWC_SHADOW_PARENT_IDENTITY_REQUIRED':
+      return 'admin.accounts.siwc.parentAuthorizationRequired'
+    case 'SIWC_SHADOW_PARENT_IDENTITY_MISMATCH':
+      return 'admin.accounts.siwc.parentIdentityMismatch'
+    case 'OPENAI_SIWC_PARENT_VERIFICATION_UNAVAILABLE':
+      return 'admin.accounts.siwc.parentVerificationUnavailable'
+    case 'OPENAI_SIWC_PARENT_CHANGED':
+      return 'admin.accounts.siwc.parentChanged'
   }
+}
+
+export function canCreateSIWCShadow(account: Pick<Account, 'platform' | 'type' | 'parent_account_id' | 'upstream_protocol' | 'quota_dimension' | 'credentials' | 'siwc_authorization_manageable' | 'siwc_shadow_id'> | null | undefined): boolean {
+  if (account?.platform !== 'openai' || !['oauth', 'web'].includes(account.type) || account.parent_account_id != null ||
+    account.siwc_authorization_manageable === false || account.siwc_shadow_id != null ||
+    (account.upstream_protocol && account.upstream_protocol !== 'default') ||
+    (account.quota_dimension && account.quota_dimension !== 'global')) return false
+
+  const flow = String(account.credentials?.oauth_flow ?? '').trim().toLowerCase()
+  const authMode = String(account.credentials?.auth_mode ?? '').trim().toLowerCase()
+  const legacyAuthMode = String(account.credentials?.openai_auth_mode ?? '').trim().toLowerCase()
+  const patModes = ['personalaccesstoken', 'personal_access_token']
+  return (!flow || flow === 'codex') && authMode !== 'agentidentity' &&
+    !patModes.includes(authMode) && !patModes.includes(legacyAuthMode)
 }

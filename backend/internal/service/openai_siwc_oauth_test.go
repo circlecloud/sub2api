@@ -40,6 +40,29 @@ func (r *siwcTestAccountRepo) GetByID(_ context.Context, id int64) (*Account, er
 	copy.Credentials = shallowCopyMap(a.Credentials)
 	return &copy, nil
 }
+
+func (r *siwcTestAccountRepo) GetByIDs(_ context.Context, ids []int64) ([]*Account, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.readErr != nil {
+		return nil, r.readErr
+	}
+	accounts := make([]*Account, 0, len(ids))
+	seen := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if _, exists := seen[id]; id <= 0 || exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		if account := r.accounts[id]; account != nil {
+			copy := *account
+			copy.Credentials = shallowCopyMap(account.Credentials)
+			accounts = append(accounts, &copy)
+		}
+	}
+	return accounts, nil
+}
+
 func (r *siwcTestAccountRepo) ListByPlatform(context.Context, string) ([]Account, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -203,14 +226,41 @@ func (c *siwcTestOAuthClient) Revoke(context.Context, string, string, string) er
 	c.revokes++
 	return nil
 }
+
+const siwcTestParentID int64 = 1000
+
+func siwcTestParent(id int64, email string) *Account {
+	parent := &Account{ID: id, Name: "Synthetic parent", Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive,
+		Credentials: map[string]any{"access_token": "synthetic-parent-access", "chatgpt_account_id": "synthetic-workspace"}}
+	RecordOpenAIAuthorizedIdentity(parent.Credentials, email)
+	return parent
+}
+
+func bindSIWCTestShadow(t testing.TB, child, parent *Account) {
+	t.Helper()
+	identity, err := SIWCShadowParentIdentity(parent)
+	require.NoError(t, err)
+	child.ParentAccountID = &parent.ID
+	child.UpstreamProtocol = UpstreamProtocolSIWC
+	child.QuotaDimension = QuotaDimensionGlobal
+	child.Credentials[SIWCShadowParentIdentityCredentialKey] = identity
+}
+
 func siwcTestService(t *testing.T) (*OpenAIOAuthService, *siwcTestAccountRepo, *siwcTestOAuthClient, *siwcTestTokenCache) {
 	t.Helper()
-	repo := &siwcTestAccountRepo{accounts: map[int64]*Account{10: {ID: 10, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Credentials: map[string]any{"oauth_flow": "siwc"}}}}
+	account := &Account{ID: 10, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Credentials: map[string]any{
+		"oauth_flow": openai.SIWCFlow, "client_id": "app_synthetic_registered",
+		"ext_agent_host_id": "urn:uuid:00000000-0000-4000-8000-000000000001", "siwc_authorization_status": "revoked",
+		"verified_issuer": openai.SIWCIssuer, "verified_subject": "synthetic-subject",
+	}}
+	parent := siwcTestParent(siwcTestParentID, "synthetic@example.invalid")
+	bindSIWCTestShadow(t, account, parent)
+	repo := &siwcTestAccountRepo{accounts: map[int64]*Account{account.ID: account, parent.ID: parent}}
 	cache := &siwcTestTokenCache{}
 	api := NewOAuthRefreshAPI(repo, cache)
 	s := NewOpenAIOAuthService(nil, nil)
 	s.SetSIWCDependencies(repo, &siwcTestSettings{}, cache, api)
-	client := &siwcTestOAuthClient{token: &openai.TokenResponse{AccessToken: "synthetic-access", RefreshToken: "synthetic-refresh", IDToken: "synthetic-id", ExpiresIn: 3600, TokenType: "Bearer", Scope: openai.SIWCScopes}, identity: &openai.SIWCIdentity{RegisteredClaims: jwt.RegisteredClaims{Issuer: openai.SIWCIssuer, Subject: "synthetic-subject"}, Email: "synthetic@example.invalid"}}
+	client := &siwcTestOAuthClient{token: &openai.TokenResponse{AccessToken: "synthetic-access", RefreshToken: "synthetic-refresh", IDToken: "synthetic-id", ExpiresIn: 3600, TokenType: "Bearer", Scope: openai.SIWCScopes}, identity: &openai.SIWCIdentity{RegisteredClaims: jwt.RegisteredClaims{Issuer: openai.SIWCIssuer, Subject: "synthetic-subject"}, Email: "synthetic@example.invalid", EmailVerified: true}}
 	s.siwcClient = client
 	t.Cleanup(s.Stop)
 	return s, repo, client, cache
@@ -345,7 +395,7 @@ func TestSIWCAuthorizationProxyFailsClosed(t *testing.T) {
 				if flow == "manual" {
 					_, err = s.GenerateAuthURLForContext(context.Background(), OpenAIAuthURLInput{OAuthFlow: "siwc", AccountID: 10, AdminID: 20, ProxyID: &tc.id})
 				} else {
-					_, err = s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: 10, RefreshToken: "synthetic-import", ClientID: "app_synthetic_registered", ProxyID: &tc.id})
+					_, err = s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: 10, AdminID: 20, RefreshToken: "synthetic-import", ClientID: "app_synthetic_registered", ProxyID: &tc.id})
 				}
 				require.Error(t, err)
 				require.NotContains(t, err.Error(), "synthetic-private-database-error")
@@ -375,7 +425,7 @@ func TestSIWCAuthorizationResolvesShadowsocksPoolMember(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, proxyURL, client.exchangeProxy)
 			} else {
-				_, err := s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: 10, RefreshToken: "synthetic-import", ClientID: "app_synthetic_registered"})
+				_, err := s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: 10, AdminID: 20, RefreshToken: "synthetic-import", ClientID: "app_synthetic_registered"})
 				require.NoError(t, err)
 				require.Equal(t, proxyURL, client.refreshProxy)
 			}
@@ -406,7 +456,7 @@ func TestSIWCAuthorizationRejectsInvalidPoolMember(t *testing.T) {
 				if flow == "manual" {
 					_, err = s.GenerateAuthURLForContext(context.Background(), OpenAIAuthURLInput{OAuthFlow: "siwc", AccountID: 10, AdminID: 20, ProxyID: siwcTestProxyID(8)})
 				} else {
-					_, err = s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: 10, RefreshToken: "synthetic-import", ClientID: "app_synthetic_registered", ProxyID: siwcTestProxyID(8)})
+					_, err = s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: 10, AdminID: 20, RefreshToken: "synthetic-import", ClientID: "app_synthetic_registered", ProxyID: siwcTestProxyID(8)})
 				}
 				require.Equal(t, "OPENAI_SIWC_INVALID_PROXY", infraerrors.Reason(err))
 				require.Zero(t, client.exchangeCalls.Load())
@@ -429,7 +479,7 @@ func TestSIWCAuthorizationResolverFailureStaysClosed(t *testing.T) {
 			if flow == "manual" {
 				_, err = s.GenerateAuthURLForContext(context.Background(), OpenAIAuthURLInput{OAuthFlow: "siwc", AccountID: 10, AdminID: 20})
 			} else {
-				_, err = s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: 10, RefreshToken: "synthetic-import", ClientID: "app_synthetic_registered"})
+				_, err = s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: 10, AdminID: 20, RefreshToken: "synthetic-import", ClientID: "app_synthetic_registered"})
 			}
 			require.Equal(t, "OPENAI_SIWC_INVALID_PROXY", infraerrors.Reason(err))
 			require.NotContains(t, err.Error(), "synthetic-private-resolver-error")
@@ -459,8 +509,16 @@ func TestSIWCRefreshImportUsesAuthorizationProxy(t *testing.T) {
 				2: {ID: 2, Protocol: ProxyProtocolHTTP, Host: "selected-proxy.invalid", Port: 8080},
 				3: {ID: 3, Protocol: ProxyProtocolDirect},
 			}}
-			account, err := s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: 10, RefreshToken: "synthetic-import", ClientID: "app_synthetic_registered", ProxyID: selected})
+			client.refreshFn = func(refreshToken, clientID string) (*openai.TokenResponse, error) {
+				require.Equal(t, "synthetic-import", refreshToken)
+				require.Equal(t, "app_synthetic_registered", clientID)
+				return client.token, nil
+			}
+			account, err := s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: 10, AdminID: 20, RefreshToken: "synthetic-import", ProxyID: selected})
 			require.NoError(t, err)
+			require.EqualValues(t, 10, account.ID)
+			require.Equal(t, "app_synthetic_registered", account.GetCredential("client_id"))
+			require.Equal(t, "authorized", account.GetCredential("siwc_authorization_status"))
 			require.Equal(t, want, client.refreshProxy)
 			require.Equal(t, want, client.verifyProxy)
 			require.Equal(t, siwcTestProxyID(int64(1)), account.ProxyID)
@@ -525,24 +583,31 @@ func TestSIWCCompleteBindsAccountAndConsumesCallback(t *testing.T) {
 	require.Equal(t, "synthetic-subject", account.GetCredential("verified_subject"))
 	require.Equal(t, "synthetic-password", account.GetCredential("password"))
 	require.Equal(t, "synthetic@example.invalid", account.GetCredential("authorized_email"))
-	require.Equal(t, 2, repo.saves)
-	require.Equal(t, 2, cache.deletes)
+	require.Equal(t, 1, repo.saves)
+	require.Equal(t, 1, cache.deletes)
 	parsed, _ := url.Parse(result.AuthURL)
+	require.Equal(t, "app_synthetic_registered", parsed.Query().Get("client_id"))
+	require.Equal(t, parsed.Query().Get("client_id"), client.clientID)
 	require.Equal(t, parsed.Query().Get("nonce"), client.nonce)
 	_, err = s.CompleteSIWCAuthorization(context.Background(), input)
 	require.Error(t, err)
 	require.Equal(t, int32(1), client.exchangeCalls.Load())
 }
 func TestSIWCFailedExchangePreservesRegistrationAndOldTokens(t *testing.T) {
-	s, repo, client, _ := siwcTestService(t)
+	s, repo, client, cache := siwcTestService(t)
+	_, initial := siwcTestStart(t, s, 10)
+	before, err := s.CompleteSIWCAuthorization(context.Background(), initial)
+	require.NoError(t, err)
+
 	_, input := siwcTestStart(t, s, 10)
 	client.exchangeErr = errors.New("synthetic expired authorization code")
-	_, err := s.CompleteSIWCAuthorization(context.Background(), input)
+	_, err = s.CompleteSIWCAuthorization(context.Background(), input)
 	require.Error(t, err)
 	stored, err := repo.GetByID(context.Background(), 10)
 	require.NoError(t, err)
-	require.Equal(t, "app_synthetic_registered", stored.GetCredential("client_id"))
-	require.Empty(t, stored.GetCredential("access_token"))
+	require.Equal(t, before.Credentials, stored.Credentials)
+	require.Equal(t, 1, repo.saves)
+	require.Equal(t, 1, cache.deletes)
 	result, second := siwcTestStart(t, s, 10)
 	parsed, _ := url.Parse(result.AuthURL)
 	require.Equal(t, "app_synthetic_registered", parsed.Query().Get("client_id"))
@@ -551,7 +616,8 @@ func TestSIWCFailedExchangePreservesRegistrationAndOldTokens(t *testing.T) {
 	client.exchangeErr = nil
 	_, err = s.CompleteSIWCAuthorization(context.Background(), second)
 	require.NoError(t, err)
-	before, _ := repo.GetByID(context.Background(), 10)
+	before, err = repo.GetByID(context.Background(), 10)
+	require.NoError(t, err)
 	_, third := siwcTestStart(t, s, 10)
 	client.identity.Subject = "other-subject"
 	_, err = s.CompleteSIWCAuthorization(context.Background(), third)
@@ -567,10 +633,10 @@ func TestSIWCCallbackCrossBindingAndMetadata(t *testing.T) {
 		{"administrator", func(in *OpenAIExchangeCodeInput) { in.AdminID = 21 }},
 		{"account", func(in *OpenAIExchangeCodeInput) { in.AccountID = 11 }},
 		{"metadata", func(in *OpenAIExchangeCodeInput) { in.CandidateClientIDs = []string{"app_other"} }},
-		{"missing ID", func(in *OpenAIExchangeCodeInput) {
+		{"different issued ID", func(in *OpenAIExchangeCodeInput) {
 			u, _ := url.Parse(in.CallbackURL)
 			q := u.Query()
-			q.Del("client_id")
+			q.Set("client_id", "app_different_registration")
 			u.RawQuery = q.Encode()
 			in.CallbackURL = u.String()
 		}},
@@ -587,14 +653,50 @@ func TestSIWCCallbackCrossBindingAndMetadata(t *testing.T) {
 		})
 	}
 }
+func TestSIWCExistingAccountRequiresBoundRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		name, key string
+		value     any
+	}{
+		{"missing client ID", "client_id", nil},
+		{"non-string client ID", "client_id", json.Number("123")},
+		{"dynamic placeholder", "client_id", openai.SIWCDynamicClientID},
+		{"shared OAuth client", "client_id", openai.ClientID},
+		{"missing identity issuer", "verified_issuer", nil},
+		{"wrong identity issuer", "verified_issuer", "https://other.invalid"},
+		{"blank identity subject", "verified_subject", " "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, repo, client, cache := siwcTestService(t)
+			repo.accounts[10].Credentials[tc.key] = tc.value
+			repo.accounts[10].Credentials["refresh_token"] = "synthetic-stored-refresh"
+			ctx := context.Background()
+			const suppliedClientID = "app_synthetic_other"
+
+			_, err := s.GenerateAuthURLForContext(ctx, OpenAIAuthURLInput{OAuthFlow: openai.SIWCFlow, AccountID: 10, AdminID: 20, ClientID: suppliedClientID})
+			requireSIWCCallbackReason(t, err, "REGISTRATION_INVALID")
+			_, err = s.ImportSIWCRefreshToken(ctx, OpenAISIWCRefreshInput{AccountID: 10, AdminID: 20, RefreshToken: "synthetic-import", ClientID: suppliedClientID})
+			requireSIWCCallbackReason(t, err, "REGISTRATION_INVALID")
+			_, err = s.RefreshSIWCAccount(ctx, 10)
+			requireSIWCCallbackReason(t, err, "REGISTRATION_INVALID")
+			_, err = s.RevokeSIWCAccount(ctx, 10)
+			requireSIWCCallbackReason(t, err, "REGISTRATION_INVALID")
+			require.Zero(t, repo.saves)
+			require.Zero(t, cache.deletes)
+			require.Zero(t, client.exchangeCalls.Load())
+			require.Zero(t, client.refreshCalls.Load())
+			require.Zero(t, client.revokes)
+		})
+	}
+}
+
 func TestSIWCLegacyFlowCannotUseBoundSIWCAccount(t *testing.T) {
-	s, repo, client, _ := siwcTestService(t)
+	s, _, client, _ := siwcTestService(t)
 	_, err := s.GenerateAuthURLForContext(context.Background(), OpenAIAuthURLInput{AccountID: 10, AdminID: 20})
 	require.Error(t, err)
 	_, err = s.ExchangeCode(context.Background(), &OpenAIExchangeCodeInput{AccountID: 10, Code: "synthetic-code", State: "synthetic-state"})
 	require.Error(t, err)
 	require.Error(t, s.ValidateLegacyOAuthContext(context.Background(), "codex", 10, ""))
-	repo.accounts[10].Credentials["client_id"] = "app_synthetic_registered"
 	require.Error(t, s.ValidateLegacyOAuthContext(context.Background(), "", 0, "app_synthetic_registered"))
 	require.Zero(t, client.exchangeCalls.Load())
 }
@@ -620,11 +722,12 @@ func TestSIWCActualScopesAndIdentityRequiredForImport(t *testing.T) {
 	t.Run("unverified refresh cannot succeed", func(t *testing.T) {
 		s, repo, client, _ := siwcTestService(t)
 		client.token.IDToken = ""
-		_, err := s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: 10, RefreshToken: "synthetic-import", ClientID: "app_synthetic_registered", IDToken: "synthetic-unbound-id-token"})
+		_, err := s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: 10, AdminID: 20, RefreshToken: "synthetic-import", ClientID: "app_synthetic_registered"})
 		require.ErrorContains(t, err, "verifiable identity")
 		account, _ := repo.GetByID(context.Background(), 10)
 		require.Empty(t, account.GetCredential("access_token"))
-		require.Empty(t, account.GetCredential("client_id"))
+		require.Equal(t, "app_synthetic_registered", account.GetCredential("client_id"))
+		require.Zero(t, repo.saves)
 	})
 	t.Run("different refresh token cannot reuse stored identity", func(t *testing.T) {
 		s, repo, client, _ := siwcTestService(t)
@@ -633,7 +736,7 @@ func TestSIWCActualScopesAndIdentityRequiredForImport(t *testing.T) {
 		require.NoError(t, err)
 		before, _ := repo.GetByID(context.Background(), 10)
 		client.token.IDToken = ""
-		_, err = s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: 10, RefreshToken: "synthetic-different-refresh", ClientID: "app_synthetic_registered", IDToken: "synthetic-unbound-id-token"})
+		_, err = s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: 10, AdminID: 20, RefreshToken: "synthetic-different-refresh", ClientID: "app_synthetic_registered"})
 		require.ErrorContains(t, err, "verifiable identity")
 		after, _ := repo.GetByID(context.Background(), 10)
 		require.Equal(t, before.Credentials, after.Credentials)
@@ -641,25 +744,37 @@ func TestSIWCActualScopesAndIdentityRequiredForImport(t *testing.T) {
 	t.Run("missing token scopes cannot succeed", func(t *testing.T) {
 		s, repo, client, _ := siwcTestService(t)
 		client.token.Scope = ""
-		_, err := s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: 10, RefreshToken: "synthetic-import", ClientID: "app_synthetic_registered", IDToken: "synthetic-unbound-id-token"})
+		_, err := s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: 10, AdminID: 20, RefreshToken: "synthetic-import", ClientID: "app_synthetic_registered"})
 		require.ErrorContains(t, err, "scopes")
 		account, _ := repo.GetByID(context.Background(), 10)
 		require.Empty(t, account.GetCredential("access_token"))
 	})
 	t.Run("insufficient scope preserves verified login", func(t *testing.T) {
-		s, _, client, _ := siwcTestService(t)
+		s, repo, client, _ := siwcTestService(t)
+		before, err := repo.GetByID(context.Background(), 10)
+		require.NoError(t, err)
 		client.token.Scope = "openid email"
 		_, input := siwcTestStart(t, s, 10)
 		account, err := s.CompleteSIWCAuthorization(context.Background(), input)
+		requireSIWCCallbackReason(t, err, "SCOPE_INSUFFICIENT")
+		require.Nil(t, account)
+		account, err = repo.GetByID(context.Background(), 10)
 		require.NoError(t, err)
-		require.Equal(t, "scope_insufficient", account.GetCredential("siwc_authorization_status"))
-		require.Equal(t, "openid email", account.GetCredential("scope"))
-		require.False(t, account.Schedulable)
+		require.Equal(t, before.Credentials, account.Credentials)
+
+		client.token.Scope = openai.SIWCScopes
+		result, recovery := siwcTestStart(t, s, account.ID)
+		require.Equal(t, account.GetCredential("client_id"), result.ClientID)
+		recovered, err := s.CompleteSIWCAuthorization(context.Background(), recovery)
+		require.NoError(t, err)
+		require.Equal(t, account.ID, recovered.ID)
+		require.Equal(t, account.GetCredential("client_id"), recovered.GetCredential("client_id"))
+		require.NoError(t, ValidateOpenAISiwcInferenceAccount(recovered))
 	})
 	t.Run("two accounts cannot share registration", func(t *testing.T) {
 		s, repo, client, _ := siwcTestService(t)
 		repo.accounts[11] = &Account{ID: 11, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"oauth_flow": "siwc", "client_id": "app_synthetic_registered"}}
-		_, err := s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: 10, RefreshToken: "synthetic-import", ClientID: "app_synthetic_registered", IDToken: "synthetic-unbound-id-token"})
+		_, err := s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: 10, AdminID: 20, RefreshToken: "synthetic-import", ClientID: "app_synthetic_registered"})
 		require.Error(t, err)
 		require.Zero(t, client.refreshCalls.Load())
 	})
@@ -706,12 +821,19 @@ func TestSIWCBackgroundRefreshIncludesNonSchedulableAuthorizedAccount(t *testing
 	refresher := NewOpenAITokenRefresher(s, repo)
 	require.True(t, refresher.CanRefresh(account))
 	require.True(t, refresher.NeedsRefresh(account, time.Minute))
-	draft := &Account{ID: 11, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Credentials: map[string]any{"oauth_flow": "siwc"}}
-	require.False(t, refresher.NeedsRefresh(draft, time.Minute))
+	withoutRefreshToken := *account
+	withoutRefreshToken.ID = 11
+	withoutRefreshToken.Credentials = shallowCopyMap(account.Credentials)
+	withoutRefreshToken.Credentials["client_id"] = "app_synthetic_other_registration"
+	withoutRefreshToken.Credentials["verified_subject"] = "synthetic-other-subject"
+	delete(withoutRefreshToken.Credentials, "refresh_token")
+	repo.accounts[withoutRefreshToken.ID] = &withoutRefreshToken
+	require.False(t, refresher.CanRefresh(&withoutRefreshToken))
+	require.False(t, refresher.NeedsRefresh(&withoutRefreshToken, time.Minute))
 	client.token.RefreshToken = "synthetic-background-refresh"
 	background := &TokenRefreshService{accountRepo: repo, refreshAPI: s.siwcRefreshAPI, refreshPolicy: DefaultBackgroundRefreshPolicy()}
 	state := &tokenRefreshProviderState{service: background, registration: tokenRefreshRegistration{platform: PlatformOpenAI, refresher: refresher, executor: refresher}}
-	stats := background.processCandidatePage(context.Background(), []Account{*account, *draft}, map[string]*tokenRefreshProviderState{PlatformOpenAI: state}, time.Minute)
+	stats := background.processCandidatePage(context.Background(), []Account{*account, withoutRefreshToken}, map[string]*tokenRefreshProviderState{PlatformOpenAI: state}, time.Minute)
 	require.Equal(t, 1, stats.needsRefresh)
 	require.Equal(t, 1, stats.refreshed)
 	require.Zero(t, stats.failed)
@@ -808,6 +930,13 @@ func TestSIWCRefreshFailsClosedAndTerminalErrorRequiresAuthorization(t *testing.
 	require.Empty(t, after.GetCredential("refresh_token"))
 	require.Equal(t, "app_synthetic_registered", after.GetCredential("client_id"))
 	require.Equal(t, "synthetic-subject", after.GetCredential("verified_subject"))
+
+	client.refreshErr = nil
+	recovered, err := s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: after.ID, AdminID: 20, RefreshToken: "synthetic-new-refresh"})
+	require.NoError(t, err)
+	require.Equal(t, after.ID, recovered.ID)
+	require.Equal(t, after.GetCredential("client_id"), recovered.GetCredential("client_id"))
+	require.NoError(t, ValidateOpenAISiwcInferenceAccount(recovered))
 }
 func TestSIWCRevokePreservesAccountRegistration(t *testing.T) {
 	s, _, client, _ := siwcTestService(t)
@@ -823,14 +952,14 @@ func TestSIWCRevokePreservesAccountRegistration(t *testing.T) {
 	require.Equal(t, "app_synthetic_registered", account.GetCredential("client_id"))
 	require.NotEmpty(t, account.GetCredential("ext_agent_host_id"))
 }
-func TestSIWCProviderRejectsInitialAndAuthoritativeAccount(t *testing.T) {
+func TestSIWCProviderRejectsRevokedAccount(t *testing.T) {
 	_, repo, client, cache := siwcTestService(t)
 	provider := NewOpenAITokenProvider(repo, cache, nil)
 	account, err := repo.GetByID(context.Background(), 10)
 	require.NoError(t, err)
-	require.Empty(t, account.GetCredential("siwc_authorization_status"))
+	require.Equal(t, "revoked", account.GetCredential("siwc_authorization_status"))
 	token, err := provider.GetAccessToken(context.Background(), account)
-	require.Equal(t, "OPENAI_SIWC_AUTHORIZATION_REQUIRED", infraerrors.Reason(err))
+	require.Equal(t, "OPENAI_SIWC_REVOKED", infraerrors.Reason(err))
 	require.Empty(t, token)
 	authoritative, err := provider.loadAuthoritativeTokenAccount(context.Background(), 10)
 	require.ErrorIs(t, err, ErrOpenAISiwcInferenceUnavailable)

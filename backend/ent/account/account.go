@@ -261,6 +261,7 @@ const DefaultUpstreamProtocol = UpstreamProtocolDefault
 const (
 	UpstreamProtocolDefault UpstreamProtocol = "default"
 	UpstreamProtocolExcel   UpstreamProtocol = "excel"
+	UpstreamProtocolSiwc    UpstreamProtocol = "siwc"
 )
 
 func (up UpstreamProtocol) String() string {
@@ -270,7 +271,7 @@ func (up UpstreamProtocol) String() string {
 // UpstreamProtocolValidator is a validator for the "upstream_protocol" field enum values. It is called by the builders before save.
 func UpstreamProtocolValidator(up UpstreamProtocol) error {
 	switch up {
-	case UpstreamProtocolDefault, UpstreamProtocolExcel:
+	case UpstreamProtocolDefault, UpstreamProtocolExcel, UpstreamProtocolSiwc:
 		return nil
 	default:
 		return fmt.Errorf("account: invalid enum value for upstream_protocol field: %q", up)

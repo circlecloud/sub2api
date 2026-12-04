@@ -245,7 +245,7 @@ describe('AccountBatchTestModal', () => {
     const siwc = kind.startsWith('siwc-')
     const accountIds = kind === 'mixed' || siwc ? [11, 22] : [11]
     if (kind === 'unavailable') getById.mockRejectedValue(new Error('detail unavailable'))
-    else getById.mockImplementation(async id => ({ id, platform: 'openai', type: 'oauth', upstream_protocol: siwc ? 'default' : id === 11 ? 'excel' : 'default', ...(siwc && id === 22 ? { schedulable: false, credentials: { oauth_flow: 'siwc', siwc_authorization_status: kind.slice(5) } } : {}) }))
+    else getById.mockImplementation(async id => ({ id, platform: 'openai', type: 'oauth', upstream_protocol: siwc ? 'default' : id === 11 ? 'excel' : 'default', ...(siwc && id === 22 ? { parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', schedulable: false, credentials: { oauth_flow: 'siwc', siwc_authorization_status: kind.slice(5) } } : {}) }))
     getBatchAvailableModels.mockResolvedValueOnce({
       count: 1,
       signature_count: 1,

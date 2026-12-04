@@ -37,6 +37,7 @@ func sessionExpired(session *OAuthSession) bool {
 func cloneSIWCSession(session *OAuthSession) *OAuthSession {
 	copy := *session
 	copy.CandidateClientIDs = slices.Clone(session.CandidateClientIDs)
+	copy.SIWCCreateShadow = slices.Clone(session.SIWCCreateShadow)
 	copy.CredentialsSnapshot = maps.Clone(session.CredentialsSnapshot)
 	for key, value := range copy.CredentialsSnapshot {
 		copy.CredentialsSnapshot[key] = cloneSIWCSessionValue(value)
@@ -86,7 +87,8 @@ func (s *SessionStore) ConsumeSIWC(id string, accountID, adminID int64, raw stri
 		delete(s.sessions, id)
 		return nil, nil, ErrSIWCInvalidSession
 	}
-	if session.OAuthFlow != SIWCFlow || accountID <= 0 || adminID <= 0 || session.AccountID != accountID || session.AdminID != adminID {
+	creating := len(session.SIWCCreateShadow) > 0
+	if session.OAuthFlow != SIWCFlow || accountID < 0 || adminID <= 0 || session.AccountID != accountID || session.AdminID != adminID || (accountID == 0) != creating {
 		return nil, nil, ErrSIWCInvalidSession
 	}
 	callback, err := ParseSIWCCallback(raw, session, candidates)

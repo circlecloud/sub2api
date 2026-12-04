@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"hash/fnv"
 	"strings"
 
+	"entgo.io/ent/dialect"
 	"entgo.io/ent/dialect/sql"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 
@@ -17,16 +19,75 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
-const openAISiwcRegistrationLockID int64 = 742319830149
+func openAIRegistrationLockID(clientID string) int64 {
+	hash := fnv.New64a()
+	_, _ = hash.Write([]byte("openai-client-registration:" + strings.TrimSpace(clientID)))
+	return int64(hash.Sum64())
+}
 
 // Unicode White_Space matches strings.TrimSpace, including historical IDs with tabs or non-ASCII spaces.
 const openAIClientIDWhitespace = "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 
 const openAISiwcFlowSQL = "TRANSLATE(BTRIM(COALESCE(credentials ->> 'oauth_flow',''), '" + openAIClientIDWhitespace + "'), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = 'siwc'"
 
+const openAISiwcShadowShapeSQL = "platform = 'openai' AND type = 'oauth' AND upstream_protocol = 'siwc' AND quota_dimension = 'global' AND parent_account_id > 0 AND parent_account_id <> id AND "
+const openAISiwcShadowSQL = openAISiwcShadowShapeSQL + openAISiwcFlowSQL
+
+func openAISiwcShadowCondition(s *sql.Selector) *sql.Predicate {
+	if s.Dialect() == dialect.Postgres {
+		return sql.ExprP(openAISiwcShadowSQL)
+	}
+	return sql.ExprP(openAISiwcShadowShapeSQL+"LOWER(TRIM(COALESCE(credentials ->> 'oauth_flow',''), ?)) = 'siwc'", openAIClientIDWhitespace)
+}
+
+func openAISiwcShadowPredicate(s *sql.Selector) {
+	s.Where(openAISiwcShadowCondition(s))
+}
+
+// InitializeSIWCShadowParentIdentity merges the two authorization fields only
+// while the verified legacy credentials still describe the stored parent.
+func (r *accountRepository) InitializeSIWCShadowParentIdentity(ctx context.Context, expected *service.Account, email, marker string) (bool, error) {
+	if expected == nil || email == "" || marker == "" {
+		return false, errors.New("SIWC parent identity snapshot is required")
+	}
+	if service.ValidateSIWCShadowParent(expected) == nil {
+		return false, nil
+	}
+	top, session := service.SIWCParentCredentialSnapshot(expected.Credentials)
+	topJSON, err := json.Marshal(top)
+	if err != nil {
+		return false, err
+	}
+	sessionJSON, err := json.Marshal(session)
+	if err != nil {
+		return false, err
+	}
+	noMatch := errors.New("SIWC parent identity snapshot changed")
+	err = r.executeLoginCredentialMutation(ctx, expected.ID, `
+		UPDATE accounts SET credentials = credentials || jsonb_build_object(
+			'authorized_email', $3::text, 'openai_authorized_identity', $4::text), updated_at = NOW()
+		WHERE id = $5 AND deleted_at IS NULL AND parent_account_id IS NULL
+			AND platform = 'openai' AND type = $6 AND type IN ('oauth', 'web')
+			AND upstream_protocol = 'default' AND quota_dimension = 'global'
+			AND NOT EXISTS (SELECT 1 FROM jsonb_each($1::jsonb) AS expected
+				WHERE COALESCE(credentials -> expected.key, 'null'::jsonb) <> expected.value)
+			AND NOT EXISTS (SELECT 1 FROM jsonb_each($2::jsonb) AS expected
+				WHERE COALESCE(credentials -> 'session' -> expected.key, 'null'::jsonb) <> expected.value)
+	`, []any{string(topJSON), string(sessionJSON), email, marker, expected.ID, expected.Type}, noMatch)
+	if errors.Is(err, noMatch) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 type openAIRegistrationTransactionKey struct{}
 
 func stringValueForSIWC(value any) string { text, _ := value.(string); return text }
+
+func hasSIWCFlow(credentials map[string]any) bool {
+	flow, _ := service.NormalizeOpenAIOAuthFlow(stringValueForSIWC(credentials["oauth_flow"]))
+	return flow == service.UpstreamProtocolSIWC
+}
 
 func needsOpenAIRegistrationGuard(platform string, credentials map[string]any) bool {
 	clientID, _ := credentials["client_id"].(string)
@@ -83,8 +144,8 @@ func mergeOpenAISiwcConfiguration(current, incoming map[string]any) map[string]a
 	return merged
 }
 
-func tryOpenAIRegistrationLock(ctx context.Context, client *dbent.Client) error {
-	rows, err := client.QueryContext(ctx, "SELECT pg_try_advisory_xact_lock($1)", openAISiwcRegistrationLockID)
+func tryOpenAIRegistrationLock(ctx context.Context, client *dbent.Client, clientID string) error {
+	rows, err := client.QueryContext(ctx, "SELECT pg_try_advisory_xact_lock($1)", openAIRegistrationLockID(clientID))
 	if err != nil {
 		return err
 	}
@@ -109,7 +170,8 @@ func lockOpenAIRegistrationForAccounts(ctx context.Context, client *dbent.Client
 	if client == nil {
 		return errors.New("OpenAI registration transaction is unavailable")
 	}
-	if err := tryOpenAIRegistrationLock(ctx, client); err != nil {
+	clientID := stringValueForSIWC(credentials["client_id"])
+	if err := tryOpenAIRegistrationLock(ctx, client, clientID); err != nil {
 		return err
 	}
 	accounts, err := client.Account.Query().Where(dbaccount.IDIn(ids...), dbaccount.PlatformEQ(service.PlatformOpenAI)).Select(dbaccount.FieldID).All(ctx)
@@ -117,7 +179,7 @@ func lockOpenAIRegistrationForAccounts(ctx context.Context, client *dbent.Client
 		return err
 	}
 	for _, account := range accounts {
-		if err := lockOpenAIRegistrationWrite(ctx, client, account.ID, credentials); err != nil {
+		if err := validateOpenAIRegistrationWrite(ctx, client, account.ID, clientID); err != nil {
 			return err
 		}
 	}
@@ -131,9 +193,13 @@ func lockOpenAIRegistrationWrite(ctx context.Context, client *dbent.Client, acco
 		return nil
 	}
 	clientID, _ := credentials["client_id"].(string)
-	if err := tryOpenAIRegistrationLock(ctx, client); err != nil {
+	if err := tryOpenAIRegistrationLock(ctx, client, clientID); err != nil {
 		return err
 	}
+	return validateOpenAIRegistrationWrite(ctx, client, accountID, clientID)
+}
+
+func validateOpenAIRegistrationWrite(ctx context.Context, client *dbent.Client, accountID int64, clientID string) error {
 	exists, err := (&accountRepository{client: client}).HasOtherOpenAISiwcClientID(ctx, accountID, clientID)
 	if err != nil {
 		return err
@@ -181,8 +247,11 @@ func (r *accountRepository) UpdateOpenAISIWCCredentialsIfUnchanged(ctx context.C
 	}
 	defer func() { _ = tx.Rollback() }()
 	client := tx.Client()
-	// A transaction-scoped registration lock also protects first assignments.
-	if _, err := client.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", int64(742319830149)); err != nil {
+	if _, err := client.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", openAIRegistrationLockID(clientID)); err != nil {
+		return false, err
+	}
+	// Order the write lock before row locks so batch deletion can finish first.
+	if _, err := client.ExecContext(ctx, "LOCK TABLE accounts IN ROW EXCLUSIVE MODE"); err != nil {
 		return false, err
 	}
 	current, err := client.Account.Query().Where(dbaccount.IDEQ(id)).ForUpdate().Only(ctx)
@@ -193,7 +262,7 @@ func (r *accountRepository) UpdateOpenAISIWCCredentialsIfUnchanged(ctx context.C
 		return false, err
 	}
 	account := accountEntityToService(current)
-	if !account.IsOpenAISiwc() || account.IsCredentialShadow() {
+	if !account.IsSIWCShadow() {
 		return false, nil
 	}
 	if (proxyID == nil) != (account.ProxyID == nil) || proxyID != nil && *proxyID != *account.ProxyID {
@@ -210,14 +279,38 @@ func (r *accountRepository) UpdateOpenAISIWCCredentialsIfUnchanged(ctx context.C
 	if !bytes.Equal(before, actual) {
 		return false, nil
 	}
-	transactionRepo := &accountRepository{client: client, sql: client}
-	if err := service.ValidateOpenAISiwcClientIDOwnership(ctx, transactionRepo, id, clientID); err != nil {
-		return false, err
+	revoking := service.ValidateSIWCShadowRevocationPermit(ctx, id, expected, credentials)
+	if !revoking && stringValueForSIWC(credentials["siwc_authorization_status"]) == "revoked" {
+		return false, errors.New("SIWC revocation requires an authorization permit")
 	}
-	if old := account.GetCredential("client_id"); old != "" && old != clientID {
+	if !revoking {
+		parentRow, err := client.Account.Query().Where(dbaccount.IDEQ(*account.ParentAccountID)).ForUpdate().Only(ctx)
+		if err != nil {
+			if dbent.IsNotFound(err) {
+				return false, infraerrors.Conflict("OPENAI_SIWC_PARENT_CHANGED", "SIWC shadow parent is unavailable")
+			}
+			return false, err
+		}
+		parentIdentity, err := service.SIWCShadowParentIdentity(accountEntityToService(parentRow))
+		if err != nil {
+			return false, infraerrors.Conflict("OPENAI_SIWC_PARENT_CHANGED", "SIWC shadow parent identity has changed").WithCause(err)
+		}
+		if stringValueForSIWC(credentials[service.SIWCShadowParentIdentityCredentialKey]) != parentIdentity {
+			return false, infraerrors.Conflict("OPENAI_SIWC_PARENT_CHANGED", "SIWC shadow parent identity has changed")
+		}
+		if account.GetCredential(service.SIWCShadowParentIdentityCredentialKey) != parentIdentity || account.GetCredential("siwc_authorization_status") == "revoked" {
+			if err := service.ValidateSIWCShadowReauthorizationPermit(ctx, id, parentRow.ID, parentIdentity); err != nil {
+				return false, err
+			}
+		}
+		transactionRepo := &accountRepository{client: client, sql: client}
+		if err := service.ValidateOpenAISiwcClientIDOwnership(ctx, transactionRepo, id, clientID); err != nil {
+			return false, err
+		}
+	}
+	if storedClientID, _ := account.Credentials["client_id"].(string); storedClientID != clientID {
 		return false, errors.New("SIWC account registration cannot be replaced")
 	}
-	credentials = service.FinalizeOpenAISiwcCreationDraft(account, credentials)
 	if _, err := client.Account.UpdateOneID(id).SetCredentials(credentials).Save(ctx); err != nil {
 		return false, err
 	}
@@ -229,6 +322,27 @@ func (r *accountRepository) UpdateOpenAISIWCCredentialsIfUnchanged(ctx context.C
 	}
 	r.syncSchedulerAccountSnapshotDetached(ctx, id)
 	return true, nil
+}
+
+// ListSIWCShadowsByParents reads child identities for a page of parent accounts.
+func (r *accountRepository) ListSIWCShadowsByParents(ctx context.Context, parentIDs []int64) ([]*service.Account, error) {
+	out := make([]*service.Account, 0, len(parentIDs))
+	client := clientFromContext(ctx, r.client)
+	for _, ids := range chunkPositiveInt64s(service.NormalizePositiveInt64IDs(parentIDs), accountRepoIDBatchChunkSize) {
+		rows, err := client.Account.Query().Where(
+			dbaccount.ParentAccountIDIn(ids...), dbaccount.DeletedAtIsNil(), openAISiwcShadowPredicate,
+		).Select(dbaccount.FieldID, dbaccount.FieldParentAccountID, dbaccount.FieldPlatform,
+			dbaccount.FieldType, dbaccount.FieldQuotaDimension, dbaccount.FieldUpstreamProtocol).All(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			account := accountEntityToService(row)
+			account.Credentials = map[string]any{"oauth_flow": openai.SIWCFlow}
+			out = append(out, account)
+		}
+	}
+	return out, nil
 }
 
 // HasOpenAISiwcModelInventorySource distinguishes an intentionally empty SIWC

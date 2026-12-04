@@ -16,7 +16,6 @@ import accountAPI from '@/api/admin/accounts'
 import { apiClient } from '@/api/client'
 import BulkEditAccountModal from '@/components/account/BulkEditAccountModal.vue'
 import CreateAccountModal from '@/components/account/CreateAccountModal.vue'
-import AccountTableActions from '@/components/admin/account/AccountTableActions.vue'
 import AccountBulkActionsBar from '@/components/admin/account/AccountBulkActionsBar.vue'
 import AccountTableFilters from '@/components/admin/account/AccountTableFilters.vue'
 import Pagination from '@/components/common/Pagination.vue'
@@ -121,7 +120,7 @@ const resetAccountsViewMocks = () => {
   getAllProxies.mockResolvedValue([])
   getAllProxiesWithCount.mockResolvedValue([])
   getAllGroups.mockResolvedValue([])
-  createAccount.mockResolvedValue({ id: 997, name: 'SIWC (Copy)' })
+  createAccount.mockResolvedValue({ id: 997, name: 'Account' })
   duplicateAccount.mockResolvedValue({ id: 998, name: 'parent-acc (Copy)' })
   createSparkShadow.mockResolvedValue({ id: 999, name: 'parent-acc (Spark)' })
   createExcelShadow.mockResolvedValue({ id: 1000, name: 'parent-acc (Excel)', parent_account_id: 42, quota_dimension: 'global', upstream_protocol: 'excel' })
@@ -402,230 +401,6 @@ describe('admin AccountsView — 外审 F2:spark 影子创建接线', () => {
     await flushPromises()
     expect(wrapper.getComponent(ReAuthAccountModal).props('show')).toBe(false)
     expect(showError).toHaveBeenCalled()
-  })
-
-  it('SIWC 精简列表复制读取完整详情并保留配置进入授权创建流程', async () => {
-    const account = {
-      id: 42,
-      name: '自定义账号 (A) / SIWC',
-      notes: '复制配置备注',
-      platform: 'openai',
-      type: 'oauth',
-      credentials: {
-        oauth_flow: 'siwc',
-        access_token: 'source-access-token',
-        refresh_token: 'source-refresh-token',
-        siwc_registration_id: 'source-registration',
-        siwc_authorization_status: 'authorized'
-      },
-      extra: { source_only: true },
-      schedulable: true,
-      proxy_id: 8,
-      proxy_pool_config: { count: 3, concurrency: 4 },
-      concurrency: 7,
-      load_factor: 0,
-      priority: 0,
-      rate_multiplier: 0,
-      group_ids: [9, 10],
-      expires_at: 1900000000,
-      auto_pause_on_expired: false
-    } as Account
-    const listAccount = { ...account, credentials: { oauth_flow: 'siwc' } }
-    delete listAccount.proxy_pool_config
-    expect(listAccount).not.toHaveProperty('proxy_pool_config')
-    getById.mockResolvedValue({ ...account, name: '详情中的账号名' })
-    listAccounts.mockResolvedValue({ items: [listAccount], total: 1, page: 1, page_size: 20, pages: 1 })
-    const wrapper = mountView()
-    excelWrappers.push(wrapper)
-    await flushPromises()
-    const listCallsBefore = listAccounts.mock.calls.length
-
-    wrapper.getComponent(AccountActionMenu).vm.$emit('duplicate', listAccount)
-    await flushPromises()
-
-    expect(getById).toHaveBeenCalledTimes(1)
-    expect(getById).toHaveBeenCalledWith(account.id)
-    const modal = wrapper.getComponent(CreateAccountModal)
-    expect(modal.props('show')).toBe(true)
-    const config = modal.props('siwcCopyConfig')
-    expect(config).toEqual({
-      name: '自定义账号 (A) / SIWC (common.copy)',
-      notes: account.notes,
-      platform: 'openai',
-      type: 'oauth',
-      credentials: { oauth_flow: 'siwc' },
-      schedulable: false,
-      proxy_id: 8,
-      proxy_pool_config: { count: 3, concurrency: 4 },
-      concurrency: 7,
-      load_factor: 0,
-      priority: 0,
-      rate_multiplier: 0,
-      group_ids: [9, 10],
-      expires_at: 1900000000,
-      auto_pause_on_expired: false
-    })
-    expect(config?.group_ids).not.toBe(account.group_ids)
-    expect(createAccount).not.toHaveBeenCalled()
-    expect(duplicateAccount).not.toHaveBeenCalled()
-    expect(showSuccess).not.toHaveBeenCalled()
-    expect(showError).not.toHaveBeenCalled()
-    expect(listAccounts).toHaveBeenCalledTimes(listCallsBefore)
-  })
-
-  it.each(['close', 'create'])('SIWC 复制后 %s 会清空复制配置，普通新增保持独立', async (action) => {
-    getById.mockResolvedValue({ id: 42, name: 'SIWC source', platform: 'openai', type: 'oauth', credentials: { oauth_flow: 'siwc' } })
-    const wrapper = mountView()
-    excelWrappers.push(wrapper)
-    await flushPromises()
-    const listCallsBefore = listAccounts.mock.calls.length
-    wrapper.getComponent(AccountActionMenu).vm.$emit('duplicate', {
-      id: 42, name: 'SIWC source', platform: 'openai', type: 'oauth', credentials: { oauth_flow: 'siwc' }
-    })
-    await flushPromises()
-    const modal = wrapper.getComponent(CreateAccountModal)
-    expect(modal.props('siwcCopyConfig')?.name).toBe('SIWC source (common.copy)')
-
-    if (action === 'close') {
-      modal.vm.$emit('close')
-      await flushPromises()
-      expect(modal.props('show')).toBe(false)
-      expect(modal.props('siwcCopyConfig')).toBeNull()
-    }
-    wrapper.getComponent(AccountTableActions).vm.$emit('create')
-    await flushPromises()
-
-    expect(modal.props('show')).toBe(true)
-    expect(modal.props('siwcCopyConfig')).toBeNull()
-    expect(createAccount).not.toHaveBeenCalled()
-    expect(duplicateAccount).not.toHaveBeenCalled()
-    expect(showSuccess).not.toHaveBeenCalled()
-    expect(listAccounts).toHaveBeenCalledTimes(listCallsBefore)
-  })
-
-  it('SIWC 授权创建成功后清空复制配置并刷新列表一次', async () => {
-    getById.mockResolvedValue({ id: 42, name: 'SIWC source', platform: 'openai', type: 'oauth', credentials: { oauth_flow: 'siwc' } })
-    const wrapper = mountView()
-    excelWrappers.push(wrapper)
-    await flushPromises()
-    wrapper.getComponent(AccountActionMenu).vm.$emit('duplicate', {
-      id: 42, name: 'SIWC source', platform: 'openai', type: 'oauth', credentials: { oauth_flow: 'siwc' }
-    })
-    await flushPromises()
-    const listCallsBefore = listAccounts.mock.calls.length
-    const modal = wrapper.getComponent(CreateAccountModal)
-    expect(modal.props('siwcCopyConfig')?.name).toBe('SIWC source (common.copy)')
-
-    modal.vm.$emit('created')
-    await flushPromises()
-
-    expect(modal.props('siwcCopyConfig')).toBeNull()
-    expect(listAccounts).toHaveBeenCalledTimes(listCallsBefore + 1)
-    expect(createAccount).not.toHaveBeenCalled()
-    expect(duplicateAccount).not.toHaveBeenCalled()
-    modal.vm.$emit('close')
-    await flushPromises()
-    expect(modal.props('show')).toBe(false)
-    expect(listAccounts).toHaveBeenCalledTimes(listCallsBefore + 1)
-  })
-
-  it('SIWC 详情读取失败保持弹窗关闭并允许重新复制', async () => {
-    const account = { id: 42, name: 'SIWC source', platform: 'openai', type: 'oauth', credentials: { oauth_flow: 'siwc' } }
-    getById.mockRejectedValueOnce(new Error('detail unavailable')).mockResolvedValueOnce(account)
-    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const wrapper = mountView()
-    excelWrappers.push(wrapper)
-    try {
-      await flushPromises()
-      const menu = wrapper.getComponent(AccountActionMenu)
-      const modal = wrapper.getComponent(CreateAccountModal)
-      menu.vm.$emit('duplicate', account)
-      await flushPromises()
-      expect(getById).toHaveBeenCalledWith(account.id)
-      expect(modal.props('show')).toBe(false)
-      expect(modal.props('siwcCopyConfig')).toBeNull()
-      expect(showError).toHaveBeenCalledWith('detail unavailable')
-      expect(createAccount).not.toHaveBeenCalled()
-      expect(duplicateAccount).not.toHaveBeenCalled()
-      expect(showSuccess).not.toHaveBeenCalled()
-
-      menu.vm.$emit('duplicate', account)
-      await flushPromises()
-      expect(getById).toHaveBeenCalledTimes(2)
-      expect(modal.props('show')).toBe(true)
-      expect(modal.props('siwcCopyConfig')?.name).toBe('SIWC source (common.copy)')
-    } finally {
-      consoleError.mockRestore()
-    }
-  })
-
-  it.each(['id', 'flow'])('SIWC 详情的 %s 身份变化时保持复制创建关闭', async (changed) => {
-    const account = { id: 42, name: 'SIWC source', platform: 'openai', type: 'oauth', credentials: { oauth_flow: 'siwc' } }
-    getById.mockResolvedValue({ ...account, id: changed === 'id' ? 99 : account.id, credentials: { oauth_flow: changed === 'flow' ? 'openai' : 'siwc' } })
-    const wrapper = mountView()
-    excelWrappers.push(wrapper)
-    await flushPromises()
-    wrapper.getComponent(AccountActionMenu).vm.$emit('duplicate', account)
-    await flushPromises()
-
-    const modal = wrapper.getComponent(CreateAccountModal)
-    expect(getById).toHaveBeenCalledWith(account.id)
-    expect(modal.props('show')).toBe(false)
-    expect(modal.props('siwcCopyConfig')).toBeNull()
-    expect(showError).toHaveBeenCalledTimes(1)
-    expect(createAccount).not.toHaveBeenCalled()
-    expect(duplicateAccount).not.toHaveBeenCalled()
-    expect(showSuccess).not.toHaveBeenCalled()
-  })
-
-  it.each([
-    ['close', 'resolve'], ['close', 'reject'],
-    ['create', 'resolve'], ['create', 'reject'],
-    ['duplicate', 'resolve'], ['duplicate', 'reject'],
-    ['unmount', 'resolve'], ['unmount', 'reject']
-  ])('SIWC 详情读取在 %s 后的迟到 %s 保持当前表单状态', async (action, outcome) => {
-    const account = { id: 42, name: 'SIWC source', platform: 'openai', type: 'oauth', credentials: { oauth_flow: 'siwc' } }
-    const latestAccount = { ...account, id: 43, name: 'Latest SIWC', proxy_pool_config: { count: 5, concurrency: 6 } }
-    let resolveDetail!: (value: typeof account) => void
-    let rejectDetail!: (reason: Error) => void
-    getById.mockImplementationOnce(() => new Promise<typeof account>((resolve, reject) => {
-      resolveDetail = resolve
-      rejectDetail = reject
-    })).mockResolvedValueOnce(latestAccount)
-    const wrapper = mountView()
-    excelWrappers.push(wrapper)
-    await flushPromises()
-    const view = wrapper.vm as unknown as { showCreate: boolean; siwcCopyConfig: unknown }
-    const menu = wrapper.getComponent(AccountActionMenu)
-    const modal = wrapper.getComponent(CreateAccountModal)
-    menu.vm.$emit('duplicate', account)
-    menu.vm.$emit('duplicate', account)
-    await flushPromises()
-    expect(getById).toHaveBeenCalledTimes(1)
-    expect(view.showCreate).toBe(false)
-    expect(view.siwcCopyConfig).toBeNull()
-
-    if (action === 'close') modal.vm.$emit('close')
-    else if (action === 'create') wrapper.getComponent(AccountTableActions).vm.$emit('create')
-    else if (action === 'duplicate') menu.vm.$emit('duplicate', latestAccount)
-    else wrapper.unmount()
-    await flushPromises()
-    const expectedShow = action === 'create' || action === 'duplicate'
-    const expectedConfig = view.siwcCopyConfig
-    expect(view.showCreate).toBe(expectedShow)
-    if (action === 'duplicate') expect(modal.props('siwcCopyConfig')).toMatchObject({ name: 'Latest SIWC (common.copy)', proxy_pool_config: latestAccount.proxy_pool_config })
-    else expect(expectedConfig).toBeNull()
-
-    if (outcome === 'resolve') resolveDetail(account)
-    else rejectDetail(new Error('stale detail unavailable'))
-    await flushPromises()
-
-    expect(view.showCreate).toBe(expectedShow)
-    expect(view.siwcCopyConfig).toBe(expectedConfig)
-    expect(createAccount).not.toHaveBeenCalled()
-    expect(duplicateAccount).not.toHaveBeenCalled()
-    expect(showSuccess).not.toHaveBeenCalled()
-    expect(showError).not.toHaveBeenCalled()
   })
 
   it.each(['anthropic', 'openai', 'gemini'])('AccountActionMenu 的 duplicate 事件复制 %s 账号并刷新列表', async (platform) => {
@@ -1305,6 +1080,53 @@ describe('admin AccountsView — 账号行展示', () => {
     vi.unstubAllGlobals()
   })
 
+  it('SIWC 账号行保留类型徽标和异常授权标签', async () => {
+    const cases = [
+      { id: 901, status: 'authorized' },
+      { id: 902 },
+      { id: 903, status: 'reauthorization_required', label: 'reauthorization_required' },
+      { id: 904, status: 'revoked', label: 'revoked' },
+      { id: 905, status: 'scope_insufficient', label: 'scope_insufficient' },
+      { id: 906, status: 'unrecognized', label: 'unknown' }
+    ]
+    const items = cases.map(({ id, status }) => ({
+      id,
+      name: `SIWC account ${id}`,
+      platform: 'openai',
+      type: 'oauth',
+      parent_account_id: 42,
+      quota_dimension: 'global',
+      upstream_protocol: 'siwc',
+      parent_plan_type: 'plus',
+      parent_privacy_mode: 'training_off',
+      parent_subscription_expires_at: '2027-01-02T00:00:00Z',
+      parent_openai_compact_supported: false,
+      parent_openai_compact_checked_at: '2026-11-30T00:00:00Z',
+      credentials: { plan_type: 'free', ...(status === undefined ? {} : { siwc_authorization_status: status }) },
+      extra: { privacy_mode: 'training_set_failed', openai_compact_supported: true }
+    }))
+    listAccounts.mockResolvedValue({ items, total: items.length, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountViewWithRow()
+    try {
+      await flushPromises()
+      for (const { id, label } of cases) {
+        const row = wrapper.get(`[data-account-id="${id}"]`)
+        expect(row.getComponent(PlatformTypeBadge).props()).toMatchObject({
+          type: 'oauth', upstreamProtocol: 'siwc', planType: 'plus', privacyMode: 'training_off',
+          subscriptionExpiresAt: '2027-01-02T00:00:00Z', compactState: 'unsupported'
+        })
+        expect(row.getComponent(PlatformTypeBadge).props('compactTitle')).toContain('admin.accounts.openai.compactLastChecked')
+        if (label) {
+          expect(row.text()).toContain(`admin.accounts.siwc.status.${label}`)
+        } else {
+          expect(row.text()).not.toContain('admin.accounts.siwc.status.')
+        }
+      }
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it.each(['web', 'oauth'] as const)('%s 列表行传递真实套餐、隐私及父账号回退值', async (type) => {
     const items = [
       { id: 201, name: 'direct', platform: 'openai', type, credentials: { plan_type: 'free', chatgpt_plan_type: 'team' }, extra: { privacy_mode: 'training_off' }, parent_plan_type: 'plus', parent_privacy_mode: 'training_set_failed' },
@@ -1371,6 +1193,9 @@ describe('admin AccountsView — 账号行展示', () => {
         parent_account_id: 42, quota_dimension: 'global', upstream_protocol: 'excel',
         parent_email: 'parent@example.com', parent_plan_type: 'plus', parent_privacy_mode: 'false',
         parent_subscription_expires_at: '2027-01-01T00:00:00Z',
+        parent_openai_compact_supported: true,
+        parent_openai_compact_checked_at: '2026-11-29T00:00:00Z',
+        extra: { openai_compact_supported: false },
       }],
       total: 1, page: 1, page_size: 20, pages: 1,
     })
@@ -1384,6 +1209,8 @@ describe('admin AccountsView — 账号行展示', () => {
     expect(badge.props('planType')).toBe('plus')
     expect(badge.props('privacyMode')).toBe('false')
     expect(badge.props('subscriptionExpiresAt')).toBe('2027-01-01T00:00:00Z')
+    expect(badge.props('compactState')).toBe('supported')
+    expect(badge.props('compactTitle')).toContain('admin.accounts.openai.compactLastChecked')
     expect(badge.attributes('upstream_protocol')).toBeUndefined()
     wrapper.unmount()
   })

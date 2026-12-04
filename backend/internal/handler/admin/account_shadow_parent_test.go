@@ -1,14 +1,231 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAccountDetailSIWCParentLoginHints(t *testing.T) {
+	const email = "parent@example.invalid"
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name        string
+		loginEmail  string
+		verified    bool
+		wantSecrets bool
+		prepare     bool
+	}{
+		{"verified", email, true, true, false},
+		{"prepare verified using stored proof", email, true, true, true},
+		{"different login", "other@example.invalid", true, false, false},
+		{"unverified email", email, false, false, false},
+		{"prepare requires an available verifier", email, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := service.Account{ID: 12, Platform: service.PlatformOpenAI, Type: service.AccountTypeWeb, Credentials: map[string]any{
+				"email": tc.loginEmail, "authorized_email": email, "access_token": "synthetic-access", "password": "synthetic-password", "totp_secret": "synthetic-seed",
+			}}
+			if tc.verified {
+				service.RecordOpenAIAuthorizedIdentity(parent.Credentials, email)
+			}
+			svc := newStubAdminService()
+			svc.accounts = []service.Account{parent}
+			h := &AccountHandler{adminService: svc}
+			r := gin.New()
+			r.GET("/accounts/:id", h.GetByID)
+			w := httptest.NewRecorder()
+			path := "/accounts/12"
+			if tc.prepare {
+				path += "?prepare_siwc_parent=1"
+			}
+			r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+			for _, secret := range []string{"synthetic-access", "synthetic-password", "synthetic-seed"} {
+				require.NotContains(t, w.Body.String(), secret)
+			}
+			if tc.prepare {
+				require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+				if !tc.verified {
+					require.Equal(t, http.StatusServiceUnavailable, w.Code)
+					require.Contains(t, w.Body.String(), "OPENAI_SIWC_PARENT_VERIFICATION_UNAVAILABLE")
+					return
+				}
+			}
+			require.Equal(t, http.StatusOK, w.Code)
+			var result struct {
+				Data struct {
+					Login *siwcParentLoginHint `json:"siwc_parent_login"`
+				} `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
+			if !tc.verified {
+				require.Nil(t, result.Data.Login)
+				return
+			}
+			require.Equal(t, &siwcParentLoginHint{Email: email, HasPassword: tc.wantSecrets, HasTOTPSecret: tc.wantSecrets}, result.Data.Login)
+		})
+	}
+}
+
+func TestScopedSIWCParentPreparationForbidden(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	h := &AccountHandler{}
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		ctx := adminaccess.WithPrincipal(c.Request.Context(), &adminaccess.Principal{})
+		c.Request = c.Request.WithContext(ctx)
+	})
+	r.GET("/api/v1/admin/accounts/:id", h.ScopedAdminKeyAccounts, h.GetByID)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/12?prepare_siwc_parent=1", nil))
+	require.Equal(t, http.StatusForbidden, w.Code)
+	require.Contains(t, w.Body.String(), "OPENAI_SIWC_ADMIN_REQUIRED")
+}
+
+func TestOpenAIShadowParentCompactProjection(t *testing.T) {
+	parentID := int64(100)
+	compactSupported, compactUnsupported := true, false
+	for _, tc := range []struct {
+		name     string
+		extra    map[string]any
+		expected *bool
+	}{
+		{name: "observed", extra: map[string]any{"openai_compact_supported": true}, expected: &compactSupported},
+		{name: "unknown", extra: map[string]any{"openai_compact_supported": "unknown"}},
+		{name: "missing"},
+		{name: "force on", extra: map[string]any{"openai_compact_mode": service.OpenAICompactModeForceOn, "openai_compact_supported": false}, expected: &compactSupported},
+		{name: "force off", extra: map[string]any{"openai_compact_mode": service.OpenAICompactModeForceOff, "openai_compact_supported": true}, expected: &compactUnsupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := &service.Account{ID: parentID, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, GroupIDs: []int64{10}, Extra: tc.extra}
+			if parent.Extra != nil {
+				parent.Extra["openai_compact_checked_at"] = "2026-11-29T12:00:00Z"
+			}
+			for _, protocol := range []string{service.UpstreamProtocolExcel, service.UpstreamProtocolSIWC} {
+				child := &service.Account{ID: 200, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, GroupIDs: []int64{20}, UpstreamProtocol: protocol, ParentAccountID: &parentID, QuotaDimension: service.QuotaDimensionGlobal}
+				if protocol == service.UpstreamProtocolSIWC {
+					child.Credentials = map[string]any{"oauth_flow": "siwc"}
+				}
+				parents := map[int64]*service.Account{parentID: parent}
+				out := dto.AccountFromServiceShallow(child)
+				enrichShadowParentInfo([]AccountWithConcurrency{{Account: out}}, parents)
+				require.Equal(t, tc.expected, out.ParentOpenAICompactSupported)
+				require.Equal(t, parent.GetExtraString("openai_compact_checked_at"), out.ParentOpenAICompactCheckedAt)
+				require.Equal(t, tc.expected, dto.AccountListItemFromAccount(out).ParentOpenAICompactSupported)
+				for _, groups := range [][]int64{{20}, {10, 20}} {
+					policy := adminaccess.Policy{Rules: []adminaccess.Rule{{Permissions: []string{"accounts.read", "accounts.identity.read"}, GroupIDs: groups, AccountTypes: []string{service.AccountTypeOAuth}}}}
+					ctx := adminaccess.WithPrincipal(context.Background(), &adminaccess.Principal{Policy: policy})
+					scoped := scopedAdminAccountDTO(child, policy)
+					projectScopedOpenAIShadow(ctx, scoped, child, nil, parents)
+					if len(groups) == 1 {
+						require.NotContains(t, scoped, "parent_account_id")
+						require.NotContains(t, scoped, "parent_openai_compact_checked_at")
+					} else {
+						require.Equal(t, parent.ID, scoped["parent_account_id"])
+						require.Equal(t, parent.GetExtraString("openai_compact_checked_at"), scoped["parent_openai_compact_checked_at"])
+					}
+					if len(groups) == 1 || tc.expected == nil {
+						require.NotContains(t, scoped, "parent_openai_compact_supported")
+					} else {
+						require.Equal(t, *tc.expected, scoped["parent_openai_compact_supported"])
+					}
+				}
+			}
+		})
+	}
+}
+
+type siwcShadowProjectionAdmin struct {
+	service.AdminService
+	child   *service.Account
+	parent  *service.Account
+	queried []int64
+	loaded  []int64
+}
+
+func (s *siwcShadowProjectionAdmin) ListSIWCShadowsByParents(_ context.Context, ids []int64) ([]*service.Account, error) {
+	s.queried = ids
+	light := *s.child
+	light.GroupIDs = nil
+	return []*service.Account{&light}, nil
+}
+
+func (s *siwcShadowProjectionAdmin) GetAccountsByIDs(_ context.Context, ids []int64) ([]*service.Account, error) {
+	s.loaded = ids
+	var rows []*service.Account
+	for _, id := range ids {
+		for _, row := range []*service.Account{s.parent, s.child} {
+			if row != nil && row.ID == id {
+				rows = append(rows, row)
+			}
+		}
+	}
+	return rows, nil
+}
+
+func TestSIWCScopedListProjectsBoundAuthorization(t *testing.T) {
+	parent := &service.Account{ID: 10, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, GroupIDs: []int64{1}, Credentials: map[string]any{"plan_type": "pro", "access_token": "parent-test-token"}}
+	service.RecordOpenAIAuthorizedIdentity(parent.Credentials, "parent@example.com")
+	identity, err := service.SIWCShadowParentIdentity(parent)
+	require.NoError(t, err)
+	slim := &service.Account{ID: 20, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, GroupIDs: []int64{2}, UpstreamProtocol: service.UpstreamProtocolSIWC, QuotaDimension: service.QuotaDimensionGlobal, ParentAccountID: &parent.ID}
+	child := *slim
+	child.Credentials = map[string]any{"oauth_flow": "siwc", "siwc_authorization_status": "authorized", "email": "parent@example.com", service.SIWCShadowParentIdentityCredentialKey: identity}
+	stub := &siwcShadowProjectionAdmin{child: &child, parent: parent}
+	h := &AccountHandler{adminService: stub}
+	for _, groups := range [][]int64{{2}, {1, 2}} {
+		policy := adminaccess.Policy{Rules: []adminaccess.Rule{{Permissions: []string{"accounts.read", "accounts.identity.read"}, GroupIDs: groups, AccountTypes: []string{service.AccountTypeOAuth}}}}
+		ctx := adminaccess.WithPrincipal(context.Background(), &adminaccess.Principal{Policy: policy})
+		sources := h.loadScopedOpenAIShadowSources(ctx, []*service.Account{slim}, true)
+		require.ElementsMatch(t, []int64{parent.ID, child.ID}, stub.loaded)
+		out := scopedAdminAccountDTO(slim, policy)
+		projectScopedOpenAIShadow(ctx, out, slim, nil, sources)
+		credentials := out["credentials"].(gin.H)
+		require.NotContains(t, credentials, service.SIWCShadowParentIdentityCredentialKey)
+		require.NotContains(t, credentials, "email")
+		require.Equal(t, false, out["siwc_usage_readable"])
+		if len(groups) == 1 {
+			require.NotContains(t, out, "parent_account_id")
+			require.NotContains(t, out, "openai_siwc_eligibility")
+			require.NotContains(t, credentials, "siwc_authorization_status")
+		} else {
+			require.Equal(t, parent.ID, out["parent_account_id"])
+			require.Equal(t, "pro", out["parent_plan_type"])
+			require.Equal(t, "authorized", credentials["siwc_authorization_status"])
+			require.NotNil(t, out["openai_siwc_eligibility"])
+		}
+	}
+}
+
+func TestSIWCChildIDProjectionRespectsChildScope(t *testing.T) {
+	parent := &service.Account{ID: 10, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, GroupIDs: []int64{1}}
+	child := &service.Account{ID: 20, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, GroupIDs: []int64{2}, UpstreamProtocol: service.UpstreamProtocolSIWC, QuotaDimension: service.QuotaDimensionGlobal, ParentAccountID: &parent.ID, Credentials: map[string]any{"oauth_flow": "siwc"}}
+	stub := &siwcShadowProjectionAdmin{child: child}
+	h := &AccountHandler{adminService: stub}
+	for _, groups := range [][]int64{{1}, {1, 2}} {
+		ctx := adminaccess.WithPrincipal(context.Background(), &adminaccess.Principal{Policy: adminaccess.Policy{Rules: []adminaccess.Rule{{Permissions: []string{"accounts.read"}, GroupIDs: groups, AccountTypes: []string{service.AccountTypeOAuth}}}}})
+		ids := h.loadSIWCShadowIDs(ctx, []*service.Account{parent})
+		out := gin.H{}
+		projectScopedOpenAIShadow(ctx, out, parent, ids, nil)
+		require.Equal(t, []int64{parent.ID}, stub.queried)
+		require.Equal(t, []int64{child.ID}, stub.loaded)
+		if len(groups) == 1 {
+			require.NotContains(t, out, "siwc_shadow_id")
+		} else {
+			require.Equal(t, child.ID, out["siwc_shadow_id"])
+		}
+		require.Equal(t, false, out["siwc_authorization_manageable"])
+	}
+}
 
 func TestEnrichShadowParentInfo(t *testing.T) {
 	detectedPlanParentID := int64(100)

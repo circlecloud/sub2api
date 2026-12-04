@@ -179,7 +179,7 @@ func ParseAccountGroupMatch(raw string) (bool, error) {
 // ParseAccountShadowTypeFilter validates the account shadow classification filter.
 func ParseAccountShadowTypeFilter(value string) (string, error) {
 	switch value {
-	case "", "none", "all", "spark", "excel":
+	case "", "none", "all", "spark", "excel", UpstreamProtocolSIWC:
 		return value, nil
 	default:
 		return "", infraerrors.BadRequest("INVALID_SHADOW_TYPE", "invalid shadow type")

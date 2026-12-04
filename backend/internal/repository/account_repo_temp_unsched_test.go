@@ -389,6 +389,7 @@ func TestAccountRepository_ListOAuthRefreshCandidatePage_SQLFilter(t *testing.T)
 	require.NotContains(t, normalized, "AND NOT (",
 		"plain NOT (...) excludes NULL temp_unschedulable_until rows (the common healthy case)")
 	require.Contains(t, normalized, "id > $2")
+	require.Contains(t, normalized, "parent_account_id IS NULL OR (platform = 'openai' AND type = 'oauth' AND upstream_protocol = 'siwc'")
 	require.Contains(t, normalized, "ORDER BY id ASC")
 	require.Contains(t, normalized, "LIMIT $3")
 	require.NotContains(t, normalized, "credentials->>'expires_at'")

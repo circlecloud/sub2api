@@ -14,10 +14,8 @@ func persistAccountCredentials(ctx context.Context, repo AccountRepository, acco
 		return nil
 	}
 
-	// 安全不变量:影子账号恒不持认证凭据(认证透传母账号)。这是运行时凭据写入的汇聚点
-	// (token 刷新 / 订阅补全 / CRS 创建后刷新等全部经此),在此对影子早返 no-op 是
-	// defense-in-depth——即便某条上游路径漏判,也不会把凭据落到影子行(外审第6轮 P1)。
-	if account.IsCredentialShadow() {
+	// SIWC 影子凭据通过专用锁和 CAS 写入。其它影子的凭据由母账号管理。
+	if account.IsShadow() {
 		slog.Warn("skip persisting credentials to shadow account",
 			"account_id", account.ID, "parent_id", *account.ParentAccountID)
 		return nil

@@ -29,7 +29,7 @@ func RedactCredentials(in map[string]any) (out map[string]any, status map[string
 	}
 	out = make(map[string]any, len(in))
 	for k, v := range in {
-		if k == service.OpenAISiwcCreationDraftKey {
+		if internalOpenAICredential(k) {
 			continue
 		}
 		if service.IsSensitiveCredentialKey(k) {
@@ -46,12 +46,16 @@ func RedactCredentials(in map[string]any) (out map[string]any, status map[string
 	return out, status
 }
 
+func internalOpenAICredential(key string) bool {
+	return key == service.OpenAIAuthorizedIdentityCredentialKey || key == service.SIWCShadowParentIdentityCredentialKey
+}
+
 func redactNestedCredentialSecrets(value any) any {
 	switch typed := value.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(typed))
 		for key, item := range typed {
-			if !service.IsSensitiveCredentialKey(key) {
+			if !service.IsSensitiveCredentialKey(key) && !internalOpenAICredential(key) {
 				out[key] = redactNestedCredentialSecrets(item)
 			}
 		}

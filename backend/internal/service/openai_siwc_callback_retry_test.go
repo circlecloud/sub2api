@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -238,6 +239,64 @@ func TestSIWCCallbackExpiredAttemptCannotExchange(t *testing.T) {
 	require.Zero(t, repo.saves)
 }
 
+func TestSIWCCallbackWaitingForLockConsumesValidSessionWithoutExchange(t *testing.T) {
+	s, repo, client, cache := siwcTestService(t)
+	_, input := siwcTestStart(t, s, 10)
+	key := "openai:siwc:lock:10"
+	acquired, err := cache.AcquireOwnedRefreshLock(context.Background(), key, "synthetic-worker", time.Minute)
+	require.NoError(t, err)
+	require.True(t, acquired)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	result, err := s.CompleteSIWCAuthorization(ctx, input)
+	require.Nil(t, result)
+	requireSIWCCallbackReason(t, err, "AUTHORIZATION_LOCK_TIMEOUT")
+	require.Equal(t, http.StatusServiceUnavailable, infraerrors.Code(err))
+	require.Zero(t, repo.saves)
+	require.Zero(t, client.exchangeCalls.Load())
+	require.NoError(t, cache.ReleaseOwnedRefreshLock(context.Background(), key, "synthetic-worker"))
+	_, err = s.CompleteSIWCAuthorization(context.Background(), input)
+	requireSIWCCallbackReason(t, err, "INVALID_SESSION")
+	_, fresh := siwcTestStart(t, s, 10)
+	_, err = s.CompleteSIWCAuthorization(context.Background(), fresh)
+	require.NoError(t, err)
+	require.Equal(t, int32(1), client.exchangeCalls.Load())
+}
+
+func TestSIWCCallbackRequiresBoundRegistrationForExistingAccount(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		removeClientID bool
+	}{
+		{name: "no registration", removeClientID: true},
+		{name: "registration without verified identity"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, repo, client, cache := siwcTestService(t)
+			_, input := siwcTestStart(t, s, 10)
+			session, ok := s.sessionStore.Get(input.SessionID)
+			require.True(t, ok)
+			credentials := repo.accounts[10].Credentials
+			delete(credentials, "verified_issuer")
+			delete(credentials, "verified_subject")
+			if tc.removeClientID {
+				delete(credentials, "client_id")
+				session.ClientID = ""
+			}
+			session.CredentialsSnapshot = shallowCopyMap(credentials)
+			s.sessionStore.Set(input.SessionID, session)
+
+			_, err := s.CompleteSIWCAuthorization(context.Background(), input)
+			requireSIWCCallbackReason(t, err, "REGISTRATION_INVALID")
+			require.Zero(t, client.exchangeCalls.Load())
+			require.Zero(t, repo.saves)
+			require.Zero(t, cache.deletes)
+			_, err = s.CompleteSIWCAuthorization(context.Background(), input)
+			requireSIWCCallbackReason(t, err, "INVALID_SESSION")
+		})
+	}
+}
+
 func TestSIWCCallbackExchangeFailureCannotReplay(t *testing.T) {
 	for _, exchangeErr := range []error{
 		&openai.SIWCOAuthError{Status: 400, Code: "invalid_grant"},
@@ -259,6 +318,23 @@ func TestSIWCCallbackExchangeFailureCannotReplay(t *testing.T) {
 			require.Equal(t, int32(1), client.exchangeCalls.Load())
 		})
 	}
+}
+
+func TestSIWCRefreshStillContainsPersistenceFailure(t *testing.T) {
+	s, repo, client, _ := siwcTestService(t)
+	_, input := siwcTestStart(t, s, 10)
+	_, err := s.CompleteSIWCAuthorization(context.Background(), input)
+	require.NoError(t, err)
+	client.refreshFn = func(_, _ string) (*openai.TokenResponse, error) {
+		repo.readErr = errors.New("synthetic-private-database-text")
+		return client.token, nil
+	}
+	result, err := s.RefreshSIWCAccount(context.Background(), 10)
+	require.Nil(t, result)
+	require.True(t, isProviderScopedTerminalRefreshError(err))
+	require.EqualError(t, err, "provider OAuth failure contained for this cycle")
+	require.NotContains(t, errors.Unwrap(err).Error(), "synthetic-private-database-text")
+	require.Equal(t, int32(1), client.refreshCalls.Load())
 }
 
 type siwcCallbackExchangeHookClient struct {
@@ -308,9 +384,13 @@ func TestSIWCCallbackPreservesRegistrationIdentityAndCASGuards(t *testing.T) {
 			defer repo.mu.Unlock()
 			repo.accounts[10].Credentials["access_token"] = "synthetic-concurrent-token"
 		}}
-		_, err := s.CompleteSIWCAuthorization(context.Background(), input)
+		result, err := s.CompleteSIWCAuthorization(context.Background(), input)
+		require.Nil(t, result)
+		requireSIWCCallbackReason(t, err, "ACCOUNT_CHANGED")
 		var contained *providerCycleContainmentRefreshError
-		require.ErrorAs(t, err, &contained)
+		require.NotErrorAs(t, err, &contained)
+		_, status := infraerrors.ToHTTP(err)
+		require.Equal(t, map[string]string{"stage": "credentials"}, status.Metadata)
 		stored, err := repo.GetByID(context.Background(), 10)
 		require.NoError(t, err)
 		require.Equal(t, "synthetic-concurrent-token", stored.GetCredential("access_token"))

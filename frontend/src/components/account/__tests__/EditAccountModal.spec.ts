@@ -15,7 +15,6 @@ import {
 } from '@/constants/platformCatalog'
 import { getGoogleSettings, updateGoogleSettings } from '@/api/admin/settings'
 import { useGoogleSettingsStore } from '@/stores/googleSettings'
-import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import zhAccountMessages from '@/i18n/locales/zh/admin/accounts'
 
 const { updateAccountMock, checkMixedChannelRiskMock, previewUpstreamGroup, getAvailableModelsMock, syncUpstreamModelsMock, showErrorMock, authIsSimpleMode } = vi.hoisted(() => ({
@@ -282,6 +281,9 @@ function buildSIWCProxyPoolAccount(overrides: Record<string, unknown> = {}) {
   return {
     ...buildProxyPoolAccount(),
     type: 'oauth',
+    parent_account_id: 2,
+    upstream_protocol: 'siwc',
+    quota_dimension: 'global',
     credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'pending' },
     ...overrides
   } as any
@@ -1280,11 +1282,11 @@ describe('EditAccountModal', () => {
       const wrapper = mountModal(buildSIWCProxyPoolAccount(), proxyPools, false, false, true, false, `siwc-pool-${field}`)
       try {
         await flushPromises()
-        expect(wrapper.findAllComponents(HelpTooltip)).toHaveLength(2)
+        expect(wrapper.findAll('[data-testid^="siwc-proxy-pool-"]')).toHaveLength(2)
         const trigger = wrapper.get<HTMLButtonElement>(`[data-testid="siwc-proxy-pool-${field}-help"]`)
         const input = wrapper.get<HTMLInputElement>(`#edit-account-proxy-pool-${field}`)
         await input.setValue('4')
-        await wrapper.get('#siwc-edit-name').setValue('Tooltip draft')
+        await wrapper.get('#edit-account-name').setValue('Tooltip draft')
         expect(trigger.element.tagName).toBe('BUTTON')
         expect(trigger.attributes('type')).toBe('button')
         expect(trigger.element.tabIndex).toBe(0)
@@ -1336,7 +1338,7 @@ describe('EditAccountModal', () => {
           expect(tooltip.style.display !== 'none').toBe(open)
         }
         expect(input.element.value).toBe('4')
-        expect(wrapper.get<HTMLInputElement>('#siwc-edit-name').element.value).toBe('Tooltip draft')
+        expect(wrapper.get<HTMLInputElement>('#edit-account-name').element.value).toBe('Tooltip draft')
         expect(updateAccountMock).not.toHaveBeenCalled()
         expect(wrapper.emitted('close')).toBeUndefined()
       } finally {
@@ -1349,9 +1351,9 @@ describe('EditAccountModal', () => {
       try {
         await wrapper.setProps({ onClose: () => { void wrapper.setProps({ show: false }) } })
         await settleDialogTransitions()
-        expect(wrapper.findAllComponents(HelpTooltip)).toHaveLength(2)
         const dialog = new DOMWrapper(document.querySelector<HTMLElement>('[aria-modal="true"]')!)
-        const name = dialog.get<HTMLInputElement>('#siwc-edit-name')
+        expect(dialog.findAll('[data-testid^="siwc-proxy-pool-"]')).toHaveLength(2)
+        const name = dialog.get<HTMLInputElement>('#edit-account-name')
         const input = dialog.get<HTMLInputElement>(`#edit-account-proxy-pool-${field}`)
         const trigger = dialog.get<HTMLButtonElement>(`[data-testid="siwc-proxy-pool-${field}-help"]`)
         const tooltip = document.getElementById(trigger.attributes('aria-controls'))!
@@ -1519,14 +1521,14 @@ describe('EditAccountModal', () => {
       wrapper.unmount()
     })
 
-    it('omits inherited SIWC proxy fields when proxy editing is unavailable', async () => {
-      const account = buildSIWCProxyPoolAccount({ parent_account_id: 2, upstream_protocol: 'default' })
+    it('omits inherited proxy fields for a Spark shadow', async () => {
+      const account = { ...buildOpenAISparkShadowAccount(), proxy_id: 9 }
       updateAccountMock.mockResolvedValue(account)
       const wrapper = mountModal(account, proxyPools)
       await flushPromises()
       expect(wrapper.find('[data-testid="proxy-selector"]').exists()).toBe(false)
       expect(wrapper.findAll('input[max="256"]')).toHaveLength(0)
-      await wrapper.get('#siwc-edit-name').setValue('Scheduling draft')
+      await wrapper.get('#edit-account-name').setValue('Scheduling draft')
       await wrapper.get('form').trigger('submit')
       await flushPromises()
       const payload = updateAccountMock.mock.calls[0]?.[1]
@@ -1541,9 +1543,9 @@ describe('EditAccountModal', () => {
       updateAccountMock.mockRejectedValueOnce(new Error('synthetic save failure')).mockResolvedValueOnce(account)
       const wrapper = mountModal(account, proxyPools)
       await flushPromises()
-      await wrapper.get('#siwc-edit-name').setValue('Unsaved SIWC')
-      await wrapper.get('#siwc-edit-notes').setValue('Unsaved notes')
-      await wrapper.get('#siwc-edit-concurrency').setValue('24')
+      await wrapper.get('#edit-account-name').setValue('Unsaved SIWC')
+      await wrapper.get('#edit-account-notes').setValue('Unsaved notes')
+      await wrapper.get('[data-testid="account-concurrency"]').setValue('24')
       await wrapper.get('[data-testid="proxy-selector"]').setValue('10')
       await poolInputs(wrapper).count.setValue('4')
       await poolInputs(wrapper).concurrency.setValue('3')
@@ -1552,9 +1554,9 @@ describe('EditAccountModal', () => {
       expect(showErrorMock).toHaveBeenCalledWith('synthetic save failure')
       expect(wrapper.emitted('close')).toBeUndefined()
       expect(wrapper.emitted('updated')).toBeUndefined()
-      expect(wrapper.get<HTMLInputElement>('#siwc-edit-name').element.value).toBe('Unsaved SIWC')
-      expect(wrapper.get<HTMLTextAreaElement>('#siwc-edit-notes').element.value).toBe('Unsaved notes')
-      expect(wrapper.get<HTMLInputElement>('#siwc-edit-concurrency').element.value).toBe('24')
+      expect(wrapper.get<HTMLInputElement>('#edit-account-name').element.value).toBe('Unsaved SIWC')
+      expect(wrapper.get<HTMLTextAreaElement>('#edit-account-notes').element.value).toBe('Unsaved notes')
+      expect(wrapper.get<HTMLInputElement>('[data-testid="account-concurrency"]').element.value).toBe('24')
       expect(wrapper.get<HTMLSelectElement>('[data-testid="proxy-selector"]').element.value).toBe('10')
       expect(poolInputs(wrapper).count.element.value).toBe('4')
       expect(poolInputs(wrapper).concurrency.element.value).toBe('3')

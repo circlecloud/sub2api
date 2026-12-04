@@ -216,7 +216,8 @@ const shadowTypeOptions = computed(() => [
   { value: 'none', label: t('admin.accounts.shadowFilter.regular') },
   { value: 'all', label: t('admin.accounts.shadowFilter.allShadows') },
   { value: 'spark', label: t('admin.accounts.shadowFilter.spark') },
-  { value: 'excel', label: t('admin.accounts.shadowFilter.excel') }
+  { value: 'excel', label: t('admin.accounts.shadowFilter.excel') },
+  { value: 'siwc', label: t('admin.accounts.shadowFilter.siwc') }
 ])
 
 const statusOptions = computed(() => [

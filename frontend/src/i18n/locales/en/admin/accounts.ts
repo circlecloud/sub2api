@@ -2,12 +2,31 @@ export default {
     accounts: {
       siwc: {
         title: 'Sign in with ChatGPT',
+        createShadow: 'Create SIWC shadow account',
+        shadowAlreadyExists: 'This account already has an SIWC shadow. Refresh the list to reauthorize it.',
+        parentAuthorizationRequired: 'The current credentials could not verify the parent account email. Try refreshing the parent account credentials first.',
+        parentIdentityMismatch: 'The parent account identity does not match. Check the account.',
+        parentVerificationUnavailable: 'Parent account verification is temporarily unavailable. Try again later.',
+        parentChanged: 'The parent account changed. Refresh the account list and try again.',
         clientId: 'Issued Client ID',
         clientIdLocked: 'Uses the client ID issued to this account',
         startAuthorization: 'Start authorization',
         viewProgress: 'View authorization progress',
         collapse: 'Collapse',
-        regenerateCallback: 'This link is no longer valid. Generate a new authorization link.',
+        callbackErrors: {
+          invalidSession: 'The authorization link has expired or is no longer valid. Generate a new link and complete authorization.',
+          invalidCallback: 'The callback URL is invalid or does not match this authorization. Check and paste the full URL again.',
+          accountChanged: 'The account changed. Check its status and generate a new authorization link.',
+          exchangeRejected: 'OpenAI rejected the token exchange. Generate a new authorization link and authorize again.',
+          upstreamUnavailable: 'OpenAI authorization is temporarily unavailable. Wait and generate a new authorization link.',
+          authorizationUnverified: 'The authorization information from OpenAI is incomplete or could not be verified. Generate a new authorization link and check which account you sign in to.',
+          temporarilyUnavailable: 'The system could not process this authorization right now. Wait and generate a new authorization link.',
+          saveUnconfirmed: 'The credential save could not be confirmed. Check the account status and generate a new authorization link if you need to retry.',
+          credentialsReadbackFailed: 'The authorization credentials were saved, but the account status could not be loaded. Refresh the account status later.',
+          credentialsCacheInvalidationFailed: 'The authorization credentials were saved, but the credential cache could not be cleared. Check the account status.',
+          outcomeUnknown: 'The authorization outcome could not be confirmed. Check the account status and generate a new authorization link if you need to retry.'
+        },
+        createOutcomeUnknown: 'Account creation could not be confirmed. Check the account list before trying again.',
         authorizationComplete: 'SIWC authorization complete',
         capabilityLimits: 'Inference uses models in this account’s catalog. Image generation, Files uploads, audio/video, compact, and official quota queries are unavailable.',
         localUsage: 'Local usage',
@@ -17,11 +36,11 @@ export default {
         privacyUnavailable: 'This privacy setting is unavailable for SIWC.',
         eligibility: {
           unavailable: 'Inference eligibility is unconfirmed. Refresh the account status.',
-          registrationInvalid: 'Account registration is invalid. Authorize again.',
+          registrationInvalid: 'This account requires a valid issued registration.',
           identityUnverified: 'Account identity is unverified. Authorize again.',
           refreshRequired: 'A refreshable credential is required. Authorize again.',
           tokenTypeInvalid: 'The credential type is unsupported. Authorize again.',
-          accountMismatch: 'A standalone SIWC OAuth account is required.'
+          accountMismatch: 'The SIWC account does not match the authorization target.'
         },
         manualAuthRequired: 'This refresh token lacks trusted identity verification. Switch to manual authorization.',
         scopeInsufficient: 'Identity verified, but required permissions are missing. Please authorize again.',
@@ -1150,7 +1169,7 @@ export default {
       revertProxyFailed: 'Failed to revert proxy',
       shadowFilter: {
         allAccounts: 'All accounts', regular: 'Regular accounts', allShadows: 'All shadow accounts',
-        spark: 'Spark shadow accounts', excel: 'Excel shadow accounts'
+        spark: 'Spark shadow accounts', excel: 'Excel shadow accounts', siwc: 'SIWC shadow accounts'
       },
       bulkShadow: {
         confirm: 'Create {kind} shadows for {count} selected accounts? Ineligible accounts and existing shadows will be skipped.',

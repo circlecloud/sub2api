@@ -16,7 +16,6 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -24,16 +23,28 @@ import (
 
 type siwcHTTPFixtureRepo struct {
 	AccountRepository
-	account         *Account
-	reads           int
-	pauseCalls      int
-	pauseUntil      time.Time
-	pauseReason     string
-	onRead          func(int, *Account)
 	catalogRevision int64
+	account     *Account
+	parent      *Account
+	reads       int
+	pauseCalls  int
+	pauseUntil  time.Time
+	pauseReason string
+	onRead      func(int, *Account)
 }
 
-func (r *siwcHTTPFixtureRepo) GetByID(_ context.Context, _ int64) (*Account, error) {
+func (r *siwcHTTPFixtureRepo) GetByID(_ context.Context, id int64) (*Account, error) {
+	if r.parent != nil && id == r.parent.ID {
+		copy := *r.parent
+		copy.Credentials = maps.Clone(r.parent.Credentials)
+		return &copy, nil
+	}
+	if r.parent == nil && id == r.account.ID+siwcRuntimeFixtureParentIDBase {
+		return siwcInferenceParent(r.account.ID), nil
+	}
+	if id != r.account.ID {
+		return nil, ErrAccountNotFound
+	}
 	r.reads++
 	if r.onRead != nil {
 		r.onRead(r.reads, r.account)
@@ -70,16 +81,19 @@ func (r *siwcHTTPFixtureRepo) UpdateOpenAISiwcModelCatalogIfUnchanged(_ context.
 }
 
 func siwcHTTPAccountFixture() *Account {
-	return &Account{ID: 731, Name: "synthetic subscription", Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 3, Credentials: map[string]any{
-		"oauth_flow": "siwc", "client_id": "app_synthetic_registered", "ext_agent_host_id": "synthetic_host", "access_token": "synthetic_access", "refresh_token": "synthetic_refresh", "verified_issuer": openai.SIWCIssuer, "verified_subject": "synthetic_subject", "siwc_authorization_status": "authorized", "scope": openai.SIWCScopes, "token_type": "Bearer", "expires_at": time.Now().Add(time.Hour).Format(time.RFC3339),
+	account := siwcInferenceAccount(731)
+	account.Name, account.Concurrency = "synthetic subscription", 3
+	maps.Copy(account.Credentials, map[string]any{
+		"client_id": "app_synthetic_registered", "ext_agent_host_id": "synthetic_host", "access_token": "synthetic_access", "refresh_token": "synthetic_refresh", "verified_subject": "synthetic_subject",
 		"base_url": "https://private.invalid/backend-api/codex/responses", "model_mapping": map[string]any{"alias": "visible"}, "user_agent": "private-agent", "header_overrides": map[string]any{"Cookie": "private"},
-	}}
+	})
+	return account
 }
 
 func siwcHTTPFixture(t *testing.T, sse string) (*OpenAIGatewayService, *siwcHTTPFixtureRepo, *httpUpstreamRecorder) {
 	t.Helper()
 	account := siwcHTTPAccountFixture()
-	repo := &siwcHTTPFixtureRepo{account: account}
+	repo := &siwcHTTPFixtureRepo{account: account, parent: siwcInferenceParent(account.ID)}
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{
 		{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"models":[{"id":"different-id","slug":"visible","visibility":"list","display_name":"Visible model"}]}`))},
 		{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"req_synthetic"}}, Body: io.NopCloser(strings.NewReader(sse))},
@@ -185,6 +199,18 @@ func TestOpenAISiwcHTTPThreeProtocolsBothStreamModes(t *testing.T) {
 	}
 }
 
+func TestOpenAISiwcHTTPRejectsParentRebindingBeforeUpstream(t *testing.T) {
+	svc, repo, upstream := siwcHTTPFixture(t, siwcCompletedTextSSE())
+	RecordOpenAIAuthorizedIdentity(repo.parent.Credentials, "changed@example.invalid")
+	body := []byte(`{"model":"alias","input":"hello"}`)
+	c, recorder := siwcHTTPContext(body, "/v1/responses")
+	result, err := svc.Forward(t.Context(), c, repo.account, body)
+	require.Error(t, err)
+	require.Nil(t, result)
+	require.Empty(t, upstream.requests)
+	require.Equal(t, "OPENAI_SIWC_PARENT_IDENTITY_MISMATCH", gjson.GetBytes(recorder.Body.Bytes(), "error.code").String())
+}
+
 func TestOpenAISiwcHTTPNativeParameterFailureMakesNoUpstreamCall(t *testing.T) {
 	for _, field := range []string{"max_output_tokens", "temperature", "previous_response_id", "background"} {
 		t.Run(field, func(t *testing.T) {
@@ -228,6 +254,9 @@ func TestOpenAISiwcHTTPFailureDoesNotRetryOrChangeCredentialFlow(t *testing.T) {
 				require.Equal(t, "synthetic_access", repo.account.GetCredential("access_token"))
 				require.Equal(t, "synthetic_refresh", repo.account.GetCredential("refresh_token"))
 				require.Equal(t, "authorized", repo.account.GetCredential("siwc_authorization_status"))
+				require.Equal(t, "parent-bearer", repo.parent.GetCredential("access_token"))
+				require.Equal(t, "parent-refresh", repo.parent.GetCredential("refresh_token"))
+				require.Equal(t, StatusError, repo.parent.Status)
 				require.True(t, OpenAISiwcRequestSelected(c))
 				if status == 503 {
 					var retry *UpstreamFailoverError
@@ -442,6 +471,22 @@ func TestOpenAISiwcHTTPUsesAuthoritativeCredentialAndAccountProxy(t *testing.T) 
 	require.Len(t, upstream.requests, 2)
 	require.Equal(t, "Bearer synthetic_access", upstream.lastReq.Header.Get("Authorization"))
 	require.Equal(t, []string{repo.account.Proxy.URL(), repo.account.Proxy.URL()}, upstream.proxyURLs)
+}
+
+func TestOpenAISiwcHTTPRevalidatesAfterModelSettingsRead(t *testing.T) {
+	svc, repo, upstream := siwcHTTPFixture(t, siwcCompletedTextSSE())
+	svc.settingService.settingRepo = &siwcSettingsOnRead{
+		SettingRepository: svc.settingService.settingRepo,
+		onRead: func() {
+			repo.account.Credentials["access_token"] = "synthetic-new-token"
+		},
+	}
+	body := []byte(`{"model":"alias","input":"hello"}`)
+	c, recorder := siwcHTTPContext(body, "/v1/responses")
+	_, err := svc.Forward(t.Context(), c, repo.account, body)
+	require.Error(t, err)
+	require.Equal(t, "OPENAI_SIWC_CREDENTIAL_CHANGED", gjson.GetBytes(recorder.Body.Bytes(), "error.code").String())
+	require.Empty(t, upstream.requests)
 }
 
 func TestOpenAISiwcHTTPNativeToolHistoryTwoRoundTrip(t *testing.T) {

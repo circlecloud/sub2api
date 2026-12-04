@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
 const SettingKeyOpenAISIWCHostID = "openai_siwc_host_id"
@@ -79,19 +82,35 @@ func siwcBadRequest(reason, message string) error {
 	return infraerrors.BadRequest("OPENAI_SIWC_"+reason, message)
 }
 
+func siwcBoundClientID(account *Account) (string, error) {
+	clientID, _ := account.Credentials["client_id"].(string)
+	if !openai.ValidSIWCIssuedClientID(clientID) {
+		return "", siwcBadRequest("REGISTRATION_INVALID", "a valid issued SIWC registration is required")
+	}
+	issuer, _ := account.Credentials["verified_issuer"].(string)
+	subject, _ := account.Credentials["verified_subject"].(string)
+	if issuer != openai.SIWCIssuer || strings.TrimSpace(subject) == "" {
+		return "", siwcBadRequest("REGISTRATION_INVALID", "the SIWC registration must have a verified identity binding")
+	}
+	return clientID, nil
+}
+
 func (s *OpenAIOAuthService) siwcAccount(ctx context.Context, id int64) (*Account, error) {
 	if s.siwcAccountRepo == nil {
 		return nil, infraerrors.New(http.StatusServiceUnavailable, "OPENAI_SIWC_NOT_CONFIGURED", "SIWC account storage is unavailable")
 	}
 	if id <= 0 {
-		return nil, siwcBadRequest("ACCOUNT_REQUIRED", "create and select a SIWC account before authorization")
+		return nil, siwcBadRequest("ACCOUNT_REQUIRED", "an existing SIWC account is required for this operation")
 	}
 	account, err := s.siwcAccountRepo.GetByID(ctx, id)
-	if err != nil {
-		return nil, err
+	if errors.Is(err, ErrAccountNotFound) {
+		return nil, ErrAccountNotFound
 	}
-	if account == nil || !account.IsOpenAISiwc() || account.IsCredentialShadow() {
-		return nil, siwcBadRequest("ACCOUNT_MISMATCH", "the selected account is not a standalone SIWC account")
+	if err != nil {
+		return nil, infraerrors.New(http.StatusServiceUnavailable, "OPENAI_SIWC_ACCOUNT_READ_FAILED", "SIWC account could not be read")
+	}
+	if !account.IsSIWCShadow() {
+		return nil, siwcBadRequest("ACCOUNT_MISMATCH", "select a SIWC shadow account")
 	}
 	return account, nil
 }
@@ -233,36 +252,88 @@ func siwcAuthorizationProxyURLFromContext(ctx context.Context, accountID int64) 
 }
 
 func (s *OpenAIOAuthService) generateSIWCAuthURL(ctx context.Context, input OpenAIAuthURLInput) (*OpenAIAuthURLResult, error) {
-	account, err := s.siwcAccount(ctx, input.AccountID)
-	if err != nil {
+	if err := validateSIWCAccountTarget(input.AccountID, input.AdminID, input.CreateShadow); err != nil {
 		return nil, err
-	}
-	if input.AdminID <= 0 {
-		return nil, siwcBadRequest("ADMIN_REQUIRED", "an authenticated administrator is required")
 	}
 	if input.RedirectURI != "" && input.RedirectURI != openai.SIWCRedirectURI {
 		return nil, siwcBadRequest("REDIRECT_MISMATCH", "SIWC uses the fixed loopback callback URI")
 	}
-	if input.ClientID != "" && input.ClientID != account.GetCredential("client_id") {
-		return nil, siwcBadRequest("CLIENT_MISMATCH", "use this account's registered client_id")
+
+	var err error
+	var proxyID *int64
+	var idTokenHint, loginHint string
+	session := &openai.OAuthSession{
+		OAuthFlow:   openai.SIWCFlow,
+		RedirectURI: openai.SIWCRedirectURI,
+		Platform:    PlatformOpenAI,
+		AccountType: AccountTypeOAuth,
+		AccountID:   input.AccountID,
+		AdminID:     input.AdminID,
+		AgentName:   openai.SIWCAgentName,
 	}
-	proxyID := account.ProxyID
-	if input.ProxyID != nil {
-		proxyID = input.ProxyID
-	}
-	host := account.GetCredential("ext_agent_host_id")
-	if host == "" {
-		host, err = s.siwcHostID(ctx)
+	var parentID int64
+	var boundIdentity string
+	if input.CreateShadow != nil {
+		parentID = input.CreateShadow.ParentAccountID
+		if input.ClientID != "" {
+			return nil, siwcBadRequest("CLIENT_MISMATCH", "SIWC account creation requires dynamic client registration")
+		}
+		session.SIWCCreateShadow, err = json.Marshal(input.CreateShadow)
+		if err != nil {
+			return nil, siwcBadRequest("INVALID_CREATE_CONFIG", "SIWC account creation settings could not be encoded")
+		}
+		proxyID = cloneInt64Ptr(input.CreateShadow.ProxyID)
+	} else {
+		account, err := s.siwcAccount(ctx, input.AccountID)
 		if err != nil {
 			return nil, err
 		}
+		session.ClientID, err = siwcBoundClientID(account)
+		if err != nil {
+			return nil, err
+		}
+		if input.ClientID != "" && input.ClientID != session.ClientID {
+			return nil, siwcBadRequest("CLIENT_MISMATCH", "use this account's registered client_id")
+		}
+		if err := ValidateOpenAISiwcClientIDOwnership(ctx, s.siwcAccountRepo, account.ID, session.ClientID); err != nil {
+			return nil, err
+		}
+		proxyID = account.ProxyID
+		session.AccountProxyID = cloneInt64Ptr(account.ProxyID)
+		session.CredentialsSnapshot = shallowCopyMap(account.Credentials)
+		session.HostID = account.GetCredential("ext_agent_host_id")
+		parentID = *account.ParentAccountID
+		boundIdentity = account.GetCredential(SIWCShadowParentIdentityCredentialKey)
+		idTokenHint = account.GetCredential("id_token")
 	}
-	clientID := account.GetCredential("client_id")
-	if clientID != "" && !openai.ValidSIWCIssuedClientID(clientID) {
-		return nil, siwcBadRequest("INVALID_CLIENT", "invalid registered SIWC client_id")
+	var binding siwcParentBinding
+	if input.CreateShadow != nil && input.siwcLoginParentIdentity == "" {
+		_, binding, err = prepareSIWCParentBinding(ctx, s.siwcAccountRepo, parentID, s.EnsureSIWCShadowParentIdentity)
+	} else {
+		_, binding, err = readSIWCParentBinding(ctx, s.siwcAccountRepo, parentID)
 	}
-	if clientID != "" {
-		if err := ValidateOpenAISiwcClientIDOwnership(ctx, s.siwcAccountRepo, account.ID, clientID); err != nil {
+	if err != nil {
+		return nil, err
+	}
+	if input.siwcLoginParentIdentity != "" && input.siwcLoginParentIdentity != binding.identity {
+		return nil, errSIWCParentChanged
+	}
+	if err := validateSIWCShadowLoginEmail(input.siwcLoginEmail, binding.email); err != nil {
+		return nil, err
+	}
+	session.SIWCParentID = binding.id
+	session.SIWCParentIdentity = binding.identity
+	session.SIWCParentEmail = binding.email
+	loginHint = binding.email
+	if boundIdentity != binding.identity {
+		idTokenHint = ""
+	}
+	if input.ProxyID != nil {
+		proxyID = input.ProxyID
+	}
+	if session.HostID == "" {
+		session.HostID, err = s.siwcHostID(ctx)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -286,13 +357,20 @@ func (s *OpenAIOAuthService) generateSIWCAuthURL(ctx context.Context, input Open
 	if err != nil {
 		return nil, err
 	}
-	session := &openai.OAuthSession{OAuthFlow: openai.SIWCFlow, State: state, Nonce: nonce, CodeVerifier: verifier, ClientID: clientID, RedirectURI: openai.SIWCRedirectURI, ProxyURL: proxyURL, Platform: PlatformOpenAI, AccountType: AccountTypeOAuth, AccountID: account.ID, AdminID: input.AdminID, HostID: host, AgentName: openai.SIWCAgentName, CreatedAt: time.Now(), CredentialsSnapshot: shallowCopyMap(account.Credentials), AccountProxyID: cloneInt64Ptr(account.ProxyID)}
-	authURL, err := openai.BuildSIWCAuthorizationURL(session, account.GetCredential("id_token"), account.GetCredential("email"))
+	session.State = state
+	session.Nonce = nonce
+	session.CodeVerifier = verifier
+	session.ProxyURL = proxyURL
+	session.CreatedAt = time.Now()
+	authURL, err := openai.BuildSIWCAuthorizationURL(session, idTokenHint, loginHint)
 	if err != nil {
 		return nil, err
 	}
 	s.sessionStore.Set(sessionID, session)
-	return &OpenAIAuthURLResult{AuthURL: authURL, SessionID: sessionID, ClientID: clientID, RedirectURI: session.RedirectURI, OAuthFlow: openai.SIWCFlow, AccountID: account.ID, AgentName: session.AgentName, ProxyURL: session.ProxyURL}, nil
+	return &OpenAIAuthURLResult{
+		AuthURL: authURL, SessionID: sessionID, ClientID: session.ClientID, RedirectURI: session.RedirectURI,
+		OAuthFlow: openai.SIWCFlow, AccountID: input.AccountID, AgentName: session.AgentName, ProxyURL: session.ProxyURL,
+	}, nil
 }
 
 func sameSIWCCredentials(a, b map[string]any) bool {
@@ -303,6 +381,38 @@ func sameSIWCCredentials(a, b map[string]any) bool {
 	bb, err := json.Marshal(b)
 	return err == nil && string(aa) == string(bb)
 }
+
+// siwcCredentialPersistenceError carries safe diagnostics for manual authorization
+// while callers in the refresh cycle retain the original containment signal.
+type siwcCredentialPersistenceError struct {
+	details *infraerrors.ApplicationError
+}
+
+func (e *siwcCredentialPersistenceError) Error() string { return e.details.Message }
+
+func siwcCredentialStorageError(status int, reason, message string, cause error) error {
+	details := infraerrors.New(status, "OPENAI_SIWC_"+reason, message)
+	var pgErr *pq.Error
+	if errors.As(cause, &pgErr) && pgErr != nil && pgErr.Code.Name() != "" {
+		details = details.WithMetadata(map[string]string{"sqlstate": string(pgErr.Code)})
+	}
+	return &providerCycleContainmentRefreshError{err: &siwcCredentialPersistenceError{details: details}}
+}
+
+func siwcAuthorizationSaveError(err error) error {
+	var persistence *siwcCredentialPersistenceError
+	var details *infraerrors.ApplicationError
+	if errors.As(err, &persistence) {
+		details = persistence.details
+	} else {
+		// Only the fixed storage configuration and cache errors reach this branch.
+		details = infraerrors.FromError(err)
+	}
+	metadata := map[string]string{"stage": "credentials"}
+	maps.Copy(metadata, details.Metadata)
+	return details.WithMetadata(metadata)
+}
+
 func (s *OpenAIOAuthService) saveSIWCCredentials(ctx context.Context, account *Account, credentials map[string]any) (*Account, error) {
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
@@ -332,22 +442,40 @@ func persistSIWCCredentials(ctx context.Context, accounts AccountRepository, att
 	}
 	credentials["_token_version"] = version
 	expected := attempted
-	replacement := FinalizeOpenAISiwcCreationDraft(attempted, credentials)
+	replacement := shallowCopyMap(credentials)
 	for attempt := 0; attempt < 3; attempt++ {
 		applied, err := repo.UpdateOpenAISIWCCredentialsIfUnchanged(ctx, attempted.ID, expected.Credentials, expected.ProxyID, replacement)
 		if err != nil {
-			return nil, &providerCycleContainmentRefreshError{err: err}
+			if errors.Is(err, ErrAccountNotFound) && siwcRevocationAccountID(ctx) == attempted.ID {
+				return nil, nil
+			}
+			if errors.Is(err, errSIWCParentChanged) || infraerrors.Reason(err) == "OPENAI_SIWC_PARENT_CHANGED" {
+				return nil, errSIWCParentChanged
+			}
+			if infraerrors.Reason(err) == "OPENAI_SIWC_CLIENT_ID_IN_USE" {
+				return nil, &providerCycleContainmentRefreshError{err: siwcBadRequest("CLIENT_ID_IN_USE", "this client ID belongs to another account")}
+			}
+			return nil, siwcCredentialStorageError(http.StatusServiceUnavailable, "CREDENTIAL_SAVE_FAILED", "SIWC credential save could not be confirmed", err)
 		}
 		current, err := accounts.GetByID(ctx, attempted.ID)
-		if err != nil || current == nil || !current.IsOpenAISiwc() {
-			return nil, &providerCycleContainmentRefreshError{err: errors.New("durable SIWC account is unavailable after credential persistence")}
+		if errors.Is(err, ErrAccountNotFound) && siwcRevocationAccountID(ctx) == attempted.ID {
+			return nil, nil
 		}
 		if applied {
+			if err != nil || current == nil || !current.IsSIWCShadow() {
+				return nil, siwcCredentialStorageError(http.StatusServiceUnavailable, "CREDENTIAL_READBACK_FAILED", "SIWC credentials were saved but the account could not be read back", err)
+			}
 			return current, nil
+		}
+		if err != nil && !errors.Is(err, ErrAccountNotFound) {
+			return nil, siwcCredentialStorageError(http.StatusServiceUnavailable, "ACCOUNT_READ_FAILED", "SIWC account could not be read after the credential write was rejected", err)
+		}
+		if current == nil || !current.IsSIWCShadow() {
+			return nil, siwcCredentialStorageError(http.StatusBadRequest, "ACCOUNT_CHANGED", "the selected SIWC account changed during credential save", nil)
 		}
 		sameProxy := (current.ProxyID == nil && attempted.ProxyID == nil) || (current.ProxyID != nil && attempted.ProxyID != nil && *current.ProxyID == *attempted.ProxyID)
 		if !sameProxy || !sameSIWCProtectedCredentials(current.Credentials, attempted.Credentials) {
-			return nil, &providerCycleContainmentRefreshError{err: errors.New("SIWC credentials changed during authorization or rotation")}
+			return nil, siwcCredentialStorageError(http.StatusBadRequest, "ACCOUNT_CHANGED", "SIWC credentials or proxy changed during credential save", nil)
 		}
 		expected = current
 		for key := range replacement {
@@ -361,7 +489,7 @@ func persistSIWCCredentials(ctx context.Context, accounts AccountRepository, att
 			}
 		}
 	}
-	return nil, &providerCycleContainmentRefreshError{err: errors.New("SIWC configuration changed repeatedly during credential persistence")}
+	return nil, siwcCredentialStorageError(http.StatusBadRequest, "ACCOUNT_CHANGED", "SIWC configuration changed repeatedly during credential save", nil)
 }
 func sameSIWCProtectedCredentials(a, b map[string]any) bool {
 	first, second := map[string]any{}, map[string]any{}
@@ -379,21 +507,32 @@ func sameSIWCProtectedCredentials(a, b map[string]any) bool {
 }
 
 func (s *OpenAIOAuthService) CompleteSIWCAuthorization(ctx context.Context, input *OpenAIExchangeCodeInput) (*Account, error) {
+	const invalidSession = "authorization session is unavailable or expired"
 	if input == nil {
-		return nil, siwcBadRequest("INVALID_SESSION", openai.ErrSIWCInvalidSession.Error())
+		return nil, siwcBadRequest("INVALID_SESSION", invalidSession)
 	}
 	session, callback, err := s.sessionStore.ConsumeSIWC(input.SessionID, input.AccountID, input.AdminID, input.CallbackURL, input.CandidateClientIDs)
 	if errors.Is(err, openai.ErrSIWCInvalidSession) {
-		return nil, siwcBadRequest("INVALID_SESSION", err.Error())
+		return nil, siwcBadRequest("INVALID_SESSION", invalidSession)
 	}
 	if err != nil {
-		return nil, siwcBadRequest("INVALID_CALLBACK", err.Error())
+		message := err.Error()
+		// The parser's other messages are fixed. OAuth error codes originate in the callback.
+		if code, ok := strings.CutPrefix(message, "SIWC authorization failed: "); ok && !siwcPublicOAuthCode(code) {
+			message = "SIWC authorization did not return a code"
+		}
+		return nil, siwcBadRequest("INVALID_CALLBACK", message)
+	}
+	if len(session.SIWCCreateShadow) > 0 {
+		return s.completeSIWCCreation(ctx, session, callback, input.LoginCredentials)
 	}
 	if s.siwcRefreshAPI == nil {
 		return nil, siwcBadRequest("NOT_CONFIGURED", "SIWC refresh coordination is unavailable")
 	}
 	var result *Account
+	lockAcquired := false
 	err = s.siwcRefreshAPI.withSIWCLock(ctx, input.AccountID, func(lockCtx context.Context) error {
+		lockAcquired = true
 		account, err := s.siwcAccount(lockCtx, input.AccountID)
 		if err != nil {
 			return err
@@ -403,54 +542,74 @@ func (s *OpenAIOAuthService) CompleteSIWCAuthorization(ctx context.Context, inpu
 			(account.ProxyID != nil && *account.ProxyID != *session.AccountProxyID) {
 			return siwcBadRequest("ACCOUNT_CHANGED", "account credentials or proxy changed; start a new authorization attempt")
 		}
-		if err := ValidateOpenAISiwcClientIDOwnership(lockCtx, s.siwcAccountRepo, account.ID, callback.ClientID); err != nil {
-			return err
-		}
-		// Persist the issued registration before exchanging the one-time code.
-		if account.GetCredential("client_id") == "" {
-			registration := shallowCopyMap(account.Credentials)
-			registration["client_id"] = callback.ClientID
-			registration["ext_agent_host_id"] = session.HostID
-			account, err = s.saveSIWCCredentials(lockCtx, account, registration)
-			if err != nil {
-				return err
-			}
-		}
-		token, err := s.siwcClient.Exchange(lockCtx, callback.Code, session.CodeVerifier, session.RedirectURI, callback.ClientID, session.ProxyURL)
-		if err != nil {
-			return err
-		}
-		identity, err := s.siwcClient.VerifyIDToken(lockCtx, token.IDToken, callback.ClientID, session.Nonce, session.ProxyURL)
-		if err != nil {
-			return siwcBadRequest("INVALID_IDENTITY", err.Error())
-		}
-		credentials, err := s.siwcTokenCredentials(account, token, identity, session.HostID, false)
-		if err != nil {
-			return err
-		}
-		for key, value := range input.LoginCredentials {
-			if !siwcLoginCredentialAllowed(key) {
-				return siwcBadRequest("INVALID_LOGIN_CREDENTIAL", "unsupported stored login credential")
-			}
-			if key == "email" {
-				email, ok := value.(string)
-				if !ok || !strings.EqualFold(strings.TrimSpace(email), identity.Email) {
-					return siwcBadRequest("IDENTITY_MISMATCH", "login email does not match the verified SIWC identity")
-				}
-				continue
-			}
-			credentials[key] = value
-		}
-		if len(input.LoginCredentials) > 0 {
-			credentials["authorized_email"] = identity.Email
-		}
-		result, err = s.saveSIWCCredentials(lockCtx, account, credentials)
+		result, err = s.completeBoundSIWCAuthorization(lockCtx, account, session, callback, input.LoginCredentials)
 		return err
 	})
-	if err == nil {
+	if err != nil {
+		if !lockAcquired {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, infraerrors.New(http.StatusServiceUnavailable, "OPENAI_SIWC_AUTHORIZATION_LOCK_TIMEOUT", "timed out waiting for SIWC account coordination")
+			}
+			if infraerrors.Reason(err) == "" {
+				return nil, infraerrors.New(http.StatusServiceUnavailable, "OPENAI_SIWC_REFRESH_LOCK_UNAVAILABLE", "SIWC account coordination is unavailable")
+			}
+		}
 		s.siwcRefreshAPI.refreshSIWCModelCatalog(withSIWCAuthorizationProxy(ctx, result.ID, session.ProxyURL), result)
+		return nil, err
 	}
-	return result, normalizeSIWCOAuthError(err)
+	return result, nil
+}
+
+func (s *OpenAIOAuthService) completeBoundSIWCAuthorization(ctx context.Context, account *Account, session *openai.OAuthSession, callback *openai.SIWCCallback, loginCredentials map[string]any) (*Account, error) {
+	clientID, err := siwcBoundClientID(account)
+	if err != nil {
+		return nil, err
+	}
+	if session.ClientID != clientID || callback.ClientID != clientID {
+		return nil, siwcBadRequest("CLIENT_MISMATCH", "use this account's registered client_id")
+	}
+	if err := s.validateSIWCAuthorizationClientOwnership(ctx, account.ID, clientID); err != nil {
+		return nil, err
+	}
+	binding, err := s.validateSIWCSessionParent(ctx, session, *account.ParentAccountID)
+	if err != nil {
+		return nil, err
+	}
+	credentials, err := s.exchangeSIWCAuthorization(ctx, account, binding, session, callback, loginCredentials)
+	if err != nil {
+		return nil, err
+	}
+	result, err := s.saveExplicitSIWCAuthorization(ctx, account, binding, credentials)
+	if err != nil {
+		return nil, siwcAuthorizationSaveError(err)
+	}
+	return result, nil
+}
+
+func siwcAuthorizationExchangeError(err error) error {
+	var upstream *openai.SIWCOAuthError
+	if !errors.As(err, &upstream) || upstream == nil {
+		return infraerrors.New(http.StatusBadGateway, "OPENAI_SIWC_EXCHANGE_UNAVAILABLE", "SIWC authorization code exchange could not be completed")
+	}
+	status := http.StatusBadGateway
+	if upstream.Status >= 400 && upstream.Status < 500 {
+		status = http.StatusBadRequest
+	}
+	metadata := map[string]string{"upstream_status": strconv.Itoa(upstream.Status)}
+	if siwcPublicOAuthCode(upstream.Code) {
+		metadata["upstream_error"] = upstream.Code
+	}
+	return infraerrors.New(status, "OPENAI_SIWC_OAUTH_ERROR", "SIWC upstream returned an error during authorization code exchange").WithMetadata(metadata)
+}
+
+func siwcPublicOAuthCode(code string) bool {
+	switch code {
+	case "access_denied", "invalid_client", "invalid_grant", "invalid_request", "invalid_scope",
+		"server_error", "temporarily_unavailable", "unauthorized_client", "unsupported_grant_type", "unsupported_response_type":
+		return true
+	default:
+		return false
+	}
 }
 
 func siwcLoginCredentialAllowed(key string) bool {
@@ -472,7 +631,12 @@ func (s *OpenAIOAuthService) siwcTokenCredentials(account *Account, token *opena
 		}
 		credentials["verified_issuer"] = identity.Issuer
 		credentials["verified_subject"] = identity.Subject
-		credentials["email"] = identity.Email
+		if email := normalizeOpenAILoginEmail(identity.Email); email != "" {
+			if boundEmail := account.GetCredential("authorized_email"); refresh && boundEmail != "" && (!identity.EmailVerified || email != boundEmail) {
+				return nil, siwcBadRequest("IDENTITY_MISMATCH", "refreshed SIWC identity does not match the verified email")
+			}
+			credentials["email"] = email
+		}
 	} else if account.GetCredential("verified_issuer") != openai.SIWCIssuer || account.GetCredential("verified_subject") == "" {
 		return nil, siwcBadRequest("MANUAL_AUTH_REQUIRED", "a verifiable ID token is required; complete manual SIWC authorization")
 	}
@@ -512,30 +676,34 @@ func (s *OpenAIOAuthService) siwcTokenCredentials(account *Account, token *opena
 }
 
 type OpenAISIWCRefreshInput struct {
-	AccountID                       int64
-	RefreshToken, ClientID, IDToken string
-	ProxyID                         *int64
+	AccountID, AdminID     int64
+	RefreshToken, ClientID string
+	ProxyID                *int64
+	CreateShadow           *SIWCCreateShadowInput
 }
 
 func (s *OpenAIOAuthService) ImportSIWCRefreshToken(ctx context.Context, input OpenAISIWCRefreshInput) (*Account, error) {
+	if err := validateSIWCAccountTarget(input.AccountID, input.AdminID, input.CreateShadow); err != nil {
+		return nil, err
+	}
+	if input.CreateShadow != nil {
+		return s.createSIWCFromRefreshToken(ctx, input)
+	}
 	if s.siwcRefreshAPI == nil {
 		return nil, siwcBadRequest("NOT_CONFIGURED", "SIWC refresh coordination is unavailable")
 	}
 	var result *Account
-	var proxyURL string
 	err := s.siwcRefreshAPI.withSIWCLock(ctx, input.AccountID, func(lockCtx context.Context) error {
 		account, err := s.siwcAccount(lockCtx, input.AccountID)
 		if err != nil {
 			return err
 		}
-		clientID := account.GetCredential("client_id")
-		if clientID == "" {
-			clientID = input.ClientID
-		} else if input.ClientID != "" && input.ClientID != clientID {
-			return siwcBadRequest("CLIENT_MISMATCH", "refresh token must belong to this account's registration")
+		clientID, err := siwcBoundClientID(account)
+		if err != nil {
+			return err
 		}
-		if !openai.ValidSIWCIssuedClientID(clientID) {
-			return siwcBadRequest("CLIENT_REQUIRED", "the issued SIWC client_id is required")
+		if input.ClientID != "" && input.ClientID != clientID {
+			return siwcBadRequest("CLIENT_MISMATCH", "refresh token must belong to this account's registration")
 		}
 		if strings.TrimSpace(input.RefreshToken) == "" {
 			return siwcBadRequest("REFRESH_TOKEN_REQUIRED", "refresh_token is required")
@@ -554,38 +722,19 @@ func (s *OpenAIOAuthService) ImportSIWCRefreshToken(ctx context.Context, input O
 		if input.ProxyID != nil {
 			proxyID = input.ProxyID
 		}
-		proxyURL, err = s.resolveSIWCAuthorizationProxyURL(lockCtx, proxyID)
+		proxyURL, err := s.resolveSIWCAuthorizationProxyURL(lockCtx, proxyID)
 		if err != nil {
 			return err
 		}
-		token, err := s.siwcClient.Refresh(lockCtx, input.RefreshToken, clientID, proxyURL)
+		_, binding, err := readSIWCParentBinding(lockCtx, s.siwcAccountRepo, *account.ParentAccountID)
 		if err != nil {
 			return err
 		}
-		rawIDToken := token.IDToken
-		var identity *openai.SIWCIdentity
-		if rawIDToken != "" {
-			identity, err = s.siwcClient.VerifyIDToken(lockCtx, rawIDToken, clientID, "", proxyURL)
-			if err != nil {
-				return siwcBadRequest("INVALID_IDENTITY", err.Error())
-			}
-		}
-		if identity == nil && (input.RefreshToken != account.GetCredential("refresh_token") || account.GetCredential("verified_issuer") != openai.SIWCIssuer || account.GetCredential("verified_subject") == "") {
-			return siwcBadRequest("MANUAL_AUTH_REQUIRED", "the refresh response has no verifiable identity; complete manual SIWC authorization")
-		}
-		if token.IDToken == "" {
-			token.IDToken = rawIDToken
-		}
-		if token.RefreshToken == "" {
-			token.RefreshToken = input.RefreshToken
-		}
-		sameRefresh := input.RefreshToken == account.GetCredential("refresh_token") && account.GetCredential("verified_subject") != ""
-		credentials, err := s.siwcTokenCredentials(account, token, identity, host, sameRefresh)
+		credentials, err := s.fetchSIWCImportedCredentials(lockCtx, account, binding, input.RefreshToken, clientID, host, proxyURL)
 		if err != nil {
 			return err
 		}
-		credentials["client_id"] = clientID
-		result, err = s.saveSIWCCredentials(lockCtx, account, credentials)
+		result, err = s.saveExplicitSIWCAuthorization(lockCtx, account, binding, credentials)
 		return err
 	})
 	if err == nil {
@@ -596,15 +745,19 @@ func (s *OpenAIOAuthService) ImportSIWCRefreshToken(ctx context.Context, input O
 
 // refreshSIWCCredentials is called only from the unified, locked refresh API.
 func (s *OpenAIOAuthService) refreshSIWCCredentials(ctx context.Context, account *Account) (map[string]any, error) {
-	clientID := account.GetCredential("client_id")
-	if !openai.ValidSIWCIssuedClientID(clientID) {
-		return nil, siwcBadRequest("CLIENT_REQUIRED", "SIWC account has no issued registration")
+	if !account.IsSIWCShadow() {
+		return nil, siwcBadRequest("ACCOUNT_MISMATCH", "select a SIWC shadow account")
+	}
+	_, parent, err := readSIWCParentBinding(ctx, s.siwcAccountRepo, *account.ParentAccountID)
+	if err != nil || parent.identity != account.GetCredential(SIWCShadowParentIdentityCredentialKey) {
+		return nil, errSIWCParentChanged
+	}
+	clientID, err := siwcBoundClientID(account)
+	if err != nil {
+		return nil, err
 	}
 	if err := ValidateOpenAISiwcClientIDOwnership(ctx, s.siwcAccountRepo, account.ID, clientID); err != nil {
 		return nil, err
-	}
-	if account.GetCredential("verified_subject") == "" || account.GetCredential("verified_issuer") != openai.SIWCIssuer {
-		return nil, siwcBadRequest("MANUAL_AUTH_REQUIRED", "complete manual SIWC authorization before refreshing")
 	}
 	ctx, releaseProxy, err := beginSIWCProxyRequest(ctx, s.proxyResolver, s.proxyRepo, account)
 	if err != nil {
@@ -651,9 +804,35 @@ func siwcCredentialsAfterRevocation(account *Account, status string) map[string]
 	return credentials
 }
 
+type siwcRevocationAccountKey struct{}
+
+func siwcRevocationAccountID(ctx context.Context) int64 {
+	id, _ := ctx.Value(siwcRevocationAccountKey{}).(int64)
+	return id
+}
+
+// ValidateSIWCShadowRevocationPermit allows only token removal after explicit revocation.
+func ValidateSIWCShadowRevocationPermit(ctx context.Context, childID int64, expected, replacement map[string]any) bool {
+	if childID <= 0 || siwcRevocationAccountID(ctx) != childID {
+		return false
+	}
+	current := &Account{Credentials: expected}
+	revoked := &Account{Credentials: replacement}
+	version := revoked.GetCredentialAsInt64("_token_version")
+	if version <= current.GetCredentialAsInt64("_token_version") {
+		return false
+	}
+	allowed := siwcCredentialsAfterRevocation(current, "revoked")
+	allowed["_token_version"] = version
+	return sameSIWCCredentials(allowed, replacement)
+}
+
 func (s *OpenAIOAuthService) RefreshSIWCAccount(ctx context.Context, accountID int64) (*Account, error) {
 	account, err := s.siwcAccount(ctx, accountID)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := siwcBoundClientID(account); err != nil {
 		return nil, err
 	}
 	if s.siwcRefreshAPI == nil {
@@ -687,16 +866,21 @@ func (s *OpenAIOAuthService) RevokeSIWCAccount(ctx context.Context, accountID in
 		if err != nil {
 			return err
 		}
+		clientID, err := siwcBoundClientID(account)
+		if err != nil {
+			return err
+		}
 		if account.GetCredential("refresh_token") != "" {
 			proxyURL, err := s.ResolveProxyIDURL(lockCtx, account.ProxyID, openai.SIWCTokenURL)
 			if err != nil {
 				return err
 			}
-			if err := s.siwcClient.Revoke(lockCtx, account.GetCredential("refresh_token"), account.GetCredential("client_id"), proxyURL); err != nil {
+			if err := s.siwcClient.Revoke(lockCtx, account.GetCredential("refresh_token"), clientID, proxyURL); err != nil {
 				return err
 			}
 		}
-		result, err = s.saveSIWCCredentials(lockCtx, account, siwcCredentialsAfterRevocation(account, "revoked"))
+		revokeCtx := context.WithValue(lockCtx, siwcRevocationAccountKey{}, account.ID)
+		result, err = s.saveSIWCCredentials(revokeCtx, account, siwcCredentialsAfterRevocation(account, "revoked"))
 		return err
 	})
 	if err == nil {

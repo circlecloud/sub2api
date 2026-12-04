@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -22,21 +23,48 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const siwcHandlerParentID int64 = 1000
+
 type siwcHandlerRepo struct {
-	service.AccountRepository
+	service.AdminAccountRepository
 	mu      sync.Mutex
 	account *service.Account
+	parent  *service.Account
+	created *service.Account
+}
+
+func (r *siwcHandlerRepo) CreateShadowWithAccountGroups(ctx context.Context, parentID int64, account *service.Account, _ []service.AccountGroup) error {
+	parent, err := r.GetByID(ctx, parentID)
+	if err != nil {
+		return err
+	}
+	identity, err := service.SIWCShadowParentIdentity(parent)
+	if err != nil {
+		return err
+	}
+	if err := service.ValidateSIWCShadowCreatePermit(ctx, account, identity); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	account.ID = 11
+	r.created = account
+	return nil
 }
 
 func (r *siwcHandlerRepo) GetByID(_ context.Context, id int64) (*service.Account, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if id != r.account.ID {
+	account := r.account
+	if id == r.parent.ID {
+		account = r.parent
+	}
+	if id != account.ID {
 		return nil, service.ErrAccountNotFound
 	}
-	copy := *r.account
+	copy := *account
 	copy.Credentials = map[string]any{}
-	for k, v := range r.account.Credentials {
+	for k, v := range account.Credentials {
 		copy.Credentials[k] = v
 	}
 	return &copy, nil
@@ -98,13 +126,19 @@ func (c *siwcHandlerCache) ReleaseOwnedRefreshLock(context.Context, string, stri
 func (*siwcHandlerCache) DeleteAccessToken(context.Context, string) error { return nil }
 
 type siwcHandlerClient struct {
-	refreshes                                int
+	refreshes, exchanges                     int
 	exchangeProxy, refreshProxy, verifyProxy string
+	verifiedIDToken                          string
 	refreshIDToken                           bool
+	exchangeErr, verifyErr                   error
 }
 
 func (c *siwcHandlerClient) Exchange(_ context.Context, _, _, _, _, proxyURL string) (*openai.TokenResponse, error) {
 	c.exchangeProxy = proxyURL
+	c.exchanges++
+	if c.exchangeErr != nil {
+		return nil, c.exchangeErr
+	}
 	return &openai.TokenResponse{AccessToken: "synthetic-private-access", RefreshToken: "synthetic-private-refresh", IDToken: "synthetic-private-id", Scope: openai.SIWCScopes, TokenType: "Bearer", ExpiresIn: 3600}, nil
 }
 func (c *siwcHandlerClient) Refresh(_ context.Context, _, _, proxyURL string) (*openai.TokenResponse, error) {
@@ -116,15 +150,33 @@ func (c *siwcHandlerClient) Refresh(_ context.Context, _, _, proxyURL string) (*
 	}
 	return token, nil
 }
-func (c *siwcHandlerClient) VerifyIDToken(_ context.Context, _, _, _, proxyURL string) (*openai.SIWCIdentity, error) {
+func (c *siwcHandlerClient) VerifyIDToken(_ context.Context, idToken, _, _, proxyURL string) (*openai.SIWCIdentity, error) {
+	c.verifiedIDToken = idToken
 	c.verifyProxy = proxyURL
-	return &openai.SIWCIdentity{RegisteredClaims: jwt.RegisteredClaims{Issuer: openai.SIWCIssuer, Subject: "synthetic-subject"}, Email: "synthetic@example.invalid"}, nil
+	if c.verifyErr != nil {
+		return nil, c.verifyErr
+	}
+	return &openai.SIWCIdentity{RegisteredClaims: jwt.RegisteredClaims{Issuer: openai.SIWCIssuer, Subject: "synthetic-subject"}, Email: "synthetic@example.invalid", EmailVerified: true}, nil
 }
 func (*siwcHandlerClient) Revoke(context.Context, string, string, string) error { return nil }
 func siwcHandlerFixture(t *testing.T, proxies ...service.ProxyRepository) (*gin.Engine, *service.OpenAIOAuthService, *siwcHandlerRepo, *siwcHandlerClient) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
-	repo := &siwcHandlerRepo{account: &service.Account{ID: 10, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive, Credentials: map[string]any{"oauth_flow": "siwc"}}}
+	account := &service.Account{ID: 10, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive, Credentials: map[string]any{
+		"oauth_flow": openai.SIWCFlow, "client_id": "app_synthetic_registered",
+		"ext_agent_host_id": "urn:uuid:00000000-0000-4000-8000-000000000001", "siwc_authorization_status": "revoked",
+		"verified_issuer": openai.SIWCIssuer, "verified_subject": "synthetic-subject",
+	}}
+	parent := &service.Account{ID: siwcHandlerParentID, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "synthetic-parent-access", "chatgpt_account_id": "synthetic-workspace"}}
+	service.RecordOpenAIAuthorizedIdentity(parent.Credentials, "synthetic@example.invalid")
+	identity, err := service.SIWCShadowParentIdentity(parent)
+	require.NoError(t, err)
+	account.ParentAccountID = &parent.ID
+	account.UpstreamProtocol = service.UpstreamProtocolSIWC
+	account.QuotaDimension = service.QuotaDimensionGlobal
+	account.Credentials[service.SIWCShadowParentIdentityCredentialKey] = identity
+	repo := &siwcHandlerRepo{account: account, parent: parent}
 	cache := &siwcHandlerCache{}
 	var proxyRepo service.ProxyRepository
 	if len(proxies) > 0 {
@@ -156,6 +208,257 @@ func siwcHandlerPost(t *testing.T, router *gin.Engine, path string, value any) *
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, req)
 	return response
+}
+
+func configureSIWCHTTPAccountCreation(oauth *service.OpenAIOAuthService, repo *siwcHandlerRepo) {
+	oauth.SetSIWCAccountCreator(service.NewAdminService(
+		nil, nil, nil, repo, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil, nil, nil, nil,
+	))
+}
+
+func TestSIWCHTTPCreateAfterAuthorization(t *testing.T) {
+	for _, method := range []string{"manual", "refresh token", "automatic", "automatic stream", "parent login", "parent login stream"} {
+		t.Run(method, func(t *testing.T) {
+			router, oauth, repo, client := siwcHandlerFixture(t)
+			configureSIWCHTTPAccountCreation(oauth, repo)
+			request := map[string]any{
+				"oauth_flow":    " SIWC ",
+				"admin_id":      999,
+				"create_shadow": map[string]any{"parent_account_id": siwcHandlerParentID, "name": "Synthetic authorized account", "concurrency": 3},
+			}
+			var completed *httptest.ResponseRecorder
+			fromParent := method == "parent login" || method == "parent login stream"
+			if fromParent {
+				repo.parent.Type = service.AccountTypeWeb
+				repo.parent.Credentials["email"] = "synthetic@example.invalid"
+				repo.parent.Credentials["password"] = "synthetic-private-password"
+				repo.parent.Credentials["totp_secret"] = "JBSWY3DPEHPK3PXP"
+			}
+			parentBefore := *repo.parent
+			parentBefore.Credentials = make(map[string]any, len(repo.parent.Credentials))
+			for key, value := range repo.parent.Credentials {
+				parentBefore.Credentials[key] = value
+			}
+			switch method {
+			case "manual":
+				generated := siwcHandlerPost(t, router, "/generate", request)
+				require.Equal(t, http.StatusOK, generated.Code, generated.Body.String())
+				require.Nil(t, repo.created)
+				var body struct {
+					Data service.OpenAIAuthURLResult `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(generated.Body.Bytes(), &body))
+				require.Zero(t, body.Data.AccountID)
+				callback := siwcHandlerCreationCallback(t, body.Data.AuthURL)
+				exchange := map[string]any{"oauth_flow": "siwc", "session_id": body.Data.SessionID, "callback_url": callback + "&error=access_denied"}
+				requireSIWCHTTPFailure(t, siwcHandlerPost(t, router, "/exchange", exchange), http.StatusBadRequest, "INVALID_CALLBACK", nil)
+				require.Nil(t, repo.created)
+				exchange["callback_url"] = callback
+				completed = siwcHandlerPost(t, router, "/exchange", exchange)
+			case "refresh token":
+				client.refreshIDToken = true
+				request["rt"] = "synthetic-private-refresh"
+				request["client_id"] = "app_synthetic_new"
+				completed = siwcHandlerPost(t, router, "/refresh-token", request)
+				require.Equal(t, 1, client.refreshes)
+			case "automatic", "automatic stream", "parent login", "parent login stream":
+				loginClient := siwcHandlerBrowserLogin(func(_ context.Context, input service.OpenAILoginToOAuthAuthorizeInput) (*service.OpenAILoginToOAuthAuthorizeResult, error) {
+					require.Nil(t, repo.created)
+					require.Equal(t, "siwc", input.OAuthFlow)
+					require.Equal(t, "synthetic@example.invalid", input.Email)
+					require.Equal(t, "synthetic-private-password", input.Password.Password)
+					require.Equal(t, "JBSWY3DPEHPK3PXP", input.TOTPSecret)
+					return &service.OpenAILoginToOAuthAuthorizeResult{RedirectURL: siwcHandlerCreationCallback(t, input.AuthURL)}, nil
+				})
+				loginService := service.NewOpenAILoginToOAuthService(repo, nil, nil, nil, oauth, loginClient, nil, nil, nil)
+				login := NewOpenAILoginHandler(nil, loginService, nil)
+				router.POST("/create-oauth", login.CreateOAuth)
+				router.POST("/create-oauth/stream", login.CreateOAuthStream)
+				request["login_method"] = service.OpenAILoginMethodPasswordTOTP
+				if !fromParent {
+					request["email"] = "synthetic@example.invalid"
+					request["password"] = map[string]any{"password": "synthetic-private-password"}
+					request["totp_secret"] = "JBSWY3DPEHPK3PXP"
+				}
+				path := "/create-oauth"
+				stream := method == "automatic stream" || method == "parent login stream"
+				if stream {
+					path += "/stream"
+				}
+				completed = siwcHandlerPost(t, router, path, request)
+				if stream {
+					require.Contains(t, completed.Body.String(), "event: result\n")
+					require.Contains(t, completed.Body.String(), "event: done\ndata: {\"ok\":true}")
+				}
+			}
+			require.Equal(t, http.StatusOK, completed.Code, completed.Body.String())
+			require.Contains(t, completed.Body.String(), `"id":11`)
+			require.Contains(t, completed.Body.String(), `"siwc_authorization_status":"authorized"`)
+			for _, secret := range []string{"synthetic-private-", "synthetic-rotated-", "JBSWY3DPEHPK3PXP"} {
+				require.NotContains(t, completed.Body.String(), secret)
+			}
+			require.NotNil(t, repo.created)
+			require.Equal(t, "Synthetic authorized account", repo.created.Name)
+			require.Equal(t, 3, repo.created.Concurrency)
+			if method == "automatic" || method == "automatic stream" {
+				require.Equal(t, "synthetic-private-password", repo.created.GetCredential("password"))
+				require.Equal(t, "JBSWY3DPEHPK3PXP", repo.created.GetCredential("totp_secret"))
+			}
+			if fromParent {
+				require.Equal(t, "synthetic@example.invalid", repo.created.GetCredential("authorized_email"))
+				require.NotContains(t, repo.created.Credentials, "password")
+				require.NotContains(t, repo.created.Credentials, "totp_secret")
+			}
+			require.Equal(t, &parentBefore, repo.parent)
+			require.Empty(t, repo.account.GetCredential("access_token"))
+		})
+	}
+}
+
+func TestSIWCHTTPRefreshTokenCreationRequiresAuthenticatedAdminAndUpstreamIdentity(t *testing.T) {
+	router, oauth, repo, client := siwcHandlerFixture(t)
+	configureSIWCHTTPAccountCreation(oauth, repo)
+	body := map[string]any{
+		"oauth_flow": "siwc", "admin_id": 20, "refresh_token": "synthetic-secret-refresh", "id_token": "synthetic-secret-submitted-id-token",
+		"client_id": "app_synthetic_new", "create_shadow": map[string]any{"parent_account_id": siwcHandlerParentID, "name": "Synthetic account"},
+	}
+	withoutSubject := gin.New()
+	withoutSubject.POST("/refresh-token", NewOpenAIOAuthHandler(oauth, nil, nil).RefreshToken)
+	requireSIWCHTTPFailure(t, siwcHandlerPost(t, withoutSubject, "/refresh-token", body), http.StatusBadRequest, "ADMIN_REQUIRED", nil)
+	require.Zero(t, client.refreshes)
+
+	requireSIWCHTTPFailure(t, siwcHandlerPost(t, router, "/refresh-token", body), http.StatusBadRequest, "MANUAL_AUTH_REQUIRED", nil)
+	require.Equal(t, 1, client.refreshes)
+	require.Empty(t, client.verifiedIDToken)
+	require.Nil(t, repo.created)
+
+	client.refreshIDToken = true
+	result := siwcHandlerPost(t, router, "/refresh-token", body)
+	require.Equal(t, http.StatusOK, result.Code, result.Body.String())
+	require.Equal(t, 2, client.refreshes)
+	require.Equal(t, "synthetic-private-id", client.verifiedIDToken)
+	require.NotNil(t, repo.created)
+	require.Equal(t, client.verifiedIDToken, repo.created.GetCredential("id_token"))
+}
+
+func TestSIWCHTTPCreateOAuthStreamCompletionFailure(t *testing.T) {
+	router, oauth, repo, client := siwcHandlerFixture(t)
+	configureSIWCHTTPAccountCreation(oauth, repo)
+	client.exchangeErr = errors.New("synthetic-secret-upstream-proxy")
+	browser := siwcHandlerBrowserLogin(func(_ context.Context, input service.OpenAILoginToOAuthAuthorizeInput) (*service.OpenAILoginToOAuthAuthorizeResult, error) {
+		return &service.OpenAILoginToOAuthAuthorizeResult{RedirectURL: siwcHandlerCreationCallback(t, input.AuthURL)}, nil
+	})
+	login := NewOpenAILoginHandler(nil, service.NewOpenAILoginToOAuthService(repo, nil, nil, nil, oauth, browser, nil, nil, nil), nil)
+	router.POST("/create-oauth/stream", login.CreateOAuthStream)
+
+	result := siwcHandlerPost(t, router, "/create-oauth/stream", map[string]any{
+		"oauth_flow": "siwc", "email": "synthetic@example.invalid", "login_method": service.OpenAILoginMethodPasswordTOTP,
+		"password":      map[string]any{"password": "synthetic-secret-password"},
+		"totp_secret":   "JBSWY3DPEHPK3PXP",
+		"create_shadow": map[string]any{"parent_account_id": siwcHandlerParentID, "name": "Synthetic account"},
+	})
+	require.Equal(t, http.StatusOK, result.Code)
+	require.Contains(t, result.Body.String(), "event: error\n")
+	require.Contains(t, result.Body.String(), `"reason":"OPENAI_SIWC_EXCHANGE_UNAVAILABLE"`)
+	require.Contains(t, result.Body.String(), "event: done\ndata: {\"ok\":false}")
+	for _, absent := range []string{"event: result\n", "synthetic-secret-", "JBSWY3DPEHPK3PXP", "synthetic-code"} {
+		require.NotContains(t, result.Body.String(), absent)
+	}
+	require.Equal(t, 1, client.exchanges)
+	require.Nil(t, repo.created)
+}
+
+func TestSIWCHTTPRejectsCreationOnLegacyFlowsAndExistingTargets(t *testing.T) {
+	router, oauth, repo, client := siwcHandlerFixture(t)
+	login := NewOpenAILoginHandler(nil, service.NewOpenAILoginToOAuthService(nil, nil, nil, nil, oauth, nil, nil, nil, nil), nil)
+	router.POST("/create-oauth", login.CreateOAuth)
+	router.POST("/create-oauth/stream", login.CreateOAuthStream)
+	for _, path := range []string{"/generate", "/refresh-token", "/create-oauth", "/create-oauth/stream"} {
+		t.Run(path, func(t *testing.T) {
+			for _, tc := range []struct {
+				flow      string
+				accountID int64
+				reason    string
+			}{
+				{reason: "FLOW_MISMATCH"},
+				{flow: "codex", reason: "FLOW_MISMATCH"},
+				{flow: "siwc", accountID: 10, reason: "ACCOUNT_MISMATCH"},
+			} {
+				body := map[string]any{"oauth_flow": tc.flow, "create_shadow": map[string]any{"parent_account_id": siwcHandlerParentID, "name": "Synthetic account"}}
+				if tc.accountID != 0 {
+					body["account_id"] = tc.accountID
+				}
+				result := siwcHandlerPost(t, router, path, body)
+				if path == "/create-oauth/stream" {
+					require.Equal(t, http.StatusOK, result.Code)
+					require.Contains(t, result.Body.String(), `"reason":"OPENAI_SIWC_`+tc.reason+`"`)
+					require.Contains(t, result.Body.String(), "event: done\ndata: {\"ok\":false}")
+					require.NotContains(t, result.Body.String(), "event: result\n")
+					continue
+				}
+				requireSIWCHTTPFailure(t, result, http.StatusBadRequest, tc.reason, nil)
+			}
+		})
+	}
+	require.Nil(t, repo.created)
+	require.Zero(t, client.exchanges)
+	require.Zero(t, client.refreshes)
+}
+
+func TestSIWCHTTPRestrictedAdminKeyCannotCreate(t *testing.T) {
+	_, oauth, repo, client := siwcHandlerFixture(t)
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 20})
+		c.Request = c.Request.WithContext(adminaccess.WithPrincipal(c.Request.Context(), &adminaccess.Principal{
+			Policy: adminaccess.Policy{GlobalPermissions: []string{"openai.tokens.refresh"}},
+		}))
+		c.Next()
+	})
+	oauthHandler := NewOpenAIOAuthHandler(oauth, nil, nil)
+	loginHandler := NewOpenAILoginHandler(nil, nil, nil)
+	const base = "/api/v1/admin/openai"
+	router.POST(base+"/generate-auth-url", oauthHandler.GenerateAuthURL)
+	router.POST(base+"/exchange-code", oauthHandler.ExchangeCode)
+	router.POST(base+"/refresh-token", oauthHandler.RefreshToken)
+	router.POST(base+"/login/create-oauth", loginHandler.CreateOAuth)
+	router.POST(base+"/login/create-oauth/stream", loginHandler.CreateOAuthStream)
+
+	for _, path := range []string{"/generate-auth-url", "/exchange-code", "/refresh-token", "/login/create-oauth", "/login/create-oauth/stream"} {
+		body := map[string]any{"oauth_flow": "siwc", "create_shadow": map[string]any{"parent_account_id": siwcHandlerParentID, "name": "Synthetic account"}}
+		if path == "/exchange-code" {
+			delete(body, "create_shadow")
+			body["session_id"] = "synthetic-session"
+			body["callback_url"] = "synthetic-callback"
+		}
+		result := siwcHandlerPost(t, router, base+path, body)
+		if path == "/login/create-oauth/stream" {
+			require.Contains(t, result.Body.String(), `"status":403`)
+		} else {
+			require.Equal(t, http.StatusForbidden, result.Code, result.Body.String())
+		}
+	}
+	legacy := siwcHandlerPost(t, router, base+"/refresh-token", map[string]any{"rt": "synthetic-legacy-refresh"})
+	require.Equal(t, http.StatusOK, legacy.Code, legacy.Body.String())
+	require.Contains(t, legacy.Body.String(), "new-access")
+	require.Nil(t, repo.created)
+	require.Zero(t, client.exchanges)
+	require.Zero(t, client.refreshes)
+}
+
+func siwcHandlerCreationCallback(t *testing.T, rawURL string) string {
+	t.Helper()
+	u, err := url.Parse(rawURL)
+	require.NoError(t, err)
+	return openai.SIWCRedirectURI + "?" + url.Values{"state": {u.Query().Get("state")}, "code": {"synthetic-code"}, "client_id": {"app_synthetic_new"}}.Encode()
+}
+
+type siwcHandlerBrowserLogin func(context.Context, service.OpenAILoginToOAuthAuthorizeInput) (*service.OpenAILoginToOAuthAuthorizeResult, error)
+
+func (f siwcHandlerBrowserLogin) AuthorizeOAuthFromLoginSession(ctx context.Context, input service.OpenAILoginToOAuthAuthorizeInput) (*service.OpenAILoginToOAuthAuthorizeResult, error) {
+	return f(ctx, input)
 }
 
 type siwcHandlerProxyRepo struct {
@@ -291,7 +594,12 @@ func (a *siwcHandlerAdmin) GetAccountsByIDs(context.Context, []int64) ([]*servic
 
 func TestSIWCGenericRefreshUsesUnifiedAccountPipeline(t *testing.T) {
 	_, oauth, repo, client := siwcHandlerFixture(t)
-	repo.account.Credentials = map[string]any{"oauth_flow": "siwc", "client_id": "app_synthetic_registered", "refresh_token": "synthetic-current", "verified_issuer": openai.SIWCIssuer, "verified_subject": "synthetic-subject", "scope": openai.SIWCScopes, "ext_agent_host_id": "urn:uuid:00000000-0000-4000-8000-000000000001", "siwc_authorization_status": "authorized"}
+	ctx := context.Background()
+	parentBefore, err := repo.GetByID(ctx, siwcHandlerParentID)
+	require.NoError(t, err)
+	repo.account.Credentials["refresh_token"] = "synthetic-current"
+	repo.account.Credentials["scope"] = openai.SIWCScopes
+	repo.account.Credentials["siwc_authorization_status"] = "authorized"
 	require.NoError(t, service.ValidateOpenAISiwcInferenceAccount(repo.account))
 	handler := &AccountHandler{openaiOAuthService: oauth}
 	account, warning, err := handler.refreshSingleAccount(context.Background(), repo.account)
@@ -303,8 +611,17 @@ func TestSIWCGenericRefreshUsesUnifiedAccountPipeline(t *testing.T) {
 	handler.adminService = &siwcHandlerAdmin{account: account}
 	router := gin.New()
 	router.POST("/batch-refresh", handler.BatchRefresh)
+	router.POST("/openai/accounts/:id/refresh", NewOpenAIOAuthHandler(oauth, handler.adminService, nil).RefreshAccountToken)
 	response := siwcHandlerPost(t, router, "/batch-refresh", map[string]any{"account_ids": []int64{10}})
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	require.Contains(t, response.Body.String(), `"success":1`)
 	require.Equal(t, 2, client.refreshes)
+
+	response = siwcHandlerPost(t, router, "/openai/accounts/10/refresh", map[string]any{})
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.Contains(t, response.Body.String(), `"id":10`)
+	require.Equal(t, 3, client.refreshes)
+	parentAfter, err := repo.GetByID(ctx, siwcHandlerParentID)
+	require.NoError(t, err)
+	require.Equal(t, parentBefore.Credentials, parentAfter.Credentials)
 }

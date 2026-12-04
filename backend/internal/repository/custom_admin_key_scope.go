@@ -60,7 +60,7 @@ func (r *accountRepository) ScopedAdminList(ctx context.Context, p pagination.Pa
 					b.WriteString(" OR lower(" + s.C(dbaccount.FieldExtra) + "->>'email') = ").Arg(strings.ToLower(search)).WriteString(")")
 				}))
 			})
-			matches = append(matches, dbaccount.And(dbaccount.Or(identityScope...), email))
+			matches = append(matches, dbaccount.And(dbaccount.Or(identityScope...), dbaccount.UpstreamProtocolNEQ(dbaccount.UpstreamProtocolSiwc), email))
 		}
 		q.Where(dbaccount.Or(matches...))
 	}
@@ -83,10 +83,13 @@ func (r *accountRepository) ScopedAdminList(ctx context.Context, p pagination.Pa
 		RateLimitResetAt       *time.Time      `json:"rate_limit_reset_at"`
 		OverloadUntil          *time.Time      `json:"overload_until"`
 		TempUnschedulableUntil *time.Time      `json:"temp_unschedulable_until"`
+		ParentAccountID        *int64          `json:"parent_account_id"`
+		UpstreamProtocol       string          `json:"upstream_protocol"`
+		QuotaDimension         string          `json:"quota_dimension"`
 		ModelMapping           json.RawMessage `json:"model_mapping"`
 	}
 	err = q.Offset(p.Offset()).Limit(p.Limit()).Order(dbaccount.ByID()).
-		Select(dbaccount.FieldID, dbaccount.FieldName, dbaccount.FieldNotes, dbaccount.FieldPlatform, dbaccount.FieldType, dbaccount.FieldStatus, dbaccount.FieldSchedulable, dbaccount.FieldConcurrency, dbaccount.FieldPriority, dbaccount.FieldExpiresAt, dbaccount.FieldRateLimitResetAt, dbaccount.FieldOverloadUntil, dbaccount.FieldTempUnschedulableUntil).
+		Select(dbaccount.FieldID, dbaccount.FieldName, dbaccount.FieldNotes, dbaccount.FieldPlatform, dbaccount.FieldType, dbaccount.FieldStatus, dbaccount.FieldSchedulable, dbaccount.FieldConcurrency, dbaccount.FieldPriority, dbaccount.FieldExpiresAt, dbaccount.FieldRateLimitResetAt, dbaccount.FieldOverloadUntil, dbaccount.FieldTempUnschedulableUntil, dbaccount.FieldParentAccountID, dbaccount.FieldUpstreamProtocol, dbaccount.FieldQuotaDimension).
 		Aggregate(func(s *entsql.Selector) string {
 			return s.C(dbaccount.FieldCredentials) + "->'model_mapping' AS model_mapping"
 		}).Scan(ctx, &rows)
@@ -112,7 +115,12 @@ func (r *accountRepository) ScopedAdminList(ctx context.Context, p pagination.Pa
 		if len(mapping) > 0 {
 			credentials = map[string]any{"model_mapping": mapping}
 		}
-		a := service.Account{ID: row.ID, Name: row.Name, Notes: row.Notes, Platform: row.Platform, Type: row.Type, Status: row.Status, Schedulable: row.Schedulable, Concurrency: row.Concurrency, Priority: row.Priority, GroupIDs: groups, Credentials: credentials, ExpiresAt: row.ExpiresAt, RateLimitResetAt: row.RateLimitResetAt, OverloadUntil: row.OverloadUntil, TempUnschedulableUntil: row.TempUnschedulableUntil}
+		a := service.Account{
+			ID: row.ID, Name: row.Name, Notes: row.Notes, Platform: row.Platform, Type: row.Type, Status: row.Status,
+			Schedulable: row.Schedulable, Concurrency: row.Concurrency, Priority: row.Priority, GroupIDs: groups, Credentials: credentials,
+			ExpiresAt: row.ExpiresAt, RateLimitResetAt: row.RateLimitResetAt, OverloadUntil: row.OverloadUntil, TempUnschedulableUntil: row.TempUnschedulableUntil,
+			ParentAccountID: row.ParentAccountID, UpstreamProtocol: row.UpstreamProtocol, QuotaDimension: row.QuotaDimension,
+		}
 		accounts = append(accounts, a)
 	}
 	// 身份字段只为本页逐行鉴权通过的账户批量投影，不加载完整凭证或 extra。
@@ -120,7 +128,7 @@ func (r *accountRepository) ScopedAdminList(ctx context.Context, p pagination.Pa
 	identityAccounts := make(map[int64]*service.Account)
 	for i := range accounts {
 		a := &accounts[i]
-		if principal.Policy.AllowsAccount("accounts.identity.read", adminaccess.Account{ID: a.ID, GroupIDs: a.GroupIDs, Type: a.Type, Platform: a.Platform}) {
+		if a.UpstreamProtocol != service.UpstreamProtocolSIWC && principal.Policy.AllowsAccount("accounts.identity.read", adminaccess.Account{ID: a.ID, GroupIDs: a.GroupIDs, Type: a.Type, Platform: a.Platform}) {
 			identityIDs = append(identityIDs, a.ID)
 			identityAccounts[a.ID] = a
 		}
