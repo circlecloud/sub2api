@@ -823,6 +823,7 @@ import { useAccountDropdownPosition } from '@/composables/useAccountDropdownPosi
 import { formatMultiplier } from '@/utils/formatters'
 import { buildAccountListFilters, buildBulkAccountFilters } from './accounts/query'
 import { getAccountOpenAIPlanType } from './accounts/localFilters'
+import { OPENAI_COMPACT_BADGE_APPEARANCE } from '@/utils/platformColors'
 import type { AccountBatchDeletePreview, BulkAccountFilters } from '@/api/admin/accounts'
 import { applyAccountUpdateToList, mergeRuntimeAccountFields } from './accounts/listState'
 import { useAccountBulkOperations, type AccountBulkOperationProgressItem, type AccountBulkReauthConfirmOptions } from './accounts/useAccountBulkOperations'
@@ -2737,36 +2738,21 @@ function getOpenAICompactState(row: any): OpenAICompactBadgeState | null {
   return 'unknown'
 }
 
-function getOpenAICompactMeta(row: any): { label: string; className: string } | null {
+function getOpenAICompactMeta(row: Account) {
   const state = getOpenAICompactState(row)
-  if (!state) return null
-  switch (state) {
-    case 'supported':
-      return {
-        label: t('admin.accounts.openai.compactSupported'),
-        className: 'bg-emerald-100 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-300'
-      }
-    case 'unsupported':
-      return {
-        label: t('admin.accounts.openai.compactUnsupported'),
-        className: 'bg-rose-100 text-rose-600 dark:bg-rose-900/30 dark:text-rose-300'
-      }
-    case 'unknown':
-      return {
-        label: t('admin.accounts.openai.compactAuto'),
-        className: 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
-      }
-  }
+  return state ? OPENAI_COMPACT_BADGE_APPEARANCE[state] : null
 }
 
-function getOpenAICompactClass(row: any): string {
+function getOpenAICompactClass(row: Account): string {
   return getOpenAICompactMeta(row)?.className || ''
 }
 
 function getOpenAICompactTitle(row: any): string {
   const extra = row.extra as Record<string, unknown> | undefined
   const checkedAt = typeof extra?.openai_compact_checked_at === 'string' ? extra.openai_compact_checked_at : ''
-  const label = getOpenAICompactMeta(row)?.label || ''
+  const meta = getOpenAICompactMeta(row)
+  if (!meta) return ''
+  const label = t(meta.labelKey)
   if (!checkedAt) return label
   return `${label} | ${t('admin.accounts.openai.compactLastChecked')}: ${formatDateTime(new Date(checkedAt))}`
 }

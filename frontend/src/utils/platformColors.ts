@@ -27,6 +27,12 @@ export const PLATFORM_VALUES = [
 ] as const
 export type Platform = typeof PLATFORM_VALUES[number]
 
+export const OPENAI_COMPACT_BADGE_APPEARANCE = {
+  supported: { labelKey: 'admin.accounts.openai.compactSupported', className: 'bg-emerald-100 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-300' },
+  unsupported: { labelKey: 'admin.accounts.openai.compactUnsupported', className: 'bg-rose-100 text-rose-600 dark:bg-rose-900/30 dark:text-rose-300' },
+  unknown: { labelKey: 'admin.accounts.openai.compactAuto', className: 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400' }
+} as const
+
 // ── Badge (bg + text + border, for inline badges with border) ───────
 const BADGE: Record<Platform, string> = {
   anthropic: 'bg-orange-500/10 text-orange-600 border-orange-500/30 dark:text-orange-400',

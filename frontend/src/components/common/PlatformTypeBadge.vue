@@ -132,10 +132,10 @@
         v-if="type !== 'apikey' && compactState"
         :class="[
           'inline-flex items-center px-1.5 py-1',
-          compactClass,
+          compactClass || compactAppearance?.className,
           secondaryBadgeRoundClass('compact')
         ]"
-        :title="compactTitle"
+        :title="compactTitle || compactProbeTitle"
         aria-label="Compact"
       >
         Compact
@@ -162,7 +162,7 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { AccountPlatform, AccountType } from '@/types'
-import { platformLabel as sharedPlatformLabel } from '@/utils/platformColors'
+import { OPENAI_COMPACT_BADGE_APPEARANCE, platformLabel as sharedPlatformLabel } from '@/utils/platformColors'
 import { normalizePlanType, openAIPlanTypeLabel } from '@/utils/planType'
 import { isOpenAIWebAccount } from '@/utils/openaiWebAccount'
 import {
@@ -170,7 +170,7 @@ import {
   OPENAI_WEB_CHATGPT_CLIENT_ID,
   OPENAI_WEB_EXCEL_CLIENT_ID
 } from '@/composables/useOpenAIOAuth'
-import { formatDateOnly, formatDateTimeToMinute } from '@/utils/format'
+import { formatDateOnly, formatDateTime, formatDateTimeToMinute } from '@/utils/format'
 import GrokFreeIcon from './GrokFreeIcon.vue'
 import PlatformIcon from './PlatformIcon.vue'
 import AdobeExperienceCloudIcon from './AdobeExperienceCloudIcon.vue'
@@ -191,6 +191,7 @@ interface Props {
   compactState?: 'supported' | 'unsupported' | 'unknown' | null
   compactClass?: string
   compactTitle?: string
+  compactCheckedAt?: string
   upstreamProtocol?: string | null
 }
 
@@ -199,6 +200,14 @@ const props = defineProps<Props>()
 const isExcelProtocol = computed(
   () => (props.upstreamProtocol || '').trim().toLowerCase() === 'excel'
 )
+const compactAppearance = computed(() => props.compactState ? OPENAI_COMPACT_BADGE_APPEARANCE[props.compactState] : null)
+const compactProbeTitle = computed(() => {
+  if (!compactAppearance.value) return ''
+  const label = t(compactAppearance.value.labelKey)
+  if (!props.compactCheckedAt) return label
+  return `${label} | ${t('admin.accounts.openai.compactLastChecked')}: ${formatDateTime(props.compactCheckedAt)}`
+})
+
 
 const webClientBadge = computed(() => {
   if (!isOpenAIWebAccount(props) || isExcelProtocol.value) return null

@@ -123,10 +123,10 @@ describe('AccountStatusIndicator', () => {
   it.each(['pending', 'confirmed'])('shows lm-detector model suspension phase %s without credit fallback', async phase => {
     const reason = JSON.stringify({ source: 'lm-detector', phase, task_id: 'private-task', scope: 'model', model: 'route' })
     const wrapper = mount(AccountStatusIndicator, { props: { account: makeAccount({ extra: { allow_overages: true, model_rate_limits: { route: { ...modelLimit, reason } } } }) } })
-    const button = wrapper.get('[data-model-status="rate_limit"]')
+    const button = wrapper.get('[data-model-status="route"]')
     const label = `admin.accounts.tempUnschedulable.${phase === 'confirmed' ? 'lmConfirmed' : 'lmPending'}`
-    expect(button.text()).toContain(label)
-    expect(wrapper.find('[data-model-status="credits_active"]').exists()).toBe(false)
+    expect(button.findAll('span').map(span => span.text())).toEqual(['route', '1h'])
+    expect(button.find('[data-request-mode]').exists()).toBe(false)
     await button.trigger('click')
     expect(tooltipFor(button).textContent).toContain(label)
     expect(tooltipFor(button).textContent).not.toContain('private-task')
@@ -252,9 +252,11 @@ describe('AccountStatusIndicator', () => {
     const wrapper = mount(AccountStatusIndicator, {
       props: { account: makeAccount({ platform: 'openai', type, extra: { model_rate_limits: {
         'web-model': modelLimit,
+        'openai:excel_text': modelLimit,
       } } }) },
     })
     expect(wrapper.text()).not.toContain('admin.accounts.status.textModels')
+    expect(wrapper.html()).not.toContain('openai:excel_text')
     expect(wrapper.text()).toContain('web-model')
     expect(wrapper.findAll('button[aria-haspopup="dialog"]')).toHaveLength(1)
   })
@@ -667,62 +669,101 @@ describe('AccountStatusIndicator', () => {
     i18n.global.locale.value = locale
     testOptions.useRealI18n = true
     testOptions.useRealCountdown = true
-    const cooldownUntil = '2026-11-01T01:00:00Z'
+    const conditionUntil = '2026-11-01T01:00:00Z'
+    const standardUntil = '2026-11-01T02:00:00Z'
+    const compactUntil = '2026-11-01T03:00:00Z'
     const rawScope = 'openai:intelligence:internal-scope-hash'
     const evidenceKey = 'private-evidence-key'
+    const reason = JSON.stringify({ source: 'lm-detector', phase: 'confirmed', request_model: 'request-alias', sample_model: 'routed-model', task_id: 'private-task', error_message: 'private-diagnostic' })
     const account = makeAccount({
-      intelligence_status: intelligenceStatus([intelligenceModel({ cooldown_until: cooldownUntil, evidence_key: evidenceKey })]),
+      intelligence_status: intelligenceStatus([
+        intelligenceModel({ cooldown_until: standardUntil, evidence_key: evidenceKey }),
+        intelligenceModel({ cooldown_until: conditionUntil, evidence_key: 'older-evidence' }),
+        intelligenceModel({ cooldown_until: compactUntil, require_compact: true }),
+      ]),
       extra: { model_rate_limits: {
-        'request-alias': { ...modelLimit, rate_limit_reset_at: cooldownUntil },
+        'routed-model': { ...modelLimit, rate_limit_reset_at: conditionUntil, reason },
         [rawScope]: { ...modelLimit, reason: 'intelligence_degraded' },
         'openai:intelligence:legacy-scope': { ...modelLimit, reason: 'openai:intelligence:openai:intelligence:result:v2:legacy' },
+        'intelligence:engines:lm-detector:other-hash': modelLimit,
       } },
     })
     const original = structuredClone(account)
     const wrapper = mount(AccountStatusIndicator, { props: { account }, global: { plugins: [i18n] } })
-    expect(wrapper.findAll('[data-model-status]')).toHaveLength(2)
-    const normal = wrapper.get('[data-model-status="rate_limit"]')
-    const degraded = wrapper.get('[data-model-status="intelligence_degraded"]')
-    expect(normal.text()).toBe('request-alias 1h 0m')
-    expect(degraded.text()).toContain('request-alias → routed-model')
-    expect(degraded.text()).toContain(locale === 'zh' ? '指纹检测限制' : 'Fingerprint restriction')
-    expect(degraded.text()).toContain('1h 0m')
-    await degraded.trigger('click')
-    expect(degraded.attributes('aria-expanded')).toBe('true')
-    expect(tooltipFor(degraded).textContent?.trim()).toBe(i18n.global.t('admin.accounts.intelligence.lmDetector.restrictionUntil', {
-      model: 'request-alias → routed-model', time: formatDateTimeToMinute(cooldownUntil),
-    }))
-    expect(tooltipFor(normal).textContent?.trim()).toBe(i18n.global.t('admin.accounts.status.modelRateLimitedUntil', {
-      model: 'request-alias', time: formatDateTimeToMinute(cooldownUntil),
-    }))
-    expect(wrapper.html()).not.toContain(rawScope)
-    expect(wrapper.html()).not.toContain(evidenceKey)
-    expect(tooltipFor(degraded).textContent).not.toContain(evidenceKey)
+    expect(wrapper.findAll('[data-model-status]')).toHaveLength(1)
+    const model = wrapper.get('[data-model-status="request-alias"]')
+    expect(model.findAll('span').map(span => span.text())).toEqual(['request-alias', '3h 0m'])
+    expect(model.findAll('[data-request-mode]').map(icon => icon.attributes('data-request-mode'))).toEqual(['standard', 'compact'])
+    expect(model.attributes('aria-label')).toContain(i18n.global.t('admin.accounts.intelligence.standardTarget'))
+    expect(model.attributes('aria-label')).toContain(i18n.global.t('admin.accounts.intelligence.compactTarget'))
+    await model.trigger('click')
+    expect(model.attributes('aria-expanded')).toBe('true')
+    const panel = tooltipFor(model)
+    const route = 'request-alias → routed-model'
+    const fingerprint = (time: string) => i18n.global.t('admin.accounts.intelligence.lmDetector.restrictionUntil', {
+      model: route, time: formatDateTimeToMinute(time),
+    })
+    expect(Array.from(panel.querySelectorAll('li'), item => Array.from(item.querySelectorAll('p'), line => line.textContent))).toEqual([
+      [i18n.global.t('admin.accounts.tempUnschedulable.lmConfirmed'), i18n.global.t('admin.accounts.status.modelRateLimitedUntil', {
+        model: route, time: formatDateTimeToMinute(conditionUntil),
+      })],
+      [i18n.global.t('admin.accounts.intelligence.standardTarget'), fingerprint(standardUntil)],
+      [i18n.global.t('admin.accounts.intelligence.compactTarget'), fingerprint(compactUntil)],
+    ])
+    for (const internal of [rawScope, evidenceKey, 'older-evidence', 'private-task', 'private-diagnostic', 'other-hash']) {
+      expect(wrapper.html()).not.toContain(internal)
+      expect(panel.textContent).not.toContain(internal)
+    }
     expect(account).toEqual(original)
   })
 
-  it('同一请求模型的多上游与 Compact 冷却分别展示并随路由快照更新', async () => {
+  it('同一请求模型列出不同上游与请求模式，更新时保留已打开的提示', async () => {
+    await loadLocaleMessages('en')
+    i18n.global.locale.value = 'en'
+    testOptions.useRealI18n = true
     const models = [
-      intelligenceModel({ model: 'route-a', evidence_key: 'evidence-a' }),
-      intelligenceModel({ model: 'route-b', evidence_key: 'evidence-b' }),
-      intelligenceModel({ model: 'route-a', require_compact: true, evidence_key: 'evidence-compact' }),
+      intelligenceModel({ model: 'route-a' }),
+      intelligenceModel({ model: 'route-b' }),
+      intelligenceModel({ model: 'route-a', require_compact: true }),
     ]
     const account = makeAccount({ intelligence_status: intelligenceStatus(models) })
-    const wrapper = mount(AccountStatusIndicator, { props: { account } })
-    const buttons = wrapper.findAll('[data-model-status="intelligence_degraded"]')
-    expect(buttons).toHaveLength(3)
-    expect(buttons[0]!.text()).toContain('request-alias → route-a')
-    expect(buttons[1]!.text()).toContain('request-alias → route-b')
-    expect(buttons[2]!.text()).toContain('admin.accounts.intelligence.compactTarget')
-    expect(new Set(buttons.map(button => button.attributes('aria-controls'))).size).toBe(3)
-    await wrapper.setProps({ account: { ...account, intelligence_status: intelligenceStatus([models[1]!, models[2]!]) } })
-    const remaining = wrapper.findAll('[data-model-status="intelligence_degraded"]')
-    expect(remaining).toHaveLength(2)
-    expect(remaining[0]!.text()).toContain('request-alias → route-b')
-    expect(remaining[1]!.text()).toContain('admin.accounts.intelligence.compactTarget')
-    expect(remaining[0]!.attributes('aria-controls')).toBe(buttons[1]!.attributes('aria-controls'))
-    expect(remaining[1]!.attributes('aria-controls')).toBe(buttons[2]!.attributes('aria-controls'))
-    expect(wrapper.html()).not.toContain('evidence-')
+    const wrapper = mount(AccountStatusIndicator, { props: { account }, global: { plugins: [i18n] } })
+    const button = wrapper.get('[data-model-status="request-alias"]')
+    expect(button.findAll('span').map(span => span.text())).toEqual(['request-alias', '1h'])
+    await button.trigger('click')
+    const panel = tooltipFor(button)
+    const reasons = () => Array.from(panel.querySelectorAll('li'), item => Array.from(item.querySelectorAll('p'), line => line.textContent))
+    expect(reasons()).toEqual([
+      ['Standard request', expect.stringContaining('request-alias → route-a')],
+      ['Standard request', expect.stringContaining('request-alias → route-b')],
+      ['Compact request', expect.stringContaining('request-alias → route-a')],
+    ])
+    await wrapper.setProps({ account: { ...account, intelligence_status: intelligenceStatus(models.slice(1)) } })
+    expect(tooltipFor(wrapper.get('[data-model-status="request-alias"]'))).toBe(panel)
+    expect(button.attributes('aria-expanded')).toBe('true')
+    expect(reasons()).toEqual([
+      ['Standard request', expect.stringContaining('request-alias → route-b')],
+      ['Compact request', expect.stringContaining('request-alias → route-a')],
+    ])
+  })
+
+  it('以完整请求模型 ID 区分具有相同短标签的模型', () => {
+    const wrapper = mount(AccountStatusIndicator, { props: { account: makeAccount({
+      extra: { model_rate_limits: { 'claude-opus-5': modelLimit, COpus5: modelLimit } },
+    }) } })
+    const rows = wrapper.findAll('[data-model-status]')
+    expect(rows.map(row => row.get('.truncate').text())).toEqual(['COpus5', 'COpus5'])
+    expect(rows.map(row => row.attributes('data-model-status'))).toEqual(['claude-opus-5', 'COpus5'])
+    expect(new Set(rows.map(row => row.attributes('aria-controls'))).size).toBe(2)
+  })
+
+  it('保留原受限上游，其他路由的检测样本不会把它归入样本请求模型', () => {
+    const reason = JSON.stringify({ source: 'lm-detector', phase: 'pending', request_model: 'sample-alias', sample_model: 'other-route' })
+    const wrapper = mount(AccountStatusIndicator, { props: { account: makeAccount({
+      extra: { model_rate_limits: { 'paused-route': { ...modelLimit, reason } } },
+      intelligence_status: intelligenceStatus([intelligenceModel({ request_model: 'sample-alias', model: 'other-route' })]),
+    }) } })
+    expect(wrapper.findAll('[data-model-status]').map(row => row.attributes('data-model-status'))).toEqual(['paused-route', 'sample-alias'])
   })
 
   it.each([
@@ -750,30 +791,83 @@ describe('AccountStatusIndicator', () => {
         'redacted-cooldown-scope': { ...modelLimit, reason: 'intelligence_degraded' },
       } },
     }) } })
-    expect(wrapper.find(`[data-model-status="${creditsExhausted ? 'rate_limit' : 'credits_active'}"]`).exists()).toBe(true)
-    expect(wrapper.findAll('[data-model-status="intelligence_degraded"]')).toHaveLength(1)
-    const degraded = wrapper.get('[data-model-status="intelligence_degraded"]')
-    expect(degraded.text()).toContain('admin.accounts.intelligence.lmDetector.restrictedShort')
-    expect(degraded.find('.bg-amber-100').exists()).toBe(false)
-    await degraded.trigger('click')
-    expect(tooltipFor(degraded).textContent).toContain('admin.accounts.intelligence.lmDetector.restrictionUntil')
-    expect(tooltipFor(degraded).textContent).not.toContain('admin.accounts.status.modelCreditOveragesUntil')
+    expect(wrapper.findAll('[data-model-status]')).toHaveLength(1)
+    const model = wrapper.get('[data-model-status="request-alias"]')
+    expect(model.findAll('span').map(span => span.text())).toEqual(['request-alias', '1h'])
+    expect(model.classes()).toContain('bg-purple-100')
+    await model.trigger('click')
+    expect(tooltipFor(model).textContent).toContain('admin.accounts.intelligence.lmDetector.restrictionUntil')
+    expect(tooltipFor(model).textContent).toContain(creditsExhausted
+      ? 'admin.accounts.status.modelRateLimitedUntil'
+      : 'admin.accounts.status.modelCreditOveragesUntil')
+    expect(wrapper.text().includes('admin.accounts.status.creditsExhausted')).toBe(creditsExhausted)
+    expect(wrapper.get('[data-testid="model-status-list"]').text()).not.toContain('admin.accounts.status.creditsExhausted')
     expect(wrapper.html()).not.toContain('redacted-cooldown-scope')
   })
 
-  it('模型冷却到期后随时钟移除，保留尚未到期的其他模型', async () => {
+  it.each([false, true])('单一受限模式只出现对应图标（Compact=%s）', requireCompact => {
+    const wrapper = mount(AccountStatusIndicator, { props: { account: makeAccount({
+      intelligence_status: intelligenceStatus([intelligenceModel({ require_compact: requireCompact })]),
+    }) } })
+    const model = wrapper.get('[data-model-status="request-alias"]')
+    expect(model.findAll('[data-request-mode]').map(icon => icon.attributes('data-request-mode'))).toEqual([requireCompact ? 'compact' : 'standard'])
+    expect(model.attributes('aria-label')).toContain(`admin.accounts.intelligence.${requireCompact ? 'compactTarget' : 'standardTarget'}`)
+  })
+
+  it('每条原因到期后从提示和模式图标移除，最后一条到期后才移除模型行', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
     vi.setSystemTime(new Date('2026-11-01T00:00:00Z'))
     const wrapper = mount(AccountStatusIndicator, { props: { account: makeAccount({
-      intelligence_status: intelligenceStatus([intelligenceModel({ cooldown_until: '2026-11-01T00:00:02Z' })]),
-      extra: { model_rate_limits: { ordinary: { ...modelLimit, rate_limit_reset_at: '2026-11-01T00:00:03Z' } } },
+      intelligence_status: intelligenceStatus([
+        intelligenceModel({ cooldown_until: '2026-11-01T00:00:01Z' }),
+        intelligenceModel({ cooldown_until: '2026-11-01T00:00:02Z', require_compact: true }),
+      ]),
+      extra: { model_rate_limits: {
+        'request-alias': { ...modelLimit, rate_limit_reset_at: '2026-11-01T00:00:03Z' },
+        other: { ...modelLimit, rate_limit_reset_at: '2026-11-01T00:00:04Z' },
+      } },
     }) } })
-    expect(wrapper.findAll('[data-model-status]')).toHaveLength(2)
-    await vi.advanceTimersByTimeAsync(2000)
-    expect(wrapper.find('[data-model-status="intelligence_degraded"]').exists()).toBe(false)
-    expect(wrapper.find('[data-model-status="rate_limit"]').exists()).toBe(true)
+    const model = wrapper.get('[data-model-status="request-alias"]')
+    await model.trigger('click')
+    const panel = tooltipFor(model)
+    expect(panel.querySelectorAll('li')).toHaveLength(3)
+    expect(model.findAll('[data-request-mode]')).toHaveLength(2)
     await vi.advanceTimersByTimeAsync(1000)
-    expect(wrapper.findAll('[data-model-status]')).toHaveLength(0)
+    expect(panel.querySelectorAll('li')).toHaveLength(2)
+    expect(model.findAll('[data-request-mode]').map(icon => icon.attributes('data-request-mode'))).toEqual(['compact'])
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(model.find('[data-request-mode]').exists()).toBe(false)
+    expect(tooltipFor(wrapper.get('[data-model-status="request-alias"]'))).toBe(panel)
+    expect(model.attributes('aria-expanded')).toBe('true')
+    expect(panel.querySelectorAll('li')).toHaveLength(1)
+    expect(panel.textContent).toContain('admin.accounts.status.modelRateLimitedUntil')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(wrapper.find('[data-model-status="request-alias"]').exists()).toBe(false)
+    expect(wrapper.find('[data-model-status="other"]').exists()).toBe(true)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(wrapper.find('[data-testid="model-status-list"]').exists()).toBe(false)
+  })
+
+  it.each([1, 5, 10])('%s 个模型始终位于一列，在账号状态及账号级警告下方', count => {
+    const wrapper = mount(AccountStatusIndicator, { props: { account: makeAccount({
+      parent_account_id: 2,
+      rate_limit_reset_at: future,
+      overload_until: future,
+      extra: { model_rate_limits: {
+        AICredits: modelLimit,
+        ...Object.fromEntries(Array.from({ length: count }, (_, index) => [`model-${index}`, modelLimit])),
+      } },
+    }) } })
+    const [accountStatus, models] = Array.from(wrapper.element.children)
+    expect(accountStatus?.textContent).toContain('admin.accounts.status.rateLimited')
+    expect(accountStatus?.textContent).toContain('429')
+    expect(accountStatus?.textContent).toContain('529')
+    expect(accountStatus?.textContent).toContain('admin.accounts.status.creditsExhausted')
+    expect(accountStatus?.querySelector('[data-testid="parent-credential-status"]')).not.toBeNull()
+    expect(models?.getAttribute('data-testid')).toBe('model-status-list')
+    expect(models?.classList.contains('flex-col')).toBe(true)
+    expect(models?.children).toHaveLength(count)
+    expect(models?.querySelectorAll('[data-model-status]')).toHaveLength(count)
   })
 
   it('Claude 5 系列模型限流时显示 Opus 和 Sonnet 的短别名', () => {
