@@ -58,20 +58,20 @@
       </p>
 
       <div class="space-y-2">
-        <div v-if="logs.length === 0" class="rounded-xl border border-dashed border-gray-300 px-4 py-6 text-center text-sm text-gray-500 dark:border-dark-500 dark:text-gray-400" data-test="bulk-operation-details-empty">
+        <div v-if="logRows.length === 0" class="rounded-xl border border-dashed border-gray-300 px-4 py-6 text-center text-sm text-gray-500 dark:border-dark-500 dark:text-gray-400" data-test="bulk-operation-details-empty">
           {{ t('admin.accounts.bulkActions.detailsNoLogs') }}
         </div>
         <ul v-else class="max-h-96 space-y-2 overflow-y-auto pr-1" data-test="bulk-operation-details-logs">
           <li
-            v-for="(log, index) in logs"
-            :key="`${log.taskKey ?? log.accountId ?? index}-${index}`"
+            v-for="{ log, sourceIndex } in logRows"
+            :key="`${log.taskKey ?? log.accountId ?? sourceIndex}-${sourceIndex}`"
             class="rounded-lg border border-gray-200 px-3 py-2 text-sm dark:border-dark-500"
             :data-test="logDataTest(log.status)"
             :class="logClass(log.status)"
           >
             <div class="flex flex-wrap items-center gap-2">
               <span class="font-medium">
-                {{ log.accountName || t('admin.accounts.bulkActions.detailsAccount', { id: log.taskKey ?? log.accountId ?? index + 1 }) }}
+                {{ log.accountName || t('admin.accounts.bulkActions.detailsAccount', { id: log.taskKey ?? log.accountId ?? sourceIndex + 1 }) }}
               </span>
               <span class="rounded-full bg-white/70 px-2 py-0.5 text-xs font-medium dark:bg-dark-800/60">
                 {{ logStatusLabel(log.status, log.mode) }}
@@ -174,7 +174,13 @@ const summary = computed(() => ({
   unknown: props.item?.unknown ?? 0
 }))
 
-const logs = computed(() => props.item?.logs ?? [])
+const logRows = computed(() => {
+  const rows = (props.item?.logs ?? []).map((log, sourceIndex) => ({ log, sourceIndex }))
+  return [
+    ...rows.filter(({ log }) => log.status === 'needs_action'),
+    ...rows.filter(({ log }) => log.status !== 'needs_action')
+  ]
+})
 const showUnknownCount = computed(() => props.item?.id === 'bulk-create' || summary.value.unknown > 0)
 
 const openAuthorization = (taskKey: AccountBulkLoginTaskKey | undefined) => {

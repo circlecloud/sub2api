@@ -263,25 +263,69 @@ describe('AccountBulkOperationDetailsModal', () => {
     expect(log.text()).toContain('重新授权中...')
   })
 
-  it('can open details for every reauthorization log status', async () => {
-    const wrapper = mountModal({
-      item: makeItem({
-        id: 'bulk-reauth',
-        logs: [
-          { accountId: 11, accountName: 'Running Account', status: 'running', detailAvailable: true, message: 'running' },
-          { accountId: 12, accountName: 'Success Account', status: 'success', detailAvailable: true, message: 'success' },
-          { accountId: 13, accountName: 'Error Account', status: 'error', detailAvailable: true, message: 'error' },
-          { accountId: 14, accountName: 'Skipped Account', status: 'skipped', detailAvailable: true, message: 'skipped' },
-          { accountId: 15, accountName: 'Action Account', status: 'needs_action', actionAvailable: true, detailAvailable: true, message: 'needs action' }
-        ]
-      })
-    })
+  it('shows reauthorization rows needing action first and opens each row by account ID', async () => {
+    const logs = [
+      { accountId: 11, status: 'running', detailAvailable: true, message: 'running' },
+      { accountId: 15, status: 'needs_action', actionAvailable: true, detailAvailable: true, message: 'first needs action' },
+      { accountId: 12, status: 'success', detailAvailable: true, message: 'success' },
+      { accountId: 13, status: 'error', detailAvailable: true, message: 'error' },
+      { accountId: 16, status: 'needs_action', actionAvailable: true, detailAvailable: true, message: 'second needs action' },
+      { accountId: 14, status: 'skipped', detailAvailable: true, message: 'skipped' }
+    ]
+    const wrapper = mountModal({ item: makeItem({ id: 'bulk-reauth', logs }) })
+    const buttons = wrapper.get('[data-test="bulk-operation-details-logs"]').findAll('button')
 
-    for (const id of [11, 12, 13, 14, 15]) {
-      await wrapper.get(`[data-test="bulk-operation-open-auth-${id}"]`).trigger('click')
+    expect(buttons.map((button) => button.attributes('data-test'))).toEqual([
+      'bulk-operation-open-auth-15',
+      'bulk-operation-open-auth-16',
+      'bulk-operation-open-auth-11',
+      'bulk-operation-open-auth-12',
+      'bulk-operation-open-auth-13',
+      'bulk-operation-open-auth-14'
+    ])
+    expect(logs.map((log) => log.accountId)).toEqual([11, 15, 12, 13, 16, 14])
+
+    for (const button of buttons) {
+      await button.trigger('click')
     }
 
-    expect(wrapper.emitted('open-auth')).toEqual([[11], [12], [13], [14], [15]])
+    expect(wrapper.emitted('open-auth')).toEqual([[15], [16], [11], [12], [13], [14]])
+  })
+
+  it('moves rows as their action status changes and keeps their identity and buttons', async () => {
+    const queuedLog = { status: 'running', message: 'Waiting for a worker', detailAvailable: true }
+    const creatingLog = { taskKey: 'create:1:1', status: 'running', message: 'Creating', detailAvailable: true }
+    const needsActionLog = { taskKey: 'create:1:2', status: 'needs_action', message: 'Verification required', actionAvailable: true }
+    const item = makeItem({ id: 'bulk-create', status: 'running', logs: [queuedLog, creatingLog, needsActionLog] })
+    const wrapper = mountModal({ item })
+    const rows = () => wrapper.get('[data-test="bulk-operation-details-logs"]').findAll('li')
+    const [needsAction, queued, creating] = rows()
+
+    expect(needsAction.get('button').attributes('data-test')).toBe('bulk-operation-open-auth-create:1:2')
+    expect(queued.get('span').text()).toBe('admin.accounts.bulkActions.detailsAccount:id=1')
+    expect(queued.find('button').exists()).toBe(false)
+    expect(creating.get('button').attributes('data-test')).toBe('bulk-operation-open-auth-create:1:1')
+
+    await wrapper.setProps({
+      item: { ...item, logs: [queuedLog, { ...creatingLog, status: 'needs_action', actionAvailable: true }, needsActionLog] }
+    })
+
+    expect(rows()[0].element).toBe(creating.element)
+    expect(rows()[1].element).toBe(needsAction.element)
+    expect(rows()[2].element).toBe(queued.element)
+    expect(rows()[0].get('button').text()).toBe('admin.accounts.bulkReauth.openAuthorization')
+    await rows()[0].get('button').trigger('click')
+
+    await wrapper.setProps({
+      item: { ...item, logs: [queuedLog, { ...creatingLog, status: 'success', accountId: 81 }, needsActionLog] }
+    })
+
+    expect(rows()[0].element).toBe(needsAction.element)
+    expect(rows()[1].element).toBe(queued.element)
+    expect(rows()[2].element).toBe(creating.element)
+    expect(rows()[2].get('button').text()).toBe('admin.accounts.bulkActions.viewDetails')
+    await rows()[2].get('button').trigger('click')
+    expect(wrapper.emitted('open-auth')).toEqual([['create:1:1'], ['create:1:1']])
   })
 
   it('updates summary and logs reactively while an operation is running', async () => {
