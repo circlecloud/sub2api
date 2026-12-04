@@ -231,7 +231,7 @@ describe('Excel request observability', () => {
     expect(first.element.querySelector('div')?.firstElementChild?.tagName).toBe('TIME')
     expect(idButton.text()).toBe(fullId)
     expect(idButton.attributes('title')).toBe(fullId)
-    expect(idButton.classes()).toEqual(expect.arrayContaining(['font-mono', 'text-xs', 'truncate', 'w-36']))
+    expect(idButton.classes()).toEqual(expect.arrayContaining(['font-mono', 'text-xs', 'truncate', 'min-w-0']))
     expect(idButton.attributes('type')).toBe('button')
     expect(wrapper.get('tbody tr[data-row-id]').classes()).toContain('cursor-pointer')
     await first.get('button[aria-label="Copy request ID"]').trigger('click')
@@ -1097,6 +1097,48 @@ describe('Excel request observability', () => {
     expect(evidence.get('ol').text()).toContain('capture source')
   })
 
+  it.each([
+    {
+      kind: 'skipped extension with invalid JSON', stage: 'stream_event_type', label: 'Diagnostic 1',
+      message: 'unsupported Excel SSE event type (event: "response.future_event", type: "")'
+    },
+    {
+      kind: 'unsupported event with long names', stage: 'stream_assembly', category: 'response_parse', label: 'Error 1',
+      message: `unsupported Excel SSE event type (event: "response.future_tool.${'a'.repeat(70)}", type: "response.other_event.${'b'.repeat(70)}")`
+    },
+    {
+      kind: 'mismatched event', stage: 'stream_assembly', category: 'response_parse', label: 'Error 1',
+      message: 'Excel SSE event type mismatch (event: "response.failed", type: "response.completed")'
+    },
+    {
+      kind: 'legacy diagnostic', stage: 'stream_assembly', label: 'Diagnostic 1',
+      message: 'unsupported Excel SSE event type'
+    }
+  ])('shows the recorded SSE reason for $kind without loading the raw body', async ({ stage, category, label, message }) => {
+    get.mockResolvedValueOnce(listResponse([summary])).mockResolvedValueOnce({ data: {
+      ...detail,
+      client_response: { ...missing, state: 'unavailable' },
+      errors: [{ attempt: 1, stage, category, message, chain: [message] }]
+    } })
+    const wrapper = render()
+    await flushPromises()
+    await click(wrapper, 'request-42')
+    await detailPage(wrapper, 'diagnostics')
+
+    const evidence = wrapper.getComponent(RequestError)
+    expect(evidence.element.closest('[data-testid="excel-diagnostic-call"]')).toBeNull()
+    const heading = evidence.get('header')
+    expect(heading.get('span:first-child').text()).toBe(label)
+    expect(heading.get('code').text()).toBe(stage)
+    expect(heading.text()).toContain(`${stage}\n${message}`)
+    expect(heading.classes()).toContain('[overflow-wrap:anywhere]')
+    const reason = heading.get('span:last-child')
+    expect(reason.text()).toBe(message)
+    expect(reason.classes()).toContain('block')
+    expect(evidence.find('dl, ol').exists()).toBe(false)
+    expect(get).toHaveBeenCalledTimes(2)
+  })
+
   it('retains tool call names, IDs and arguments when unclassified diagnostics share a call with business errors', async () => {
     get.mockResolvedValueOnce(listResponse([summary])).mockResolvedValueOnce({ data: {
       ...detail,
@@ -1310,8 +1352,8 @@ describe('Excel request observability', () => {
     const errors = call.findAll('details').filter((item) => item.find('summary span').exists())
     expect(errors).toHaveLength(2)
     expect(errors[0].text()).toContain('/location')
-    expect(errors[0].text()).toContain('underlying parser error')
-    expect(errors[0].get('ol').findAll('li')).toHaveLength(2)
+    expect(errors[0].text().match(/location invalid/g)).toHaveLength(1)
+    expect(errors[0].get('ol').findAll('li').map((item) => item.text())).toEqual(['underlying parser error'])
     expect(errors[1].text()).toContain('/units')
     expect(errors[1].text()).toContain('Actual value')
     expect(errors[1].findAll('pre').some((item) => item.element.textContent === 'false')).toBe(true)

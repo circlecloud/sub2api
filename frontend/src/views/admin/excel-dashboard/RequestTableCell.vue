@@ -4,7 +4,7 @@
     <div class="flex min-w-0 items-center gap-1">
       <button
         type="button"
-        class="block w-36 min-w-0 truncate text-left font-mono text-xs text-primary-700 hover:underline dark:text-primary-300"
+        class="block min-w-0 truncate text-left font-mono text-xs text-primary-700 hover:underline dark:text-primary-300"
         :title="requestId"
         @click.stop="emit('select', row.id)"
       >{{ requestId }}</button>
@@ -17,12 +17,12 @@
       ><Icon name="clipboard" size="sm" /></button>
     </div>
   </div>
-  <span v-else-if="column === 'model'" class="block max-w-48 truncate font-mono text-xs" :title="row.model || undefined">{{ row.model || '—' }}</span>
+  <span v-else-if="column === 'model'" class="block truncate font-mono text-xs" :title="row.model || undefined">{{ row.model || '—' }}</span>
   <span v-else-if="column === 'stream'">{{ row.stream === true ? t('admin.excelDashboard.streamValues.yes') : row.stream === false ? t('admin.excelDashboard.streamValues.no') : '—' }}</span>
   <template v-else-if="column === 'capture_state'">
     <span
       v-if="captureState"
-      class="rounded-full px-2 py-1 text-xs font-semibold"
+      class="inline-block max-w-full whitespace-normal break-words rounded-full px-1.5 py-0.5 text-xs font-semibold"
       :class="captureClasses[captureState]"
       :title="captureState === 'error' && row.capture_state === 'incomplete' ? t('admin.excelDashboard.captureStates.incomplete') : undefined"
     >{{ t(`admin.excelDashboard.captureStates.${captureState}`) }}</span>
@@ -31,10 +31,10 @@
   <span v-else-if="column === 'status' || column === 'upstream_status'" class="font-mono" :class="{ 'text-red-700 dark:text-red-300': (row[column] ?? 0) >= 400 }">
     {{ row[column] || '—' }}
   </span>
-  <span v-else-if="column === 'duration'" class="whitespace-nowrap font-mono text-xs">{{ formatDuration(row.started_at, now ?? Date.parse(row.finished_at)) }}</span>
+  <span v-else-if="column === 'duration'" class="whitespace-normal break-words font-mono text-xs">{{ formatDuration(row.started_at, now ?? Date.parse(row.finished_at)) }}</span>
   <span
     v-else-if="column === 'client_request_size' || column === 'upstream_request_size' || column === 'upstream_response_size' || column === 'client_response_size'"
-    class="whitespace-nowrap font-mono text-xs"
+    class="whitespace-normal break-words font-mono text-xs"
   >{{ formatSize(row[column]) }}</span>
   <span v-else-if="column === 'diagnostic_stages'" class="block max-w-64 truncate font-mono text-xs" :title="row.diagnostic_stages?.join(', ')">{{ row.diagnostic_stages?.join(', ') || '—' }}</span>
   <span v-else-if="column === 'path'" class="request-path block truncate font-mono text-xs" :title="`${row.method} ${row.path}`.trim()">

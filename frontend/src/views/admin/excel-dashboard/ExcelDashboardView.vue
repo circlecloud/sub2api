@@ -201,17 +201,17 @@ const columnMenuRef = ref<HTMLElement | null>(null)
 const columnMenuStyle = ref<CSSProperties>({ visibility: 'hidden' })
 const showColumnDropdown = ref(false)
 const hiddenColumnsKey = 'excel-dashboard-hidden-columns'
-const allColumns = computed<RequestColumn[]>(() => requestColumns.map(({ key, message, width, class: widthClass }) => ({
+const allColumns = computed<RequestColumn[]>(() => requestColumns.map(({ key, message, minWidth, class: widthClass }) => ({
   key,
   label: t(`admin.excelDashboard.columns.${message}`),
-  width,
+  minWidth,
   class: widthClass
 })))
 const toggleableColumns = computed(() => allColumns.value.filter((column) => column.key !== 'request_id'))
 const hiddenColumns = reactive<Set<string>>(restoreHiddenColumns())
 const columns = computed(() => allColumns.value.filter((column) => column.key === 'request_id' || !hiddenColumns.has(column.key)))
 const tableStyle = computed(() => ({
-  '--excel-table-min-width': `${columns.value.reduce((total, column) => total + column.width, 0)}rem`
+  '--excel-table-min-width': `${columns.value.reduce((total, column) => total + column.minWidth, 0)}rem`
 }))
 
 function restoreHiddenColumns(): Set<string> {
@@ -523,12 +523,14 @@ watch([activeDetail, liveDetailRefresh], async ([selection], _previous, onCleanu
 
 .excel-dashboard-table :deep(.excel-history th),
 .excel-dashboard-table :deep(.excel-history td) {
-  padding: 0.625rem 0.75rem;
+  padding-block: 0.625rem;
 }
 
+.excel-dashboard-table :deep(.excel-history th),
+.excel-dashboard-table :deep(.excel-history td),
 .excel-dashboard-table :deep(.live-scroll th),
 .excel-dashboard-table :deep(.live-scroll td) {
-  padding-inline: 0.75rem;
+  padding-inline: 0.375rem;
 }
 
 .excel-dashboard-table :deep(.excel-history th),
