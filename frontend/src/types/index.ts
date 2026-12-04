@@ -1984,6 +1984,12 @@ export interface Account {
   quota_dimension?: string
   upstream_protocol?: 'default' | 'excel' | 'siwc'
   readonly siwc_shadow_id?: number
+  readonly siwc_usage_readable?: boolean
+  readonly siwc_usage_source?: OpenAIUsageSource
+  readonly siwc_usage_stats_readable?: boolean
+  readonly siwc_usage_quota_readable?: boolean
+  readonly siwc_usage_refreshable?: boolean
+  readonly siwc_quota_queryable?: boolean
   readonly siwc_authorization_manageable?: boolean
   readonly siwc_parent_login?: OpenAISiwcParentLogin
   // 影子账号回填的母账号信息（仅影子非空）
@@ -1996,6 +2002,20 @@ export interface Account {
   parent_openai_compact_checked_at?: string
 
   grok_model_diagnostics?: GrokModelDiagnostics
+}
+
+export type OpenAIUsageSource = Pick<Account, 'id' | 'name' | 'status'> & {
+  type: 'oauth' | 'web'
+  updated_at?: string
+  can_read_stats: boolean
+  can_query_quota: boolean
+  can_reset_quota: boolean
+  can_set_credits: boolean
+  can_read_referral: boolean
+  can_query_referral?: boolean
+  can_send_referral: boolean
+  extra?: Pick<NonNullable<Account['extra']>, 'codex_reset_credit_snapshot' | 'codex_credits_snapshot' |
+    'codex_referral_snapshot' | 'openai_allow_credits' | 'auto_reset_credit_enabled' | 'codex_auto_reset_credit_state'>
 }
 
 // The admin account list may return this compact shape when lite=1. Detail
@@ -2150,6 +2170,7 @@ export interface OpenAICreditsSnapshot {
 }
 
 export interface AccountUsageInfo {
+  siwc_parent_unavailable?: boolean
   openai_credits_snapshot?: OpenAICreditsSnapshot | null
   firefly_adobe?: FireFlyAdobeUsage | null
   source?: 'passive' | 'active'

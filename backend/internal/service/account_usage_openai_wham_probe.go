@@ -40,12 +40,24 @@ func (s *AccountUsageService) probeOpenAICodexSnapshotViaWham(ctx context.Contex
 	}
 
 	creditsScope := openAICodexCreditsScope(account)
+	identity, _ := SIWCShadowParentIdentity(account)
 	observedAt := time.Now().UTC()
 	resp, err := s.doOpenAIUsageProbe(reqCtx, account, req)
 	if err != nil {
 		return nil, nil, fmt.Errorf("openai wham usage request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	var current *Account
+	if identity != "" && s.accountRepo != nil {
+		current, err = s.accountRepo.GetByID(reqCtx, account.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		currentIdentity, _ := SIWCShadowParentIdentity(current)
+		if currentIdentity != identity || openAICodexCreditsScope(current) != creditsScope {
+			return nil, nil, errSIWCQuotaUnavailable
+		}
+	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 		probeErr := buildOpenAIUsageProbeUnauthorizedError(body)
@@ -75,10 +87,14 @@ func (s *AccountUsageService) probeOpenAICodexSnapshotViaWham(ctx context.Contex
 	}
 	updates[openAICodexCreditsScopeKey] = creditsScope
 	resetAt = codexObservationRateLimitResetAt(account, codexRateLimitResetAtFromExtra(updates, time.Now()))
-	if s.accountRepo != nil && !isOpenAIBackendOnlyWebAccount(account) && !account.IsShadow() && account.UpstreamProtocolOrDefault() != UpstreamProtocolExcel && account.QuotaDimensionOrDefault() != QuotaDimensionSpark {
-		current, loadErr := s.accountRepo.GetByID(reqCtx, account.ID)
-		if loadErr != nil {
-			return nil, nil, loadErr
+	project := !isOpenAIBackendOnlyWebAccount(account) && !account.IsShadow() &&
+		account.UpstreamProtocolOrDefault() != UpstreamProtocolExcel && account.QuotaDimensionOrDefault() != QuotaDimensionSpark
+	if s.accountRepo != nil && project {
+		if current == nil {
+			current, err = s.accountRepo.GetByID(reqCtx, account.ID)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 		usage := &OpenAIQuotaUsage{FetchedAt: time.Now().Unix(), ObservedAtUnixNano: fmt.Sprint(observedAt.UnixNano()), creditsScope: creditsScope}
 		if accepted, err := projectOpenAIWhamUsage(reqCtx, s.accountRepo, current, usage, updates); err != nil || !accepted {

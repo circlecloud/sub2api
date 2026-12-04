@@ -21,16 +21,25 @@ import (
 type DashboardHandler struct {
 	dashboardService   *service.DashboardService
 	aggregationService *service.DashboardAggregationService
+	accountRepo        service.AccountRepository
 	startTime          time.Time // Server start time for uptime calculation
 }
 
 // NewDashboardHandler creates a new admin dashboard handler
-func NewDashboardHandler(dashboardService *service.DashboardService, aggregationService *service.DashboardAggregationService) *DashboardHandler {
+func NewDashboardHandler(dashboardService *service.DashboardService, aggregationService *service.DashboardAggregationService, accountRepo service.AccountRepository) *DashboardHandler {
 	return &DashboardHandler{
 		dashboardService:   dashboardService,
 		aggregationService: aggregationService,
+		accountRepo:        accountRepo,
 		startTime:          time.Now(),
 	}
+}
+
+func (h *DashboardHandler) resolveLedgerFilter(c *gin.Context, id int64) (int64, bool) {
+	if h.accountRepo != nil {
+		return resolveUsageLedgerFilter(c, id, h.accountRepo.GetByID)
+	}
+	return resolveUsageLedgerFilter(c, id, nil)
 }
 
 var preciseUsageTimePattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$`)
@@ -286,7 +295,10 @@ func (h *DashboardHandler) GetUsageTrend(c *gin.Context) {
 	}
 	if accountIDStr := c.Query("account_id"); accountIDStr != "" {
 		if id, err := strconv.ParseInt(accountIDStr, 10, 64); err == nil {
-			accountID = id
+			var ok bool
+			if accountID, ok = h.resolveLedgerFilter(c, id); !ok {
+				return
+			}
 		}
 	}
 	if groupIDStr := c.Query("group_id"); groupIDStr != "" {
@@ -374,7 +386,10 @@ func (h *DashboardHandler) GetModelStats(c *gin.Context) {
 	}
 	if accountIDStr := c.Query("account_id"); accountIDStr != "" {
 		if id, err := strconv.ParseInt(accountIDStr, 10, 64); err == nil {
-			accountID = id
+			var ok bool
+			if accountID, ok = h.resolveLedgerFilter(c, id); !ok {
+				return
+			}
 		}
 	}
 	if groupIDStr := c.Query("group_id"); groupIDStr != "" {
@@ -457,7 +472,10 @@ func (h *DashboardHandler) GetGroupStats(c *gin.Context) {
 	}
 	if accountIDStr := c.Query("account_id"); accountIDStr != "" {
 		if id, err := strconv.ParseInt(accountIDStr, 10, 64); err == nil {
-			accountID = id
+			var ok bool
+			if accountID, ok = h.resolveLedgerFilter(c, id); !ok {
+				return
+			}
 		}
 	}
 	if groupIDStr := c.Query("group_id"); groupIDStr != "" {
@@ -792,6 +810,10 @@ func (h *DashboardHandler) GetUserBreakdown(c *gin.Context) {
 	}
 	if dim.CostScope == "account" && dim.AccountID <= 0 {
 		response.BadRequest(c, "cost_scope=account requires a positive account_id")
+		return
+	}
+	var ok bool
+	if dim.AccountID, ok = h.resolveLedgerFilter(c, dim.AccountID); !ok {
 		return
 	}
 	if v := strings.TrimSpace(c.Query("request_type")); v != "" {

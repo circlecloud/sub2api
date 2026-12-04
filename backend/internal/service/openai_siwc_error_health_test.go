@@ -53,14 +53,18 @@ func TestOpenAISiwcEligibilitySchedulingIsNeutralAcrossWrappersAndResults(t *tes
 	require.Equal(t, 1, recorder.successes)
 }
 
-type siwcEligibility403Counter struct{ count int64 }
+type siwcEligibility403Counter struct {
+	count   int64
+	resetID int64
+}
 
 func (c *siwcEligibility403Counter) IncrementOpenAI403Count(context.Context, int64, int) (int64, error) {
 	c.count++
 	return c.count, nil
 }
-func (c *siwcEligibility403Counter) ResetOpenAI403Count(context.Context, int64) error {
+func (c *siwcEligibility403Counter) ResetOpenAI403Count(_ context.Context, accountID int64) error {
 	c.count = 0
+	c.resetID = accountID
 	return nil
 }
 
@@ -95,12 +99,16 @@ func TestOpenAISiwcEligibilityUsageKeeps403CounterAndRequestPricing(t *testing.T
 			}
 			price := 0.03
 			group := &Group{ID: 195, RateMultiplier: 1, ModelPricing: []ChannelModelPricing{{Models: []string{"gpt-5.1"}, BillingMode: BillingModePerRequest, PerRequestPrice: &price}}}
-			require.NoError(t, svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{Result: result, APIKey: &APIKey{ID: 101, GroupID: &group.ID, Group: group}, User: &User{ID: 201}, Account: siwcHTTPAccountFixture()}))
-			wantCount := int64(0)
+			account := siwcHTTPAccountFixture()
+			parent := siwcInferenceParent(account.ID)
+			svc.accountRepo = &excelResourceAccountRepo{parent: parent, route: account}
+			require.NoError(t, svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{Result: result, APIKey: &APIKey{ID: 101, GroupID: &group.ID, Group: group}, User: &User{ID: 201}, Account: account}))
+			wantCount, wantResetID := int64(0), account.ID
 			if test.eligible {
-				wantCount = 3
+				wantCount, wantResetID = 3, 0
 			}
 			require.Equal(t, wantCount, counter.count)
+			require.Equal(t, wantResetID, counter.resetID)
 			wantCalls := 1
 			if test.eligible && !test.measured {
 				wantCalls = 0
@@ -110,6 +118,8 @@ func TestOpenAISiwcEligibilityUsageKeeps403CounterAndRequestPricing(t *testing.T
 			billing := svc.usageBillingRepo.(*openAIRecordUsageBillingRepoStub)
 			require.Equal(t, wantCalls, billing.calls)
 			if wantCalls > 0 {
+				require.Equal(t, parent.ID, logs.lastLog.AccountID)
+				require.Equal(t, parent.ID, billing.lastCmd.AccountID)
 				require.InDelta(t, price, billing.lastCmd.ActualCost, 1e-9)
 			}
 		})

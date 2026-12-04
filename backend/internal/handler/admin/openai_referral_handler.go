@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -47,7 +48,8 @@ func (h *OpenAIOAuthHandler) RefreshReferrals(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !h.scopedOpenAIAllowed(c, id, "openai.referrals.read", true) {
+	if !h.scopedOpenAIAllowed(c, id, "openai.referrals.read", true) ||
+		!bindSIWCUsageSource(c, h.adminService, id, func(source *dto.OpenAIUsageSource) bool { return source.CanQueryReferral }) {
 		return
 	}
 	eligibility, err := h.referralService.QueryReferralEligibility(c.Request.Context(), id)
@@ -69,7 +71,8 @@ func (h *OpenAIOAuthHandler) SendReferralInvite(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !h.scopedOpenAIAllowed(c, id, "openai.referrals.invite", false) {
+	if !h.scopedOpenAIAllowed(c, id, "openai.referrals.invite", false) ||
+		!bindSIWCUsageSource(c, h.adminService, id, func(source *dto.OpenAIUsageSource) bool { return source.CanSendReferral }) {
 		return
 	}
 	var input service.OpenAIReferralSendRequest

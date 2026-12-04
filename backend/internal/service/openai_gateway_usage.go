@@ -223,23 +223,21 @@ func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input 
 			result.UpstreamModel = resolvedModel
 		}
 	}
-	if !eligibilityRejected && s.rateLimitService != nil && input.Account.Platform == PlatformOpenAI {
-		s.rateLimitService.ResetOpenAI403Counter(ctx, openAIAccountResourceID(input.Account))
-	}
-
 	apiKey := input.APIKey
 	user := input.User
 	account := input.Account
 	subscription := input.Subscription
-	credentialAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+	credentialAccount, billingAccount, err := s.resolveOpenAIUsageAccounts(ctx, account, result.siwcUsageLedger)
 	if err != nil {
 		logger.L().Error("openai_usage.resolve_parent_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 		return nil, err
 	}
-	// Excel shares its parent's billing resources; Spark retains its own ledger.
-	billingAccount := account
+	if !eligibilityRejected && s.rateLimitService != nil && account.Platform == PlatformOpenAI {
+		s.rateLimitService.ResetOpenAI403Counter(ctx, account.ID)
+	}
+	requestIDAccount := account
 	if account.IsBasispointsExcelShadow() {
-		billingAccount = credentialAccount
+		requestIDAccount = credentialAccount
 	}
 	if !isGrokVideoUsageResult(result, nil) {
 		ApplyOpenAIImageBillingResolution(result)
@@ -462,7 +460,7 @@ func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input 
 		APIKeyID:                 apiKey.ID,
 		AccountID:                billingAccount.ID,
 		RequestID:                requestID,
-		UpstreamRequestID:        usageUpstreamRequestIDPtr(billingAccount, result.UpstreamHeaders, result.OpenAIWSMode),
+		UpstreamRequestID:        usageUpstreamRequestIDPtr(requestIDAccount, result.UpstreamHeaders, result.OpenAIWSMode),
 		Model:                    result.Model,
 		RequestedModel:           requestedModel,
 		UpstreamModel:            optionalTrimmedStringPtr(result.UpstreamModel),
@@ -650,6 +648,67 @@ func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input 
 	writeOpenAIZeroCostSSELog(result, usageLog, account, apiKey)
 
 	return &OpenAIRecordUsageResult{UsageLog: usageLog, Billing: billingApplyResult}, nil
+}
+
+// openAISiwcUsageLedger is captured when the route verifies its parent before
+// sending upstream. The minimal owner snapshot contains no credentials.
+type openAISiwcUsageLedger struct {
+	routeID int64
+	owner   Account
+}
+
+func newOpenAISiwcUsageLedger(route, verifiedParent *Account) *openAISiwcUsageLedger {
+	rate := verifiedParent.BillingRateMultiplier()
+	return &openAISiwcUsageLedger{
+		routeID: route.ID,
+		owner: Account{
+			ID: verifiedParent.ID, Platform: verifiedParent.Platform, Type: verifiedParent.Type,
+			RateMultiplier: &rate,
+		},
+	}
+}
+
+// resolveOpenAIUsageAccounts selects the owner of the executed credentials and the ledger owner.
+func (s *OpenAIGatewayService) resolveOpenAIUsageAccounts(ctx context.Context, account *Account, snapshot *openAISiwcUsageLedger) (*Account, *Account, error) {
+	if snapshot != nil {
+		if !account.IsSIWCShadow() || snapshot.routeID != account.ID || snapshot.owner.ID != account.ResourceAccountID() {
+			return nil, nil, fmt.Errorf("SIWC usage ledger does not match the executed account %d", account.ID)
+		}
+		return account, &snapshot.owner, nil
+	}
+	if account.IsSIWCShadow() {
+		parentID := account.ResourceAccountID()
+		boundIdentity := account.GetCredential(SIWCShadowParentIdentityCredentialKey)
+		if parentID <= 0 || parentID == account.ID || boundIdentity == "" || s.accountRepo == nil {
+			return nil, nil, fmt.Errorf("SIWC usage account %d has no bound parent ledger", account.ID)
+		}
+		parent, err := s.accountRepo.GetByID(ctx, parentID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("load SIWC usage parent %d: %w", parentID, err)
+		}
+		if parent == nil || parent.ID != parentID {
+			return nil, nil, fmt.Errorf("SIWC usage parent %d does not match the executed account", parentID)
+		}
+		identity, err := SIWCShadowParentIdentity(parent)
+		if err != nil {
+			return nil, nil, fmt.Errorf("validate SIWC usage parent %d: %w", parentID, err)
+		}
+		if identity != boundIdentity {
+			return nil, nil, fmt.Errorf("SIWC usage parent %d changed identity", parentID)
+		}
+		return account, parent, nil
+	}
+	if account.UpstreamProtocolOrDefault() == UpstreamProtocolSIWC || (account.IsOpenAISiwc() && account.IsShadow()) {
+		return nil, nil, fmt.Errorf("invalid SIWC usage account %d", account.ID)
+	}
+	credential, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+	if err != nil {
+		return nil, nil, err
+	}
+	if account.IsBasispointsExcelShadow() {
+		return credential, credential, nil
+	}
+	return credential, account, nil
 }
 
 func adjustOpenAIInputBreakdownForCache(textInputTokens, imageInputTokens, actualInputTokens, cacheReadInputTokens, imageCacheRead int) (int, int) {

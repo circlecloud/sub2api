@@ -75,6 +75,7 @@ describe('admin/account/AccountActionMenu', () => {
     expect(wrapper.emitted('reauth')).toEqual([[wrapper.props('account')]])
     expect(wrapper.text()).toContain('admin.accounts.siwc.revoke')
     expect(wrapper.text()).toContain('admin.accounts.refreshToken')
+    expect(wrapper.text()).toContain('admin.accounts.refreshUsageWindow')
   })
 
   it.each([{ type: 'oauth' }, { ...siwcShadow, parent_account_id: undefined }])('blocks authorization actions without a verified parent relationship: %j', shape => {
@@ -83,6 +84,18 @@ describe('admin/account/AccountActionMenu', () => {
       expect(wrapper.text()).not.toContain(key)
     }
     expect(wrapper.find('[data-testid="siwc-shadow-action"]').exists()).toBe(false)
+  })
+
+  it('honors separate SIWC authorization and quota refresh permissions', () => {
+    const restricted = mountMenu({ ...siwcShadow, siwc_authorization_manageable: false, siwc_usage_refreshable: true })
+    expect(restricted.text()).not.toContain('admin.accounts.reAuthorize')
+    expect(restricted.text()).not.toContain('admin.accounts.siwc.revoke')
+    expect(restricted.text()).not.toContain('admin.accounts.refreshToken')
+    expect(restricted.text()).toContain('admin.accounts.refreshUsageWindow')
+
+    const cachedOnly = mountMenu({ ...siwcShadow, siwc_usage_readable: true, siwc_usage_refreshable: false })
+    expect(cachedOnly.text()).toContain('admin.accounts.reAuthorize')
+    expect(cachedOnly.text()).not.toContain('admin.accounts.refreshUsageWindow')
   })
 
   it.each(['authorized', 'pending', 'scope_insufficient', 'revoked', 'unknown'])('gates SIWC test and scheduled test by %s authorization', async status => {
@@ -99,7 +112,7 @@ describe('admin/account/AccountActionMenu', () => {
       }
     }
     expect(wrapper.text()).not.toContain('admin.accounts.setPrivacy')
-    expect(wrapper.text()).not.toContain('admin.accounts.refreshUsageWindow')
+    expect(wrapper.text()).toContain('admin.accounts.refreshUsageWindow')
   })
 
   it.each([undefined, { version: 2, eligible: true }, { version: 1, eligible: false, reason: 'OPENAI_SIWC_REGISTRATION_INVALID' }])('keeps authorized SIWC inference closed for projection %j', eligibility => {

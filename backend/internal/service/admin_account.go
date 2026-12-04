@@ -1805,6 +1805,9 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	if err != nil {
 		return err
 	}
+	if !matchesSIWCUsageSourceBinding(ctx, account) {
+		return errSIWCQuotaUnavailable
+	}
 	if err := ValidateAntigravityRequestMode(account.Platform, account.Type, updates); err != nil {
 		return err
 	}

@@ -19,7 +19,8 @@ import CreateAccountModal from '@/components/account/CreateAccountModal.vue'
 import AccountBulkActionsBar from '@/components/admin/account/AccountBulkActionsBar.vue'
 import AccountTableFilters from '@/components/admin/account/AccountTableFilters.vue'
 import Pagination from '@/components/common/Pagination.vue'
-import type { Account, AccountListItem } from '@/types'
+import type { Account, AccountListItem, AccountUsageInfo } from '@/types'
+import { accountBatchUsageCache } from '@/utils/accountBatchUsageCache'
 
 // 外审 F2:AccountActionMenu emit 'create-spark-shadow',但 AccountsView 此前未监听,
 // 导致按钮点击无效。本测试通过真实组件引用 emit 该事件,断言父页面接线调用 API。
@@ -289,6 +290,23 @@ describe('admin AccountsView — 外审 F2:spark 影子创建接线', () => {
     await flushPromises()
     expect(listAccounts).toHaveBeenCalledTimes(callsBefore)
     expect(wrapper.getComponent({ name: 'DataTable' }).props('data')).toEqual([expect.objectContaining(updated)])
+  })
+
+  it('invalidates cross-page SIWC usage and reloads after ordinary Codex reauthorization', async () => {
+    const parent = { id: 42, name: 'parent', platform: 'openai', type: 'oauth', status: 'active', siwc_shadow_id: 990 }
+    listAccounts.mockResolvedValue({ items: [parent], total: 21, page: 1, page_size: 20, pages: 2 })
+    const wrapper = mountView()
+    excelWrappers.push(wrapper)
+    await flushPromises()
+    accountBatchUsageCache.set(990, { data: { seven_day: { utilization: 15 } } as AccountUsageInfo, version: 'previous', expiresAt: Date.now() + 60000 })
+    const callsBefore = listAccounts.mock.calls.length
+
+    wrapper.getComponent(ReAuthAccountModal).vm.$emit('reauthorized', parent)
+    await flushPromises()
+
+    expect(accountBatchUsageCache.get(990)).toBeUndefined()
+    expect(listAccounts).toHaveBeenCalledTimes(callsBefore + 1)
+    expect(listAccounts.mock.calls.at(-1)?.[0]).toBe(1)
   })
 
   it('preserves filters and pagination when reauthorization changes filter membership', async () => {

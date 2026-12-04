@@ -644,7 +644,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		}
 	}
 
-	if handleErr == nil && account.IsShadow() && account.ParentAccountID != nil {
+	if handleErr == nil && account.IsCredentialShadow() {
 		notifyOpenAIAutoReset(*account.ParentAccountID)
 	}
 

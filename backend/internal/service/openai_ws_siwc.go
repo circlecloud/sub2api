@@ -39,6 +39,7 @@ type openAISiwcWSTurn struct {
 	lastUsage       []byte
 	responseID      string
 	billingID       string
+	usageLedger     *openAISiwcUsageLedger
 	upstreamStarted bool
 }
 
@@ -67,7 +68,7 @@ func (t *openAISiwcWSTurn) result(payload []byte, headers http.Header, completed
 	if requestID == "" {
 		requestID = t.billingID
 	}
-	result := &OpenAIForwardResult{RequestID: requestID, ResponseID: t.responseID, UpstreamHeaders: headers.Clone(), Model: t.model, UpstreamModel: t.upstreamModel, UpstreamResponseModel: response.Get("model").String(), UpstreamResponseServiceTier: response.Get("service_tier").String(), UpstreamEndpoint: "/v1/responses", Stream: true, OpenAIWSMode: true, UpstreamTerminalEvent: terminal, StreamCompleted: completed, StreamIncomplete: !completed, UpstreamError: !completed, BillableFailure: !completed && len(t.lastUsage) > 0, ResponsesFinalUsageCaptured: len(t.lastUsage) > 0, Duration: time.Since(t.startedAt), FirstByteMs: t.firstByteMs, FirstTokenMs: t.firstTokenMs, RequestedReasoningEffort: t.requestedEffort}
+	result := &OpenAIForwardResult{RequestID: requestID, ResponseID: t.responseID, UpstreamHeaders: headers.Clone(), Model: t.model, UpstreamModel: t.upstreamModel, UpstreamResponseModel: response.Get("model").String(), UpstreamResponseServiceTier: response.Get("service_tier").String(), UpstreamEndpoint: "/v1/responses", Stream: true, OpenAIWSMode: true, UpstreamTerminalEvent: terminal, StreamCompleted: completed, StreamIncomplete: !completed, UpstreamError: !completed, BillableFailure: !completed && len(t.lastUsage) > 0, ResponsesFinalUsageCaptured: len(t.lastUsage) > 0, Duration: time.Since(t.startedAt), FirstByteMs: t.firstByteMs, FirstTokenMs: t.firstTokenMs, RequestedReasoningEffort: t.requestedEffort, siwcUsageLedger: t.usageLedger}
 	if len(t.lastUsage) > 0 {
 		populateOpenAIUsageFromResponseJSON(append(append([]byte(`{"usage":`), t.lastUsage...), '}'), &result.Usage)
 	}
@@ -248,7 +249,7 @@ func (s *OpenAIGatewayService) prepareOpenAISiwcWSTurn(ctx context.Context, c *g
 		return nil, err
 	}
 	SetOpsUpstreamModel(c, actual)
-	return &openAISiwcWSTurn{payload: payload, snapshot: snapshot, model: model, upstreamModel: actual, requestedModel: requestModel, startedAt: startedAt, requestedEffort: requestedEffort, billingID: "siwc_ws_" + uuid.NewString()}, nil
+	return &openAISiwcWSTurn{payload: payload, snapshot: snapshot, model: model, upstreamModel: actual, requestedModel: requestModel, startedAt: startedAt, requestedEffort: requestedEffort, billingID: "siwc_ws_" + uuid.NewString(), usageLedger: newOpenAISiwcUsageLedger(latest, parent)}, nil
 }
 
 // proxyOpenAISiwcWebSocket owns one upstream socket until the client leaves.
@@ -455,6 +456,7 @@ func (s *OpenAIGatewayService) proxyOpenAISiwcWebSocket(ctx context.Context, c *
 	if err := validateOpenAISiwcWSModelSnapshot(latest, current.requestedModel, current.upstreamModel); err != nil {
 		return fail(err)
 	}
+	current.usageLedger = newOpenAISiwcUsageLedger(latest, parent)
 	writeUpstream := func(payload []byte) error {
 		writeCtx, done := context.WithTimeout(ctx, s.openAIWSWriteTimeout())
 		defer done()

@@ -881,17 +881,14 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
   }
 
   // Keep a selected row ID for authorization; the parent ID is only a deduplication key.
-  const deduplicateRefreshTargets = async (ids: number[], usage: boolean) => {
-    const seen = new Set<string>()
+  const deduplicateTokenRefreshTargets = async (ids: number[]) => {
+    const seen = new Set<number>()
     const targets: number[] = []
     for (const id of ids) {
       const account = options.getLoadedAccount?.(id) ?? await adminAPI.accounts.getById(id)
-      const shared = account?.platform === 'openai' && (account.parent_account_id == null || account.upstream_protocol === 'excel')
-      const resource = shared ? account.parent_account_id ?? id : id
-      const dimension = usage ? (isOpenAIWebAccount(account) ? 'web' : 'oauth') : 'token'
-      const key = `${resource}:${dimension}`
-      if (seen.has(key)) continue
-      seen.add(key)
+      const resource = account?.platform === 'openai' && account.upstream_protocol === 'excel' ? account.parent_account_id ?? id : id
+      if (seen.has(resource)) continue
+      seen.add(resource)
       targets.push(id)
     }
     return targets
@@ -965,8 +962,60 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
     }
   }
 
+  const planUsageRefresh = async (accountIds: number[], concurrency: number) => {
+    const accounts = new Map<number, Account>()
+    const errors = new Map<number, unknown>()
+    await runWithConcurrency(accountIds, concurrency, async id => {
+      try {
+        const account = options.getLoadedAccount?.(id) ?? await adminAPI.accounts.getById(id)
+        if (account?.siwc_usage_refreshable === false) {
+          throw new Error(t('admin.accounts.usageWindow.quotaRefreshFailedUnknown'))
+        }
+        if (account) accounts.set(id, account)
+      } catch (error) {
+        errors.set(id, error)
+      }
+    })
+
+    const siwcParents = new Set<number>()
+    for (const account of accounts.values()) {
+      if (isOpenAISiwcAccount(account) && account.parent_account_id != null) siwcParents.add(account.parent_account_id)
+    }
+
+    const batches = new Map<number, number[]>()
+    const seen = new Set<string>()
+    const jobs: number[][] = []
+    for (const id of accountIds) {
+      if (errors.has(id)) {
+        jobs.push([id])
+        continue
+      }
+      const account = accounts.get(id)
+      const shared = account?.platform === 'openai' &&
+        (account.type === 'oauth' || account.type === 'web') &&
+        (account.parent_account_id == null || account.upstream_protocol === 'excel' || account.upstream_protocol === 'siwc')
+      const resource = shared ? account.parent_account_id ?? id : id
+      if (shared && siwcParents.has(resource)) {
+        // The server shares a single parent quota read within this request.
+        const batch = batches.get(resource)
+        if (batch) batch.push(id)
+        else {
+          const first = [id]
+          batches.set(resource, first)
+          jobs.push(first)
+        }
+      } else {
+        const key = `${resource}:${isOpenAIWebAccount(account) ? 'web' : 'oauth'}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        jobs.push([id])
+      }
+    }
+    return { jobs, errors }
+  }
+
   const runUsageRefresh = async (accountIds: number[], concurrency: number, retrying = false) => {
-    const total = accountIds.length
+    let total = accountIds.length
     let success = 0
     let failed = 0
 
@@ -983,34 +1032,40 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
     }, { operationId: 'refresh-usage-window', kind: 'refreshUsage', accountIds: [...accountIds], concurrency }, retrying)
 
     try {
-      await runWithConcurrency(accountIds, concurrency, async (accountId) => {
-        try {
-          if (isOpenAISiwcAccount(options.getLoadedAccount?.(accountId))) throw new Error(t('admin.accounts.siwc.usageUnavailable'))
-          const usage = await adminAPI.accounts.getUsage(accountId, 'active', { force: true }) as { error?: string }
-          if (usage?.error) {
-            throw new Error(usage.error)
+      const { jobs, errors } = await planUsageRefresh(accountIds, concurrency)
+      total = jobs.reduce((count, ids) => count + ids.length, 0)
+      patchSingleProgress({ total })
+      await runWithConcurrency(jobs, concurrency, async ids => {
+        const batchRequest = ids.length > 1 ? adminAPI.accounts.getBatchUsage(ids, true) : null
+        for (const accountId of ids) {
+          try {
+            if (errors.has(accountId)) throw errors.get(accountId)
+            const batch = await batchRequest
+            const usage = batch
+              ? batch.usage[accountId]
+              : await adminAPI.accounts.getUsage(accountId, 'active', { force: true })
+            const error = batch?.errors[accountId] || usage?.error
+            if (error) throw new Error(error)
+            if (batch && !usage) throw new Error(t('admin.accounts.bulkActions.refreshUsageLogFailed'))
+
+            await syncBulkAccountAfterSuccess(() => adminAPI.accounts.getById(accountId))
+            success += 1
+            appendProgressLog({
+              accountId,
+              status: 'success',
+              message: t('admin.accounts.bulkActions.logRefreshUsageWindowSuccess')
+            })
+          } catch (error) {
+            failed += 1
+            appendProgressLog({
+              accountId,
+              status: 'error',
+              message: getRequestErrorMessage(error, t('admin.accounts.bulkActions.refreshUsageLogFailed'))
+            })
+            console.error('Failed to refresh usage window:', error)
+          } finally {
+            patchSingleProgress({ processed: success + failed, success, failed })
           }
-          await syncBulkAccountAfterSuccess(() => adminAPI.accounts.getById(accountId))
-          success += 1
-          appendProgressLog({
-            accountId,
-            status: 'success',
-            message: t('admin.accounts.bulkActions.logRefreshUsageWindowSuccess')
-          })
-        } catch (error) {
-          failed += 1
-          appendProgressLog({
-            accountId,
-            status: 'error',
-            message: getRequestErrorMessage(error, t('admin.accounts.bulkActions.refreshUsageLogFailed'))
-          })
-          console.error('Failed to refresh usage window:', error)
-        } finally {
-          patchSingleProgress({
-            processed: success + failed,
-            success,
-            failed
-          })
         }
       })
 
@@ -2219,10 +2274,10 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
     showOperationOptions.value = false
     operationOptionsTarget.value = null
 
-    if (target.kind === 'refreshTokens' || target.kind === 'refreshUsage') {
+    if (target.kind === 'refreshTokens') {
       resolvingFilteredTargets.value = true
       try {
-        target.accountIds = await deduplicateRefreshTargets(target.accountIds, target.kind === 'refreshUsage')
+        target.accountIds = await deduplicateTokenRefreshTargets(target.accountIds)
       } catch (error) {
         appStore.showError(getRequestErrorMessage(error, t('admin.accounts.bulkActions.refreshUsageWindowPrepareFailed')))
         return

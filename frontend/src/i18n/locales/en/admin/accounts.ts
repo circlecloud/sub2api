@@ -29,10 +29,6 @@ export default {
         createOutcomeUnknown: 'Account creation could not be confirmed. Check the account list before trying again.',
         authorizationComplete: 'SIWC authorization complete',
         capabilityLimits: 'Inference uses models in this account’s catalog. Image generation, Files uploads, audio/video, compact, and official quota queries are unavailable.',
-        localUsage: 'Local usage',
-        localUsageHint: 'Requests, tokens, and costs recorded by this system, separate from remaining ChatGPT subscription quota.',
-        officialUsage: 'ChatGPT Usage',
-        usageUnavailable: 'SIWC does not provide official quota queries. Open ChatGPT Usage.',
         privacyUnavailable: 'This privacy setting is unavailable for SIWC.',
         eligibility: {
           unavailable: 'Inference eligibility is unconfirmed. Refresh the account status.',

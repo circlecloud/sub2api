@@ -206,6 +206,80 @@ func TestSIWCScopedListProjectsBoundAuthorization(t *testing.T) {
 	}
 }
 
+func TestSIWCUsageProjectionAndParentOperationScope(t *testing.T) {
+	parent := &service.Account{ID: 111, Name: "Synthetic Web parent", Platform: service.PlatformOpenAI, Type: service.AccountTypeWeb,
+		Status: service.StatusActive, GroupIDs: []int64{11}, Credentials: map[string]any{"access_token": "parent-secret"},
+		Extra: map[string]any{
+			"codex_credits_snapshot":      map[string]any{"credits": map[string]any{"has_credits": true, "balance": "39", "private": "hidden-credit-data"}, "fetched_at": 1800000000},
+			"codex_reset_credit_snapshot": map[string]any{"available_count": 1, "credits": []map[string]any{{"expires_at": "2099-01-01", "id": "private-credit-id"}}},
+			"codex_referral_snapshot":     map[string]any{"program_id": "codex_referral_consumer", "available_invites": 2, "grants": []map[string]any{{"recipient": "private@example.invalid"}}},
+			"private_parent_extra":        "not-for-shadow",
+		},
+	}
+	service.RecordOpenAIAuthorizedIdentity(parent.Credentials, "parent@example.invalid")
+	identity, err := service.SIWCShadowParentIdentity(parent)
+	require.NoError(t, err)
+	child := &service.Account{ID: 222, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Status: service.StatusActive, GroupIDs: []int64{22}, UpstreamProtocol: service.UpstreamProtocolSIWC,
+		QuotaDimension: service.QuotaDimensionGlobal, ParentAccountID: &parent.ID,
+		Credentials: map[string]any{"oauth_flow": "siwc", service.SIWCShadowParentIdentityCredentialKey: identity},
+	}
+	stub := &siwcShadowProjectionAdmin{parent: parent, child: child}
+	h := &AccountHandler{adminService: stub}
+	permissions := []string{"accounts.read", "accounts.usage.read", "accounts.stats.read", "openai.quota.read", "openai.referrals.read"}
+	for _, tc := range []struct {
+		name       string
+		groups     []int64
+		mismatch   bool
+		wantView   bool
+		wantWrites bool
+	}{
+		{name: "administrator", wantView: true, wantWrites: true},
+		{name: "both groups read only", groups: []int64{11, 22}, wantView: true},
+		{name: "child group only", groups: []int64{22}},
+		{name: "identity mismatch", mismatch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			if len(tc.groups) > 0 {
+				// A write grant on the child alone cannot authorize any parent write.
+				ctx = adminaccess.WithPrincipal(ctx, &adminaccess.Principal{Policy: adminaccess.Policy{Rules: []adminaccess.Rule{
+					{GroupIDs: tc.groups, AccountTypes: []string{service.AccountTypeOAuth, service.AccountTypeWeb}, Permissions: permissions},
+					{GroupIDs: []int64{22}, AccountTypes: []string{service.AccountTypeOAuth}, Permissions: []string{"openai.quota.reset", "openai.referrals.invite"}},
+				}}})
+			}
+			if tc.mismatch {
+				child.Credentials[service.SIWCShadowParentIdentityCredentialKey] = "former-parent"
+				defer func() { child.Credentials[service.SIWCShadowParentIdentityCredentialKey] = identity }()
+			}
+			sources := h.loadScopedOpenAIShadowSources(ctx, []*service.Account{child}, true)
+			require.ElementsMatch(t, []int64{parent.ID, child.ID}, stub.loaded)
+			out := dto.Account{ID: child.ID}
+			enrichSIWCShadowUsage(ctx, &out, child, sources)
+			require.Equal(t, child.ID, out.ID)
+			if tc.wantView {
+				require.NotNil(t, out.SIWCUsageSource)
+				require.Equal(t, parent.ID, out.SIWCUsageSource.ID)
+				require.Equal(t, service.AccountTypeWeb, out.SIWCUsageSource.Type)
+				require.True(t, out.SIWCUsageSource.CanQueryQuota)
+				require.True(t, out.SIWCUsageSource.CanReadReferral)
+				require.Equal(t, tc.wantWrites, out.SIWCUsageSource.CanResetQuota)
+				require.Equal(t, tc.wantWrites, out.SIWCUsageSource.CanSendReferral)
+				encoded, err := json.Marshal(out.SIWCUsageSource)
+				require.NoError(t, err)
+				for _, hidden := range []string{"credentials", "parent-secret", "hidden-credit-data", "private-credit-id", "private@example.invalid", "not-for-shadow"} {
+					require.NotContains(t, string(encoded), hidden)
+				}
+			} else {
+				require.Nil(t, out.SIWCUsageSource)
+			}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/111/reset-quota?siwc_shadow_id=222", nil).WithContext(ctx)
+			require.Equal(t, tc.wantWrites, bindSIWCUsageSource(c, stub, parent.ID, func(view *dto.OpenAIUsageSource) bool { return view.CanResetQuota }))
+		})
+	}
+}
+
 func TestSIWCChildIDProjectionRespectsChildScope(t *testing.T) {
 	parent := &service.Account{ID: 10, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, GroupIDs: []int64{1}}
 	child := &service.Account{ID: 20, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, GroupIDs: []int64{2}, UpstreamProtocol: service.UpstreamProtocolSIWC, QuotaDimension: service.QuotaDimensionGlobal, ParentAccountID: &parent.ID, Credentials: map[string]any{"oauth_flow": "siwc"}}

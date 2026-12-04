@@ -1,12 +1,5 @@
 <template>
   <div :aria-busy="loading || activeQueryLoading">
-  <div v-if="isSIWC" class="space-y-1" data-testid="siwc-local-usage">
-    <div class="flex items-center gap-2 text-xs text-gray-500">
-      <span :title="t('admin.accounts.siwc.localUsageHint')">{{ t('admin.accounts.siwc.localUsage') }}</span>
-      <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer" :aria-label="t('admin.accounts.siwc.officialUsage')" class="text-primary-600 hover:underline">{{ t('admin.accounts.siwc.officialUsage') }}</a>
-    </div>
-    <ApiKeyRecentUsage :account-id="account.id" :refresh-token="manualRefreshToken" :today-stats="todayStats" :today-stats-loading="todayStatsLoading" />
-  </div>
   <!-- API Key platforms share the same clickable local today-usage summary. -->
   <ApiKeyRecentUsage
     v-if="account.type === 'apikey'"
@@ -15,7 +8,7 @@
     :today-stats="todayStats"
     :today-stats-loading="todayStatsLoading"
   />
-  <div ref="rootRef" v-if="showUsageWindows">
+  <div ref="rootRef" v-if="showUsageWindows && usageReadable && !usageInfo?.siwc_parent_unavailable">
     <!-- 有操作的平台在各自的空态中保留原有操作及可见性判断。 -->
     <div
       v-if="showDefaultCachedUsage && account.platform !== 'openai' && account.platform !== 'grok'"
@@ -98,9 +91,21 @@
       >
         {{ truncatedRefreshError }}
       </div>
-      <OpenAIQuotaResetCell :account="account" class="mt-1" @account-updated="handleQuotaResetAccountUpdated">
+      <OpenAIQuotaResetCell
+        :key="openAIResourceKey"
+        :account="openAIResourceAccount"
+        :source="siwcUsageSource"
+        :shadow-id="siwcUsageSource ? account.id : undefined"
+        :can-query="siwcUsageSource?.can_query_quota ?? true"
+        :reset-count-stale="resetCountStale"
+        class="mt-1"
+        @account-updated="handleQuotaResetAccountUpdated"
+        @resources-updated="(id, refresh) => emit('resources-updated', id, refresh)"
+        @reset-count-stale="(id, stale) => emit('reset-count-stale', id, stale)"
+      >
         <template #pre-actions>
           <button
+            v-if="account.siwc_usage_refreshable !== false"
             type="button"
             data-testid="openai-usage-active-query-button"
             class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-blue-600 transition-colors hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-blue-400 dark:hover:bg-blue-900/30"
@@ -285,10 +290,10 @@
           color="indigo"
         />
         <UsageProgressBar
-          v-else-if="account.quota_dimension !== 'spark' && (account.parent_account_id == null || account.upstream_protocol === 'excel')"
+          v-else-if="account.quota_dimension !== 'spark' && (siwcUsageSource || account.parent_account_id == null || account.upstream_protocol === 'excel')"
           label="5h"
           :utilization="0"
-          :utilization-unknown="usageInfo?.seven_day?.utilization_unknown"
+          :utilization-unknown="(isSIWC && !siwcUsageSource) || !usageInfo?.seven_day || usageInfo.seven_day.utilization_unknown"
           :show-now-when-idle="true"
           color="indigo"
         />
@@ -341,13 +346,22 @@
       <!-- Keep the resource controls mounted across usage loading and snapshot changes. -->
       <OpenAIQuotaResetCell
         v-if="hasOpenAIOAuthUsageQuery"
-        :account="account"
+        :key="openAIResourceKey"
+        :account="openAIResourceAccount"
         :usage-credits-snapshot="usageInfo?.openai_credits_snapshot"
+        :source="siwcUsageSource"
+        :read-only="isSIWC && !siwcUsageSource"
+        :shadow-id="siwcUsageSource ? account.id : undefined"
+        :can-query="siwcUsageSource?.can_query_quota ?? (!isSIWC || account.siwc_quota_queryable === true)"
+        :reset-count-stale="resetCountStale"
         class="mt-1"
         @account-updated="handleQuotaResetAccountUpdated"
+        @resources-updated="(id, refresh) => emit('resources-updated', id, refresh)"
+        @reset-count-stale="(id, stale) => emit('reset-count-stale', id, stale)"
       >
         <template #pre-actions>
           <button
+            v-if="account.siwc_usage_refreshable !== false"
             type="button"
             data-testid="openai-usage-active-query-button"
             class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-blue-600 transition-colors hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-blue-400 dark:hover:bg-blue-900/30"
@@ -957,8 +971,8 @@
     >{{ t('admin.accounts.usageWindow.activeQuery') }}</button>
   </div>
 
-  <!-- Non-OAuth/Setup-Token accounts -->
-  <div ref="rootRef" v-else>
+  <!-- Accounts with local usage and optional quota bars -->
+  <div ref="rootRef" v-else-if="!isSIWC && usageReadable">
     <!-- Gemini API Key accounts: show quota info -->
     <AccountQuotaInfo v-if="account.platform === 'gemini' && !isGeminiThirdPartyApiKey" :account="account" />
     <!-- Key/Bedrock accounts: show today stats + optional quota bars -->
@@ -1044,6 +1058,9 @@
 <script lang="ts">
 // Keep the cache outside setup so remounted cells share account-scoped entries.
 const _usageCache = new Map<number, { data: import('@/types').AccountUsageInfo; ts: number; refreshKey: string; version?: string }>()
+export function invalidateAccountUsageCellCache(id: number) {
+  _usageCache.delete(id)
+}
 const USAGE_CACHE_TTL = 5 * 60 * 1000 // 5 minutes
 const USAGE_CACHE_MAX_ENTRIES = 500
 const fireflyUsageRequests = new Map<string, Promise<import('@/types').AccountUsageInfo>>()
@@ -1087,6 +1104,7 @@ import { buildAccountUsageRefreshKey, buildOpenAIUsageRefreshKey } from '@/utils
 import { extractUsageErrorMessage } from '@/utils/apiError'
 import { isOpenAIWebAccount } from '@/utils/openaiWebAccount'
 import { isOpenAISiwcAccount } from '@/utils/openaiSiwc'
+import { accountBatchUsageSession } from '@/utils/accountBatchUsageCache'
 import { enqueueUsageRequest } from '@/utils/usageLoadQueue'
 import { formatCompactNumber, formatDateTime } from '@/utils/format'
 import { isOfficialGeminiBaseUrl } from '@/utils/geminiExplicitCache'
@@ -1118,6 +1136,8 @@ const props = withDefaults(
     antigravityHiddenQuotaWindows?: AntigravityHiddenQuotaWindow[]
     antigravityQuotaTagPrefixes?: AntigravityQuotaTagPrefix[]
     manualRefreshToken?: number
+    sharedUsageRefreshToken?: number
+    resetCountStale?: boolean
     batchedUsage?: AccountUsageInfo | null
     batchedUsageError?: string | null
     batchedUsageLoading?: boolean
@@ -1139,6 +1159,9 @@ const props = withDefaults(
 const emit = defineEmits<{
   'account-updated': [account: Account]
   'usage-loaded': [usage: AccountUsageInfo]
+  'usage-refreshed': []
+  'resources-updated': [parentID: number, refreshUsage: boolean]
+  'reset-count-stale': [parentID: number, stale: boolean]
 }>()
 
 const { t } = useI18n()
@@ -1191,14 +1214,32 @@ const isGeminiVertex = computed(() => {
 })
 
 // Show usage windows for OAuth and Setup Token accounts
-const isOpenAILoginAccount = computed(() => isOpenAIWebAccount(props.account))
+const isSIWC = computed(() => isOpenAISiwcAccount(props.account))
+const siwcUsageSource = computed(() => {
+  const source = props.account.siwc_usage_source
+  return isSIWC.value && props.account.siwc_usage_readable === true && source?.id === props.account.parent_account_id ? source : undefined
+})
+const openAIResourceAccount = computed(() => siwcUsageSource.value
+  ? { ...siwcUsageSource.value, platform: 'openai' as const }
+  : props.account)
+const openAIResourceKey = computed(() => isSIWC.value
+  ? `${openAIResourceAccount.value.id}:${props.account.siwc_usage_quota_readable}:${accountBatchUsageSession.value}`
+  : openAIResourceAccount.value.id)
+const isOpenAILoginAccount = computed(() => isOpenAIWebAccount(openAIResourceAccount.value))
 const isFireFlyAdobeAccount = computed(() => props.account.platform === 'openai' && props.account.type === 'firefly' && props.account.credentials?.auth_mode === 'adobe')
 const hasOpenAIOAuthUsageQuery = computed(() =>
-  props.account.platform === 'openai' && props.account.type === 'oauth' && !isOpenAISiwcAccount(props.account) &&
+  props.account.platform === 'openai' && props.account.type === 'oauth' &&
   !isFireFlyAdobeAccount.value && !isOpenAILoginAccount.value
 )
 
-const fireflyUsageVersion = computed(() => isFireFlyAdobeAccount.value ? JSON.stringify([props.account.updated_at, props.account.proxy_id, props.account.credentials?.auth_checked_at]) : undefined)
+const usageRequestVersion = computed(() => {
+  if (isFireFlyAdobeAccount.value) return JSON.stringify([props.account.updated_at, props.account.proxy_id, props.account.credentials?.auth_checked_at])
+  if (!isSIWC.value && !props.account.siwc_shadow_id) return undefined
+  const source = siwcUsageSource.value
+  return JSON.stringify([accountBatchUsageSession.value, props.account.updated_at,
+    source?.id, source?.type, source?.can_read_stats, source?.updated_at,
+    props.account.siwc_usage_stats_readable, props.account.siwc_usage_quota_readable])
+})
 
 const openAILoginMediaImageCount = computed(() => {
   if (!isOpenAILoginAccount.value) return null
@@ -1206,9 +1247,8 @@ const openAILoginMediaImageCount = computed(() => {
   return typeof count === 'number' && Number.isFinite(count) ? Math.max(0, count) : null
 })
 
-const isSIWC = computed(() => isOpenAISiwcAccount(props.account))
+const usageReadable = computed(() => !isSIWC.value || props.account.siwc_usage_readable === true)
 const showUsageWindows = computed(() => {
-  if (isSIWC.value) return false
   if (isOpenAILoginAccount.value || isFireFlyAdobeAccount.value) return true
   // Gemini: we can always compute local usage windows from DB logs (simulated quotas).
   // 第三方上游 API Key 没有模拟配额，按普通 Key 账号展示今日统计与额度进度条。
@@ -1223,7 +1263,7 @@ const showUsageWindows = computed(() => {
 })
 
 const shouldFetchUsage = computed(() => {
-  if (isSIWC.value) return false
+  if (!usageReadable.value) return false
   if (props.account.platform === 'anthropic') {
     return props.account.type === 'oauth' || props.account.type === 'setup-token'
   }
@@ -1259,7 +1299,7 @@ const shouldAutoFetchUsage = computed(() => {
 })
 
 const showDefaultCachedUsage = computed(() => {
-  if (props.account.status === 'active' || loading.value || error.value || !usageInfo.value) return false
+  if ((siwcUsageSource.value?.status ?? props.account.status) === 'active' || loading.value || error.value || !usageInfo.value) return false
   // 缓存未命中的响应只有元信息（five_hour 可能显式为 null）。
   return Object.entries(usageInfo.value).every(([key, value]) =>
     value == null || key === 'updated_at' || key === 'source' || key === 'update_method'
@@ -2331,6 +2371,13 @@ const syncManagedUsageState = () => {
   if (!isBatchManaged.value) return
 
   const nextUsage = props.batchedUsage ?? null
+  if (nextUsage?.siwc_parent_unavailable) {
+    usageInfo.value = nextUsage
+    loading.value = false
+    error.value = null
+    refreshError.value = null
+    return
+  }
   const rawError = props.batchedUsageError || nextUsage?.error
   const nextError = rawError ? extractUsageErrorMessage(rawError, t('common.error')) : null
 
@@ -2350,6 +2397,10 @@ const syncManagedUsageState = () => {
     }
   } else if (nextUsage && !nextUsage.error) {
     usageInfo.value = mergeAntigravityPartialUsage(nextUsage)
+    error.value = null
+    refreshError.value = null
+  } else if (isSIWC.value) {
+    usageInfo.value = null
     error.value = null
     refreshError.value = null
   }
@@ -2384,7 +2435,7 @@ const loadUsage = async (options?: LoadUsageOptions) => {
 
   const requestAccount = props.account
   const requestAccountId = requestAccount.id
-  const requestVersion = fireflyUsageVersion.value
+  const requestVersion = usageRequestVersion.value
   const useGlobalLoading = options?.useGlobalLoading !== false
 
   pruneUsageCache()
@@ -2406,7 +2457,7 @@ const loadUsage = async (options?: LoadUsageOptions) => {
   const isCurrentRequest = () => {
     return !unmounted.value &&
       props.account.id === requestAccountId &&
-      fireflyUsageVersion.value === requestVersion &&
+      usageRequestVersion.value === requestVersion &&
       requestSequence === latestUsageRequestSequence
   }
 
@@ -2438,6 +2489,11 @@ const loadUsage = async (options?: LoadUsageOptions) => {
       : enqueueUsageRequest(requestAccount, fetchFn))
     if (!isCurrentRequest()) return
 
+    if (result.siwc_parent_unavailable) {
+      _usageCache.delete(requestAccountId)
+      usageInfo.value = result
+      return
+    }
     if (result.error) {
       if (result.firefly_adobe) usageInfo.value = result
       setUsageError(result.error, result)
@@ -2449,6 +2505,12 @@ const loadUsage = async (options?: LoadUsageOptions) => {
   } catch (e: unknown) {
     if (!isCurrentRequest()) return
 
+    const status = (e as { status?: number })?.status
+    if (isSIWC.value && (status === 403 || status === 404)) {
+      _usageCache.delete(requestAccountId)
+      usageInfo.value = { siwc_parent_unavailable: true, updated_at: null, five_hour: null, seven_day: null, seven_day_sonnet: null }
+      return
+    }
     setUsageError(e)
     console.error('Failed to load usage:', e)
   } finally {
@@ -2457,7 +2519,7 @@ const loadUsage = async (options?: LoadUsageOptions) => {
 }
 
 const loadActiveUsage = async () => {
-  if (activeQueryLoading.value) return
+  if (activeQueryLoading.value || props.account.siwc_usage_refreshable === false) return
   const accountId = props.account.id
   const activeQuerySequence = ++latestActiveQuerySequence
   const batchManaged = isBatchManaged.value
@@ -2488,6 +2550,8 @@ const loadActiveUsage = async () => {
           activeQueryLoading.value = false
         }
       }, 0)
+    } else if (!unmounted.value && activeQuerySequence === latestActiveQuerySequence && !error.value && !refreshError.value && !usageInfo.value?.siwc_parent_unavailable) {
+      emit('usage-refreshed')
     }
   } finally {
     if (
@@ -2617,7 +2681,7 @@ const handleGrokProbed = async (result: GrokQuotaProbeResult) => {
       error_code: result.billing || snapshot ? undefined : current.error_code
     }
     usageInfo.value = merged
-    cacheSuccessfulUsage(props.account.id, merged, usageRefreshKey.value, fireflyUsageVersion.value)
+    cacheSuccessfulUsage(props.account.id, merged, usageRefreshKey.value, usageRequestVersion.value)
   }
 
   if (isBatchManaged.value) {
@@ -2854,14 +2918,21 @@ watch(
   }
 )
 
-watch(fireflyUsageVersion, (next, previous) => {
-  if (!next || next === previous) return
+watch(usageRequestVersion, (next, previous) => {
+  if (next === previous || (!isFireFlyAdobeAccount.value && !isSIWC.value && !props.account.siwc_shadow_id)) return
   latestUsageRequestSequence++
   _usageCache.delete(props.account.id)
   usageInfo.value = null
   error.value = null
   refreshError.value = null
-  requestAutoLoad({ bypassCache: true })
+  if (shouldFetchUsage.value) void loadUsage({ bypassCache: true })
+})
+
+watch(() => props.sharedUsageRefreshToken, () => {
+  if (!isBatchManaged.value && shouldFetchUsage.value) {
+    _usageCache.delete(props.account.id)
+    void loadUsage({ bypassCache: true })
+  }
 })
 
 watch(
@@ -2881,6 +2952,16 @@ watch(
     })
   }
 )
+
+watch(() => props.account.siwc_usage_readable, (readable) => {
+  if (readable !== false) return
+  latestUsageRequestSequence++
+  _usageCache.delete(props.account.id)
+  usageInfo.value = null
+  loading.value = false
+  error.value = null
+  refreshError.value = null
+})
 
 watch(shouldAutoFetchUsage, (isEligible, wasEligible) => {
   if (!isEligible) {

@@ -35,7 +35,7 @@ func scopedAuthorizedAccount(c *gin.Context, reader scopedAccountReader, id int6
 		response.Error(c, 404, "账户不存在")
 		return nil, false
 	}
-	if parent && a.IsShadow() {
+	if (parent && a.IsShadow()) || (action == "accounts.stats.read" && a.IsSIWCShadow()) {
 		if a.ParentAccountID == nil || *a.ParentAccountID == id {
 			response.Error(c, 404, "账户不存在")
 			return nil, false
@@ -80,12 +80,28 @@ func (h *AccountHandler) scopedAdminStatistics(c *gin.Context) bool {
 			if slices.Contains(ids, id) {
 				continue
 			}
-			a, ok := scopedAuthorizedAccount(c, h.adminService, id, action, action == "accounts.usage.read")
-			if !ok {
+			ids = append(ids, id)
+		}
+		if h.adminService == nil {
+			response.NotFound(c, "账户不存在")
+			return true
+		}
+		ctx := c.Request.Context()
+		rows, err := h.adminService.GetAccountsByIDs(ctx, ids)
+		if err != nil {
+			response.NotFound(c, "账户不存在")
+			return true
+		}
+		for _, a := range rows {
+			if canReadShadowAccount(ctx, action, a) {
+				accounts[a.ID] = a
+			}
+		}
+		for _, id := range ids {
+			if accounts[id] == nil {
+				response.NotFound(c, "账户不存在")
 				return true
 			}
-			ids = append(ids, id)
-			accounts[id] = a
 		}
 		if h.accountUsageService == nil {
 			response.Error(c, 503, "账户额度服务不可用")
@@ -103,7 +119,11 @@ func (h *AccountHandler) scopedAdminStatistics(c *gin.Context) bool {
 		}
 		usage, errs, err := h.accountUsageService.GetUsageBatch(c.Request.Context(), ids, req.Force)
 		if err != nil {
-			response.Error(c, 502, "账户额度查询失败")
+			if status, _ := scopedAdminAccountErrorDetails(err); status == 404 || status == 403 {
+				scopedAdminAccountError(c, err)
+			} else {
+				response.Error(c, 502, "账户额度查询失败")
+			}
 			return true
 		}
 		safe := map[int64]any{}
@@ -201,6 +221,16 @@ func scopedUsageDTO(u *service.UsageInfo, p adminaccess.Policy, a *service.Accou
 		out["subscription_tier_raw"] = u.SubscriptionTierRaw
 	}
 
+	if a.IsSIWCShadow() {
+		out["siwc_parent_unavailable"] = u.SIWCParentUnavailable
+		out["update_method"] = u.UpdateMethod
+		out["plus_priority"] = window(u.PlusPriority)
+		out["openai_image_gen"] = window(u.OpenAIImageGen)
+		out["openai_file_upload"] = window(u.OpenAIFileUpload)
+		out["openai_chatgpt_init_updated_at"] = u.OpenAIChatGPTInitUpdatedAt
+		out["openai_credits_snapshot"] = u.OpenAICreditsSnapshot
+		out["media_usage"] = u.MediaUsage
+	}
 	if u.GrokBilling != nil {
 		billing := *u.GrokBilling
 		if !p.AllowsAccount("accounts.identity.read", scopedAccountResource(a)) {

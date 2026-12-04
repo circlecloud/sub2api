@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -44,6 +45,70 @@ func newAdminUsageRequestTypeTestRouter(repo *adminUsageRepoCapture) *gin.Engine
 	router.GET("/admin/usage", handler.List)
 	router.GET("/admin/usage/stats", handler.Stats)
 	return router
+}
+
+type adminUsageFilterAccounts struct {
+	service.AdminService
+	accounts map[int64]*service.Account
+}
+
+func (r adminUsageFilterAccounts) GetAccount(_ context.Context, id int64) (*service.Account, error) {
+	return r.accounts[id], nil
+}
+
+func TestAdminUsageReadFiltersUseSharedLedgerAndCheckBothScopes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	parentID := int64(410)
+	parent := &service.Account{ID: parentID, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, GroupIDs: []int64{1}}
+	excel := &service.Account{ID: 411, Platform: parent.Platform, Type: parent.Type, ParentAccountID: &parentID, UpstreamProtocol: service.UpstreamProtocolExcel, GroupIDs: []int64{1}}
+	siwc := &service.Account{ID: 412, Platform: parent.Platform, Type: parent.Type, ParentAccountID: &parentID, UpstreamProtocol: service.UpstreamProtocolSIWC,
+		GroupIDs: []int64{2}, Credentials: map[string]any{"oauth_flow": "siwc"}}
+	spark := &service.Account{ID: 413, Platform: parent.Platform, Type: parent.Type, ParentAccountID: &parentID, QuotaDimension: service.QuotaDimensionSpark, GroupIDs: []int64{1}}
+	accounts := adminUsageFilterAccounts{accounts: map[int64]*service.Account{parent.ID: parent, excel.ID: excel, siwc.ID: siwc, spark.ID: spark}}
+
+	for _, tc := range []struct {
+		name   string
+		query  string
+		scope  []int64
+		status int
+		ledger int64
+	}{
+		{name: "parent", query: "410", status: 200, ledger: parentID},
+		{name: "Excel", query: "411", status: 200, ledger: parentID},
+		{name: "SIWC", query: "412", status: 200, ledger: parentID},
+		{name: "Spark", query: "413", status: 200, ledger: spark.ID},
+		{name: "historical ID", query: "414", status: 200, ledger: 414},
+		{name: "only parent scope", query: "412", scope: []int64{1}, status: 404},
+		{name: "only child scope", query: "412", scope: []int64{2}, status: 404},
+		{name: "both scopes", query: "412", scope: []int64{1, 2}, status: 200, ledger: parentID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &adminUsageRepoCapture{}
+			h := NewUsageHandler(service.NewUsageService(repo, nil, nil, nil), nil, accounts, nil)
+			r := gin.New()
+			if tc.scope != nil {
+				r.Use(func(c *gin.Context) {
+					policy := adminaccess.Policy{
+						GlobalPermissions: []string{"usage.read"},
+						Rules: []adminaccess.Rule{{Permissions: []string{"accounts.stats.read"}, GroupIDs: tc.scope,
+							AccountTypes: []string{service.AccountTypeOAuth}, Platforms: []string{service.PlatformOpenAI}}},
+					}
+					c.Request = c.Request.WithContext(adminaccess.WithPrincipal(c.Request.Context(), &adminaccess.Principal{Policy: policy}))
+				})
+			}
+			r.GET("/usage", h.List)
+			r.GET("/usage/stats", h.Stats)
+			// Management exports page through the same list endpoint with exact_total=true.
+			for _, path := range []string{"/usage?exact_total=true", "/usage/stats?nocache=true"} {
+				w := httptest.NewRecorder()
+				r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path+"&account_id="+tc.query, nil))
+				require.Equal(t, tc.status, w.Code, w.Body.String())
+			}
+			require.Equal(t, tc.ledger, repo.listFilters.AccountID)
+			require.Equal(t, tc.ledger, repo.statsFilters.AccountID)
+			require.Equal(t, tc.status == http.StatusOK, repo.listFilters.ExactTotal)
+		})
+	}
 }
 
 func TestAdminUsageSubscriptionGroupFilter(t *testing.T) {

@@ -71,6 +71,7 @@ func (s *OpenAIGatewayService) buildOpenAISiwcUpstreamRequest(ctx context.Contex
 		return nil, err
 	}
 	ctx = context.WithValue(ctx, openAISiwcTrustedSessionContextKey{}, openAISiwcTrustedSession{accountID: snapshot.Account.ID, value: identity.sessionID(inbound)})
+	ctx = context.WithValue(ctx, openAISiwcUsageLedgerContextKey{}, newOpenAISiwcUsageLedger(fresh, parent))
 	req, err := NewOpenAISiwcRequest(ctx, snapshot.AccessToken, body, inbound, mode)
 	if err != nil {
 		return nil, err
@@ -82,6 +83,19 @@ func (s *OpenAIGatewayService) buildOpenAISiwcUpstreamRequest(ctx context.Contex
 	}
 	auditSiwcIgnoredParameters(c, account)
 	return req, nil
+}
+
+type openAISiwcUsageLedgerContextKey struct{}
+
+func siwcHTTPUsageLedger(resp *http.Response, account *Account) *openAISiwcUsageLedger {
+	if resp == nil || resp.Request == nil || account == nil {
+		return nil
+	}
+	ledger, _ := resp.Request.Context().Value(openAISiwcUsageLedgerContextKey{}).(*openAISiwcUsageLedger)
+	if ledger == nil || ledger.routeID != account.ID {
+		return nil
+	}
+	return ledger
 }
 
 func siwcDispatchAccount(c *gin.Context, fallback *Account) *Account {
@@ -169,7 +183,7 @@ func (s *OpenAIGatewayService) handleOpenAISiwcHTTPError(ctx context.Context, c 
 	failure := ParseOpenAISiwcError(resp.StatusCode, payload, resp.Header)
 	var result *OpenAIForwardResult
 	if failure.Usage != nil {
-		result = &OpenAIForwardResult{Model: original, BillingModel: billing, UpstreamModel: upstream, Usage: *failure.Usage, RequestID: failure.RequestID, ResponseID: failure.ResponseID, Stream: stream, UpstreamError: true, UpstreamErrorCause: failure, BillableFailure: true, Duration: time.Since(start), UpstreamHeaders: resp.Header.Clone(), ResponseHeaders: resp.Header.Clone()}
+		result = &OpenAIForwardResult{Model: original, BillingModel: billing, UpstreamModel: upstream, Usage: *failure.Usage, RequestID: failure.RequestID, ResponseID: failure.ResponseID, Stream: stream, UpstreamError: true, UpstreamErrorCause: failure, BillableFailure: true, Duration: time.Since(start), UpstreamHeaders: resp.Header.Clone(), ResponseHeaders: resp.Header.Clone(), siwcUsageLedger: siwcHTTPUsageLedger(resp, account)}
 		if slug, ok := c.Get("openai_siwc_upstream_model"); ok {
 			if value, ok := slug.(string); ok {
 				result.UpstreamModel = value
@@ -284,7 +298,7 @@ func (s *OpenAIGatewayService) pauseOpenAISiwcUsageLimit(ctx context.Context, ac
 // or generic cross-provider replay.
 func (s *OpenAIGatewayService) handleOpenAISiwcResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, protocol string, clientStream bool, originalModel, billingModel, upstreamModel string, startTime time.Time) (*OpenAIForwardResult, error) {
 	beginOpenAIStreamAttemptOutput(c)
-	result := &OpenAIForwardResult{Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel, Stream: clientStream}
+	result := &OpenAIForwardResult{Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel, Stream: clientStream, siwcUsageLedger: siwcHTTPUsageLedger(resp, account)}
 	if value, ok := c.Get("openai_siwc_upstream_model"); ok {
 		if slug, ok := value.(string); ok {
 			result.UpstreamModel = slug

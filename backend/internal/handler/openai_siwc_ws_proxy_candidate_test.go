@@ -206,7 +206,7 @@ func TestSIWCWSRejectedCandidateReleasesPoolLeaseBeforeIdleSuccess(t *testing.T)
 			}
 			select {
 			case log := <-f.usage.created:
-				require.Equal(t, secondID, log.AccountID)
+				require.Equal(t, *second.ParentAccountID, log.AccountID)
 			case <-ctx.Done():
 				t.Fatal("accepted turn usage was not recorded")
 			}

@@ -133,7 +133,7 @@ func (s *dashboardUsageRepoCapture) GetUserBreakdownStats(_ context.Context, _, 
 func newDashboardRequestTypeTestRouter(repo *dashboardUsageRepoCapture) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	dashboardSvc := service.NewDashboardService(repo, nil, nil, nil)
-	handler := NewDashboardHandler(dashboardSvc, nil)
+	handler := NewDashboardHandler(dashboardSvc, nil, nil)
 	router := gin.New()
 	router.GET("/admin/dashboard/snapshot-v2", handler.GetSnapshotV2)
 	router.GET("/admin/dashboard/trend", handler.GetUsageTrend)

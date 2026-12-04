@@ -179,7 +179,9 @@ const canCreateExcelShadow = computed(() => !isUnboundSIWC.value && !isShadow.va
 const isOpenAIOAuthParent = computed(() => isOpenAIOAuth.value && !isShadow.value)
 const supportsPrivacy = computed(() => (isAntigravityOAuth.value || isOpenAIOAuth.value || isOpenAIWebAccount(props.account)) && !isShadow.value)
 const supportsUsageRefresh = computed(() => {
-  if (!props.account || isSIWC.value) return false
+  if (!props.account) return false
+  if (isSIWC.value) return isOpenAISiwcShadow(props.account) && props.account.siwc_usage_refreshable !== false
+  if (isUnboundSIWC.value) return false
   if (props.account.platform === 'anthropic') {
     return props.account.type === 'oauth' || props.account.type === 'setup-token'
   }

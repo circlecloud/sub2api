@@ -521,6 +521,21 @@ func (r *usageLogRepository) GetAccountWindowStatsBatch(ctx context.Context, acc
 // ops_error_logs 每个请求一行，account_id 为最终（或最后失败的）账号，故障转移中间尝试不单独计入。
 const accountUpstreamErrorPredicate = `error_owner = 'provider' AND NOT is_business_limited`
 
+// Keep a deleted SIWC route's historical errors on its parent's ledger. Prefer
+// the parent for those errors when both the parent and child IDs are selected.
+const accountUpstreamErrorLedgerSQL = `
+	WITH execution_accounts AS (
+		SELECT DISTINCT ON (account_id) account_id, ledger_id
+		FROM (
+			SELECT id AS account_id, id AS ledger_id FROM unnest($1::bigint[]) AS selected(id)
+			UNION ALL
+			SELECT id, parent_account_id FROM accounts
+			WHERE parent_account_id = ANY($1) AND upstream_protocol = '` + service.UpstreamProtocolSIWC + `'
+		) AS routed_accounts
+		ORDER BY account_id, (account_id = ledger_id)
+	)
+`
+
 // GetAccountUpstreamErrorCountsBatch 批量统计多个账号自 startTime 起的上游错误次数。
 // 未命中的账号返回 0。
 func (r *usageLogRepository) GetAccountUpstreamErrorCountsBatch(ctx context.Context, accountIDs []int64, startTime time.Time) (map[int64]int64, error) {
@@ -529,12 +544,12 @@ func (r *usageLogRepository) GetAccountUpstreamErrorCountsBatch(ctx context.Cont
 		return result, nil
 	}
 
-	query := `
-		SELECT account_id, COUNT(*)
-		FROM ops_error_logs
-		WHERE account_id = ANY($1) AND created_at >= $2
-			AND ` + accountUpstreamErrorPredicate + `
-		GROUP BY account_id
+	query := accountUpstreamErrorLedgerSQL + `
+		SELECT routes.ledger_id, COUNT(*)
+		FROM execution_accounts routes
+		JOIN ops_error_logs errors ON errors.account_id = routes.account_id
+		WHERE errors.created_at >= $2 AND ` + accountUpstreamErrorPredicate + `
+		GROUP BY routes.ledger_id
 	`
 	rows, err := r.sql.QueryContext(ctx, query, pq.Array(accountIDs), startTime)
 	if err != nil {
@@ -564,14 +579,14 @@ func (r *usageLogRepository) GetAccountUpstreamErrorCountsBatch(ctx context.Cont
 // GetAccountDailyUpstreamErrorCounts 按日统计账号在 [startTime, endTime) 内的上游错误次数，key 为 YYYY-MM-DD。
 // 日期分组口径与 GetAccountUsageStats 保持一致。
 func (r *usageLogRepository) GetAccountDailyUpstreamErrorCounts(ctx context.Context, accountID int64, startTime, endTime time.Time) (map[string]int64, error) {
-	query := `
-		SELECT TO_CHAR(created_at AT TIME ZONE $4, 'YYYY-MM-DD') as date, COUNT(*)
-		FROM ops_error_logs
-		WHERE account_id = $1 AND created_at >= $2 AND created_at < $3
-			AND ` + accountUpstreamErrorPredicate + `
+	query := accountUpstreamErrorLedgerSQL + `
+		SELECT TO_CHAR(errors.created_at AT TIME ZONE $4, 'YYYY-MM-DD') as date, COUNT(*)
+		FROM execution_accounts routes
+		JOIN ops_error_logs errors ON errors.account_id = routes.account_id
+		WHERE errors.created_at >= $2 AND errors.created_at < $3 AND ` + accountUpstreamErrorPredicate + `
 		GROUP BY date
 	`
-	rows, err := r.sql.QueryContext(ctx, query, accountID, startTime, endTime, resolveUsageStatsTimezone())
+	rows, err := r.sql.QueryContext(ctx, query, pq.Array([]int64{accountID}), startTime, endTime, resolveUsageStatsTimezone())
 	if err != nil {
 		return nil, err
 	}

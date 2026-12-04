@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
@@ -40,6 +42,59 @@ func NewUsageHandler(
 		adminService:   adminService,
 		cleanupService: cleanupService,
 	}
+}
+
+// resolveUsageLedgerFilter maps account selections for read-only reports.
+func resolveUsageLedgerFilter(c *gin.Context, id int64, lookup func(context.Context, int64) (*service.Account, error)) (int64, bool) {
+	if id <= 0 {
+		return id, true
+	}
+	ctx := c.Request.Context()
+	principal := adminaccess.RestrictedFromContext(ctx)
+	denied := func() (int64, bool) {
+		response.Error(c, http.StatusNotFound, "账户不存在")
+		return 0, false
+	}
+	if lookup == nil {
+		if principal != nil {
+			return denied()
+		}
+		return id, true
+	}
+
+	account, err := lookup(ctx, id)
+	if principal != nil {
+		if err != nil || account == nil || account.ID != id || !principal.Policy.AllowsAccount("accounts.stats.read", scopedAccountResource(account)) {
+			return denied()
+		}
+	} else if infraerrors.IsNotFound(err) || (err == nil && account == nil) {
+		// Historical records can outlive the account selected in a report.
+		return id, true
+	} else if err != nil {
+		response.ErrorFrom(c, err)
+		return 0, false
+	} else if account.ID != id {
+		return denied()
+	}
+
+	ledgerID := account.ResourceAccountID()
+	if ledgerID <= 0 {
+		return denied()
+	}
+	if principal != nil && ledgerID != id {
+		parent, err := lookup(ctx, ledgerID)
+		if err != nil || parent == nil || parent.ID != ledgerID || parent.IsShadow() || !principal.Policy.AllowsAccount("accounts.stats.read", scopedAccountResource(parent)) {
+			return denied()
+		}
+	}
+	return ledgerID, true
+}
+
+func (h *UsageHandler) resolveLedgerFilter(c *gin.Context, id int64) (int64, bool) {
+	if h.adminService != nil {
+		return resolveUsageLedgerFilter(c, id, h.adminService.GetAccount)
+	}
+	return resolveUsageLedgerFilter(c, id, nil)
 }
 
 // CreateUsageCleanupTaskRequest represents cleanup task creation request
@@ -185,6 +240,10 @@ func (h *UsageHandler) List(c *gin.Context) {
 		endTime = &t
 	}
 
+	accountID, ok := h.resolveLedgerFilter(c, accountID)
+	if !ok {
+		return
+	}
 	params := pagination.PaginationParams{
 		Page:      page,
 		PageSize:  pageSize,
@@ -348,7 +407,10 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		endTime = now
 	}
 
-	// Build filters and call GetStatsWithFilters
+	accountID, ok := h.resolveLedgerFilter(c, accountID)
+	if !ok {
+		return
+	}
 	filters := usagestats.UsageLogFilters{
 		AdminDisplayCost:      true,
 		UserID:                userID,

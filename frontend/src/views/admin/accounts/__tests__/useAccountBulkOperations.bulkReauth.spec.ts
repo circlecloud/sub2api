@@ -48,6 +48,7 @@ vi.mock('@/api/admin', () => ({
       createExcelShadow: vi.fn(),
       refreshCredentials: vi.fn(),
       getUsage: vi.fn(),
+      getBatchUsage: vi.fn(),
       setPrivacy: vi.fn(),
       bulkUpdate: vi.fn(),
       previewBulkUpdateTargets: vi.fn()
@@ -1520,6 +1521,7 @@ describe('useAccountBulkOperations failed subset retry', () => {
     expect(harness.bulk.retryBulkOperation('wrong-operation')).toBe(false)
     expect(harness.bulk.retryBulkOperation(operationId)).toBe(true)
     expect(harness.bulk.retryBulkOperation(operationId)).toBe(false)
+    if (operationId === 'refresh-usage-window') await flushPromises()
     expect(request.mock.calls.map(([id]) => id)).toEqual([2, 3])
     expect(finish).toHaveLength(2)
     expect(harness.bulk.progressItems.value[0]).toMatchObject({ id: operationId, total: 2, status: 'running' })
@@ -2151,6 +2153,40 @@ describe('useAccountBulkOperations bulk reauth', () => {
     expect(adminAPI.accounts.getUsage).toHaveBeenCalledWith(100, 'active', { force: true })
     expect(adminAPI.accounts.getUsage).toHaveBeenCalledWith(7, 'active', { force: true })
     expect(harness.updated).toEqual(expect.arrayContaining([parent, shadow]))
+  })
+
+  it('refreshes a parent, Excel and SIWC shadows in one request and retains per-row failures', async () => {
+    const parent = makeAccount({ id: 100, type: 'web' })
+    const excel = makeAccount({ id: 7, type: 'oauth', parent_account_id: 100, upstream_protocol: 'excel' })
+    const siwc = makeAccount({ id: 8, type: 'oauth', parent_account_id: 100, upstream_protocol: 'siwc', quota_dimension: 'global' })
+    const denied = makeAccount({ ...siwc, id: 9, parent_account_id: 101, siwc_usage_refreshable: false })
+    const failedExcel = makeAccount({ ...excel, id: 10 })
+    const anthropic = makeAccount({ id: 11, platform: 'anthropic', type: 'oauth' })
+    const accounts = [parent, excel, siwc, denied, failedExcel, anthropic]
+    const harness = mountHarness(accounts.filter(account => account !== siwc), accounts.map(account => account.id))
+    getByIdMock.mockImplementation(async id => accounts.find(account => account.id === id))
+    const usage = {} as Awaited<ReturnType<typeof adminAPI.accounts.getUsage>>
+    const batch = vi.mocked(adminAPI.accounts.getBatchUsage).mockReset().mockResolvedValue({
+      usage: { [parent.id]: usage, [excel.id]: usage, [siwc.id]: usage },
+      errors: { [failedExcel.id]: 'Refresh permission denied' }
+    })
+    const single = vi.mocked(adminAPI.accounts.getUsage).mockReset().mockResolvedValue(usage)
+
+    await harness.bulk.refreshUsageSelected()
+    await harness.bulk.confirmOperationOptions(1)
+
+    expect(batch.mock.calls).toEqual([[[parent.id, excel.id, siwc.id, failedExcel.id], true]])
+    expect(single.mock.calls).toEqual([[anthropic.id, 'active', { force: true }]])
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ total: 6, processed: 6, success: 4, failed: 2 })
+    const errors = harness.bulk.progressItems.value[0].logs.filter(log => log.status === 'error')
+    expect(errors).toEqual(expect.arrayContaining([
+      expect.objectContaining({ accountId: denied.id, message: 'admin.accounts.usageWindow.quotaRefreshFailedUnknown' }),
+      expect.objectContaining({ accountId: failedExcel.id, message: 'Refresh permission denied' })
+    ]))
+    expect(harness.updated).toEqual(expect.arrayContaining([parent, excel, siwc, anthropic]))
+    expect(harness.reload).toHaveBeenCalledOnce()
+    expect(harness.clearSelection).not.toHaveBeenCalled()
+    harness.wrapper.unmount()
   })
 
   it('reports unsupported token refresh as failure instead of success', async () => {

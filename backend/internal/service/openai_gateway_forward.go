@@ -1531,7 +1531,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 		s.bindHTTPResponseAccount(ctx, c, account, responseID)
 
-		if account.IsShadow() && account.ParentAccountID != nil {
+		if account.IsCredentialShadow() {
 			notifyOpenAIAutoReset(*account.ParentAccountID)
 		}
 

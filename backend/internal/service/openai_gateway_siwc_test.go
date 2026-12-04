@@ -151,6 +151,8 @@ func TestOpenAISiwcHTTPThreeProtocolsBothStreamModes(t *testing.T) {
 				require.NoError(t, err)
 				require.NotNil(t, result)
 				require.Equal(t, stream, result.Stream)
+				require.NotNil(t, result.siwcUsageLedger)
+				require.Equal(t, *repo.account.ParentAccountID, result.siwcUsageLedger.owner.ID)
 				require.Equal(t, 11, result.Usage.InputTokens)
 				require.Equal(t, 3, result.Usage.OutputTokens)
 				require.Equal(t, 4, result.Usage.CacheReadInputTokens)
@@ -649,6 +651,19 @@ func TestOpenAILegacyCodexBuilderRetainsPrivateProtocol(t *testing.T) {
 	require.NotEqual(t, OpenAISiwcResponsesURL, req.URL.String())
 }
 
+type siwcHTTPReadHook struct {
+	io.ReadCloser
+	beforeRead func()
+}
+
+func (r *siwcHTTPReadHook) Read(p []byte) (int, error) {
+	if r.beforeRead != nil {
+		r.beforeRead()
+		r.beforeRead = nil
+	}
+	return r.ReadCloser.Read(p)
+}
+
 func TestOpenAISiwcHTTPErrorMeasuredUsageIsBillableOnceWithoutReplay(t *testing.T) {
 	for _, protocol := range []string{"responses", "chat", "messages"} {
 		for _, status := range []int{429, 503} {
@@ -658,7 +673,17 @@ func TestOpenAISiwcHTTPErrorMeasuredUsageIsBillableOnceWithoutReplay(t *testing.
 				if status == 503 {
 					code = "subscription_sharing_usage_unavailable"
 				}
-				upstream.responses[1] = &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{"error":{"code":%q,"message":"failure with usage"},"response":{"id":"resp_error_usage","usage":{"input_tokens":17,"output_tokens":6}}}`, code)))}
+				rate := 1.75
+				repo.parent.RateMultiplier = &rate
+				parentID := repo.parent.ID
+				wire := fmt.Sprintf(`{"error":{"code":%q,"message":"failure with usage"},"response":{"id":"resp_error_usage","usage":{"input_tokens":17,"output_tokens":6}}}`, code)
+				upstream.responses[0] = &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Request: httptest.NewRequest(http.MethodPost, "/adapter-request", nil), Body: &siwcHTTPReadHook{
+					ReadCloser: io.NopCloser(strings.NewReader(wire)),
+					beforeRead: func() {
+						rate = 9
+						RecordOpenAIAuthorizedIdentity(repo.parent.Credentials, "changed@example.invalid")
+					},
+				}}
 				body := []byte(`{"model":"alias","input":"hello"}`)
 				if protocol != "responses" {
 					body = []byte(`{"model":"alias","max_tokens":12,"messages":[{"role":"user","content":"hello"}]}`)
@@ -668,6 +693,11 @@ func TestOpenAISiwcHTTPErrorMeasuredUsageIsBillableOnceWithoutReplay(t *testing.
 				require.Error(t, err)
 				require.NotNil(t, result)
 				require.True(t, result.BillableFailure)
+				require.NotNil(t, result.siwcUsageLedger)
+				require.Equal(t, repo.account.ID, result.siwcUsageLedger.routeID)
+				require.Equal(t, parentID, result.siwcUsageLedger.owner.ID)
+				require.Equal(t, 1.75, result.siwcUsageLedger.owner.BillingRateMultiplier())
+				require.Empty(t, result.siwcUsageLedger.owner.Credentials)
 				require.True(t, result.UpstreamError)
 				require.False(t, result.SucceededForScheduling())
 				require.Equal(t, 17, result.Usage.InputTokens)

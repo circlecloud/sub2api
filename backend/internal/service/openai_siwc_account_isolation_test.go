@@ -450,10 +450,12 @@ func TestOpenAISiwcUsagePrivacyReferralAndShadowIsolation(t *testing.T) {
 	usage := &AccountUsageService{accountRepo: repo}
 	info, err := usage.getUsageForAccount(ctx, account, true)
 	require.NoError(t, err)
-	require.Equal(t, errorCodeUnsupported, info.ErrorCode)
+	require.Nil(t, info.FiveHour)
+	require.Nil(t, info.SevenDay)
 	info, err = usage.getCachedUsageForAccount(ctx, account)
 	require.NoError(t, err)
-	require.Equal(t, errorCodeUnsupported, info.ErrorCode)
+	require.Nil(t, info.FiveHour)
+	require.Nil(t, info.SevenDay)
 	_, _, err = usage.probeOpenAICodexSnapshotViaWham(ctx, account)
 	require.ErrorIs(t, err, ErrOpenAISiwcInferenceUnavailable)
 	_, _, err = usage.probeOpenAICodexSnapshotViaResponses(ctx, account)
@@ -469,7 +471,7 @@ func TestOpenAISiwcUsagePrivacyReferralAndShadowIsolation(t *testing.T) {
 	require.Empty(t, admin.ForceOpenAIPrivacy(ctx, account))
 	quota := &OpenAIQuotaService{accountRepo: repo, privacyClientFactory: factory}
 	_, err = quota.QueryUsage(ctx, account.ID)
-	require.ErrorIs(t, err, ErrOpenAISiwcInferenceUnavailable)
+	require.Equal(t, "OPENAI_SIWC_PARENT_QUOTA_UNAVAILABLE", infraerrors.Reason(err))
 	_, err = quota.referralAccount(ctx, account.ID, true)
 	require.ErrorIs(t, err, ErrOpenAISiwcInferenceUnavailable)
 	require.Zero(t, factoryCalls)

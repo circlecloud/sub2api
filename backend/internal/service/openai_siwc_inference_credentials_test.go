@@ -175,6 +175,7 @@ func TestSIWCShadowRequiresMatchingParentIdentityAcrossDispatch(t *testing.T) {
 	require.False(t, parentHealthyForShadow(&unknown, lookup))
 	require.Equal(t, account.ID, openAIAccountResourceID(account))
 	require.Equal(t, account.ID, account.ProxyPoolBindingAccountID())
+	require.Equal(t, parent.ID, account.ResourceAccountID())
 	snapshot, err := provider.GetSIWCAuthSnapshot(ctx, account)
 	require.NoError(t, err)
 	require.Equal(t, account.GetCredential("access_token"), snapshot.AccessToken)

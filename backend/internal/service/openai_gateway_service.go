@@ -352,6 +352,9 @@ type OpenAIForwardResult struct {
 	ClientDisconnected          bool
 	StreamEndReason             OpenAIImageStreamEndReason
 
+	// siwcUsageLedger is fixed at dispatch and follows measured usage to settlement.
+	siwcUsageLedger *openAISiwcUsageLedger
+
 	wsReplayInput                []json.RawMessage
 	wsReplayInputExists          bool
 	wsAccountFailoverReplayInput []json.RawMessage

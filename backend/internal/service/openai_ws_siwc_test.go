@@ -156,7 +156,7 @@ func TestOpenAISiwcWebSocketDedicatedRoundTrip(t *testing.T) {
 	account.Credentials["model_mapping"] = map[string]any{"public-model": "siwc-model"}
 	wire := make(chan []byte, 2)
 	var requests atomic.Int32
-	svc, _, dialer, models := newSIWCWSService(t, func(w http.ResponseWriter, r *http.Request) {
+	svc, repo, dialer, models := newSIWCWSService(t, func(w http.ResponseWriter, r *http.Request) {
 		conn, err := coderws.Accept(w, r, nil)
 		if err != nil {
 			return
@@ -179,6 +179,8 @@ func TestOpenAISiwcWebSocketDedicatedRoundTrip(t *testing.T) {
 			}
 		}
 	}, account)
+	initialRate, nextRate := 1.25, 2.5
+	repo.accounts[*account.ParentAccountID].RateMultiplier = &initialRate
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	results := make(chan *OpenAIForwardResult, 2)
@@ -201,6 +203,9 @@ func TestOpenAISiwcWebSocketDedicatedRoundTrip(t *testing.T) {
 	require.True(t, gjson.GetBytes(firstWire, "stream").Bool())
 	require.Equal(t, "developer", gjson.GetBytes(firstWire, "input.0.role").String())
 	require.Equal(t, "tools", gjson.GetBytes(firstWire, "tools.0.name").String())
+	repo.mu.Lock()
+	repo.accounts[*account.ParentAccountID].RateMultiplier = &nextRate
+	repo.mu.Unlock()
 	second := []byte(`{"type":"response.create","previous_response_id":"resp_siwc_1","input":[{"type":"function_call","call_id":"call_original","name":"weather","namespace":"tools","arguments":"{}"},{"type":"function_call_output","call_id":"call_original","output":"sunny"}]}`)
 	require.NoError(t, client.Write(ctx, coderws.MessageText, second))
 	completed = readSIWCWSEvent(t, ctx, client)
@@ -211,8 +216,11 @@ func TestOpenAISiwcWebSocketDedicatedRoundTrip(t *testing.T) {
 	require.Equal(t, "tools", gjson.GetBytes(secondWire, "input.0.namespace").String())
 	require.Equal(t, "call_original", gjson.GetBytes(secondWire, "input.1.call_id").String())
 	require.Equal(t, "sunny", gjson.GetBytes(secondWire, "input.1.output").String())
-	for i := 0; i < 2; i++ {
+	for _, rate := range []float64{initialRate, nextRate} {
 		result := <-results
+		require.NotNil(t, result.siwcUsageLedger)
+		require.Equal(t, *account.ParentAccountID, result.siwcUsageLedger.owner.ID)
+		require.Equal(t, rate, result.siwcUsageLedger.owner.BillingRateMultiplier())
 		require.Equal(t, 3, result.Usage.InputTokens)
 		require.Equal(t, 2, result.Usage.OutputTokens)
 		require.True(t, result.StreamCompleted)

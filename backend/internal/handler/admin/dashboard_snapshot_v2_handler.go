@@ -115,6 +115,10 @@ func (h *DashboardHandler) GetSnapshotV2(c *gin.Context) {
 		return
 	}
 
+	var ok bool
+	if filters.AccountID, ok = h.resolveLedgerFilter(c, filters.AccountID); !ok {
+		return
+	}
 	filters.ExactTimeRange = precise
 	keyRaw, _ := json.Marshal(dashboardSnapshotV2CacheKey{
 		GroupAdminDisplayCost: filters.GroupAdminDisplayCost,

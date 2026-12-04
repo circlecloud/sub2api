@@ -177,5 +177,8 @@ func (s *OpenAIQuotaService) updateOAuthSnapshot(ctx context.Context, accountID 
 	if owner == nil || owner.ID != ownerID {
 		return ErrAccountNotFound
 	}
+	if !matchesSIWCUsageSourceBinding(ctx, owner) {
+		return errSIWCQuotaUnavailable
+	}
 	return s.accountRepo.UpdateExtra(ctx, ownerID, updates)
 }

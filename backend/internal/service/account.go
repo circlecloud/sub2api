@@ -3534,7 +3534,7 @@ func (a *Account) ResourceAccountID() int64 {
 	if a == nil {
 		return 0
 	}
-	if a.IsBasispointsExcelShadow() {
+	if a.IsBasispointsExcelShadow() || a.IsSIWCShadow() {
 		return *a.ParentAccountID
 	}
 	return a.ID

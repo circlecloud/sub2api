@@ -604,7 +604,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 	}
 
-	if handleErr == nil && account.IsShadow() && account.ParentAccountID != nil {
+	if handleErr == nil && account.IsCredentialShadow() {
 		notifyOpenAIAutoReset(*account.ParentAccountID)
 	}
 

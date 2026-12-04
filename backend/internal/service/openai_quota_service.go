@@ -15,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/imroc/req/v3"
+	"golang.org/x/sync/singleflight"
 )
 
 // ErrSparkShadowResetNotSupported is returned when ResetCredit is called on a
@@ -23,6 +24,8 @@ import (
 // infraerrors value so the handler maps it to 409 Conflict (not a bare 500);
 // errors.Is still matches it by identity since ResetCredit returns this var.
 var ErrSparkShadowResetNotSupported = infraerrors.New(http.StatusConflict, "SPARK_SHADOW_RESET_NOT_SUPPORTED", "spark shadow account does not support credit reset; reset the parent account")
+
+var errSIWCQuotaResetUnsupported = infraerrors.Conflict("SIWC_SHADOW_RESET_NOT_SUPPORTED", "Reset quota on the SIWC shadow's parent account")
 
 // Endpoints used by the OpenAI/ChatGPT/Codex quota query and reset feature.
 const (
@@ -141,6 +144,7 @@ type OpenAIQuotaUsage struct {
 	autoResetCandidates   []openAIAutoResetCreditCandidate
 	predictionSampleAt    time.Time
 	creditsScope          string // request-time owner/auth binding; never accepted from upstream JSON
+	siwcParentIdentity    string
 }
 
 // OpenAIQuotaResetCredit captures the redeemed credit metadata returned by the
@@ -177,6 +181,7 @@ type OpenAIQuotaService struct {
 	referralClient         OpenAIReferralClient
 	agentIdentityTaskMu    sync.Mutex
 	agentIdentityWS        agentIdentityWSConnectionInvalidator
+	usageFlight            singleflight.Group
 }
 
 // NewOpenAIQuotaService constructs a quota service. token provider is required —
@@ -212,7 +217,66 @@ func NewOpenAIQuotaService(
 // OAuth account. Returns infraerrors so the handler layer can map them to
 // stable error codes / HTTP statuses.
 func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*OpenAIQuotaUsage, error) {
-	accessToken, chatGPTAccountID, proxyURL, fedRAMP, releaseProxy, err := s.prepareUpstreamCallWithLease(ctx, accountID)
+	account, err := s.loadQuotaAccount(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	action := scopedAccountOperation(ctx, "openai.quota.read")
+	if !account.IsSIWCShadow() {
+		expected, _ := ctx.Value(siwcQuotaParentIdentityKey{}).(string)
+		if expected != "" {
+			identity, _ := SIWCShadowParentIdentity(account)
+			if expected != identity || !siwcQuotaParentCanRefresh(account) {
+				return nil, errSIWCQuotaUnavailable
+			}
+		}
+		return s.queryUsageForParent(ctx, account, action, expected != "")
+	}
+	if action == "openai.quota.reset" {
+		return nil, errSIWCQuotaResetUnsupported
+	}
+	parent, err := resolveSIWCQuotaParent(ctx, s.accountRepo, account, action)
+	if err != nil {
+		return nil, err
+	}
+	if (account.Status != "" && account.Status != StatusActive) || !siwcQuotaParentCanRefresh(parent) {
+		return nil, errSIWCQuotaUnavailable
+	}
+	usage, err := s.queryUsageForParent(ctx, parent, action, true)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := resolveSIWCQuotaParent(ctx, s.accountRepo, account, action); err != nil {
+		return nil, err
+	}
+	copy := *usage
+	copy.siwcParentIdentity = account.GetCredential(SIWCShadowParentIdentityCredentialKey)
+	return &copy, nil
+}
+
+func (s *OpenAIQuotaService) queryUsageForParent(ctx context.Context, account *Account, action string, siwcParent bool) (*OpenAIQuotaUsage, error) {
+	if err := scopedAccountAccess(ctx, s.accountRepo, account, action, true); err != nil {
+		return nil, err
+	}
+	allowMissingWorkspace := siwcParent && openAIQuotaWorkspaceMissing(account)
+	identity, err := SIWCShadowParentIdentity(account)
+	postReset, _ := ctx.Value(quotaResetPostObservationKey{}).(bool)
+	if err != nil || action == "openai.quota.reset" || postReset || isOpenAIAutoResetContext(ctx) {
+		return s.queryUsageForAccount(ctx, account, allowMissingWorkspace)
+	}
+	key := fmt.Sprintf("%d:%s:%s:%s:%t", account.ID, identity, openAIQuotaFlightScope(ctx), action, allowMissingWorkspace)
+	result, err, _ := s.usageFlight.Do(key, func() (any, error) {
+		return s.queryUsageForAccount(ctx, account, allowMissingWorkspace)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result.(*OpenAIQuotaUsage), nil
+}
+
+func (s *OpenAIQuotaService) queryUsageForAccount(ctx context.Context, account *Account, allowMissingWorkspace bool) (*OpenAIQuotaUsage, error) {
+	accountID := account.ID
+	accessToken, chatGPTAccountID, proxyURL, fedRAMP, releaseProxy, err := s.prepareQuotaAccountWithLease(ctx, account, allowMissingWorkspace)
 	if err != nil {
 		return nil, err
 	}
@@ -294,9 +358,8 @@ func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*
 }
 
 // CacheResetCreditsSnapshot persists a complete reset-credit snapshot after an
-// explicit UI refresh. Excel shadows share their parent's snapshot; Spark
-// shadows retain their own per-row display cache. Excel operations resolve the
-// shared parent resource; Spark reset restrictions remain unchanged.
+// explicit UI refresh. Excel and SIWC share their parent's cache. Spark keeps a
+// per-account cache.
 //
 // Missing expiration details leave the old cache intact:
 // a snapshot claiming N>0 available credits without their expiration timestamps
@@ -307,6 +370,14 @@ func (s *OpenAIQuotaService) CacheResetCreditsSnapshot(ctx context.Context, acco
 	return s.cacheResetCreditsSnapshot(ctx, accountID, credits, nil)
 }
 
+// CacheQuotaRefreshResetCredits persists the reset-credit portion of a quota query.
+func (s *OpenAIQuotaService) CacheQuotaRefreshResetCredits(ctx context.Context, accountID int64, usage *OpenAIQuotaUsage) error {
+	if usage.siwcParentIdentity != "" {
+		ctx = context.WithValue(ctx, siwcQuotaParentIdentityKey{}, usage.siwcParentIdentity)
+	}
+	return s.CacheResetCreditsSnapshot(ctx, accountID, usage.RateLimitResetCredits)
+}
+
 // CacheCreditsSnapshot persists points independently of reset-credit details.
 // A successful query with no credits invalidates the previous points snapshot.
 func (s *OpenAIQuotaService) CacheCreditsSnapshot(ctx context.Context, accountID int64, usage *OpenAIQuotaUsage) error {
@@ -315,6 +386,9 @@ func (s *OpenAIQuotaService) CacheCreditsSnapshot(ctx context.Context, accountID
 	}
 	if usage == nil {
 		return infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_CREDITS_REFRESH_FAILED", "quota usage is missing")
+	}
+	if usage.siwcParentIdentity != "" {
+		ctx = context.WithValue(ctx, siwcQuotaParentIdentityKey{}, usage.siwcParentIdentity)
 	}
 	ownerID, err := s.quotaSnapshotAccountID(ctx, accountID)
 	if err != nil {
@@ -348,7 +422,9 @@ func (s *OpenAIQuotaService) CacheCreditsSnapshot(ctx context.Context, accountID
 
 // CachePostResetSnapshot persists the credits and usage windows observed after a reset.
 func (s *OpenAIQuotaService) CachePostResetSnapshot(ctx context.Context, accountID int64, usage *OpenAIQuotaUsage) error {
-	if err := scopedAccountIDAccess(ctx, s.accountRepo, accountID, scopedAccountOperation(ctx, "openai.quota.reset"), true); err != nil {
+	action := scopedAccountOperation(ctx, "openai.quota.reset")
+	ctx = WithScopedAdminAccountOperation(ctx, action)
+	if err := scopedAccountIDAccess(ctx, s.accountRepo, accountID, action, true); err != nil {
 		return err
 	}
 	if usage == nil {
@@ -421,9 +497,10 @@ func (s *OpenAIQuotaService) cacheResetCreditsSnapshot(ctx context.Context, acco
 	return nil
 }
 
-// quotaSnapshotAccountID resolves only Excel's shared quota resource. Spark's
-// display cache remains on its own row. Resolution errors must never fall back
-// to writing a shadow row or bypass the credential parent's safety checks.
+type siwcQuotaParentIdentityKey struct{}
+
+// quotaSnapshotAccountID resolves the shared quota resource for Excel and SIWC.
+// Spark keeps a separate display cache.
 func (s *OpenAIQuotaService) quotaSnapshotAccountID(ctx context.Context, accountID int64) (int64, error) {
 	if s == nil || s.accountRepo == nil {
 		return 0, infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "openai quota service is not configured")
@@ -434,6 +511,27 @@ func (s *OpenAIQuotaService) quotaSnapshotAccountID(ctx context.Context, account
 	}
 	if account == nil {
 		return 0, infraerrors.New(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found")
+	}
+	if !matchesSIWCUsageSourceBinding(ctx, account) {
+		return 0, errSIWCQuotaUnavailable
+	}
+	if account.IsSIWCShadow() {
+		action := scopedAccountOperation(ctx, "openai.quota.read")
+		if action == "openai.quota.reset" {
+			return 0, errSIWCQuotaResetUnsupported
+		}
+		expected, _ := ctx.Value(siwcQuotaParentIdentityKey{}).(string)
+		if expected != "" && expected != account.GetCredential(SIWCShadowParentIdentityCredentialKey) {
+			return 0, errSIWCQuotaUnavailable
+		}
+		parent, err := resolveSIWCQuotaParent(ctx, s.accountRepo, account, action)
+		if err != nil {
+			return 0, err
+		}
+		return parent.ID, nil
+	}
+	if account.IsOpenAISiwc() {
+		return 0, errSIWCQuotaUnavailable
 	}
 	if !account.IsBasispointsExcelShadow() {
 		return accountID, nil
@@ -521,6 +619,9 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 			return nil, ErrAccountNotFound
 		}
 		if acc.IsShadow() {
+			if acc.IsSIWCShadow() {
+				return nil, errSIWCQuotaResetUnsupported
+			}
 			if !acc.IsBasispointsExcelShadow() {
 				return nil, ErrSparkShadowResetNotSupported
 			}
@@ -640,17 +741,31 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 // token via the shared TokenProvider, and resolves the chatgpt-account-id and
 // proxy URL. Centralized so QueryUsage / ResetCredit share validation.
 func (s *OpenAIQuotaService) prepareUpstreamCallWithLease(ctx context.Context, accountID int64) (accessToken, chatGPTAccountID, proxyURL string, fedRAMP bool, release func(), err error) {
-	if s == nil || s.accountRepo == nil || s.privacyClientFactory == nil {
-		return "", "", "", false, func() {}, infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "openai quota service is not configured")
+	account, err := s.loadQuotaAccount(ctx, accountID)
+	if err != nil {
+		return "", "", "", false, func() {}, err
 	}
+	return s.prepareQuotaAccountWithLease(ctx, account, false)
+}
 
+func (s *OpenAIQuotaService) loadQuotaAccount(ctx context.Context, accountID int64) (*Account, error) {
+	if s == nil || s.accountRepo == nil || s.privacyClientFactory == nil {
+		return nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "openai quota service is not configured")
+	}
 	account, err := s.accountRepo.GetByID(ctx, accountID)
 	if err != nil {
-		return "", "", "", false, func() {}, infraerrors.Newf(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found: %v", err)
+		return nil, infraerrors.Newf(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found: %v", err)
 	}
 	if account == nil {
-		return "", "", "", false, func() {}, infraerrors.New(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found")
+		return nil, infraerrors.New(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found")
 	}
+	if !matchesSIWCUsageSourceBinding(ctx, account) {
+		return nil, errSIWCQuotaUnavailable
+	}
+	return account, nil
+}
+
+func (s *OpenAIQuotaService) prepareQuotaAccountWithLease(ctx context.Context, account *Account, allowMissingWorkspace bool) (accessToken, chatGPTAccountID, proxyURL string, fedRAMP bool, release func(), err error) {
 	if err := scopedAccountAccess(ctx, s.accountRepo, account, scopedAccountOperation(ctx, "openai.quota.read"), true); err != nil {
 		return "", "", "", false, func() {}, err
 	}
@@ -695,7 +810,7 @@ func (s *OpenAIQuotaService) prepareUpstreamCallWithLease(ctx context.Context, a
 		// Fall back to organization_id — some legacy accounts only persisted poid.
 		chatGPTAccountID = strings.TrimSpace(account.GetCredential("organization_id"))
 	}
-	if chatGPTAccountID == "" {
+	if chatGPTAccountID == "" && !allowMissingWorkspace {
 		return "", "", "", false, func() {}, infraerrors.New(http.StatusBadRequest, "OPENAI_QUOTA_MISSING_ACCOUNT_ID", "chatgpt_account_id is missing; please re-authorize this account")
 	}
 

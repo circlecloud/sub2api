@@ -785,6 +785,9 @@ func (h *OpenAIOAuthHandler) RefreshQuota(c *gin.Context) {
 		return
 	}
 
+	if !bindSIWCUsageSource(c, h.adminService, accountID, func(source *dto.OpenAIUsageSource) bool { return source.CanQueryQuota }) {
+		return
+	}
 	usage, err := h.quotaService.QueryUsage(c.Request.Context(), accountID)
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -794,11 +797,13 @@ func (h *OpenAIOAuthHandler) RefreshQuota(c *gin.Context) {
 		response.Error(c, http.StatusInternalServerError, "openai quota query returned an empty result")
 		return
 	}
-	service.NotifyOpenAIAutoResetCredit(accountID)
+	if _, fromShadow := c.GetQuery("siwc_shadow_id"); !fromShadow {
+		service.NotifyOpenAIAutoResetCredit(accountID)
+	}
 
 	refreshResponse := openAIQuotaRefreshResponse{OpenAIQuotaUsage: *usage}
 	// Keep points independent of reset-credit expiration detail availability.
-	// The service resolves Excel's shared owner; the HTTP route retains its ID.
+	// The service resolves the shared quota owner using the requested account ID.
 	if cache, ok := h.quotaService.(interface {
 		CacheCreditsSnapshot(context.Context, int64, *service.OpenAIQuotaUsage) error
 	}); ok {
@@ -808,7 +813,7 @@ func (h *OpenAIOAuthHandler) RefreshQuota(c *gin.Context) {
 			refreshResponse.CreditsCachePersisted = true
 		}
 	}
-	cacheErr := h.quotaService.CacheResetCreditsSnapshot(c.Request.Context(), accountID, usage.RateLimitResetCredits)
+	cacheErr := h.cacheQuotaRefreshResetCredits(c.Request.Context(), accountID, usage)
 	// Snapshot failures are partial success: never discard a valid upstream read.
 	if cacheErr != nil {
 		slog.Warn("openai_quota_reset_credit_cache_persist_failed", "account_id", accountID, "error", cacheErr)
@@ -869,7 +874,8 @@ func (h *OpenAIOAuthHandler) ResetQuota(c *gin.Context) {
 		response.BadRequest(c, "Invalid account ID")
 		return
 	}
-	if !h.scopedOpenAIAllowed(c, accountID, "openai.quota.reset", false) {
+	if !h.scopedOpenAIAllowed(c, accountID, "openai.quota.reset", false) ||
+		!bindSIWCUsageSource(c, h.adminService, accountID, func(source *dto.OpenAIUsageSource) bool { return source.CanResetQuota }) {
 		return
 	}
 	if h.quotaService == nil {
@@ -904,7 +910,7 @@ func (h *OpenAIOAuthHandler) ResetQuota(c *gin.Context) {
 	resetResponse.CacheRefreshed = postResult.CacheRefreshed
 	resetResponse.AccountStateRecovered = postResult.AccountStateRecovered
 	resetResponse.WarningCode = postResult.WarningCode
-	if postResult.Account != nil {
+	if _, fromShadow := c.GetQuery("siwc_shadow_id"); !fromShadow && postResult.Account != nil {
 		account := postResult.Account
 		if account.IsBasispointsExcelShadow() {
 			parent, projectionErr := excelCredentialOwner(postCtx, h.adminService, account)

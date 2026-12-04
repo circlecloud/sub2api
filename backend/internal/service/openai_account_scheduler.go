@@ -3281,12 +3281,9 @@ func openAICostOverflowExpanded(req OpenAIAccountScheduleRequest, plan openAIAcc
 	return supported > plan.topK || unknown > plan.topK
 }
 
-// openAIAccountResourceID identifies shared upstream quota and cooldown resources.
+// openAIAccountResourceID identifies the route's transient quota and cooldown state.
 func openAIAccountResourceID(account *Account) int64 {
-	if account != nil && account.IsBasispointsExcelShadow() {
-		return account.ID
-	}
-	return account.ResourceAccountID()
+	return account.SchedulingAccountID()
 }
 
 func openAIAccountSchedulingID(account *Account) int64 {

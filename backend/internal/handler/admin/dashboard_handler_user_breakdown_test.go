@@ -38,10 +38,38 @@ func (r *userBreakdownRepoCapture) GetUserBreakdownStats(
 func newUserBreakdownRouter(repo *userBreakdownRepoCapture) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	svc := service.NewDashboardService(repo, nil, nil, nil)
-	h := NewDashboardHandler(svc, nil)
+	h := NewDashboardHandler(svc, nil, nil)
 	router := gin.New()
 	router.GET("/admin/dashboard/user-breakdown", h.GetUserBreakdown)
 	return router
+}
+
+type dashboardLedgerAccounts struct {
+	service.AccountRepository
+	accounts map[int64]*service.Account
+}
+
+func (r dashboardLedgerAccounts) GetByID(_ context.Context, id int64) (*service.Account, error) {
+	return r.accounts[id], nil
+}
+
+func TestGetUserBreakdown_AccountScopeUsesParentLedger(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const parentID, childID int64 = 81, 82
+	ownerID := parentID
+	parent := &service.Account{ID: parentID, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth}
+	child := &service.Account{ID: childID, Platform: parent.Platform, Type: parent.Type, ParentAccountID: &ownerID,
+		UpstreamProtocol: service.UpstreamProtocolSIWC, Credentials: map[string]any{"oauth_flow": "siwc"}}
+	accounts := dashboardLedgerAccounts{accounts: map[int64]*service.Account{parentID: parent, childID: child}}
+	repo := &userBreakdownRepoCapture{}
+	h := NewDashboardHandler(service.NewDashboardService(repo, nil, nil, nil), nil, accounts)
+	r := gin.New()
+	r.GET("/dashboard/user-breakdown", h.GetUserBreakdown)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/dashboard/user-breakdown?account_id=82&cost_scope=account", nil))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, parentID, repo.capturedDim.AccountID)
+	require.Equal(t, "account", repo.capturedDim.CostScope)
 }
 
 func TestGetUserBreakdown_CostScope(t *testing.T) {

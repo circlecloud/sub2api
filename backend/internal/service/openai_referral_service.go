@@ -68,6 +68,9 @@ func (s *OpenAIQuotaService) referralAccount(ctx context.Context, id int64, send
 	if a == nil {
 		return nil, ErrAccountNotFound
 	}
+	if !matchesSIWCUsageSourceBinding(ctx, a) {
+		return nil, errSIWCQuotaUnavailable
+	}
 	action := scopedAccountOperation(ctx, "openai.referrals.read")
 	if sending {
 		action = "openai.referrals.invite"

@@ -33,6 +33,10 @@ func (s *scopedRouteStatisticsAccounts) GetAccount(ctx context.Context, id int64
 	a.Credentials["plan_type"] = "plus"
 	return a, err
 }
+func (s *scopedRouteStatisticsAccounts) GetAccountsByIDs(ctx context.Context, ids []int64) ([]*service.Account, error) {
+	return (&scopedRouteStatisticsRepo{admin: s}).GetByIDs(ctx, ids)
+}
+
 func (*scopedRouteStatisticsAccounts) GetGroup(_ context.Context, id int64) (*service.Group, error) {
 	return &service.Group{ID: id, Name: "组", Platform: "openai", Status: service.StatusActive}, nil
 }

@@ -1343,10 +1343,11 @@ export interface OpenAIQuotaRefreshResult extends OpenAIQuotaUsage {
 }
 
 /** Atomically update only the local Codex credit-usage permission. */
-export async function setOpenAIAllowCredits(id: number, allowCredits: boolean): Promise<Account> {
-  const { data } = await apiClient.put<Account>(`/admin/accounts/${id}/openai-credits`, {
-    allow_credits: allowCredits
-  })
+export function setOpenAIAllowCredits(id: number, allowCredits: boolean): Promise<Account>
+export function setOpenAIAllowCredits(id: number, allowCredits: boolean, shadowID: number): Promise<{ allow_credits: boolean }>
+export async function setOpenAIAllowCredits(id: number, allowCredits: boolean, shadowID?: number): Promise<Account | { allow_credits: boolean }> {
+  const path = `/admin/accounts/${id}/openai-credits${siwcUsageSourceQuery(shadowID)}`
+  const { data } = await apiClient.put<Account | { allow_credits: boolean }>(path, { allow_credits: allowCredits })
   return data
 }
 
@@ -1359,9 +1360,13 @@ export async function setOpenAIAllowCredits(id: number, allowCredits: boolean): 
  * API consumers; the panel always wants the snapshot persisted, so it has no
  * client binding here.
  */
-export async function refreshOpenAIQuota(id: number): Promise<OpenAIQuotaRefreshResult> {
+function siwcUsageSourceQuery(shadowID?: number): string {
+  return shadowID === undefined ? '' : `?siwc_shadow_id=${encodeURIComponent(shadowID)}`
+}
+
+export async function refreshOpenAIQuota(id: number, shadowID?: number): Promise<OpenAIQuotaRefreshResult> {
   const { data } = await apiClient.post<OpenAIQuotaRefreshResult>(
-    `/admin/openai/accounts/${id}/quota/refresh`
+    `/admin/openai/accounts/${id}/quota/refresh${siwcUsageSourceQuery(shadowID)}`
   )
   return data
 }
@@ -1374,9 +1379,9 @@ export async function refreshOpenAIQuota(id: number): Promise<OpenAIQuotaRefresh
  * timeout: aborting locally would report a successful consumption as a failure
  * and invite a retry that spends a second credit.
  */
-export async function resetOpenAIQuota(id: number): Promise<OpenAIQuotaResetResult> {
+export async function resetOpenAIQuota(id: number, shadowID?: number): Promise<OpenAIQuotaResetResult> {
   const { data } = await apiClient.post<OpenAIQuotaResetResult>(
-    `/admin/openai/accounts/${id}/reset-quota`,
+    `/admin/openai/accounts/${id}/reset-quota${siwcUsageSourceQuery(shadowID)}`,
     undefined,
     { timeout: 90_000 }
   )
@@ -1539,17 +1544,18 @@ export async function refreshOpenCodeGoUsage(id: number): Promise<OpenCodeGoUsag
   return data
 }
 
-export async function refreshOpenAIReferrals(id: number): Promise<OpenAIReferralRefreshResult> {
-  const { data } = await apiClient.post<OpenAIReferralRefreshResult>(`/admin/openai/accounts/${id}/referrals/refresh`)
+export async function refreshOpenAIReferrals(id: number, shadowID?: number): Promise<OpenAIReferralRefreshResult> {
+  const { data } = await apiClient.post<OpenAIReferralRefreshResult>(`/admin/openai/accounts/${id}/referrals/refresh${siwcUsageSourceQuery(shadowID)}`)
   return data
 }
 
 export async function sendOpenAIReferralInvite(
   id: number,
-  payload: { email: string; program_id: string; confirmed: boolean }
+  payload: { email: string; program_id: string; confirmed: boolean },
+  shadowID?: number
 ): Promise<OpenAIReferralSendResult> {
   const { data } = await apiClient.post<OpenAIReferralSendResult>(
-    `/admin/openai/accounts/${id}/referrals/invite`,
+    `/admin/openai/accounts/${id}/referrals/invite${siwcUsageSourceQuery(shadowID)}`,
     payload,
     { timeout: 90_000 }
   )

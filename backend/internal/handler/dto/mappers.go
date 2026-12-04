@@ -596,6 +596,7 @@ func AccountListItemFromAccount(a *Account) *AccountListItem {
 		QuotaDimension: a.QuotaDimension, UpstreamProtocol: a.UpstreamProtocol, ParentEmail: a.ParentEmail, ParentPlanType: a.ParentPlanType,
 		ParentPrivacyMode: a.ParentPrivacyMode, ParentSubscriptionExpiresAt: a.ParentSubscriptionExpiresAt,
 		ParentOpenAICompactSupported: a.ParentOpenAICompactSupported, ParentOpenAICompactCheckedAt: a.ParentOpenAICompactCheckedAt,
+		SIWCShadowID: a.SIWCShadowID, SIWCUsageReadable: a.SIWCUsageReadable, SIWCUsageRefreshable: a.SIWCUsageRefreshable, SIWCUsageSource: a.SIWCUsageSource,
 		ParentChatGPTAccountID: a.ParentChatGPTAccountID, Proxy: a.Proxy, GroupIDs: a.GroupIDs,
 	}
 }

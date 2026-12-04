@@ -29,10 +29,6 @@ export default {
         createOutcomeUnknown: '暂时无法确认账号是否已创建。请先到账号列表检查，再尝试创建。',
         authorizationComplete: 'SIWC 授权完成',
         capabilityLimits: '支持账号目录内模型的推理；生图、Files 上传、音视频、compact 和官方额度查询不可用。',
-        localUsage: '本系统用量',
-        localUsageHint: '本系统记录的请求、token 与费用，不代表 ChatGPT 订阅剩余额度。',
-        officialUsage: 'ChatGPT Usage',
-        usageUnavailable: 'SIWC 不提供官方额度查询，请查看 ChatGPT Usage。',
         privacyUnavailable: 'SIWC 不支持此隐私设置。',
         eligibility: {
           unavailable: '推理资格尚未确认，请刷新账号状态。',

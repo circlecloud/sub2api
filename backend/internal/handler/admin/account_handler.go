@@ -499,6 +499,7 @@ func (h *AccountHandler) buildAccountResponseWithRuntime(ctx context.Context, ac
 
 	items := []AccountWithConcurrency{item}
 	enrichShadowParentInfo(items, parents)
+	enrichSIWCShadowUsage(ctx, item.Account, account, parents)
 	setSIWCShadowID(item.Account, h.loadSIWCShadowIDs(ctx, []*service.Account{account}))
 
 	return items[0], nil
@@ -1105,6 +1106,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 	enrichShadowParentInfo(result, parents)
 	shadowIDs := h.loadSIWCShadowIDs(c.Request.Context(), parentAccounts)
 	for i := range result {
+		enrichSIWCShadowUsage(c.Request.Context(), result[i].Account, parentAccounts[i], parents)
 		setSIWCShadowID(result[i].Account, shadowIDs)
 	}
 
@@ -3372,13 +3374,18 @@ func (h *AccountHandler) GetBatchTodayStats(c *gin.Context) {
 		return
 	}
 
-	stats, err := h.accountUsageService.GetTodayStatsBatch(c.Request.Context(), accountIDs)
+	stats, cacheable, err := h.accountUsageService.GetTodayStatsBatchWithCacheEligibility(c.Request.Context(), accountIDs)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 
 	payload := gin.H{"stats": stats}
+	if !cacheable {
+		c.Header("Cache-Control", "no-store")
+		response.Success(c, payload)
+		return
+	}
 	cached := accountTodayStatsBatchCache.Set(cacheKey, payload)
 	if cached.ETag != "" {
 		c.Header("ETag", cached.ETag)
@@ -3439,6 +3446,10 @@ func (h *AccountHandler) SetOpenAICredits(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if !bindSIWCUsageSource(c, h.adminService, accountID, func(source *dto.OpenAIUsageSource) bool { return source.CanSetCredits }) {
+		return
+	}
+	ctx = c.Request.Context()
 	updates := map[string]any{service.OpenAIAllowCreditsExtraKey: *req.AllowCredits}
 	if err := service.ValidateOpenAIAllowCreditsExtra(account, updates); err != nil {
 		response.ErrorFrom(c, err)
@@ -3446,6 +3457,10 @@ func (h *AccountHandler) SetOpenAICredits(c *gin.Context) {
 	}
 	if err := h.adminService.UpdateAccountExtra(ctx, accountID, updates); err != nil {
 		response.ErrorFrom(c, err)
+		return
+	}
+	if _, fromShadow := c.GetQuery("siwc_shadow_id"); fromShadow {
+		response.Success(c, gin.H{"allow_credits": *req.AllowCredits})
 		return
 	}
 	account, err = h.adminService.GetAccount(ctx, accountID)
