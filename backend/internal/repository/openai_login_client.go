@@ -572,6 +572,7 @@ func (c *openAILoginClient) fetchChatGPTSessionCredential(ctx context.Context, s
 		return nil, infraerrors.New(http.StatusUnauthorized, "OPENAI_LOGIN_ACCESS_TOKEN_MISSING", "chatgpt auth session did not include an access token")
 	}
 	credential := buildOpenAILoginSessionCredential(accessToken, session.Cookies(), c.currentTime())
+	credential.AuthorizedEmail = openAILoginMapString(openAILoginAnyMap(payload["user"]), "email")
 	credential.ExpiresAt = openAILoginMapString(payload, "expires", "expiresAt", "expires_at")
 	return credential, nil
 }

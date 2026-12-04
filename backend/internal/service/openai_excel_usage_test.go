@@ -37,12 +37,12 @@ func (r *excelResourceAccountRepo) GetByID(_ context.Context, id int64) (*Accoun
 	}
 	return nil, ErrAccountNotFound
 }
-func (r *excelResourceAccountRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, credentials map[string]any) (bool, error) {
+func (r *excelResourceAccountRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(ctx context.Context, id int64, expectedType string, expectedCredentials map[string]any, expectedProxyID *int64, credentials map[string]any) (bool, error) {
 	repo, ok := r.AccountRepository.(OpenAIOAuthRefreshSuccessRepository)
 	if !ok {
 		return false, errors.New("Excel refresh test repository is missing OpenAI OAuth credential CAS")
 	}
-	return repo.UpdateOpenAIOAuthCredentialsIfUnchanged(ctx, id, expectedCredentials, expectedProxyID, credentials)
+	return repo.UpdateOpenAIOAuthCredentialsIfUnchanged(ctx, id, expectedType, expectedCredentials, expectedProxyID, credentials)
 }
 func (r *excelResourceAccountRepo) SetModelRateLimit(_ context.Context, id int64, scope string, until time.Time, reason ...string) error {
 	r.modelLimited = append(r.modelLimited, id)

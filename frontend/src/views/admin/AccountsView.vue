@@ -3426,16 +3426,20 @@ const handleAccountReauthorized = async (updatedAccount: Account) => {
     await handleAccountUpdated(updatedAccount)
     return
   }
-  const originalAccount = reAuthAcc.value ?? accounts.value.find(account => account.id === updatedAccount.id)
-  if (!['disabled', 'inactive'].includes(updatedAccount.status) &&
-      !['disabled', 'inactive'].includes(originalAccount?.status ?? '')) {
-    try {
-      await adminAPI.accounts.recoverState(updatedAccount.id)
-    } catch (error) {
-      appStore.showError(getRequestErrorMessage(error, t('admin.accounts.recoverStateFailed')))
+  if (isOpenAIWebAccount(updatedAccount) && updatedAccount.parent_account_id == null) {
+    patchAccountInList(updatedAccount)
+  } else {
+    const originalAccount = reAuthAcc.value ?? accounts.value.find(account => account.id === updatedAccount.id)
+    if (!['disabled', 'inactive'].includes(updatedAccount.status) &&
+        !['disabled', 'inactive'].includes(originalAccount?.status ?? '')) {
+      try {
+        await adminAPI.accounts.recoverState(updatedAccount.id)
+      } catch (error) {
+        appStore.showError(getRequestErrorMessage(error, t('admin.accounts.recoverStateFailed')))
+      }
     }
   }
-  // Read authoritative parent/shadow states and filter membership after recovery.
+  // Reconcile the page with the server's filter membership and ordering.
   try {
     await loadPreservingPage()
     enterAutoRefreshSilentWindow()

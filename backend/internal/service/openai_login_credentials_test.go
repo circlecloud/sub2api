@@ -83,6 +83,37 @@ func TestOpenAILoginCredentialsIdentityChange(t *testing.T) {
 	require.Equal(t, "JBSWY3DPEHPK3PXP", c.TOTPSecret)
 	require.Equal(t, "manual", c.TOTPMode)
 }
+func TestOpenAILoginCredentialsReadLegacySessionForSameIdentity(t *testing.T) {
+	const password = "  synthetic legacy password  "
+	const totp = "JBSWY3DPEHPK3PXP"
+	account := &Account{Credentials: map[string]any{
+		"session": map[string]any{"email": "legacy@example.test", "password": password, "totp_secret": totp},
+	}}
+	c, err := normalizeOpenAILoginCredentials(OpenAILoginMethodPasswordTOTP, "", nil, "", "auto", account)
+	require.NoError(t, err)
+	require.Equal(t, "legacy@example.test", c.Email)
+	require.True(t, password == c.Password, "legacy password was not resolved")
+	require.True(t, totp == c.TOTPSecret, "legacy TOTP seed was not resolved")
+
+	c, err = normalizeOpenAILoginCredentials(OpenAILoginMethodPasswordTOTP, "other@example.test", nil, "", "auto", account)
+	require.NoError(t, err)
+	require.Empty(t, c.Password)
+	require.Empty(t, c.TOTPSecret)
+
+	account.Credentials["password"] = ""
+	c, err = normalizeOpenAILoginCredentials(OpenAILoginMethodPasswordTOTP, "legacy@example.test", nil, "", "auto", account)
+	require.NoError(t, err)
+	require.Empty(t, c.Password)
+
+	delete(account.Credentials, "password")
+	account.Credentials["email"] = "other@example.test"
+	c, err = normalizeOpenAILoginCredentials(OpenAILoginMethodPasswordTOTP, "", nil, "", "auto", account)
+	require.NoError(t, err)
+	require.Equal(t, "other@example.test", c.Email)
+	require.Empty(t, c.Password)
+	require.Empty(t, c.TOTPSecret)
+}
+
 func TestOpenAILoginCredentialsValidate(t *testing.T) {
 	for _, tc := range []struct{ method, email, secret, mode string }{{method: "invalid"}, {email: "display <mail@example.com>"}, {secret: "!invalid"}, {mode: "invalid"}} {
 		_, err := normalizeOpenAILoginCredentials(tc.method, tc.email, nil, tc.secret, tc.mode, nil)

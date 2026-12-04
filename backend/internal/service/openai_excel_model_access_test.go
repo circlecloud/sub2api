@@ -63,12 +63,12 @@ func (r *excelDiscoveryRefreshRepo) UpdateCredentials(_ context.Context, id int6
 	r.account.Credentials = credentials
 	return nil
 }
-func (r *excelDiscoveryRefreshRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, credentials map[string]any) (bool, error) {
+func (r *excelDiscoveryRefreshRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(ctx context.Context, id int64, expectedType string, expectedCredentials map[string]any, expectedProxyID *int64, credentials map[string]any) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 	if r.account == nil || r.account.ID != id || r.account.Platform != PlatformOpenAI ||
-		r.account.Type != AccountTypeOAuth || r.account.IsCredentialShadow() ||
+		r.account.Type != expectedType || r.account.IsCredentialShadow() ||
 		!reflect.DeepEqual(r.account.Credentials, expectedCredentials) ||
 		!reflect.DeepEqual(r.account.ProxyID, expectedProxyID) {
 		return false, nil
@@ -118,14 +118,14 @@ func assertExcelRefreshRepositoryCAS(t *testing.T, repo OpenAIOAuthRefreshSucces
 		{"proxy changed", expected, &conflictingProxyID},
 	} {
 		t.Run(conflict.name, func(t *testing.T) {
-			applied, err := repo.UpdateOpenAIOAuthCredentialsIfUnchanged(context.Background(), parent.ID, conflict.credentials, conflict.proxyID, credentials)
+			applied, err := repo.UpdateOpenAIOAuthCredentialsIfUnchanged(context.Background(), parent.ID, parent.Type, conflict.credentials, conflict.proxyID, credentials)
 			require.NoError(t, err)
 			require.False(t, applied)
 			require.Zero(t, updates())
 			require.Equal(t, expected, parent.Credentials)
 		})
 	}
-	applied, err := repo.UpdateOpenAIOAuthCredentialsIfUnchanged(context.Background(), parent.ID, expected, parent.ProxyID, credentials)
+	applied, err := repo.UpdateOpenAIOAuthCredentialsIfUnchanged(context.Background(), parent.ID, parent.Type, expected, parent.ProxyID, credentials)
 	require.NoError(t, err)
 	require.True(t, applied)
 	require.Equal(t, 1, updates())

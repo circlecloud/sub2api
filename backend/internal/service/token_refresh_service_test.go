@@ -261,6 +261,7 @@ func (r *tokenRefreshAccountRepo) UpdateGrokOAuthCredentialsIfUnchanged(
 func (r *tokenRefreshAccountRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(
 	ctx context.Context,
 	id int64,
+	expectedType string,
 	expectedCredentials map[string]any,
 	expectedProxyID *int64,
 	credentials map[string]any,
@@ -275,7 +276,7 @@ func (r *tokenRefreshAccountRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(
 		return false, r.conditionalSuccessErr
 	}
 	account := r.accountsByID[id]
-	if account == nil || account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth ||
+	if account == nil || account.Platform != PlatformOpenAI || account.Type != expectedType ||
 		account.IsCredentialShadow() || !reflect.DeepEqual(account.Credentials, expectedCredentials) ||
 		!reflect.DeepEqual(account.ProxyID, expectedProxyID) {
 		return false, nil
@@ -521,13 +522,16 @@ func TestTokenRefreshService_RefreshWithRetry_InvalidatesOpenAIWebCache(t *testi
 	}
 	service := NewTokenRefreshService(repo, nil, nil, nil, nil, nil, invalidator, nil, cfg, nil, nil, nil)
 	account := &Account{
-		ID:       51,
-		Platform: PlatformOpenAI,
-		Type:     AccountTypeWeb,
+		ID:          51,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeWeb,
+		Status:      StatusActive,
+		Credentials: map[string]any{"access_token": "old-web-token", "refresh_token": "old-web-refresh"},
 	}
+	repo.accountsByID = map[int64]*Account{account.ID: account}
 	refresher := &tokenRefresherStub{
 		credentials: map[string]any{
-			"access_token": "new-web-token",
+			"access_token": "new-web-token", "refresh_token": "new-web-refresh",
 		},
 	}
 

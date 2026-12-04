@@ -117,6 +117,7 @@ func (r *refreshAPIAccountRepo) UpdateGrokOAuthCredentialsIfUnchanged(
 func (r *refreshAPIAccountRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(
 	ctx context.Context,
 	id int64,
+	expectedType string,
 	expectedCredentials map[string]any,
 	expectedProxyID *int64,
 	credentials map[string]any,
@@ -136,7 +137,7 @@ func (r *refreshAPIAccountRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(
 		return false, r.updateErr
 	}
 	if r.account == nil || r.account.ID != id || r.account.Platform != PlatformOpenAI ||
-		r.account.Type != AccountTypeOAuth || r.account.IsCredentialShadow() ||
+		r.account.Type != expectedType || r.account.IsCredentialShadow() ||
 		!reflect.DeepEqual(r.account.Credentials, expectedCredentials) ||
 		!reflect.DeepEqual(r.account.ProxyID, expectedProxyID) {
 		return false, nil
@@ -868,6 +869,84 @@ func TestRefreshIfNeeded_OpenAICASKeepsConcurrentReauthorization(t *testing.T) {
 	require.Equal(t, "reauthorized-refresh", result.Account.GetOpenAIRefreshToken())
 	require.Equal(t, expected, repo.lastExpectedCredentials)
 	require.Zero(t, repo.updateCalls)
+}
+
+func TestRefreshIfNeeded_OpenAIWebDoesNotOverwriteConcurrentAuthorization(t *testing.T) {
+	for _, change := range []string{"new authorization", "nested token rotation", "client change"} {
+		t.Run(change, func(t *testing.T) {
+			account := &Account{
+				ID: 154, Platform: PlatformOpenAI, Type: AccountTypeWeb, Status: StatusActive,
+				Credentials: map[string]any{"session": map[string]any{
+					"access_token": "synthetic-old-access", "refresh_token": "synthetic-old-refresh", "client_id": openai.ExcelWebOAuthClientID,
+				}},
+			}
+			repo := &refreshAPIAccountRepo{account: account}
+			executor := &refreshAPIExecutorStub{
+				needsRefresh: true,
+				credentials: MergeOpenAIWebOAuthTokenCredentials(account, &OpenAITokenInfo{
+					AccessToken: "synthetic-rotated-access", RefreshToken: "synthetic-rotated-refresh", ClientID: openai.ExcelWebOAuthClientID,
+				}),
+				onRefresh: func() {
+					latest := cloneOpenAIWebCredentials(account.Credentials)
+					session := latest["session"].(map[string]any)
+					switch change {
+					case "new authorization":
+						latest["_token_version"] = int64(2)
+					case "nested token rotation":
+						session["refresh_token"] = "synthetic-concurrent-refresh"
+					case "client change":
+						session["client_id"] = openai.WebOAuthClientID
+					}
+					repo.account.Credentials = latest
+				},
+			}
+
+			result, err := NewOAuthRefreshAPI(repo, nil).RefreshIfNeeded(context.Background(), account, executor, time.Hour)
+
+			require.NoError(t, err)
+			require.False(t, result.Refreshed)
+			require.NotEqual(t, "synthetic-rotated-refresh", OpenAIWebRefreshTokenFromAccount(repo.account))
+			require.Equal(t, 1, repo.openAISuccessCASCalls)
+			require.Zero(t, repo.updateCredentialsCalls)
+		})
+	}
+}
+
+func TestRefreshIfNeeded_OpenAIWebPersistsLateRotationAndConcurrentSessionEdits(t *testing.T) {
+	account := &Account{
+		ID: 155, Platform: PlatformOpenAI, Type: AccountTypeWeb, Status: StatusActive,
+		Credentials: map[string]any{"session": map[string]any{
+			"access_token": "synthetic-old-at", "refresh_token": "synthetic-old-rt",
+			"client_id": openai.ExcelWebOAuthClientID, "cookie_header": "synthetic=before",
+		}},
+	}
+	repo := &refreshAPIAccountRepo{account: account, respectReadContext: true}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	executor := &refreshAPIExecutorStub{
+		needsRefresh: true,
+		credentials: MergeOpenAIWebOAuthTokenCredentials(account, &OpenAITokenInfo{
+			AccessToken: "synthetic-rotated-at", RefreshToken: "synthetic-rotated-rt", ClientID: openai.ExcelWebOAuthClientID,
+		}),
+		onRefresh: func() {
+			repo.account.Credentials["session"].(map[string]any)["cookie_header"] = "synthetic=concurrent"
+			repo.account.Status = StatusDisabled
+			cancel()
+		},
+	}
+	cache := &refreshAPICacheStub{lockResult: true}
+	result, err := NewOAuthRefreshAPI(repo, cache).RefreshIfNeeded(ctx, account, executor, time.Hour)
+
+	require.NoError(t, err)
+	require.True(t, result.Refreshed)
+	require.Equal(t, StatusDisabled, result.Account.Status)
+	require.Equal(t, "synthetic-rotated-rt", repo.account.GetCredential("refresh_token"))
+	session := repo.account.Credentials["session"].(map[string]any)
+	require.Equal(t, "synthetic-rotated-rt", session["refresh_token"])
+	require.Equal(t, "synthetic=concurrent", session["cookie_header"])
+	require.Equal(t, 2, repo.openAISuccessCASCalls)
+	require.NoError(t, repo.openAIPersistCtxErr)
+	require.Equal(t, 1, cache.deleteCalls)
 }
 
 func TestRefreshIfNeeded_OpenAIPersistenceFailureContainsProvider(t *testing.T) {

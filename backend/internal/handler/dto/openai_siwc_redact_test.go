@@ -27,6 +27,22 @@ func TestSIWCAccountDTORedactsTokensAndLoginCredentials(t *testing.T) {
 	require.Equal(t, "synthetic-secret-refresh", account.GetCredential("refresh_token"))
 }
 
+func TestAccountDTOOmitsAuthorizedParentProof(t *testing.T) {
+	parent := &service.Account{
+		Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Credentials: map[string]any{
+			"authorized_email": "parent@example.invalid",
+			service.OpenAIAuthorizedIdentityCredentialKey: "internal-test-proof",
+		},
+	}
+	for _, response := range siwcDTOAccountResponses(parent) {
+		encoded, err := json.Marshal(response)
+		require.NoError(t, err)
+		require.NotContains(t, string(encoded), service.OpenAIAuthorizedIdentityCredentialKey)
+		require.NotContains(t, string(encoded), "internal-test-proof")
+	}
+}
+
 func TestSIWCAccountDTOEligibility(t *testing.T) {
 	cases := []struct {
 		name        string

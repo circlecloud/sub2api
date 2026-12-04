@@ -2,9 +2,11 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -80,29 +82,38 @@ func (s *OpenAIWebOAuthAuthorizationService) applyTokenInfo(ctx context.Context,
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_WEB_OAUTH_INVALID_ACCOUNT", "account is not an OpenAI Web account")
 	}
 
+	if tokenInfo == nil || strings.TrimSpace(tokenInfo.AccessToken) == "" {
+		return nil, infraerrors.New(http.StatusBadGateway, OpenAILoginToOAuthTokenExchangeFailedReason, "openai oauth exchange returned no access token")
+	}
+
 	updated := cloneOpenAIWebOAuthAuthorizationAccount(account)
-	updated.Type = AccountTypeWeb
 	updated.Credentials = MergeOpenAIWebOAuthTokenCredentials(updated, tokenInfo)
-	mergeAccountExtra(updated, buildOpenAIWebOAuthAuthorizationExtra(s.currentTime()))
-	updated.Status = StatusActive
-	updated.Schedulable = true
-	updated.ErrorMessage = ""
-	updated.RateLimitedAt = nil
-	updated.RateLimitResetAt = nil
-	updated.OverloadUntil = nil
-	updated.TempUnschedulableUntil = nil
-	updated.TempUnschedulableReason = ""
-	return s.persistAccount(ctx, account, updated)
+	recordOpenAIAuthorizedIdentity(updated.Credentials, tokenInfo.verifiedEmail, tokenInfo.RefreshToken)
+	return s.persistAccount(ctx, account, updated, buildOpenAIWebOAuthAuthorizationExtra(s.currentTime()))
+}
+
+type openAIWebAuthorizationRepository interface {
+	FinalizeOpenAIWebAuthorization(ctx context.Context, previous, authorized *Account, extra map[string]any) error
 }
 
 // persistAccount shares cache invalidation ordering with email OTP reauthorization.
-func (s *OpenAIWebOAuthAuthorizationService) persistAccount(ctx context.Context, account, updated *Account) (*Account, error) {
+func (s *OpenAIWebOAuthAuthorizationService) persistAccount(ctx context.Context, account, updated *Account, extra map[string]any) (*Account, error) {
+	DiscardInvalidOpenAIWebRefreshToken(account, updated)
+	updated.Credentials["_token_version"] = nextManualTokenVersion(account.Credentials)
 	if s.tokenCache != nil {
 		if err := s.tokenCache.DeleteAccessToken(ctx, OpenAITokenCacheKey(account)); err != nil {
 			return nil, fmt.Errorf("delete stale openai web token cache before update: %w", err)
 		}
 	}
-	if err := finalizeOpenAILoginAccount(ctx, s.accountRepo, updated, account.GetCredential("email")); err != nil {
+	var err error
+	if writer, ok := s.accountRepo.(openAIWebAuthorizationRepository); ok {
+		err = writer.FinalizeOpenAIWebAuthorization(ctx, account, updated, extra)
+	} else {
+		ApplyOpenAIOAuthAuthorizationRecovery(account, updated)
+		mergeAccountExtra(updated, extra)
+		err = finalizeOpenAILoginAccount(ctx, s.accountRepo, updated, account.GetCredential("email"))
+	}
+	if err != nil {
 		return nil, fmt.Errorf("update openai web oauth authorization account: %w", err)
 	}
 	if s.tokenCache != nil {
@@ -111,6 +122,99 @@ func (s *OpenAIWebOAuthAuthorizationService) persistAccount(ctx context.Context,
 		}
 	}
 	return updated, nil
+}
+
+// DiscardInvalidOpenAIWebRefreshToken removes a retained copy of a credential
+// that was already known to be unusable when the new authorization completed.
+func DiscardInvalidOpenAIWebRefreshToken(previous, authorized *Account) {
+	if !IsOpenAIWebAccount(previous) || !IsOpenAIWebAccount(authorized) {
+		return
+	}
+	oldRefresh := OpenAIWebRefreshTokenFromAccount(previous)
+	if oldRefresh != "" && oldRefresh == OpenAIWebRefreshTokenFromAccount(authorized) &&
+		OpenAIWebRefreshTokenKnownInvalid(previous) {
+		verifiedEmail := openAITrustedAuthorizedEmail(authorized)
+		clearOpenAIWebRefreshCredentials(authorized.Credentials)
+		recordOpenAIAuthorizedIdentity(authorized.Credentials, verifiedEmail, "")
+	}
+}
+
+func OpenAIWebRefreshTokenKnownInvalid(account *Account) bool {
+	if !IsOpenAIWebAccount(account) {
+		return false
+	}
+	return ((account.Status == StatusError || account.Status == StatusDisabled) && isOpenAIWebRefreshTokenInvalidation(account.ErrorMessage)) ||
+		(account.TempUnschedulableUntil != nil && isOpenAIWebRefreshTokenInvalidation(account.TempUnschedulableReason))
+}
+
+func isOpenAIWebRefreshTokenInvalidation(message string) bool {
+	message = strings.ToLower(strings.TrimSpace(message))
+	if strings.HasPrefix(message, "token revoked (401):") || strings.Contains(message, "openai refresh token is no longer usable") {
+		return true
+	}
+	for _, code := range []string{"refresh_token_reused", "refresh_token_invalidated", "refresh_token_revoked", "invalid_refresh_token"} {
+		if strings.Contains(message, code) {
+			return true
+		}
+	}
+	if strings.HasPrefix(message, "token refresh failed (non-retryable):") {
+		return strings.Contains(message, "invalid_grant") || strings.Contains(message, "token_expired") || strings.Contains(message, "app_session_terminated")
+	}
+	return false
+}
+
+// ApplyOpenAIOAuthAuthorizationRecovery clears credential faults observed before
+// authorization that are still present in the locked row for the same credentials.
+func ApplyOpenAIOAuthAuthorizationRecovery(previous, current *Account) {
+	if current.Status != StatusActive && current.Status != StatusError {
+		return
+	}
+	web := IsOpenAIWebAccount(previous)
+	if current.Status == StatusError && previous.Status == StatusError && current.ErrorMessage == previous.ErrorMessage &&
+		(isOpenAIOAuthAuthorizationError(current.ErrorMessage) ||
+			(web && (isLegacyOpenAIWebAuthorizationError(previous) || isOpenAIWebRefreshTokenInvalidation(current.ErrorMessage))) ||
+			(!web && isOpenAIOAuthRecoveryFailure(current.ErrorMessage))) {
+		current.Status = StatusActive
+		current.ErrorMessage = ""
+		if current.Schedulable == previous.Schedulable {
+			current.Schedulable = true
+		}
+	}
+	if current.TempUnschedulableUntil != nil && previous.TempUnschedulableUntil != nil &&
+		current.TempUnschedulableUntil.Equal(*previous.TempUnschedulableUntil) &&
+		current.TempUnschedulableReason == previous.TempUnschedulableReason &&
+		(isOpenAIOAuthAuthorizationError(current.TempUnschedulableReason) ||
+			(web && isOpenAIWebRefreshTokenInvalidation(current.TempUnschedulableReason)) ||
+			(!web && isOpenAIOAuthRecoveryQueueCooldown(current.TempUnschedulableReason))) {
+		current.TempUnschedulableUntil = nil
+		current.TempUnschedulableReason = ""
+	}
+}
+
+// Older Web reauthorizations could write fresh tokens and an empty error while
+// leaving the row in error. Match the persisted login metadata to that row write.
+func isLegacyOpenAIWebAuthorizationError(account *Account) bool {
+	if account.ErrorMessage != "" || account.GetCredential("authorized_email") == "" {
+		return false
+	}
+	markedAt, _ := account.Extra["openai_login_updated_at"].(string)
+	return markedAt != "" && markedAt == account.GetCredential(openAILoginCredentialUpdatedAtKey) &&
+		markedAt == account.UpdatedAt.UTC().Format(time.RFC3339)
+}
+
+func isOpenAIOAuthAuthorizationError(message string) bool {
+	for _, prefix := range []string{
+		"Authentication failed (401):", "Token revoked (401):", "Unauthorized (401):",
+		"OAuth 401:", "OAuth 401 (no refresh_token):",
+	} {
+		if strings.HasPrefix(message, prefix) {
+			return true
+		}
+	}
+	if detail, found := strings.CutPrefix(message, "Token refresh failed (non-retryable): "); found {
+		return isOpenAIRefreshTokenUnusableForRecovery(errors.New(detail))
+	}
+	return false
 }
 
 func (s *OpenAIWebOAuthAuthorizationService) currentTime() time.Time {

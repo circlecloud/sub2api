@@ -5,9 +5,12 @@ package repository
 import (
 	"context"
 	"encoding/base64"
+	"net/url"
 	"testing"
+	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
@@ -16,6 +19,355 @@ var _ service.AccountLoginCredentialsRepository = (*accountRepository)(nil)
 var _ service.AccountLoginFinalizationRepository = (*accountRepository)(nil)
 var _ service.AccountLoginTokenSnapshotRepository = (*accountRepository)(nil)
 var _ service.AccountLoginAuthorizedIdentityRepository = (*accountRepository)(nil)
+
+type syntheticWebOAuthClient struct {
+	clientID     string
+	refreshToken string
+}
+
+func (*syntheticWebOAuthClient) ExchangeCode(context.Context, string, string, string, string, string) (*openai.TokenResponse, error) {
+	return &openai.TokenResponse{AccessToken: "synthetic-grant-at", RefreshToken: "synthetic-grant-rt", ExpiresIn: 3600}, nil
+}
+
+func (c *syntheticWebOAuthClient) RefreshToken(ctx context.Context, refreshToken, proxyURL string) (*openai.TokenResponse, error) {
+	return c.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, "")
+}
+
+func (c *syntheticWebOAuthClient) RefreshTokenWithClientID(_ context.Context, refreshToken, _ string, clientID string) (*openai.TokenResponse, error) {
+	c.refreshToken, c.clientID = refreshToken, clientID
+	return &openai.TokenResponse{AccessToken: "synthetic-refreshed-at", RefreshToken: "synthetic-rotated-rt", ExpiresIn: 3600}, nil
+}
+
+func TestOpenAIWebOAuthCallbackAndManualRefreshPersistPairedCredentials(t *testing.T) {
+	for _, clientID := range []string{openai.WebOAuthClientID, openai.ExcelWebOAuthClientID, openai.ChatGPTWebOAuthClientID} {
+		t.Run(clientID, func(t *testing.T) {
+			tx := testEntTx(t)
+			ctx := dbent.NewTxContext(context.Background(), tx)
+			repo := newAccountRepositoryWithSQL(tx.Client(), tx, nil)
+			account := mustCreateAccount(t, tx.Client(), &service.Account{
+				Name: "synthetic Web OAuth", Platform: service.PlatformOpenAI, Type: service.AccountTypeWeb,
+				Status: service.StatusActive, Credentials: map[string]any{
+					"session": map[string]any{"access_token": "synthetic-session-at", "refresh_token": "synthetic-old-rt", "client_id": clientID, "cookie_header": "test=synthetic"},
+				},
+			})
+			client := &syntheticWebOAuthClient{}
+			oauth := service.NewOpenAIOAuthService(nil, client)
+			t.Cleanup(oauth.Stop)
+			oauth.SetSIWCDependencies(repo, nil, nil, service.NewOAuthRefreshAPI(repo, nil))
+			auth := service.NewOpenAIWebOAuthAuthorizationService(repo, oauth, nil)
+			start, err := oauth.GenerateAuthURLForContext(ctx, service.OpenAIAuthURLInput{Platform: service.PlatformOpenAI, AccountType: service.AccountTypeWeb, Mode: "oauth", ClientID: clientID})
+			require.NoError(t, err)
+			authURL, err := url.Parse(start.AuthURL)
+			require.NoError(t, err)
+			_, err = auth.ExchangeCode(ctx, account.ID, service.OpenAIWebOAuthExchangeCodeInput{SessionID: start.SessionID, State: authURL.Query().Get("state"), Code: "synthetic-code", ClientID: clientID})
+			require.NoError(t, err)
+			stored, err := repo.GetByID(ctx, account.ID)
+			require.NoError(t, err)
+			assertStoredCredential := func(account *service.Account, wantRefresh string) {
+				t.Helper()
+				require.Equal(t, wantRefresh, account.GetCredential("refresh_token"))
+				session := account.Credentials["session"].(map[string]any)
+				require.Equal(t, wantRefresh, session["refresh_token"])
+				require.Equal(t, clientID, session["client_id"])
+				require.Equal(t, "test=synthetic", session["cookie_header"])
+				require.Equal(t, wantRefresh, service.OpenAIWebRefreshTokenFromAccount(account))
+				require.Equal(t, clientID, service.OpenAIWebClientIDFromAccount(account))
+				chat, err := service.OpenAIWebSessionCredentialFromAccount(account)
+				require.NoError(t, err)
+				require.Equal(t, wantRefresh, chat.RefreshToken)
+				portable := service.PortableOpenAICredentials(account.Platform, account.Credentials)
+				require.Equal(t, wantRefresh, portable["refresh_token"])
+				require.Equal(t, wantRefresh, portable["session"].(map[string]any)["refresh_token"])
+			}
+			assertStoredCredential(stored, "synthetic-grant-rt")
+			beforeVersion := stored.GetCredentialAsInt64("_token_version")
+			beforeRotation := stored
+			_, err = oauth.RefreshWebAccountToken(ctx, stored)
+			if clientID == openai.ChatGPTWebOAuthClientID {
+				require.ErrorContains(t, err, "OPENAI_OAUTH_REAUTH_REQUIRED")
+				require.Empty(t, client.refreshToken)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "synthetic-grant-rt", client.refreshToken)
+			require.Equal(t, clientID, client.clientID)
+			stored, err = repo.GetByID(ctx, account.ID)
+			require.NoError(t, err)
+			assertStoredCredential(stored, "synthetic-rotated-rt")
+			require.Greater(t, stored.GetCredentialAsInt64("_token_version"), beforeVersion)
+			applied, err := repo.SetOpenAIWebRefreshErrorIfCredentialsUnchanged(ctx, stored.ID, beforeRotation.Credentials, beforeRotation.ProxyID, "refresh_token_reused")
+			require.NoError(t, err)
+			require.False(t, applied)
+			latest, err := repo.GetByID(ctx, stored.ID)
+			require.NoError(t, err)
+			require.Equal(t, service.StatusActive, latest.Status)
+			assertStoredCredential(latest, "synthetic-rotated-rt")
+		})
+	}
+}
+
+func TestFinalizeOpenAIWebAuthorizationPreservesIndependentState(t *testing.T) {
+	tx := testEntTx(t)
+	ctx := dbent.NewTxContext(context.Background(), tx)
+	client := tx.Client()
+	repo := newAccountRepositoryWithSQL(client, tx, nil)
+	const credentialError = "Token revoked (401): synthetic stale credential"
+	const credentialCooldown = "OAuth 401: synthetic stale credential"
+	const independentError = "Workspace deactivated (403): synthetic active fault"
+	const independentCooldown = "synthetic independent scheduling policy"
+	until := time.Now().UTC().Truncate(time.Second).Add(time.Hour)
+	for _, tc := range []struct {
+		name         string
+		status       string
+		errorMessage string
+		cooldown     string
+		schedulable  bool
+		rotateToken  bool
+		emptyError   bool
+		legacyProof  bool
+	}{
+		{name: "credential fault cleared", status: service.StatusActive, schedulable: true},
+		{name: "legacy completed login with blank error", status: service.StatusActive, schedulable: true, emptyError: true, legacyProof: true},
+		{name: "blank error without a prior login write", status: service.StatusError, emptyError: true},
+		{name: "manual disable during authorization", status: service.StatusDisabled, errorMessage: credentialError, cooldown: credentialCooldown},
+		{name: "independent error and cooldown during authorization", status: service.StatusError, errorMessage: independentError, cooldown: independentCooldown},
+		{name: "independent cooldown during authorization", status: service.StatusActive, schedulable: true, cooldown: independentCooldown},
+		{name: "same-identity credential rotation wins", rotateToken: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := mustCreateAccount(t, client, &service.Account{
+				Name: "synthetic Web Excel account", Platform: service.PlatformOpenAI, Type: service.AccountTypeWeb,
+				Status: service.StatusError, ErrorMessage: credentialError, Credentials: map[string]any{
+					"email": "synthetic@example.invalid", "authorized_email": "synthetic@example.invalid",
+					"client_id": openai.ExcelWebOAuthClientID, "access_token": "synthetic-original",
+				},
+			})
+			initial := client.Account.UpdateOneID(account.ID).SetSchedulable(false).
+				SetTempUnschedulableUntil(until).SetTempUnschedulableReason(credentialCooldown)
+			if tc.emptyError {
+				initial.SetErrorMessage("")
+			}
+			if tc.legacyProof {
+				loginTime := until.Add(-2 * time.Hour)
+				account.Credentials["updated_at"] = loginTime.Format(time.RFC3339)
+				initial.SetUpdatedAt(loginTime).SetCredentials(account.Credentials).
+					SetExtra(map[string]any{"openai_login_updated_at": loginTime.Format(time.RFC3339)})
+			}
+			require.NoError(t, initial.Exec(ctx))
+			before, err := repo.GetByID(ctx, account.ID)
+			require.NoError(t, err)
+			if tc.legacyProof {
+				// The regular Web request saves the supplied login email before exchanging the grant.
+				require.NoError(t, repo.UpdateLoginCredentials(ctx, account.ID, map[string]any{"email": "synthetic@example.invalid"}))
+			}
+			authorized := *before
+			authorized.Credentials = copyJSONMap(before.Credentials)
+			authorized.Credentials["access_token"] = "synthetic-new-grant"
+			update := client.Account.UpdateOneID(account.ID).SetName("renamed during authorization").
+				SetRateLimitedAt(until.Add(-time.Hour)).SetRateLimitResetAt(until).SetOverloadUntil(until).
+				SetExtra(map[string]any{"independent_usage_limit": true})
+			if tc.status == service.StatusDisabled || tc.errorMessage == independentError {
+				update.SetStatus(tc.status).SetErrorMessage(tc.errorMessage)
+			}
+			if tc.cooldown == independentCooldown {
+				update.SetTempUnschedulableReason(tc.cooldown)
+			}
+			if tc.rotateToken {
+				credentials := copyJSONMap(before.Credentials)
+				credentials["access_token"] = "synthetic-concurrent-token"
+				update.SetCredentials(credentials)
+			}
+			require.NoError(t, update.Exec(ctx))
+			err = repo.FinalizeOpenAIWebAuthorization(ctx, before, &authorized, map[string]any{"openai_login_updated_at": "authorization-fixture"})
+			got, readErr := repo.GetByID(ctx, account.ID)
+			require.NoError(t, readErr)
+			if tc.rotateToken {
+				require.ErrorContains(t, err, "OPENAI_LOGIN_CREDENTIALS_CHANGED")
+				require.Equal(t, "synthetic-concurrent-token", got.GetCredential("access_token"))
+				require.Equal(t, service.StatusError, got.Status)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, got, &authorized)
+			require.Equal(t, "synthetic-new-grant", got.GetCredential("access_token"))
+			require.Equal(t, "renamed during authorization", got.Name)
+			require.Equal(t, until.Add(-time.Hour), got.RateLimitedAt.UTC())
+			require.Equal(t, until, got.RateLimitResetAt.UTC())
+			require.Equal(t, until, got.OverloadUntil.UTC())
+			require.Equal(t, true, got.Extra["independent_usage_limit"])
+			require.Equal(t, tc.status, got.Status)
+			require.Equal(t, tc.errorMessage, got.ErrorMessage)
+			require.Equal(t, tc.schedulable, got.Schedulable)
+			require.Equal(t, tc.cooldown, got.TempUnschedulableReason)
+			if tc.cooldown == "" {
+				require.Nil(t, got.TempUnschedulableUntil)
+			} else {
+				require.Equal(t, until, got.TempUnschedulableUntil.UTC())
+			}
+		})
+	}
+}
+
+func TestFinalizeOpenAIOAuthReauthorizationPreservesIndependentState(t *testing.T) {
+	tx := testEntTx(t)
+	ctx := dbent.NewTxContext(context.Background(), tx)
+	client := tx.Client()
+	repo := newAccountRepositoryWithSQL(client, tx, nil)
+	const authError = "Token revoked (401): synthetic credential"
+	const authPause = "OAuth 401: synthetic credential"
+	const independentError = "Workspace deactivated (403): synthetic independent fault"
+	const independentPause = "synthetic independent scheduling policy"
+	now := time.Now().UTC().Truncate(time.Second)
+	until := now.Add(time.Hour)
+	for _, tc := range []struct {
+		name, status, failure, pause            string
+		newStatus, newFailure, newPause         string
+		wantStatus, wantFailure, wantPause      string
+		startsScheduled, stopScheduling         bool
+		wantScheduled, rotateToken, extendPause bool
+	}{
+		{name: "credential error and cooldown", status: service.StatusError, failure: authError, pause: authPause, wantStatus: service.StatusActive, wantScheduled: true},
+		{name: "queue recovery error and cooldown", status: service.StatusError, failure: "refresh_error=invalid_grant reauth_error=manual verification required", pause: "openai_oauth_recovery:oauth_401", wantStatus: service.StatusActive, wantScheduled: true},
+		{name: "legacy Web metadata on a Codex account", status: service.StatusError, wantStatus: service.StatusError},
+		{name: "disabled before authorization", status: service.StatusDisabled, failure: authError, pause: authPause, wantStatus: service.StatusDisabled, wantFailure: authError, wantPause: authPause},
+		{name: "disabled during authorization", status: service.StatusError, failure: authError, pause: authPause, newStatus: service.StatusDisabled, newFailure: authError, wantStatus: service.StatusDisabled, wantFailure: authError, wantPause: authPause},
+		{name: "standalone manual scheduling off", status: service.StatusActive, pause: authPause, wantStatus: service.StatusActive},
+		{name: "scheduling turned off during authorization", status: service.StatusError, failure: authError, startsScheduled: true, stopScheduling: true, wantStatus: service.StatusActive},
+		{name: "independent error and pause", status: service.StatusError, failure: independentError, pause: independentPause, wantStatus: service.StatusError, wantFailure: independentError, wantPause: independentPause},
+		{name: "new error and pause", status: service.StatusError, failure: authError, pause: authPause, newStatus: service.StatusError, newFailure: independentError, newPause: independentPause, wantStatus: service.StatusError, wantFailure: independentError, wantPause: independentPause},
+		{name: "renewed 401 pause", status: service.StatusActive, startsScheduled: true, pause: authPause, extendPause: true, wantStatus: service.StatusActive, wantScheduled: true, wantPause: authPause},
+		{name: "concurrent token rotation", status: service.StatusError, failure: authError, pause: authPause, rotateToken: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const email = "synthetic@example.invalid"
+			account := mustCreateAccount(t, client, &service.Account{
+				Name: "synthetic OAuth account", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+				Status: tc.status, ErrorMessage: tc.failure, Credentials: map[string]any{
+					"email": email, "authorized_email": email, "access_token": "synthetic-original",
+					"updated_at": now.Format(time.RFC3339),
+				},
+			})
+			initial := client.Account.UpdateOneID(account.ID).SetSchedulable(tc.startsScheduled).SetUpdatedAt(now).
+				SetExtra(map[string]any{"openai_login_updated_at": now.Format(time.RFC3339)})
+			if tc.pause != "" {
+				initial.SetTempUnschedulableUntil(until).SetTempUnschedulableReason(tc.pause)
+			}
+			require.NoError(t, initial.Exec(ctx))
+			before, err := repo.GetByID(ctx, account.ID)
+			require.NoError(t, err)
+			authorized := *before
+			authorized.Credentials = copyJSONMap(before.Credentials)
+			authorized.Credentials["access_token"] = "synthetic-new-grant"
+
+			latest := client.Account.UpdateOneID(account.ID).SetName("concurrently renamed").
+				SetRateLimitedAt(now).SetRateLimitResetAt(until).SetOverloadUntil(until).
+				SetExtra(map[string]any{"independent_usage_limit": true})
+			if tc.newStatus != "" {
+				latest.SetStatus(tc.newStatus).SetErrorMessage(tc.newFailure)
+			}
+			if tc.stopScheduling {
+				latest.SetSchedulable(false)
+			}
+			if tc.newPause != "" {
+				latest.SetTempUnschedulableReason(tc.newPause)
+			}
+			if tc.extendPause {
+				latest.SetTempUnschedulableUntil(until.Add(time.Minute))
+			}
+			if tc.rotateToken {
+				credentials := copyJSONMap(before.Credentials)
+				credentials["access_token"] = "synthetic-concurrent-token"
+				latest.SetCredentials(credentials)
+			}
+			require.NoError(t, latest.Exec(ctx))
+			require.NoError(t, repo.UpdateLoginCredentials(ctx, before.ID, map[string]any{"password": "newly saved synthetic password"}))
+
+			err = repo.FinalizeOpenAIOAuthReauthorization(ctx, before, &authorized, email, map[string]any{"openai_oauth_mail_provider_id": 17})
+			stored, readErr := repo.GetByID(ctx, account.ID)
+			require.NoError(t, readErr)
+			if tc.rotateToken {
+				require.ErrorContains(t, err, "OPENAI_LOGIN_CREDENTIALS_CHANGED")
+				require.Equal(t, "synthetic-concurrent-token", stored.GetCredential("access_token"))
+				require.Equal(t, service.StatusError, stored.Status)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, stored, &authorized)
+			require.Equal(t, "synthetic-new-grant", stored.GetCredential("access_token"))
+			require.Equal(t, "newly saved synthetic password", stored.GetCredential("password"))
+			require.Equal(t, "concurrently renamed", stored.Name)
+			require.Equal(t, now, stored.RateLimitedAt.UTC())
+			require.Equal(t, until, stored.RateLimitResetAt.UTC())
+			require.Equal(t, until, stored.OverloadUntil.UTC())
+			require.Equal(t, true, stored.Extra["independent_usage_limit"])
+			require.EqualValues(t, 17, stored.Extra["openai_oauth_mail_provider_id"])
+			require.Equal(t, tc.wantStatus, stored.Status)
+			require.Equal(t, tc.wantFailure, stored.ErrorMessage)
+			require.Equal(t, tc.wantScheduled, stored.Schedulable)
+			require.Equal(t, tc.wantPause, stored.TempUnschedulableReason)
+			switch {
+			case tc.wantPause == "":
+				require.Nil(t, stored.TempUnschedulableUntil)
+			case tc.extendPause:
+				require.Equal(t, until.Add(time.Minute), stored.TempUnschedulableUntil.UTC())
+			default:
+				require.Equal(t, until, stored.TempUnschedulableUntil.UTC())
+			}
+		})
+	}
+}
+
+func TestFinalizeOpenAIOAuthReauthorizationRejectsRowConvertedToCredentialShadow(t *testing.T) {
+	tx := testEntTx(t)
+	ctx := dbent.NewTxContext(context.Background(), tx)
+	client := tx.Client()
+	repo := newAccountRepositoryWithSQL(client, tx, nil)
+	parent := mustCreateAccount(t, client, &service.Account{
+		Name: "synthetic parent", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "synthetic-parent-token"},
+	})
+	account := mustCreateAccount(t, client, &service.Account{
+		Name: "synthetic OAuth account", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Credentials: map[string]any{"email": "synthetic@example.invalid", "access_token": "synthetic-original"},
+	})
+	before, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	authorized := *before
+	authorized.Credentials = copyJSONMap(before.Credentials)
+	authorized.Credentials["access_token"] = "synthetic-new-grant"
+	require.NoError(t, client.Account.UpdateOneID(account.ID).SetParentAccountID(parent.ID).SetUpstreamProtocol("excel").Exec(ctx))
+
+	err = repo.FinalizeOpenAIOAuthReauthorization(ctx, before, &authorized, "synthetic@example.invalid", nil)
+	require.ErrorContains(t, err, "OPENAI_LOGIN_ACCOUNT_CHANGED")
+	shadow, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.True(t, shadow.IsCredentialShadow())
+	require.Equal(t, "synthetic-original", shadow.GetCredential("access_token"))
+	storedParent, err := repo.GetByID(ctx, parent.ID)
+	require.NoError(t, err)
+	require.Equal(t, "synthetic-parent-token", storedParent.GetCredential("access_token"))
+}
+
+func TestFinalizeOpenAIWebAuthorizationRefreshesSchedulerSnapshot(t *testing.T) {
+	ctx := context.Background()
+	cache := &schedulerCacheRecorder{}
+	repo := newAccountRepositoryWithSQL(integrationEntClient, integrationDB, cache)
+	before := mustCreateAccount(t, integrationEntClient, &service.Account{
+		Name: "synthetic Excel scheduler snapshot", Platform: service.PlatformOpenAI, Type: service.AccountTypeWeb,
+		Status: service.StatusError, ErrorMessage: "Unauthorized (401): synthetic old credential",
+		Credentials: map[string]any{"client_id": openai.ExcelWebOAuthClientID, "access_token": "synthetic-old-token"},
+	})
+	require.NoError(t, integrationEntClient.Account.UpdateOneID(before.ID).SetSchedulable(false).Exec(ctx))
+	before, err := repo.GetByID(ctx, before.ID)
+	require.NoError(t, err)
+	authorized := *before
+	authorized.Credentials = map[string]any{"client_id": openai.ExcelWebOAuthClientID, "access_token": "synthetic-new-token"}
+	require.NoError(t, repo.FinalizeOpenAIWebAuthorization(ctx, before, &authorized, nil))
+	require.Len(t, cache.setAccounts, 1)
+	require.Equal(t, &authorized, cache.setAccounts[0])
+	require.Equal(t, service.StatusActive, cache.setAccounts[0].Status)
+	require.True(t, cache.setAccounts[0].Schedulable)
+}
 
 func TestAccountLoginCredentialsAtomicPatch(t *testing.T) {
 	tx := testEntTx(t)
@@ -108,6 +460,106 @@ func TestAccountLoginCredentialsLegacyMigration(t *testing.T) {
 	require.Equal(t, "legacy-password", got.Credentials["password"])
 	require.Equal(t, "LEGACY", got.Credentials["totp_secret"])
 	require.Equal(t, map[string]any{"cookie_header": "session=token"}, got.Credentials["session"])
+}
+
+func TestAccountLoginCredentialsConflictingLegacySession(t *testing.T) {
+	for _, action := range []string{"patch", "refresh", "cas"} {
+		t.Run(action, func(t *testing.T) {
+			tx := testEntTx(t)
+			ctx := dbent.NewTxContext(context.Background(), tx)
+			repo := newAccountRepositoryWithSQL(tx.Client(), tx, nil)
+			account := mustCreateAccount(t, tx.Client(), &service.Account{
+				Name: "conflicting-legacy", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+				Credentials: map[string]any{
+					"email": "new@example.test", "access_token": "original-token",
+					"session": map[string]any{"email": "old@example.test", "password": "synthetic old password", "totp_secret": "JBSWY3DPEHPK3PXP"},
+				},
+			})
+			switch action {
+			case "patch":
+				require.NoError(t, patchAccountLoginCredentials(repo, ctx, account.ID, "new@example.test", nil, nil))
+			case "refresh":
+				require.NoError(t, repo.UpdateCredentials(ctx, account.ID, map[string]any{"email": "new@example.test", "access_token": "refreshed"}))
+			case "cas":
+				expected := account.Credentials
+				account.Credentials = map[string]any{"email": "new@example.test", "access_token": "refreshed"}
+				require.NoError(t, repo.CompareAndSwapAccountPreservingLogin(ctx, account, expected))
+			}
+			got, err := repo.GetByID(ctx, account.ID)
+			require.NoError(t, err)
+			require.Equal(t, "new@example.test", got.GetCredential("email"))
+			require.NotContains(t, got.Credentials, "password")
+			require.NotContains(t, got.Credentials, "totp_secret")
+			if session, ok := got.Credentials["session"].(map[string]any); ok {
+				require.NotContains(t, session, "password")
+				require.NotContains(t, session, "totp_secret")
+			}
+		})
+	}
+}
+
+func TestAccountLoginCredentialsBulkKeepsEachAccountsInputs(t *testing.T) {
+	tx := testEntTx(t)
+	ctx := dbent.NewTxContext(context.Background(), tx)
+	repo := newAccountRepositoryWithSQL(tx.Client(), tx, nil)
+	accounts := []struct{ email, password, totp, accountType string }{
+		{"first@example.test", "  first synthetic password  ", "JBSWY3DPEHPK3PXP", service.AccountTypeWeb},
+		{"second@example.test", " second synthetic password ", "JBSWY3DPEHPK3PXQ", service.AccountTypeOAuth},
+	}
+	var ids []int64
+	for _, fixture := range accounts {
+		account := mustCreateAccount(t, tx.Client(), &service.Account{
+			Name: fixture.email, Platform: service.PlatformOpenAI, Type: fixture.accountType,
+			Credentials: map[string]any{"email": fixture.email, "access_token": "original-token"},
+		})
+		ids = append(ids, account.ID)
+		rows, err := repo.BulkUpdate(ctx, []int64{account.ID}, service.AccountBulkUpdate{
+			PatchOpenAILoginInputs: true,
+			Credentials:            map[string]any{"password": fixture.password, "totp_secret": fixture.totp},
+		})
+		require.NoError(t, err)
+		require.EqualValues(t, 1, rows)
+	}
+	rows, err := repo.BulkUpdate(ctx, ids, service.AccountBulkUpdate{Credentials: map[string]any{
+		"model_mapping": map[string]any{"alias": "target"},
+	}})
+	require.NoError(t, err)
+	require.EqualValues(t, 2, rows)
+	for i, id := range ids {
+		got, err := repo.GetByID(ctx, id)
+		require.NoError(t, err)
+		fixture := accounts[i]
+		require.Equal(t, fixture.email, got.GetCredential("email"))
+		require.True(t, fixture.password == got.GetCredential("password"), "stored password differs")
+		require.True(t, fixture.totp == got.GetCredential("totp_secret"), "stored TOTP seed differs")
+		require.Equal(t, map[string]any{"alias": "target"}, got.Credentials["model_mapping"])
+	}
+	const sharedPassword = "  shared synthetic password  "
+	rows, err = repo.BulkUpdate(ctx, ids, service.AccountBulkUpdate{
+		PatchOpenAILoginInputs: true, Credentials: map[string]any{"password": sharedPassword},
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 2, rows)
+	for i, id := range ids {
+		got, err := repo.GetByID(ctx, id)
+		require.NoError(t, err)
+		require.True(t, sharedPassword == got.GetCredential("password"), "shared password was not applied")
+		require.True(t, accounts[i].totp == got.GetCredential("totp_secret"), "stored TOTP seed differs")
+	}
+	rows, err = repo.BulkUpdate(ctx, ids, service.AccountBulkUpdate{
+		PatchOpenAILoginInputs: true, Credentials: map[string]any{"email": accounts[1].email},
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 2, rows)
+	changed, err := repo.GetByID(ctx, ids[0])
+	require.NoError(t, err)
+	require.Equal(t, accounts[1].email, changed.GetCredential("email"))
+	require.NotContains(t, changed.Credentials, "password")
+	require.NotContains(t, changed.Credentials, "totp_secret")
+	unchanged, err := repo.GetByID(ctx, ids[1])
+	require.NoError(t, err)
+	require.True(t, sharedPassword == unchanged.GetCredential("password"), "shared password was not retained")
+	require.True(t, accounts[1].totp == unchanged.GetCredential("totp_secret"), "stored TOTP seed differs")
 }
 
 func TestAccountLoginCredentialsLegacyIdentityInitialization(t *testing.T) {
@@ -322,6 +774,42 @@ func TestAccountLoginCredentialsConcurrentIdentityChange(t *testing.T) {
 			require.Equal(t, "original-token", got.Credentials["access_token"])
 		})
 	}
+}
+
+func TestAccountLoginCredentialsStaleMetadataEdit(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	repo := newAccountRepositoryWithSQL(client, integrationDB, nil)
+	account := mustCreateAccount(t, client, &service.Account{
+		Name: "concurrent-metadata", Platform: service.PlatformOpenAI, Type: service.AccountTypeWeb,
+		Credentials: map[string]any{"email": "account@example.test", "password": "synthetic old password", "totp_secret": "JBSWY3DPEHPK3PXP"},
+	})
+	t.Cleanup(func() { _ = client.Account.DeleteOneID(account.ID).Exec(ctx) })
+	stale, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	const password, totp = "  synthetic new password  ", "JBSWY3DPEHPK3PXQ"
+	require.NoError(t, repo.UpdateLoginCredentials(ctx, account.ID, map[string]any{"password": password, "totp_secret": totp}))
+	notes := "ordinary metadata edit"
+	stale.Notes = &notes
+	err = repo.UpdateWithAccountBillingSettings(ctx, stale, service.AccountBillingSettingsUpdate{
+		SetNotes: true, ExpectedOpenAICredentials: stale.Credentials,
+	})
+	require.ErrorContains(t, err, "account credentials changed during editing")
+	latest, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.True(t, password == latest.GetCredential("password"), "new password was overwritten")
+	require.True(t, totp == latest.GetCredential("totp_secret"), "new TOTP seed was overwritten")
+	require.Nil(t, latest.Notes)
+
+	latest.Notes = &notes
+	require.NoError(t, repo.UpdateWithAccountBillingSettings(ctx, latest, service.AccountBillingSettingsUpdate{
+		SetNotes: true, ExpectedOpenAICredentials: latest.Credentials,
+	}))
+	stored, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.Equal(t, &notes, stored.Notes)
+	require.True(t, password == stored.GetCredential("password"), "new password was overwritten on retry")
+	require.True(t, totp == stored.GetCredential("totp_secret"), "new TOTP seed was overwritten on retry")
 }
 
 func TestAccountLoginCredentialsConcurrentTokenUpdate(t *testing.T) {

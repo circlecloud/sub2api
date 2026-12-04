@@ -101,6 +101,7 @@ func (r *tokenRefreshCandidateRepo) UpdateCredentials(_ context.Context, id int6
 func (r *tokenRefreshCandidateRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(
 	_ context.Context,
 	id int64,
+	expectedType string,
 	expectedCredentials map[string]any,
 	expectedProxyID *int64,
 	credentials map[string]any,
@@ -112,7 +113,7 @@ func (r *tokenRefreshCandidateRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(
 		if account.ID != id {
 			continue
 		}
-		if account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth ||
+		if account.Platform != PlatformOpenAI || account.Type != expectedType ||
 			account.IsCredentialShadow() || !reflect.DeepEqual(account.Credentials, expectedCredentials) ||
 			!reflect.DeepEqual(account.ProxyID, expectedProxyID) {
 			return false, nil

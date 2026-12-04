@@ -432,7 +432,8 @@ import {
   OPENAI_WEB_CHATGPT_CLIENT_ID,
   OPENAI_WEB_EXCEL_CLIENT_ID,
   OPENAI_WEB_PLATFORM_CLIENT_ID,
-  useOpenAIOAuth
+  useOpenAIOAuth,
+  type OpenAITokenInfo
 } from '@/composables/useOpenAIOAuth'
 import { useOpenAILogin } from '@/composables/useOpenAILogin'
 import { useGeminiOAuth } from '@/composables/useGeminiOAuth'
@@ -1034,18 +1035,20 @@ const handleOpenAIEmailOtpProxyUpdate = (proxyId: number | null) => {
 }
 
 function buildOpenAIReauthCredentials(
-  tokenInfo: Record<string, unknown>,
+  tokenInfo: OpenAITokenInfo,
   options: { fallbackRefreshToken?: string; clientId?: string } = {}
 ) {
-  // Shadow credentials contain row-local routing settings, not the parent's auth state.
-  const existingCredentials = props.account?.parent_account_id != null
-    ? {}
-    : { ...((props.account?.credentials || {}) as Record<string, unknown>) }
-  const credentials = {
-    ...existingCredentials,
-    ...openaiOAuth.buildCredentials(tokenInfo)
-  }
-  if (!tokenInfo.refresh_token && options.fallbackRefreshToken) {
+  const isWeb = isOpenAIWebCompatible.value
+  // Web applies a credential patch. Shadow credentials contain row-local routing settings.
+  const existingCredentials = isWeb || props.account?.parent_account_id != null ? {} : props.account?.credentials
+  const freshCredentials = openaiOAuth.buildCredentials(tokenInfo)
+  const credentials = isWeb
+    ? Object.fromEntries(Object.entries(freshCredentials).filter(([, value]) =>
+        value != null && (typeof value !== 'string' || value.trim().length > 0)
+      ))
+    : { ...existingCredentials, ...freshCredentials }
+  const returnedRefreshToken = isWeb ? credentials.refresh_token : tokenInfo.refresh_token
+  if (!returnedRefreshToken && options.fallbackRefreshToken) {
     credentials.refresh_token = options.fallbackRefreshToken
   }
   if (options.clientId) {
@@ -1220,7 +1223,7 @@ const handleValidateRefreshToken = async (refreshTokenInput: string) => {
     const tokenInfo = await openaiOAuth.validateRefreshToken(refreshToken, props.account.proxy_id, clientId)
     if (!tokenInfo) return
 
-    const credentials = buildOpenAIReauthCredentials(tokenInfo as Record<string, unknown>, {
+    const credentials = buildOpenAIReauthCredentials(tokenInfo, {
       fallbackRefreshToken: refreshToken,
       clientId
     })
@@ -1266,7 +1269,7 @@ const handleOpenAIValidateMobileRefreshToken = async (refreshTokenInput: string)
   )
   if (!tokenInfo) return
 
-  const credentials = buildOpenAIReauthCredentials(tokenInfo as Record<string, unknown>, {
+  const credentials = buildOpenAIReauthCredentials(tokenInfo, {
     fallbackRefreshToken: refreshToken,
     clientId: OPENAI_MOBILE_RT_CLIENT_ID
   })
@@ -1404,7 +1407,7 @@ const handleExchangeCode = async () => {
     )
     if (!tokenInfo) return
 
-    const credentials = buildOpenAIReauthCredentials(tokenInfo as Record<string, unknown>)
+    const credentials = buildOpenAIReauthCredentials(tokenInfo)
     const extra = oauthClient.buildExtraInfo(tokenInfo) as Record<string, unknown>
 
     try {

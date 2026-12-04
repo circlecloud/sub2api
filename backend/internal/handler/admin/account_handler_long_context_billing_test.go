@@ -200,7 +200,7 @@ func TestWebExcelApplyOAuthWritesParentAndReturnsShadow(t *testing.T) {
 	require.Equal(t, "new-token", input.Credentials["access_token"])
 	require.Equal(t, "new-refresh", input.Credentials["refresh_token"])
 	for _, key := range []string{"model_mapping", "header_overrides", "header_override_enabled"} {
-		require.Equal(t, stub.accounts[1].Credentials[key], input.Credentials[key])
+		require.NotContains(t, input.Credentials, key)
 	}
 	require.NotContains(t, input.Credentials, "temp_unschedulable_enabled")
 	require.Equal(t, map[string]any{"email": "new@example.com"}, input.Extra)
@@ -211,9 +211,10 @@ func TestApplyOAuthCredentialsUsesAtomicServiceUpdateAndOpenAISessionReplacement
 	gin.SetMode(gin.TestMode)
 	stub := newStubAdminService()
 	stub.getAccountResult = &service.Account{
-		ID:       42,
-		Platform: service.PlatformOpenAI,
-		Type:     service.AccountTypeOAuth,
+		ID:          42,
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeOAuth,
+		Credentials: map[string]any{"email": "first@example.test", "password": "fixture", "totp_secret": "JBSWY3DPEHPK3PXP"},
 	}
 	handler := NewAccountHandler(stub, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	router := gin.New()
@@ -236,6 +237,9 @@ func TestApplyOAuthCredentialsUsesAtomicServiceUpdateAndOpenAISessionReplacement
 	require.Equal(t, []string{service.AccountTypeOAuth}, input.AllowedCurrentTypes)
 	require.Equal(t, service.OpenAICredentialModeSession, input.OpenAICredentialMode)
 	require.Equal(t, "new-token", input.Credentials["access_token"])
+	require.NotContains(t, input.Credentials, "password")
+	require.NotContains(t, input.Credentials, "totp_secret")
+	require.NotContains(t, input.CredentialKeysToDelete, "password")
 	require.Equal(t, "new@example.com", input.Extra["email"])
 }
 

@@ -138,6 +138,7 @@ func ProvideOpenAIOAuthService(
 	svc := NewOpenAIOAuthService(proxyRepo, oauthClient)
 	svc.SetPrivacyClientFactory(privacyClientFactory)
 	svc.SetProxyResolver(proxyResolver)
+	svc.identityGrantCache = tokenCache
 	svc.SetSIWCDependencies(accountRepo, settingRepo, tokenCache, refreshAPI)
 	return svc
 }

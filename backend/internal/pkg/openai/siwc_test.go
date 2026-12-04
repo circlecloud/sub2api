@@ -338,6 +338,22 @@ func TestSIWCIDTokenJWKSVerification(t *testing.T) {
 			}
 		})
 	}
+	for _, clientID := range []string{ClientID, WebOAuthClientID} {
+		claims := makeClaims()
+		claims["aud"] = []string{clientID}
+		claims["email_verified"] = true
+		delete(claims, "nonce")
+		token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+		token.Header["kid"] = "synthetic-key"
+		raw, err := token.SignedString(key)
+		require.NoError(t, err)
+		identity, err := client.VerifyOAuthIDToken(context.Background(), raw, clientID, "")
+		require.NoError(t, err)
+		require.True(t, identity.EmailVerified)
+		require.Equal(t, "synthetic@example.invalid", identity.Email)
+		_, err = client.VerifyOAuthIDToken(context.Background(), raw+"forged", clientID, "")
+		require.Error(t, err)
+	}
 	require.Equal(t, int32(1), calls.Load())
 	forged := jwt.NewWithClaims(jwt.SigningMethodHS256, makeClaims())
 	forged.Header["kid"] = "synthetic-key"

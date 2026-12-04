@@ -194,21 +194,75 @@ func TestOpenAIOAuthRecoveryQueue_InvalidGrantFallsBackToOAuthWithZeroMailbox(t 
 	cache := &openAIOAuthRecoveryQueueTokenCache{lockResult: true}
 	refreshAPI := NewOAuthRefreshAPI(repo, cache, time.Second)
 	refresher := &openAIOAuthRecoveryQueueRefresher{err: errors.New("invalid_grant: token revoked")}
-	reauthorized := openAIOAuthRecoveryQueueTestAccount(101, "new-rt")
-	reauthorized.Credentials["access_token"] = "reauth-at"
-	reauthorizer := &openAIOAuthRecoveryQueueReauthorizer{account: reauthorized}
-
-	q := NewOpenAIOAuthRecoveryQueue(repo, refreshAPI, refresher, reauthorizer, nil, nil, nil, nil, 1, 4)
+	var input OpenAILoginReauthorizeOAuthInput
+	reauthorizer := openAIOAuthRecoveryReauthorizeFunc(func(ctx context.Context, reauthInput OpenAILoginReauthorizeOAuthInput) (*Account, error) {
+		input = reauthInput
+		previous := repo.account(101)
+		updated := cloneOpenAIOAuthRecoveryQueueAccount(previous)
+		updated.Credentials["access_token"] = "reauth-at"
+		updated.Credentials["refresh_token"] = "new-rt"
+		ApplyOpenAIOAuthAuthorizationRecovery(previous, updated)
+		return updated, repo.Update(ctx, updated)
+	})
+	invalidator := &openAIOAuthRecoveryQueueInvalidator{}
+	schedulerCache := &openAIOAuthRecoveryQueueSchedulerCache{}
+	tempCache := &openAIOAuthRecoveryQueueTempCache{}
+	blocker := &openAIOAuthRecoveryQueueRuntimeBlocker{}
+	q := NewOpenAIOAuthRecoveryQueue(repo, refreshAPI, refresher, reauthorizer, invalidator, schedulerCache, tempCache, blocker, 1, 4)
 	defer q.Stop()
-	require.NoError(t, q.TryEnqueueOpenAIOAuthRecovery(101, "invalid_grant"))
+	require.NoError(t, q.process(context.Background(), openAIOAuthRecoveryTask{accountID: 101, trigger: "invalid_grant"}))
 
-	requireOpenAIOAuthRecoveryQueueTaskDone(t, q, 101)
-	require.Equal(t, 1, reauthorizer.callCount())
-	input := reauthorizer.inputAt(0)
+	require.Equal(t, int64(101), input.AccountID)
 	require.Equal(t, int64(0), input.MailboxID)
 	require.Equal(t, int64(7), input.MailProviderID)
 	require.Equal(t, "user101@example.com", input.Email)
-	require.Equal(t, 1, repo.clearTempCallsFor(101))
+	require.Zero(t, repo.clearTempCallsFor(101))
+	require.Nil(t, repo.account(101).TempUnschedulableUntil)
+	require.Equal(t, "reauth-at", repo.account(101).GetCredential("access_token"))
+	require.Equal(t, 2, invalidator.callsFor(101))
+	require.Equal(t, []int64{101}, tempCache.deletedIDs())
+	require.Equal(t, []int64{101}, blocker.clearedIDs())
+	require.Equal(t, []int64{101}, schedulerCache.setIDs())
+}
+
+func TestOpenAIOAuthRecoveryQueue_ReauthorizationPublishesNewIndependentState(t *testing.T) {
+	account := openAIOAuthRecoveryQueueTestAccount(121, "")
+	repo := newOpenAIOAuthRecoveryQueueRepo(account)
+	reauthorizer := openAIOAuthRecoveryReauthorizeFunc(func(ctx context.Context, input OpenAILoginReauthorizeOAuthInput) (*Account, error) {
+		previous := repo.account(input.AccountID)
+		authorized := cloneOpenAIOAuthRecoveryQueueAccount(previous)
+		authorized.Credentials["access_token"] = "reauth-at"
+		ApplyOpenAIOAuthAuthorizationRecovery(previous, authorized)
+		require.NoError(t, repo.Update(ctx, authorized))
+		latest := cloneOpenAIOAuthRecoveryQueueAccount(authorized)
+		latest.Status = StatusError
+		latest.Schedulable = false
+		latest.ErrorMessage = "independent workspace restriction"
+		until := time.Now().Add(time.Hour)
+		latest.TempUnschedulableUntil = &until
+		latest.TempUnschedulableReason = "a new independent scheduling pause"
+		return authorized, repo.Update(ctx, latest)
+	})
+	invalidator := &openAIOAuthRecoveryQueueInvalidator{}
+	schedulerCache := &openAIOAuthRecoveryQueueSchedulerCache{}
+	tempCache := &openAIOAuthRecoveryQueueTempCache{}
+	blocker := &openAIOAuthRecoveryQueueRuntimeBlocker{}
+	q := NewOpenAIOAuthRecoveryQueue(repo, nil, nil, reauthorizer, invalidator, schedulerCache, tempCache, blocker, 1, 4)
+	defer q.Stop()
+	require.NoError(t, q.process(context.Background(), openAIOAuthRecoveryTask{accountID: account.ID, trigger: "oauth_401"}))
+
+	require.Zero(t, repo.clearTempCallsFor(account.ID))
+	require.Zero(t, repo.clearErrorCallsFor(account.ID))
+	require.Empty(t, tempCache.deletedIDs())
+	require.Empty(t, blocker.clearedIDs())
+	require.Equal(t, 2, invalidator.callsFor(account.ID))
+	require.Equal(t, []int64{account.ID}, schedulerCache.setIDs())
+	latest := repo.account(account.ID)
+	require.Equal(t, "reauth-at", latest.GetCredential("access_token"))
+	require.Equal(t, StatusError, latest.Status)
+	require.Equal(t, "independent workspace restriction", latest.ErrorMessage)
+	require.Equal(t, "a new independent scheduling pause", latest.TempUnschedulableReason)
+	require.Equal(t, []*Account{latest}, schedulerCache.accounts)
 }
 
 func TestOpenAIOAuthRecoveryQueue_ManualChallengeSetsErrorWithRefreshAndReauthDetails(t *testing.T) {
@@ -394,7 +448,10 @@ func TestOpenAIOAuthRecoveryQueuePasswordTOTPRetainsLifecycle(t *testing.T) {
 				case "network":
 					return nil, errors.New("dial tcp timeout")
 				}
-				return account, nil
+				previous := repo.account(account.ID)
+				updated := cloneOpenAIOAuthRecoveryQueueAccount(previous)
+				ApplyOpenAIOAuthAuthorizationRecovery(previous, updated)
+				return updated, repo.Update(ctx, updated)
 			})
 			refreshAPI := NewOAuthRefreshAPI(repo, &openAIOAuthRecoveryQueueTokenCache{lockResult: true}, time.Second)
 			q := NewOpenAIOAuthRecoveryQueue(repo, refreshAPI, refresher, reauthorizer, nil, nil, nil, nil, 1, 4)
@@ -416,11 +473,15 @@ func TestOpenAIOAuthRecoveryQueuePasswordTOTPRetainsLifecycle(t *testing.T) {
 			} else {
 				require.Zero(t, repo.setErrorCallsFor(account.ID))
 			}
-			success := scenario == "no_refresh" || scenario == "invalid_grant" || scenario == "refresh_success"
-			if success {
+			if scenario == "refresh_success" {
 				require.Equal(t, 1, repo.clearTempCallsFor(account.ID))
 			} else {
 				require.Zero(t, repo.clearTempCallsFor(account.ID))
+			}
+			switch scenario {
+			case "no_refresh", "invalid_grant", "refresh_success":
+				require.Nil(t, repo.account(account.ID).TempUnschedulableUntil)
+			default:
 				require.NotNil(t, repo.account(account.ID).TempUnschedulableUntil)
 			}
 		})

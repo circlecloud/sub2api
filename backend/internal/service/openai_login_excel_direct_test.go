@@ -17,9 +17,10 @@ import (
 
 func TestOpenAILoginExcelDirectAuthorization(t *testing.T) {
 	for _, method := range []string{OpenAILoginMethodPasswordTOTP, OpenAILoginMethodEmailOTP} {
-		for _, reauthorize := range []bool{false, true} {
+		for _, previousStatus := range []string{"", StatusError, "legacy", StatusDisabled, StatusActive} {
+			reauthorize := previousStatus != ""
 			for _, fail := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/reauthorize_%t/failure_%t", method, reauthorize, fail), func(t *testing.T) {
+				t.Run(fmt.Sprintf("%s/previous_status_%s/failure_%t", method, previousStatus, fail), func(t *testing.T) {
 					svc, web, fetcher, repo, _ := newOpenAILoginServiceForTest()
 					web.startErr = errors.New("Web bootstrap must not run")
 					svc.loginClient = &passwordServiceTestClient{fakeOpenAILoginClient: web, login: func(OpenAIPasswordLoginInput) (*OpenAILoginSessionCredential, error) {
@@ -58,12 +59,24 @@ func TestOpenAILoginExcelDirectAuthorization(t *testing.T) {
 					svc.loginToOAuthService = NewOpenAILoginToOAuthService(repo, svc.mailboxRepo, svc.providerRepo, nil, oauth, authorizer, cache, fetcher, web)
 					var result *Account
 					var err error
+					cooldown := time.Now().Add(time.Hour)
 					if reauthorize {
-						previous := &Account{ID: 200, Platform: PlatformOpenAI, Type: AccountTypeWeb, Credentials: map[string]any{
+						previous := &Account{ID: 200, Platform: PlatformOpenAI, Type: AccountTypeWeb, Status: previousStatus, Credentials: map[string]any{
 							"email": "person@example.com", "authorized_email": "person@example.com", "client_id": openai.ExcelWebOAuthClientID,
 							"access_token": "old-access", "refresh_token": "old-refresh", "password": "fixture-password", "totp_secret": "JBSWY3DPEHPK3PXP",
 							"cookie_header": "legacy-web-cookie", "chatgpt_plan_type": "old-web-plan", "plan_type": "admin-override",
-						}}
+						}, RateLimitResetAt: &cooldown, OverloadUntil: &cooldown}
+						if previousStatus == StatusError {
+							previous.ErrorMessage = "Token revoked (401): synthetic old credential"
+							previous.TempUnschedulableUntil = &cooldown
+							previous.TempUnschedulableReason = "OAuth 401: synthetic old credential"
+						}
+						if previousStatus == "legacy" {
+							previous.Status = StatusError
+							previous.UpdatedAt = time.Now().Add(-time.Hour).UTC()
+							previous.Credentials[openAILoginCredentialUpdatedAtKey] = previous.UpdatedAt.Format(time.RFC3339)
+							previous.Extra = map[string]any{"openai_login_updated_at": previous.UpdatedAt.Format(time.RFC3339)}
+						}
 						repo.store.accounts[200] = cloneAccountForOpenAILoginTest(previous)
 						// Bulk reauthorization can reuse the stored credentials and target client.
 						result, err = svc.ReauthorizeWithEmailOTP(context.Background(), OpenAILoginReauthorizeInput{AccountID: 200, LoginMethod: method})
@@ -98,6 +111,19 @@ func TestOpenAILoginExcelDirectAuthorization(t *testing.T) {
 					require.Equal(t, "plus", result.GetCredential("chatgpt_plan_type"))
 					if reauthorize {
 						require.Equal(t, "admin-override", result.GetCredential("plan_type"))
+						require.Equal(t, result, repo.store.accounts[200])
+						require.Equal(t, &cooldown, result.RateLimitResetAt)
+						require.Equal(t, &cooldown, result.OverloadUntil)
+						require.Nil(t, result.TempUnschedulableUntil)
+						require.Empty(t, result.TempUnschedulableReason)
+						require.Empty(t, result.ErrorMessage)
+						if previousStatus == StatusError || previousStatus == "legacy" {
+							require.Equal(t, StatusActive, result.Status)
+							require.True(t, result.Schedulable)
+						} else {
+							require.Equal(t, previousStatus, result.Status)
+							require.False(t, result.Schedulable)
+						}
 					}
 					if method == OpenAILoginMethodPasswordTOTP {
 						require.Equal(t, "fixture-password", result.GetCredential("password"))

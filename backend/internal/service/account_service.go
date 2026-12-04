@@ -314,6 +314,8 @@ type AccountBillingSettingsUpdate struct {
 	ProbeEnabled, RateSyncEnabled, GroupSyncEnabled *bool
 	RateMultiplier                                  *float64
 	SetName, SetNotes                               bool
+	// ExpectedOpenAICredentials guards ordinary admin edits built from a credential snapshot.
+	ExpectedOpenAICredentials map[string]any
 }
 
 type AccountBillingSettingsRepository interface {
@@ -338,20 +340,21 @@ type NullableInt64Update struct {
 
 // Nil pointers mean "do not change".
 type AccountBulkUpdate struct {
-	Name               *string
-	ProxyID            *int64
-	Concurrency        *int
-	Priority           *int
-	RateMultiplier     *float64
-	LoadFactor         *int
-	Status             *string
-	Schedulable        *bool
-	ExpiresAt          *NullableInt64Update
-	AutoPauseOnExpired *bool
-	Credentials        map[string]any
-	ReplaceCredentials bool
-	Extra              map[string]any
-	ProbeEnabled       *bool
+	Name                   *string
+	ProxyID                *int64
+	Concurrency            *int
+	Priority               *int
+	RateMultiplier         *float64
+	LoadFactor             *int
+	Status                 *string
+	Schedulable            *bool
+	ExpiresAt              *NullableInt64Update
+	AutoPauseOnExpired     *bool
+	Credentials            map[string]any
+	ReplaceCredentials     bool
+	PatchOpenAILoginInputs bool
+	Extra                  map[string]any
+	ProbeEnabled           *bool
 	// SkipExtraForShadows preserves inherited shadow-account extra while applying
 	// the remaining bulk fields to the same target set.
 	SkipExtraForShadows bool

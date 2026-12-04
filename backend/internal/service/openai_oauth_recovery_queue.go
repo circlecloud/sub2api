@@ -264,10 +264,11 @@ func (q *OpenAIOAuthRecoveryQueue) process(ctx context.Context, task openAIOAuth
 	reauthCtx := withOpenAILoginUnattended(ctx, account.GetCredential("chatgpt_account_id"))
 	reauthorized, reauthErr := q.reauthorizer.ReauthorizeOAuthFromEmailOTP(reauthCtx, input)
 	if reauthErr == nil {
-		if reauthorized == nil {
-			reauthorized = account
+		if reauthorized != nil {
+			// The reauthorization transaction already recovered matching database state.
+			q.publishRecoveryState(ctx, reauthorized, true)
 		}
-		return q.finishSuccess(ctx, reauthorized)
+		return nil
 	}
 
 	if isOpenAIOAuthManualChallengeError(reauthErr) {
@@ -409,26 +410,35 @@ func (q *OpenAIOAuthRecoveryQueue) finishSuccess(ctx context.Context, account *A
 		}
 	}
 
+	q.publishRecoveryState(ctx, account, false)
+	return nil
+}
+
+func (q *OpenAIOAuthRecoveryQueue) publishRecoveryState(ctx context.Context, account *Account, preserveSchedulingBlocks bool) {
+	accountID := account.ID
 	latest := account
-	if reloaded, err := q.accountRepo.GetByID(ctx, accountID); err == nil && reloaded != nil {
+	reloaded, err := q.accountRepo.GetByID(ctx, accountID)
+	hasReloaded := err == nil && reloaded != nil
+	if hasReloaded {
 		latest = reloaded
 	}
 
 	if q.cacheInvalidator != nil {
 		_ = q.cacheInvalidator.InvalidateToken(ctx, latest)
 	}
-	if q.tempUnschedCache != nil {
-		if err := q.tempUnschedCache.DeleteTempUnsched(ctx, accountID); err != nil {
-			slog.Warn("openai_oauth_recovery_temp_cache_delete_failed", "account_id", accountID, "error", err)
+	if !preserveSchedulingBlocks || (hasReloaded && latest.IsSchedulable()) {
+		if q.tempUnschedCache != nil {
+			if err := q.tempUnschedCache.DeleteTempUnsched(ctx, accountID); err != nil {
+				slog.Warn("openai_oauth_recovery_temp_cache_delete_failed", "account_id", accountID, "error", err)
+			}
+		}
+		if q.runtimeBlocker != nil {
+			q.runtimeBlocker.ClearAccountSchedulingBlock(accountID)
 		}
 	}
-	if q.runtimeBlocker != nil {
-		q.runtimeBlocker.ClearAccountSchedulingBlock(accountID)
-	}
-	if q.schedulerCache != nil {
+	if q.schedulerCache != nil && (!preserveSchedulingBlocks || hasReloaded) {
 		if err := q.schedulerCache.SetAccount(ctx, latest); err != nil {
 			slog.Warn("openai_oauth_recovery_scheduler_cache_set_failed", "account_id", accountID, "error", err)
 		}
 	}
-	return nil
 }

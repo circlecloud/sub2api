@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/base32"
+	"maps"
 	"net/http"
 	"net/mail"
 	"strings"
@@ -13,6 +14,64 @@ import (
 
 type openAILoginCredentials struct{ Email, Password, TOTPSecret, TOTPMode, LoginMethod string }
 
+func supportsStoredOpenAILogin(account *Account) bool {
+	return account.IsOpenAIOAuth() && !account.IsOpenAISiwc() && !account.IsShadow()
+}
+
+func storedOpenAILoginField(credentials map[string]any, key string) (any, bool) {
+	if value, ok := credentials[key]; ok {
+		return value, true
+	}
+	session, _ := credentials["session"].(map[string]any)
+	if email, supplied := credentials["email"]; supplied && (key == "password" || key == "totp_secret") {
+		topEmail, _ := email.(string)
+		if nestedEmail := normalizeOpenAILoginEmail(stringCredential(session, "email")); nestedEmail != "" && nestedEmail != normalizeOpenAILoginEmail(topEmail) {
+			return nil, false
+		}
+	}
+	value, ok := session[key]
+	return value, ok
+}
+
+func storedOpenAILoginEmail(credentials map[string]any) string {
+	value, _ := storedOpenAILoginField(credentials, "email")
+	email, _ := value.(string)
+	return normalizeOpenAILoginEmail(email)
+}
+
+// mergeStoredOpenAILoginInputs keeps omitted secrets for the same login identity.
+// Canonical fields take precedence over historical copies in the Web session.
+func mergeStoredOpenAILoginInputs(current, submitted, merged map[string]any) {
+	oldEmail := storedOpenAILoginEmail(current)
+	newEmail, emailSubmitted := storedOpenAILoginField(submitted, "email")
+	identityChanged := emailSubmitted && oldEmail != storedOpenAILoginEmail(submitted)
+	if previousUserID, submittedUserID := stringCredential(current, "chatgpt_user_id"), stringCredential(submitted, "chatgpt_user_id"); previousUserID != "" && submittedUserID != "" && previousUserID != submittedUserID {
+		identityChanged = true
+	}
+	if emailSubmitted {
+		merged["email"] = newEmail
+	} else if value, ok := storedOpenAILoginField(current, "email"); ok {
+		merged["email"] = value
+	}
+	if session, ok := merged["session"].(map[string]any); ok {
+		session = maps.Clone(session)
+		delete(session, "email")
+		delete(session, "password")
+		delete(session, "totp_secret")
+		merged["session"] = session
+	}
+	for _, key := range []string{"password", "totp_secret"} {
+		delete(merged, key)
+		if value, supplied := storedOpenAILoginField(submitted, key); supplied {
+			merged[key] = value
+		} else if !identityChanged {
+			if value, exists := storedOpenAILoginField(current, key); exists {
+				merged[key] = value
+			}
+		}
+	}
+}
+
 // The submitted email can change before authentication succeeds. Token reuse must
 // rely on an independently recorded successful identity, not on login inputs.
 func openAILoginAuthorizedEmail(account *Account) string {
@@ -22,6 +81,13 @@ func openAILoginAuthorizedEmail(account *Account) string {
 	if email := normalizeOpenAILoginEmail(account.GetCredential("authorized_email")); email != "" {
 		return email
 	}
+	email, _ := openAILoginTokenIdentityEmail(account)
+	return email
+}
+
+// openAILoginTokenIdentityEmail aggregates email claims from stored authorization tokens.
+// Its boolean result identifies conflicting claims even when a recorded email is present.
+func openAILoginTokenIdentityEmail(account *Account) (string, bool) {
 	tokens := []string{account.GetCredential("id_token"), account.GetCredential("access_token")}
 	if credential := openAILoginSessionCredentialFromCredentials(account.Credentials); credential != nil {
 		tokens = append(tokens, credential.AccessToken)
@@ -32,14 +98,14 @@ func openAILoginAuthorizedEmail(account *Account) string {
 			if info := claims.GetUserInfo(); info != nil {
 				if email := normalizeOpenAILoginEmail(info.Email); email != "" {
 					if authorizedEmail != "" && authorizedEmail != email {
-						return ""
+						return "", false
 					}
 					authorizedEmail = email
 				}
 			}
 		}
 	}
-	return authorizedEmail
+	return authorizedEmail, true
 }
 
 func normalizeOpenAILoginCredentials(method, email string, password *OpenAIAccountPasswordInput, secret, mode string, account *Account) (*openAILoginCredentials, error) {
@@ -57,13 +123,15 @@ func normalizeOpenAILoginCredentials(method, email string, password *OpenAIAccou
 	}
 	result := &openAILoginCredentials{Email: normalizeOpenAILoginEmail(email), LoginMethod: method, TOTPMode: mode}
 	if account != nil {
-		oldEmail := normalizeOpenAILoginEmail(account.GetCredential("email"))
+		oldEmail := storedOpenAILoginEmail(account.Credentials)
 		if result.Email == "" {
 			result.Email = oldEmail
 		}
 		if result.Email == oldEmail {
-			result.Password = account.GetCredential("password")
-			result.TOTPSecret = account.GetCredential("totp_secret")
+			password, _ := storedOpenAILoginField(account.Credentials, "password")
+			result.Password, _ = password.(string)
+			secret, _ := storedOpenAILoginField(account.Credentials, "totp_secret")
+			result.TOTPSecret, _ = secret.(string)
 		}
 	}
 	if result.Email != "" {

@@ -22,6 +22,8 @@ type OpenAIOAuthService struct {
 	proxyRepo            ProxyRepository
 	proxyResolver        *ProxyResolver
 	oauthClient          OpenAIOAuthClient
+	identityVerifier     openAIOAuthIdentityVerifier
+	identityGrantCache   GeminiTokenCache
 	privacyClientFactory PrivacyClientFactory // 用于调用 chatgpt.com/backend-api（ImpersonateChrome）
 	siwcClient           SIWCOAuthClient
 	siwcAccountRepo      AccountRepository
@@ -32,11 +34,13 @@ type OpenAIOAuthService struct {
 
 // NewOpenAIOAuthService creates a new OpenAI OAuth service
 func NewOpenAIOAuthService(proxyRepo ProxyRepository, oauthClient OpenAIOAuthClient) *OpenAIOAuthService {
+	verifier := openai.NewSIWCClient()
 	return &OpenAIOAuthService{
-		sessionStore: openai.NewSessionStore(),
-		proxyRepo:    proxyRepo,
-		oauthClient:  oauthClient,
-		siwcClient:   openai.NewSIWCClient(),
+		sessionStore:     openai.NewSessionStore(),
+		proxyRepo:        proxyRepo,
+		oauthClient:      oauthClient,
+		identityVerifier: verifier,
+		siwcClient:       verifier,
 	}
 }
 
@@ -252,6 +256,8 @@ type OpenAITokenInfo struct {
 	PlanType              string `json:"plan_type,omitempty"`
 	SubscriptionExpiresAt string `json:"subscription_expires_at,omitempty"`
 	PrivacyMode           string `json:"privacy_mode,omitempty"`
+	verifiedEmail         string
+	verifiedRefreshToken  string
 }
 
 // ExchangeCodeWithSession exchanges an authorization code using a stored OAuth session.
@@ -350,6 +356,7 @@ func (s *OpenAIOAuthService) exchangeCodeWithProxyOverride(ctx context.Context, 
 		tokenInfo.SubscriptionExpiresAt = userInfo.SubscriptionExpiresAt
 	}
 
+	s.verifyAuthorizedEmail(ctx, tokenInfo, clientID, proxyURL)
 	s.enrichTokenInfo(ctx, tokenInfo, proxyURL)
 
 	return tokenInfo, nil
@@ -404,6 +411,11 @@ func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refre
 		tokenInfo.SubscriptionExpiresAt = userInfo.SubscriptionExpiresAt
 	}
 
+	identityClientID := strings.TrimSpace(clientID)
+	if identityClientID == "" {
+		identityClientID = openai.ClientID
+	}
+	s.verifyAuthorizedEmail(ctx, tokenInfo, identityClientID, proxyURL)
 	s.enrichTokenInfo(ctx, tokenInfo, proxyURL)
 
 	return tokenInfo, nil
@@ -646,22 +658,22 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 		return s.ValidateCodexPersonalAccessToken(ctx, accessToken, proxyURL)
 	}
 
-	refreshToken := account.GetCredential("refresh_token")
-	if IsOpenAIWebAccount(account) {
-		refreshToken = OpenAIWebRefreshTokenFromAccount(account)
-	}
-	if refreshToken == "" {
-		return nil, OpenAIChatGPTWebOAuthReauthRequiredError()
-	}
-
-	clientID := account.GetCredential("client_id")
-	if IsOpenAIWebAccount(account) {
-		clientID = OpenAIWebClientIDFromAccount(account)
-	}
+	refreshToken := openAIRefreshTokenForProvider(account)
+	clientID := openAIRefreshClientID(account)
 	if strings.TrimSpace(clientID) == openai.ChatGPTWebOAuthClientID {
 		return nil, OpenAIChatGPTWebOAuthReauthRequiredError()
 	}
-	return s.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
+	if refreshToken == "" {
+		if IsOpenAIWebAccount(account) {
+			return nil, infraerrors.BadRequest("OPENAI_OAUTH_REAUTH_REQUIRED", "OpenAI Web account has no refresh token for its OAuth client; please re-authorize this account")
+		}
+		return nil, OpenAIChatGPTWebOAuthReauthRequiredError()
+	}
+	tokenInfo, err := s.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
+	if err == nil {
+		bindOpenAIRefreshedIdentity(account, tokenInfo, refreshToken)
+	}
+	return tokenInfo, err
 }
 
 // BuildAccountCredentials builds credentials map from token info

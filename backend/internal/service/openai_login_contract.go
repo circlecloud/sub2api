@@ -108,6 +108,7 @@ type OpenAILoginRefreshInput struct {
 }
 
 type OpenAILoginSessionCredential struct {
+	AuthorizedEmail       string              `json:"-"`
 	AccessToken           string              `json:"access_token,omitempty"`
 	RefreshToken          string              `json:"refresh_token,omitempty"`
 	ExpiresAt             string              `json:"expires_at,omitempty"`

@@ -36,6 +36,8 @@ func (r *tokenCacheInvalidatorRecorder) InvalidateToken(ctx context.Context, acc
 type openaiOAuthClientHandlerStub struct {
 	refreshCalls   int
 	usedClientID   string
+	usedRefresh    string
+	rotatedRefresh string
 	exchangeCalls  int
 	exchangeToken  *openai.TokenResponse
 	lastExchangeID string
@@ -57,7 +59,8 @@ func (s *openaiOAuthClientHandlerStub) RefreshToken(ctx context.Context, refresh
 func (s *openaiOAuthClientHandlerStub) RefreshTokenWithClientID(ctx context.Context, refreshToken, proxyURL string, clientID string) (*openai.TokenResponse, error) {
 	s.refreshCalls++
 	s.usedClientID = clientID
-	return &openai.TokenResponse{AccessToken: "new-access", ExpiresIn: 3600}, nil
+	s.usedRefresh = refreshToken
+	return &openai.TokenResponse{AccessToken: "new-access", RefreshToken: s.rotatedRefresh, ExpiresIn: 3600}, nil
 }
 
 func TestOpenAIOAuthHandlerRefreshExcelReturnsShadow(t *testing.T) {
@@ -71,6 +74,8 @@ func TestOpenAIOAuthHandlerRefreshExcelReturnsShadow(t *testing.T) {
 	svc := service.NewOpenAIOAuthService(nil, client)
 	defer svc.Stop()
 	svc.SetPrivacyClientFactory(func(string) (*req.Client, error) { return nil, errors.New("enrichment unavailable in test") })
+	repo := newOpenAIWebOAuthHandlerAccountRepo(admin.accounts[parentID])
+	svc.SetSIWCDependencies(repo, nil, nil, service.NewOAuthRefreshAPI(repo, nil))
 	handler := NewOpenAIOAuthHandler(svc, admin, nil)
 	router := gin.New()
 	router.POST("/admin/openai/accounts/:id/refresh", handler.RefreshAccountToken)
@@ -78,10 +83,11 @@ func TestOpenAIOAuthHandlerRefreshExcelReturnsShadow(t *testing.T) {
 	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/admin/openai/accounts/2/refresh", nil))
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 	require.Equal(t, 1, client.refreshCalls)
-	require.Equal(t, int64(1), admin.writtenID)
-	require.Equal(t, "new-access", admin.updatedAccounts[0].Credentials["access_token"])
-	require.Equal(t, admin.accounts[1].Credentials["model_mapping"], admin.updatedAccounts[0].Credentials["model_mapping"])
-	require.Equal(t, service.AccountTypeWeb, admin.accounts[1].Type)
+	require.Equal(t, parentID, repo.account.ID)
+	require.Equal(t, "new-access", repo.account.GetCredential("access_token"))
+	require.Equal(t, "parent-refresh", service.OpenAIWebRefreshTokenFromAccount(repo.account))
+	require.Equal(t, admin.accounts[1].Credentials["model_mapping"], repo.account.Credentials["model_mapping"])
+	require.Equal(t, service.AccountTypeWeb, repo.account.Type)
 	var body struct {
 		Data struct {
 			ID   int64  `json:"id"`
@@ -92,6 +98,64 @@ func TestOpenAIOAuthHandlerRefreshExcelReturnsShadow(t *testing.T) {
 	require.Equal(t, int64(2), body.Data.ID)
 	require.Equal(t, service.AccountTypeOAuth, body.Data.Type)
 	require.NotContains(t, admin.accounts[2].Credentials, "access_token")
+}
+
+func TestOpenAIWebApplyOAuthCredentialsIgnoresRedactedSnapshot(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	admin := &excelOAuthAdminStub{stubAdminService: newStubAdminService(), accounts: map[int64]*service.Account{
+		1: {ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeWeb, Credentials: map[string]any{
+			"session": map[string]any{"cookie_header": "fresh-cookie", "refresh_token": "old-rt"},
+		}},
+	}}
+	handler := NewAccountHandler(admin, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.POST("/accounts/:id/apply-oauth-credentials", handler.ApplyOAuthCredentials)
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/accounts/1/apply-oauth-credentials", bytes.NewBufferString(`{"type":"web","credentials":{"access_token":"new-at","refresh_token":"new-rt","client_id":"synthetic-client","session":{"plan_type":"stale"},"model_mapping":{"stale":"config"},"_token_version":1}}`))
+	request.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.Len(t, admin.updatedAccounts, 1)
+	require.Equal(t, map[string]any{"access_token": "new-at", "refresh_token": "new-rt", "client_id": "synthetic-client"}, admin.updatedAccounts[0].Credentials)
+}
+
+func TestWebRefreshBatchUsesLatestOwnerAndStoresRotatedSession(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	parentID := int64(1)
+	parent := &service.Account{ID: parentID, Platform: service.PlatformOpenAI, Type: service.AccountTypeWeb, Credentials: map[string]any{
+		"access_token": "synthetic-stale-at", "refresh_token": "synthetic-stale-rt", "client_id": openai.ExcelWebOAuthClientID,
+	}}
+	current := *parent
+	current.Credentials = map[string]any{"session": map[string]any{
+		"access_token": "synthetic-current-at", "refresh_token": "synthetic-current-rt", "client_id": openai.ExcelWebOAuthClientID, "cookie_header": "synthetic=current",
+	}}
+	admin := &excelOAuthAdminStub{stubAdminService: newStubAdminService(), accounts: map[int64]*service.Account{
+		1: parent, 2: {ID: 2, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, ParentAccountID: &parentID, UpstreamProtocol: service.UpstreamProtocolExcel},
+	}}
+	repo := newOpenAIWebOAuthHandlerAccountRepo(&current)
+	client := &openaiOAuthClientHandlerStub{rotatedRefresh: "synthetic-rotated-rt"}
+	oauth := service.NewOpenAIOAuthService(nil, client)
+	t.Cleanup(oauth.Stop)
+	oauth.SetSIWCDependencies(repo, nil, nil, service.NewOAuthRefreshAPI(repo, nil))
+	handler := NewAccountHandler(admin, nil, oauth, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.POST("/accounts/batch-refresh", handler.BatchRefresh)
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/accounts/batch-refresh", bytes.NewBufferString(`{"account_ids":[1,2]}`))
+	request.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.Contains(t, recorder.Body.String(), `"success":2`)
+	require.Equal(t, 1, client.refreshCalls)
+	require.Equal(t, "synthetic-current-rt", client.usedRefresh)
+	require.Equal(t, openai.ExcelWebOAuthClientID, client.usedClientID)
+	require.Equal(t, "synthetic-rotated-rt", repo.account.GetCredential("refresh_token"))
+	session := repo.account.Credentials["session"].(map[string]any)
+	require.Equal(t, "synthetic-rotated-rt", session["refresh_token"])
+	require.Equal(t, "synthetic=current", session["cookie_header"])
+	require.Empty(t, admin.accounts[2].Credentials)
 }
 
 func TestOpenAIOAuthHandler_RefreshTokenRejectsChatGPTWebOAuthClient(t *testing.T) {

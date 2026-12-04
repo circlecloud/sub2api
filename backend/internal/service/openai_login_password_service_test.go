@@ -141,7 +141,7 @@ func TestOpenAILoginPasswordFailedIdentityChangeDoesNotRelabelOldTokens(t *testi
 		svc, base, _, repo, _ := newOpenAILoginServiceForTest()
 		existing := &Account{Platform: PlatformOpenAI, Type: AccountTypeWeb, Credentials: map[string]any{"email": "first@example.com", "password": "old-password", "access_token": "old-access", "refresh_token": "old-refresh", "client_id": openai.ChatGPTWebOAuthClientID, "chatgpt_account_id": "old-account", "chatgpt_user_id": "old-user", "organization_id": "old-org", "plan_type": "pro", "chatgpt_plan_type": "pro", "cookie_header": "old-cookie", "session": map[string]any{"access_token": "old-access", "refresh_token": "old-refresh", "client_id": openai.ChatGPTWebOAuthClientID}}}
 		if knownIdentity {
-			existing.Credentials["authorized_email"] = "first@example.com"
+			RecordOpenAIAuthorizedIdentity(existing.Credentials, "first@example.com")
 		}
 		require.NoError(t, repo.Create(context.Background(), existing))
 		calls := 0
@@ -151,7 +151,7 @@ func TestOpenAILoginPasswordFailedIdentityChangeDoesNotRelabelOldTokens(t *testi
 			if calls == 1 {
 				return nil, errors.New("first attempt failed")
 			}
-			return &OpenAILoginSessionCredential{AccessToken: "second-access"}, nil
+			return &OpenAILoginSessionCredential{AccessToken: "second-access", AuthorizedEmail: "second@example.com"}, nil
 		}}
 		_, err := svc.ReauthorizeWithEmailOTP(context.Background(), OpenAILoginReauthorizeInput{AccountID: existing.ID, LoginMethod: OpenAILoginMethodPasswordTOTP, Email: "second@example.com", Password: &OpenAIAccountPasswordInput{Password: "new-password"}, ClientID: openai.ChatGPTWebOAuthClientID})
 		require.Error(t, err)
@@ -160,7 +160,7 @@ func TestOpenAILoginPasswordFailedIdentityChangeDoesNotRelabelOldTokens(t *testi
 		require.Equal(t, "second@example.com", failed.GetCredential("email"))
 		require.Equal(t, "old-refresh", failed.GetCredential("refresh_token"))
 		if knownIdentity {
-			require.Equal(t, "first@example.com", failed.GetCredential("authorized_email"))
+			require.Equal(t, "first@example.com", openAITrustedAuthorizedEmail(failed))
 		}
 		updated, err := svc.ReauthorizeWithEmailOTP(context.Background(), OpenAILoginReauthorizeInput{AccountID: existing.ID, LoginMethod: OpenAILoginMethodPasswordTOTP, ClientID: openai.ChatGPTWebOAuthClientID})
 		require.NoError(t, err)
@@ -170,7 +170,7 @@ func TestOpenAILoginPasswordFailedIdentityChangeDoesNotRelabelOldTokens(t *testi
 		for _, key := range []string{"chatgpt_account_id", "chatgpt_user_id", "organization_id", "plan_type", "chatgpt_plan_type", "cookie_header"} {
 			require.Empty(t, updated.GetCredential(key))
 		}
-		require.Equal(t, "second@example.com", updated.GetCredential("authorized_email"))
+		require.Equal(t, "second@example.com", openAITrustedAuthorizedEmail(updated))
 	}
 }
 
@@ -484,6 +484,31 @@ type openAILoginAuthorizeFunc func(context.Context, OpenAILoginToOAuthAuthorizeI
 
 func (f openAILoginAuthorizeFunc) AuthorizeOAuthFromLoginSession(ctx context.Context, input OpenAILoginToOAuthAuthorizeInput) (*OpenAILoginToOAuthAuthorizeResult, error) {
 	return f(ctx, input)
+}
+
+func TestOpenAILoginWebCompletePersistsSubmittedPassword(t *testing.T) {
+	const password = "  synthetic complete password  "
+	ctx := context.Background()
+	svc, _, fetcher, repo, _ := newOpenAILoginServiceForTest()
+	oauth := NewOpenAIOAuthService(nil, &excelEmailOTPOAuthClient{accessToken: "fixture-token"})
+	defer oauth.Stop()
+	authorizer := openAILoginAuthorizeFunc(func(_ context.Context, input OpenAILoginToOAuthAuthorizeInput) (*OpenAILoginToOAuthAuthorizeResult, error) {
+		if input.Password == nil || input.Password.Password != password {
+			return nil, errors.New("authorization did not receive the submitted password")
+		}
+		return &OpenAILoginToOAuthAuthorizeResult{Code: "code", State: input.State}, nil
+	})
+	svc.loginToOAuthService = NewOpenAILoginToOAuthService(repo, nil, nil, nil, oauth, authorizer, nil, fetcher, nil)
+	started, err := svc.Start(ctx, OpenAILoginStartInput{ClientID: openai.WebOAuthClientID, Email: "complete@example.test"})
+	require.NoError(t, err)
+	account, err := svc.Complete(ctx, OpenAILoginCompleteInput{
+		LoginSessionID: started.LoginSessionID,
+		Password:       &OpenAIAccountPasswordInput{Password: password},
+	})
+	require.NoError(t, err)
+	stored, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.True(t, password == stored.GetCredential("password"), "submitted password was not persisted")
 }
 
 func TestOpenAILoginFirstCreateCredentialsStayWithAccount(t *testing.T) {

@@ -130,6 +130,25 @@ func formatOpenAIOAuthRecoveryFailure(refreshErr, reauthErr error) string {
 	return strings.Join(parts, " ")
 }
 
+func isOpenAIOAuthRecoveryFailure(message string) bool {
+	detail, found := strings.CutPrefix(message, "refresh_error=")
+	if !found {
+		return false
+	}
+	refreshErr, _, found := strings.Cut(detail, " reauth_error=")
+	return found && isOpenAIRefreshTokenUnusableForRecovery(errors.New(refreshErr))
+}
+
+func isOpenAIOAuthRecoveryQueueCooldown(reason string) bool {
+	if reason == openAIOAuthRecoveryQueueReason("") || strings.HasPrefix(reason, openAIOAuthRecoveryQueueReason("")+":") {
+		return true
+	}
+	if detail, found := strings.CutPrefix(reason, "openai oauth recovery queued: "); found {
+		return isOpenAIRefreshTokenUnusableForRecovery(errors.New(detail))
+	}
+	return false
+}
+
 func openAIOAuthRecoveryValueFromMap(values map[string]any, key string) any {
 	if values == nil {
 		return nil

@@ -455,7 +455,13 @@ func (s *OpenAILoginService) complete(ctx context.Context, input OpenAILoginComp
 	}
 
 	credential := session.Credential
-	var oauthIDToken string
+	password := session.Password
+	// A password login completed at Start keeps the password it authenticated with.
+	passwordSubmittedAtCompletion := credential == nil && input.Password != nil && input.Password.Password != ""
+	if passwordSubmittedAtCompletion {
+		password = input.Password
+	}
+	var oauthIDToken, verifiedOAuthEmail, grantedRefreshToken string
 	var createdPassword string
 	if directOAuth {
 		credential = &OpenAILoginSessionCredential{}
@@ -484,12 +490,8 @@ func (s *OpenAILoginService) complete(ctx context.Context, input OpenAILoginComp
 			if profile != nil {
 				session.Challenge.Raw["profile"] = profile
 			}
-			password := cloneOpenAIAccountPasswordInput(input.Password)
-			if password == nil {
-				password = cloneOpenAIAccountPasswordInput(session.Password)
-			}
 			if password != nil {
-				session.Challenge.Raw["password"] = password
+				session.Challenge.Raw["password"] = cloneOpenAIAccountPasswordInput(password)
 			}
 		}
 		emitOpenAILoginServiceFlowPhase(ctx, "create", "account_save", "complete login and save account credential", nil)
@@ -512,12 +514,9 @@ func (s *OpenAILoginService) complete(ctx context.Context, input OpenAILoginComp
 		if mailbox != nil && strings.TrimSpace(mailbox.Mailbox) != "" {
 			mailboxName = mailbox.Mailbox
 		}
-		profile, password := input.Profile, input.Password
+		profile := input.Profile
 		if profile == nil {
 			profile = session.Profile
-		}
-		if password == nil {
-			password = session.Password
 		}
 		loginCredentials := session.LoginCredentials
 		if loginCredentials == nil {
@@ -544,7 +543,7 @@ func (s *OpenAILoginService) complete(ctx context.Context, input OpenAILoginComp
 		if err := applyOpenAILoginOAuthGrant(credential, tokenInfo, session.Email); err != nil {
 			return nil, err
 		}
-		oauthIDToken = tokenInfo.IDToken
+		oauthIDToken, verifiedOAuthEmail, grantedRefreshToken = tokenInfo.IDToken, tokenInfo.verifiedEmail, tokenInfo.RefreshToken
 	}
 	now := s.currentTime()
 	credentials := buildOpenAILoginAccountCredentials(credential, session.MailProviderID, session.MailboxID, session.Email, now)
@@ -552,8 +551,15 @@ func (s *OpenAILoginService) complete(ctx context.Context, input OpenAILoginComp
 		credentials["id_token"] = oauthIDToken
 	}
 	credentials["authorized_email"] = normalizeOpenAILoginEmail(session.Email)
+	if !directOAuth {
+		verifiedOAuthEmail = openAICompletedBrowserLoginEmail(credential, session.Email)
+	}
+	recordOpenAIAuthorizedIdentity(credentials, verifiedOAuthEmail, grantedRefreshToken)
 	if session.LoginCredentials != nil {
 		session.LoginCredentials.apply(credentials)
+	}
+	if passwordSubmittedAtCompletion {
+		credentials["password"] = password.Password
 	}
 	if createdPassword != "" {
 		credentials["password"] = createdPassword
@@ -800,12 +806,17 @@ func (s *OpenAILoginService) Refresh(ctx context.Context, input OpenAILoginRefre
 	if credential.PlanType != "" && credential.PlanType != stringCredential(account.Credentials, "chatgpt_plan_type") && credential.SubscriptionExpiresAt == "" {
 		delete(account.Credentials, "subscription_expires_at")
 	}
+	verifiedEmail := normalizeOpenAILoginEmail(credential.AuthorizedEmail)
+	if authorizedEmail != "" && authorizedEmail != verifiedEmail {
+		verifiedEmail = ""
+	}
 	account.Credentials = MergeCredentials(account.Credentials, refreshedCredentials)
 	if authorizedEmail != "" {
 		account.Credentials["authorized_email"] = authorizedEmail
 	} else {
 		delete(account.Credentials, "authorized_email")
 	}
+	RecordOpenAIAuthorizedIdentity(account.Credentials, verifiedEmail)
 	if method, ok := previousCredentials["login_method"]; ok {
 		account.Credentials["login_method"] = method
 	}
@@ -1049,7 +1060,7 @@ func (s *OpenAILoginService) ReauthorizeWithEmailOTP(ctx context.Context, input 
 		return nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_LOGIN_CLIENT_NOT_CONFIGURED", "openai login client is not configured")
 	}
 	var credential *OpenAILoginSessionCredential
-	var oauthIDToken string
+	var oauthIDToken, verifiedOAuthEmail, grantedRefreshToken string
 	if directOAuth {
 		credential = &OpenAILoginSessionCredential{}
 	} else if loginCredentials.LoginMethod == OpenAILoginMethodPasswordTOTP {
@@ -1136,7 +1147,7 @@ func (s *OpenAILoginService) ReauthorizeWithEmailOTP(ctx context.Context, input 
 		if err := applyOpenAILoginOAuthGrant(credential, tokenInfo, email); err != nil {
 			return nil, err
 		}
-		oauthIDToken = tokenInfo.IDToken
+		oauthIDToken, verifiedOAuthEmail, grantedRefreshToken = tokenInfo.IDToken, tokenInfo.verifiedEmail, tokenInfo.RefreshToken
 	}
 	// Identity metadata and refresh tokens may only be reused for the same email.
 	identityChanged := previousIdentityEmail != normalizeOpenAILoginEmail(email) || openAILoginMetadataIdentityChanged(account.Credentials, email, credential.ChatGPTAccountID, credential.ChatGPTUserID)
@@ -1151,6 +1162,9 @@ func (s *OpenAILoginService) ReauthorizeWithEmailOTP(ctx context.Context, input 
 	}
 	if !identityChanged && strings.TrimSpace(credential.RefreshToken) == "" && strings.TrimSpace(credential.ClientID) == OpenAIWebClientIDFromAccount(account) {
 		credential.RefreshToken = OpenAIWebRefreshTokenFromAccount(account)
+	}
+	if strings.TrimSpace(credential.AccessToken) == "" {
+		return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_LOGIN_COMPLETE_FAILED", "openai login returned no access token")
 	}
 	previous := account
 	account = cloneOpenAIWebOAuthAuthorizationAccount(account)
@@ -1182,20 +1196,17 @@ func (s *OpenAILoginService) ReauthorizeWithEmailOTP(ctx context.Context, input 
 	}
 	account.Credentials["login_method"] = loginCredentials.LoginMethod
 	account.Credentials["authorized_email"] = normalizeOpenAILoginEmail(email)
+	if !directOAuth {
+		verifiedOAuthEmail = openAICompletedBrowserLoginEmail(credential, email)
+	}
+	recordOpenAIAuthorizedIdentity(account.Credentials, verifiedOAuthEmail, grantedRefreshToken)
 	account.ProxyID = accountProxyID
-	account.ErrorMessage = ""
-	account.RateLimitedAt = nil
-	account.RateLimitResetAt = nil
-	account.OverloadUntil = nil
-	account.TempUnschedulableUntil = nil
-	account.TempUnschedulableReason = ""
-	mergeAccountExtra(account, buildOpenAILoginAccountExtra(now))
 	var tokenCache OpenAITokenCache
 	if s.loginToOAuthService != nil {
 		tokenCache = s.loginToOAuthService.tokenCache
 	}
 	writer := NewOpenAIWebOAuthAuthorizationService(s.accountRepo, nil, tokenCache)
-	return writer.persistAccount(ctx, previous, account)
+	return writer.persistAccount(ctx, previous, account, buildOpenAILoginAccountExtra(now))
 }
 
 func requiresOpenAIWebOAuthGrant(clientID string) bool {
@@ -1635,14 +1646,9 @@ func OpenAIWebSessionCredentialFromAccount(account *Account) (*OpenAILoginSessio
 	if token := strings.TrimSpace(account.GetCredential(openAILoginCredentialAccessTokenKey)); token != "" {
 		credential.AccessToken = token
 	}
-	if token := strings.TrimSpace(account.GetCredential(openAILoginCredentialRefreshTokenKey)); token != "" {
-		credential.RefreshToken = token
-	}
+	applyOpenAIWebRefreshCredentials(account, credential)
 	if expiresAt := strings.TrimSpace(account.GetCredential(openAILoginCredentialExpiresAtKey)); expiresAt != "" {
 		credential.ExpiresAt = expiresAt
-	}
-	if clientID := strings.TrimSpace(account.GetCredential(openAILoginCredentialClientIDKey)); clientID != "" {
-		credential.ClientID = clientID
 	}
 	if password := strings.TrimSpace(account.GetCredential("password")); password != "" {
 		credential.Password = password
@@ -1663,6 +1669,26 @@ func OpenAIWebSessionCredentialFromAccount(account *Account) (*OpenAILoginSessio
 		credential.OrganizationID = organizationID
 	}
 	return credential, nil
+}
+
+func applyOpenAIWebRefreshCredentials(account *Account, credential *OpenAILoginSessionCredential) {
+	rootClient := strings.TrimSpace(account.GetCredential(openAILoginCredentialClientIDKey))
+	rootRefresh := strings.TrimSpace(account.GetCredential(openAILoginCredentialRefreshTokenKey))
+	sessionClient := strings.TrimSpace(credential.ClientID)
+	sessionRefresh := strings.TrimSpace(credential.RefreshToken)
+	if rootRefresh != "" {
+		credential.RefreshToken = rootRefresh
+		if rootClient != "" || (sessionRefresh != "" && rootRefresh != sessionRefresh) {
+			credential.ClientID = rootClient
+		}
+		return
+	}
+	if rootClient != "" {
+		credential.ClientID = rootClient
+		if sessionClient != "" && sessionClient != rootClient {
+			credential.RefreshToken = ""
+		}
+	}
 }
 
 func decodeOpenAILoginSessionCredential(raw any, credential *OpenAILoginSessionCredential) error {
@@ -1744,7 +1770,8 @@ func MergeOpenAIWebOAuthTokenCredentials(account *Account, tokenInfo *OpenAIToke
 	if tokenInfo == nil {
 		return merged
 	}
-	if openAILoginMetadataIdentityChanged(oldCredentials, tokenInfo.Email, tokenInfo.ChatGPTAccountID, tokenInfo.ChatGPTUserID) {
+	identityChanged := openAILoginMetadataIdentityChanged(oldCredentials, tokenInfo.Email, tokenInfo.ChatGPTAccountID, tokenInfo.ChatGPTUserID)
+	if identityChanged {
 		for _, key := range []string{"refresh_token", "id_token", "expires_at", "authorized_email", "chatgpt_account_id", "chatgpt_user_id", "organization_id", "plan_type", "chatgpt_plan_type", "subscription_expires_at", "session", "cookie_header", "cookies", "session_token"} {
 			delete(merged, key)
 		}
@@ -1754,29 +1781,24 @@ func MergeOpenAIWebOAuthTokenCredentials(account *Account, tokenInfo *OpenAIToke
 			delete(session, "subscription_expires_at")
 		}
 	}
-	if clientID := strings.TrimSpace(tokenInfo.ClientID); clientID != "" && clientID != OpenAIWebClientIDFromAccount(account) {
-		delete(merged, openAILoginCredentialRefreshTokenKey)
+	clientID := strings.TrimSpace(tokenInfo.ClientID)
+	previousClientID := OpenAIWebClientIDFromAccount(account)
+	if clientID != "" && clientID != previousClientID {
+		clearOpenAIWebRefreshCredentials(merged)
 		delete(merged, "id_token")
-		if session := openAILoginSessionCredentialFromCredentials(merged); session != nil {
-			session.RefreshToken = ""
-			merged[openAILoginCredentialSessionKey] = openAILoginSessionCredentialToMap(session)
-		}
 	}
 	if token := strings.TrimSpace(tokenInfo.AccessToken); token != "" {
 		merged[openAILoginCredentialAccessTokenKey] = token
 	}
-	if token := strings.TrimSpace(tokenInfo.RefreshToken); token != "" {
-		merged[openAILoginCredentialRefreshTokenKey] = token
-		// A rotated refresh token replaces every same-client fallback copy.
-		if clientID := strings.TrimSpace(tokenInfo.ClientID); clientID == "" || clientID == OpenAIWebClientIDFromAccount(account) {
-			if session, ok := merged[openAILoginCredentialSessionKey].(map[string]any); ok {
-				if sessionClientID := stringCredential(session, openAILoginCredentialClientIDKey); sessionClientID == "" || sessionClientID == OpenAIWebClientIDFromAccount(account) {
-					session[openAILoginCredentialRefreshTokenKey] = token
-				} else {
-					delete(session, openAILoginCredentialRefreshTokenKey)
-				}
-			}
+	refreshToken := strings.TrimSpace(tokenInfo.RefreshToken)
+	if refreshToken == "" && !identityChanged && (clientID == "" || clientID == previousClientID) {
+		refreshToken = OpenAIWebRefreshTokenFromAccount(account)
+	}
+	if refreshToken != "" {
+		if clientID == "" {
+			clientID = previousClientID
 		}
+		setOpenAIWebRefreshCredentials(merged, refreshToken, clientID)
 	}
 	if tokenInfo.ExpiresAt != 0 {
 		merged[openAILoginCredentialExpiresAtKey] = tokenInfo.ExpiresAt
@@ -1809,17 +1831,44 @@ func MergeOpenAIWebOAuthTokenCredentials(account *Account, tokenInfo *OpenAIToke
 			session["subscription_expires_at"] = subscriptionExpiresAt
 		}
 	}
-	if clientID := strings.TrimSpace(tokenInfo.ClientID); clientID != "" {
+	if clientID != "" {
 		merged[openAILoginCredentialClientIDKey] = clientID
 	}
 	return merged
 }
 
+func setOpenAIWebRefreshCredentials(credentials map[string]any, token, clientID string) {
+	credentials[openAILoginCredentialRefreshTokenKey] = token
+	if session, ok := credentials[openAILoginCredentialSessionKey].(map[string]any); ok {
+		if sessionClient := stringCredential(session, openAILoginCredentialClientIDKey); clientID != "" && sessionClient != "" && sessionClient != clientID {
+			delete(session, openAILoginCredentialRefreshTokenKey)
+			return
+		}
+		session[openAILoginCredentialRefreshTokenKey] = token
+		if clientID != "" {
+			session[openAILoginCredentialClientIDKey] = clientID
+		}
+	}
+}
+
+func clearOpenAIWebRefreshCredentials(credentials map[string]any) {
+	delete(credentials, openAILoginCredentialRefreshTokenKey)
+	delete(credentials, "has_refresh_token")
+	if session, ok := credentials[openAILoginCredentialSessionKey].(map[string]any); ok {
+		delete(session, openAILoginCredentialRefreshTokenKey)
+	}
+}
+
 func openAIWebSessionCredentialFromAccount(account *Account) *OpenAILoginSessionCredential {
-	credential, err := OpenAIWebSessionCredentialFromAccount(account)
-	if err != nil {
+	if !IsOpenAIWebAccount(account) {
 		return nil
 	}
+	credential, err := OpenAIWebSessionCredentialFromAccount(account)
+	if err == nil {
+		return credential
+	}
+	credential = &OpenAILoginSessionCredential{ExpiresAt: strings.TrimSpace(account.GetCredential(openAILoginCredentialExpiresAtKey))}
+	applyOpenAIWebRefreshCredentials(account, credential)
 	return credential
 }
 

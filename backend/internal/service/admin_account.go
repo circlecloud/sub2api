@@ -134,7 +134,7 @@ func validateOpenAISiwcCredentialEdit(current *Account, platform, accountType st
 		isSIWC = true
 	}
 	if !isSIWC {
-		return nil
+		return validateOpenAIAuthorizedIdentityEdit(current, incoming)
 	}
 	if current != nil && replace {
 		return infraerrors.BadRequest("OPENAI_SIWC_CREDENTIALS_MANAGED", "SIWC credentials are managed by authorization")
@@ -822,13 +822,15 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err := NormalizeProtocolRulesCredentials(input.Credentials); err != nil {
 		return nil, err
 	}
-	// Never persist ephemeral SSO/password secrets after OAuth conversion.
-	input.Credentials = SanitizeStoredCredentials(input.Platform, input.Credentials)
+	input.Credentials = sanitizeAccountCredentials(input.Credentials, supportsStoredOpenAILogin(&Account{
+		Platform: input.Platform, Type: input.Type, Credentials: input.Credentials,
+	}))
 
 	account, err := buildAccountForCreate(input, accountExtra)
 	if err != nil {
 		return nil, err
 	}
+	applyOpenAIAuthorizedIdentityGrant(ctx, account, input.Credentials)
 	if err := s.ValidateAccountGroupBindings(ctx, groupIDs); err != nil {
 		return nil, err
 	}
@@ -927,6 +929,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		return nil, err
 	}
 	previousEndpointCredentials := maps.Clone(account.Credentials)
+	var expectedOpenAICredentials map[string]any
+	if supportsStoredOpenAILogin(account) && !input.ReplaceCredentials {
+		expectedOpenAICredentials = cloneOpenAIWebCredentials(account.Credentials)
+	}
 	targetType := account.Type
 	if input.Type != "" {
 		targetType = input.Type
@@ -1122,7 +1128,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		} else if account.Platform == PlatformOpenAI && targetType == AccountTypeWeb {
 			// OpenAI Web 编辑页只拥有 model_mapping。邮箱、mailbox/provider 标识和
 			// 会话凭据都不展示，因此必须按增量合并，不能把未提交的隐藏字段删除。
-			account.Credentials = MergeOpenAIWebCredentialEdit(account.Credentials, input.Credentials)
+			account.Credentials = MergeOpenAIWebCredentialEdit(account.Credentials, maps.Clone(input.Credentials))
 		} else {
 			// 敏感子键采用"incoming 没提供就保留"的合并语义：前端响应已脱敏，
 			// 全对象 PUT 编辑时不会再带回 token，避免覆盖时清空已有凭证。
@@ -1135,8 +1141,16 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		if err := NormalizeProtocolRulesCredentials(account.Credentials); err != nil {
 			return nil, err
 		}
-		// Strip SSO/password residue that must never sit next to OAuth tokens.
-		account.Credentials = SanitizeStoredCredentials(account.Platform, account.Credentials)
+		if supportsStoredOpenAILogin(account) {
+			mergeStoredOpenAILoginInputs(previousEndpointCredentials, input.Credentials, account.Credentials)
+		}
+		account.Credentials = sanitizeAccountCredentials(account.Credentials, supportsStoredOpenAILogin(account))
+	}
+	if supportsStoredOpenAILogin(account) && input.Credentials != nil {
+		if !input.ReplaceCredentials {
+			preserveOpenAIAuthorizedIdentity(previousEndpointCredentials, account.Credentials, input.Credentials)
+		}
+		applyOpenAIAuthorizedIdentityGrant(ctx, account, input.Credentials)
 	}
 	// 放在 credentials 分支之外：只改账号类型（不带 credentials）的更新同样要拦，
 	// 否则 api_key 账号改成 OAuth 后会把带变量的覆写值留在 OAuth 账号上。
@@ -1450,6 +1464,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 				ProbeEnabled: requestedProbeEnabledUpdate, RateSyncEnabled: requestedRateSyncEnabledUpdate,
 				GroupSyncEnabled: groupSyncUpdate, RateMultiplier: input.RateMultiplier,
 				SetName: input.Name != "", SetNotes: input.Notes != nil,
+				ExpectedOpenAICredentials: expectedOpenAICredentials,
 			},
 		); err != nil {
 			return nil, err
@@ -1621,26 +1636,35 @@ func (s *adminServiceImpl) UpdateAccountAndClearError(ctx context.Context, id in
 		// Imported Web access tokens must never inherit a refresh token issued to
 		// another client. Compare against the locked row, not the handler snapshot.
 		importedClient := stringCredential(input.Credentials, "client_id")
-		importedWebAccessOnly := input.OpenAICredentialMode == OpenAICredentialModeSession &&
-			IsOpenAIWebAccount(current) &&
-			importedClient != "" && stringCredential(input.Credentials, "refresh_token") == ""
-		retainedWebRefresh := ""
-		if importedWebAccessOnly && importedClient == OpenAIWebClientIDFromAccount(current) {
-			retainedWebRefresh = OpenAIWebRefreshTokenFromAccount(current)
+		webGrant := input.OpenAICredentialMode == OpenAICredentialModeSession && IsOpenAIWebAccount(current) &&
+			(importedClient != "" || stringCredential(input.Credentials, "access_token") != "")
+		refresh := stringCredential(input.Credentials, "refresh_token")
+		sameIdentity := !openAILoginMetadataIdentityChanged(current.Credentials, stringCredential(input.Credentials, "email"),
+			stringCredential(input.Credentials, "chatgpt_account_id"), stringCredential(input.Credentials, "chatgpt_user_id"))
+		if webGrant && importedClient == "" {
+			importedClient = OpenAIWebClientIDFromAccount(current)
 		}
-		updateInput.Credentials = MergeCredentials(FilterLegacyHeaderOverrideCredentials(current.Credentials), input.Credentials)
-		if importedWebAccessOnly {
-			delete(updateInput.Credentials, "refresh_token")
-			if retainedWebRefresh != "" {
-				updateInput.Credentials["refresh_token"] = retainedWebRefresh
-			}
-			if session, ok := updateInput.Credentials["session"].(map[string]any); ok {
-				session = maps.Clone(session)
-				delete(session, "refresh_token")
-				if retainedWebRefresh != "" {
-					session["refresh_token"] = retainedWebRefresh
+		if webGrant && refresh == "" && sameIdentity && importedClient == OpenAIWebClientIDFromAccount(current) && !OpenAIWebRefreshTokenKnownInvalid(current) {
+			refresh = OpenAIWebRefreshTokenFromAccount(current)
+		}
+		updateInput.Credentials = MergeCredentials(FilterLegacyHeaderOverrideCredentials(current.Credentials), maps.Clone(input.Credentials))
+		if supportsStoredOpenAILogin(current) && input.OpenAICredentialMode == OpenAICredentialModeSession {
+			mergeStoredOpenAILoginInputs(current.Credentials, input.Credentials, updateInput.Credentials)
+		}
+		if webGrant {
+			updateInput.Credentials = cloneOpenAIWebCredentials(updateInput.Credentials)
+			if !sameIdentity && input.Credentials["session"] == nil {
+				for _, key := range []string{"session", "cookie_header", "cookies", "session_token", "id_token"} {
+					if _, supplied := input.Credentials[key]; !supplied {
+						delete(updateInput.Credentials, key)
+					}
 				}
-				updateInput.Credentials["session"] = session
+			}
+			updateInput.Credentials["client_id"] = importedClient
+			if refresh == "" {
+				clearOpenAIWebRefreshCredentials(updateInput.Credentials)
+			} else {
+				setOpenAIWebRefreshCredentials(updateInput.Credentials, refresh, importedClient)
 			}
 		}
 		for _, key := range input.CredentialKeysToDelete {
@@ -2081,9 +2105,11 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	// 影子账号仅允许白名单本地配置，认证凭据仍由母账号管理，与单账号更新守卫对齐。
 	// 覆盖显式 IDs 与 filter 解析出的 IDs(此处 AccountIDs 已解析完成)。
 	replaceFireFlyCredentials := false
+	patchOpenAILoginInputs := false
 	if len(input.Credentials) > 0 {
 		hasFireFlyTarget := false
 		hasNonFireFlyTarget := false
+		hasIncompatibleLoginTarget := false
 		for _, acc := range cachedTargets {
 			if acc == nil {
 				continue
@@ -2094,6 +2120,16 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 			if acc.IsCredentialShadow() && !isAllowedShadowCredentialsUpdate(acc, input.Credentials) {
 				return nil, infraerrors.Newf(http.StatusBadRequest, "SPARK_SHADOW_NO_CREDENTIALS",
 					"shadow account %d only accepts supported route-local configuration; manage auth credentials on the parent account", acc.ID)
+			}
+			if supportsStoredOpenAILogin(acc) {
+				for _, key := range []string{"email", "password", "totp_secret", "chatgpt_user_id"} {
+					if _, submitted := storedOpenAILoginField(input.Credentials, key); submitted {
+						patchOpenAILoginInputs = true
+						break
+					}
+				}
+			} else {
+				hasIncompatibleLoginTarget = true
 			}
 			if acc.Type != AccountTypeFireFly {
 				hasNonFireFlyTarget = true
@@ -2109,6 +2145,9 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		}
 		if hasFireFlyTarget && hasNonFireFlyTarget {
 			return nil, infraerrors.BadRequest("FIREFLY_CREDENTIALS_MIXED_TARGETS", "firefly credential updates cannot include non-firefly accounts")
+		}
+		if patchOpenAILoginInputs && hasIncompatibleLoginTarget {
+			return nil, infraerrors.BadRequest("OPENAI_LOGIN_CREDENTIALS_MIXED_TARGETS", "OpenAI login credential updates require OpenAI Web or OAuth accounts")
 		}
 		if hasFireFlyTarget {
 			credentials, normalizeErr := NormalizeFireFlyAccountCredentials(input.Credentials, false)
@@ -2240,11 +2279,12 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	if err := NormalizeProtocolRulesCredentials(input.Credentials); err != nil {
 		return nil, err
 	}
-	// Bulk may mix platforms; always drop ephemeral SSO/password keys (cookie
-	// only when platform is known Grok — empty platform still strips password/*).
-	if input.Credentials != nil {
-		input.Credentials = SanitizeStoredCredentials("", input.Credentials)
+	if patchOpenAILoginInputs {
+		credentials := maps.Clone(input.Credentials)
+		mergeStoredOpenAILoginInputs(nil, input.Credentials, credentials)
+		input.Credentials = credentials
 	}
+	input.Credentials = sanitizeAccountCredentials(input.Credentials, patchOpenAILoginInputs)
 
 	// Prepare bulk updates for columns and JSONB fields.
 	repoUpdates := AccountBulkUpdate{
@@ -2252,6 +2292,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		AutoPauseOnExpired:         input.AutoPauseOnExpired,
 		Credentials:                input.Credentials,
 		ReplaceCredentials:         replaceFireFlyCredentials,
+		PatchOpenAILoginInputs:     patchOpenAILoginInputs,
 		Extra:                      input.Extra,
 		ProbeEnabled:               input.ProbeEnabled,
 		SkipExtraForShadows:        shadowLongContextOnly,
@@ -2331,6 +2372,9 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 			finalAccount.Credentials = make(map[string]any)
 		}
 		maps.Copy(finalAccount.Credentials, repoUpdates.Credentials)
+		if repoUpdates.PatchOpenAILoginInputs {
+			mergeStoredOpenAILoginInputs(account.Credentials, repoUpdates.Credentials, finalAccount.Credentials)
+		}
 		finalAccount.Extra = maps.Clone(account.Extra)
 		if finalAccount.Extra == nil {
 			finalAccount.Extra = make(map[string]any)

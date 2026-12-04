@@ -218,6 +218,147 @@ func createErroredUpdateAndClearAccount(t *testing.T, client *dbent.Client) int6
 	return entity.ID
 }
 
+func TestAdminOpenAILoginCredentialsSurviveAccountEdits(t *testing.T) {
+	const oldPassword, newPassword = "  original fixture  ", "  replacement fixture  "
+	const oldTOTP, newTOTP = "JBSWY3DPEHPK3PXP", "JBSWY3DPEHPK3PXQ"
+	for _, accountType := range []string{AccountTypeWeb, AccountTypeOAuth} {
+		for _, tt := range []struct {
+			name                   string
+			credentials            map[string]any
+			wantEmail              string
+			wantPassword, wantTOTP string
+		}{
+			{"omitted", map[string]any{"model_mapping": map[string]any{"alias": "gpt-existing"}}, "first@example.test", oldPassword, oldTOTP},
+			{"explicit", map[string]any{"password": newPassword, "totp_secret": newTOTP}, "first@example.test", newPassword, newTOTP},
+			{"clear", map[string]any{"password": "", "totp_secret": ""}, "first@example.test", "", ""},
+			{"different identity", map[string]any{"email": "second@example.test", "password": newPassword}, "second@example.test", newPassword, ""},
+		} {
+			t.Run(accountType+"/"+tt.name, func(t *testing.T) {
+				ctx := context.Background()
+				client := newUpdateAndClearTestClient(t)
+				accountID := createErroredUpdateAndClearAccount(t, client)
+				_, err := client.Account.UpdateOneID(accountID).SetType(accountType).SetCredentials(map[string]any{
+					"email": "first@example.test", "password": oldPassword, "totp_secret": oldTOTP,
+					"session": map[string]any{"password": "legacy fixture", "totp_secret": newTOTP, "access_token": "session-token"},
+				}).Save(ctx)
+				require.NoError(t, err)
+				repo := &updateAndClearAccountRepo{client: client}
+				svc := &adminServiceImpl{accountRepo: repo, entClient: client}
+				_, err = svc.UpdateAccount(ctx, accountID, &UpdateAccountInput{Credentials: tt.credentials})
+				require.NoError(t, err)
+				stored, err := repo.GetByID(ctx, accountID)
+				require.NoError(t, err)
+				require.Equal(t, tt.wantEmail, stored.GetCredential("email"))
+				require.True(t, tt.wantPassword == stored.GetCredential("password"), "stored password differs")
+				require.True(t, tt.wantTOTP == stored.GetCredential("totp_secret"), "stored TOTP seed differs")
+				if session, ok := stored.Credentials["session"].(map[string]any); ok {
+					_, legacyPassword := session["password"]
+					_, legacyTOTP := session["totp_secret"]
+					require.False(t, legacyPassword || legacyTOTP, "legacy login secrets remained")
+				}
+			})
+		}
+	}
+}
+
+func TestAdminOpenAICreateKeepsEachAccountsLoginCredentials(t *testing.T) {
+	ctx := context.Background()
+	_, _, _, repo, _ := newOpenAILoginServiceForTest()
+	svc := &adminServiceImpl{accountRepo: repo}
+	inputs := []CreateAccountInput{
+		{Name: "first", Platform: PlatformOpenAI, Type: AccountTypeWeb, SkipDefaultGroupBind: true,
+			Credentials: map[string]any{"email": "first@example.test", "password": "  first! fixture  ", "totp_secret": "JBSWY3DPEHPK3PXP"}},
+		{Name: "second", Platform: PlatformOpenAI, Type: AccountTypeOAuth, SkipDefaultGroupBind: true,
+			Credentials: map[string]any{"email": "second@example.test", "password": " second! fixture ", "totp_secret": "JBSWY3DPEHPK3PXQ"}},
+	}
+	var ids []int64
+	for _, input := range inputs {
+		input.Credentials = maps.Clone(input.Credentials)
+		account, err := svc.CreateAccount(ctx, &input)
+		require.NoError(t, err)
+		ids = append(ids, account.ID)
+	}
+	require.NotEqual(t, ids[0], ids[1])
+	for i, id := range ids {
+		stored, err := repo.GetByID(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, inputs[i].Credentials["email"], stored.GetCredential("email"))
+		require.True(t, inputs[i].Credentials["password"] == stored.GetCredential("password"), "stored password differs")
+		require.True(t, inputs[i].Credentials["totp_secret"] == stored.GetCredential("totp_secret"), "stored TOTP seed differs")
+	}
+}
+
+func TestBulkOpenAIAccountEditAcceptsLoginFieldsForCompatibleTargets(t *testing.T) {
+	accounts := []*Account{
+		{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeWeb},
+		{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth},
+		{ID: 3, Platform: PlatformGrok, Type: AccountTypeOAuth},
+	}
+	for _, size := range []int{1, 2, 3} {
+		var ids []int64
+		for _, account := range accounts[:size] {
+			ids = append(ids, account.ID)
+		}
+		repo := &longContextBillingRepoStub{accounts: accounts[:size]}
+		svc := &adminServiceImpl{accountRepo: repo}
+		result, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
+			AccountIDs: ids, Credentials: map[string]any{"password": "  synthetic shared password  "},
+		})
+		if size == 3 {
+			require.ErrorContains(t, err, "OpenAI login credential updates require OpenAI Web or OAuth accounts")
+			require.Zero(t, repo.bulkUpdateCalls)
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, ids, result.SuccessIDs)
+			require.Equal(t, 1, repo.bulkUpdateCalls)
+		}
+	}
+}
+
+func TestUpdateAccountAndClearErrorKeepsLoginSecretsForSameIdentity(t *testing.T) {
+	const password, newPassword = "  original fixture  ", "  synthetic replacement  "
+	const totp = "JBSWY3DPEHPK3PXP"
+	for _, tt := range []struct {
+		name                   string
+		credentials            map[string]any
+		wantPassword, wantTOTP string
+	}{
+		{"same identity", map[string]any{"email": "FIRST@example.test"}, password, totp},
+		{"new identity", map[string]any{"email": "second@example.test"}, "", ""},
+		{"new user ID", map[string]any{"chatgpt_user_id": "other-user"}, "", ""},
+		{"new identity with replacement", map[string]any{"email": "second@example.test", "password": newPassword}, newPassword, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			client := newUpdateAndClearTestClient(t)
+			accountID := createErroredUpdateAndClearAccount(t, client)
+			_, err := client.Account.UpdateOneID(accountID).SetCredentials(map[string]any{
+				"email": "first@example.test", "chatgpt_user_id": "first-user",
+				"session": map[string]any{"password": password, "totp_secret": totp, "access_token": "legacy-access"},
+			}).Save(ctx)
+			require.NoError(t, err)
+			repo := &updateAndClearAccountRepo{client: client}
+			svc := &adminServiceImpl{accountRepo: repo, entClient: client}
+			tt.credentials["access_token"] = "next-access"
+			_, err = svc.UpdateAccountAndClearError(ctx, accountID, &UpdateAccountInput{
+				Credentials: tt.credentials, OpenAICredentialMode: OpenAICredentialModeSession,
+				RequiredPlatform: PlatformOpenAI, AllowedCurrentTypes: []string{AccountTypeOAuth},
+			})
+			require.NoError(t, err)
+			stored, err := repo.GetByID(ctx, accountID)
+			require.NoError(t, err)
+			require.Equal(t, "next-access", stored.GetCredential("access_token"))
+			require.True(t, tt.wantPassword == stored.GetCredential("password"), "stored password differs")
+			require.True(t, tt.wantTOTP == stored.GetCredential("totp_secret"), "stored TOTP seed differs")
+			if session, ok := stored.Credentials["session"].(map[string]any); ok {
+				_, oldPassword := session["password"]
+				_, oldTOTP := session["totp_secret"]
+				require.False(t, oldPassword || oldTOTP, "legacy login secrets remained")
+			}
+		})
+	}
+}
+
 func TestUpdateAccountAndClearErrorCommitsAllStateTogether(t *testing.T) {
 	client := newUpdateAndClearTestClient(t)
 	accountID := createErroredUpdateAndClearAccount(t, client)

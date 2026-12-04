@@ -1386,15 +1386,46 @@ describe('admin/account/ReAuthAccountModal', () => {
       wrapper.unmount()
     })
 
-    it.each([undefined, 'rotated-refresh'])('persists the latest refresh token from renewal: %s', async (refreshToken) => {
-      openAIValidateRefreshTokenMock.mockResolvedValue({ access_token: 'renewed', refresh_token: refreshToken })
-      const wrapper = mountModal(makeOpenAIWebAccount({ client_id: OPENAI_WEB_EXCEL_CLIENT_ID }))
+    it.each([
+      {
+        label: 'rotated token and readonly session metadata',
+        tokenInfo: { refresh_token: 'rotated-refresh', expires_at: 123 },
+        storedCredentials: { session: Object.freeze({ client_id: OPENAI_WEB_EXCEL_CLIENT_ID }) },
+        expectedCredentials: { refresh_token: 'rotated-refresh', expires_at: 123 }
+      },
+      {
+        label: 'omitted token and redacted empty session',
+        tokenInfo: {},
+        storedCredentials: { session: Object.freeze({}) },
+        expectedCredentials: { refresh_token: 'new-refresh' }
+      },
+      {
+        label: 'empty token and missing session',
+        tokenInfo: { refresh_token: '' },
+        storedCredentials: {},
+        expectedCredentials: { refresh_token: 'new-refresh' }
+      }
+    ])('only saves refreshed Web credentials for $label', async ({ tokenInfo, storedCredentials, expectedCredentials }) => {
+      openAIValidateRefreshTokenMock.mockResolvedValue({ access_token: 'renewed', ...tokenInfo })
+      openAIBuildExtraInfoMock.mockReturnValue(undefined)
+      const account = makeOpenAIWebAccount({
+        client_id: OPENAI_WEB_EXCEL_CLIENT_ID,
+        expires_at: 100,
+        ...storedCredentials
+      })
+      const wrapper = mountModal({ ...account, credentials_status: { has_refresh_token: true } })
       await flushPromises()
       await wrapper.get('[data-testid="emit-validate-refresh-token"]').trigger('click')
       await flushPromises()
-      expect(applyOAuthCredentialsMock).toHaveBeenCalledWith(42, expect.objectContaining({
-        credentials: expect.objectContaining({ refresh_token: refreshToken || 'new-refresh' })
-      }))
+
+      expect(applyOAuthCredentialsMock.mock.calls).toStrictEqual([[account.id, {
+        type: 'web',
+        credentials: {
+          access_token: 'renewed',
+          client_id: OPENAI_WEB_EXCEL_CLIENT_ID,
+          ...expectedCredentials
+        }
+      }]])
       wrapper.unmount()
     })
 

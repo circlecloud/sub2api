@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -233,6 +234,14 @@ func (r *openAIWebRefreshPipelineAccountRepo) UpdateCredentials(ctx context.Cont
 	return nil
 }
 
+func (r *openAIWebRefreshPipelineAccountRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(ctx context.Context, id int64, expectedType string, expected map[string]any, proxyID *int64, credentials map[string]any) (bool, error) {
+	if r.account == nil || r.account.ID != id || r.account.Type != expectedType ||
+		!reflect.DeepEqual(r.account.ProxyID, proxyID) || !reflect.DeepEqual(r.account.Credentials, expected) {
+		return false, nil
+	}
+	return true, r.UpdateCredentials(ctx, id, credentials)
+}
+
 type openAIWebRefreshPipelineExecutor struct {
 	called               bool
 	refreshedCredentials map[string]any
@@ -315,6 +324,7 @@ func TestOpenAITokenProviderRefreshesOpenAIWebAccountWithRefreshToken(t *testing
 				credentials["session"] = tt.session
 			}
 			account := openAIWebRefreshPipelineAccount(credentials)
+			staleSnapshot := snapshotOAuthRefreshAccount(account)
 			repo := &openAIWebRefreshPipelineAccountRepo{account: account}
 			executor := &openAIWebRefreshPipelineExecutor{
 				refreshedCredentials: map[string]any{
@@ -333,6 +343,14 @@ func TestOpenAITokenProviderRefreshesOpenAIWebAccountWithRefreshToken(t *testing
 			require.NoError(t, err)
 			require.Equal(t, "new-access", token)
 			require.True(t, executor.called)
+
+			// A concurrent cache writer can still publish the previous access token.
+			require.NoError(t, cache.SetAccessToken(ctx, OpenAITokenCacheKey(staleSnapshot), "old-access", time.Hour))
+			executor.called = false
+			token, err = provider.GetAccessToken(ctx, staleSnapshot)
+			require.NoError(t, err)
+			require.Equal(t, "new-access", token)
+			require.False(t, executor.called)
 		})
 	}
 }

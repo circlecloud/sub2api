@@ -2,7 +2,10 @@ package routes
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -58,6 +61,73 @@ func TestRegisterOpenAILoginOAuthRoutes(t *testing.T) {
 		http.MethodPost + " /api/v1/admin/openai/web/accounts/:id/reauthorize-oauth/stream",
 	} {
 		require.True(t, routes[route], "missing route %s", route)
+	}
+}
+
+type openAIWebReauthorizationExchange struct {
+	service.OpenAIOAuthClient
+	fail bool
+}
+
+func (e openAIWebReauthorizationExchange) ExchangeCode(context.Context, string, string, string, string, string) (*openai.TokenResponse, error) {
+	if e.fail {
+		return nil, errors.New("synthetic exchange failure")
+	}
+	return &openai.TokenResponse{AccessToken: "synthetic-excel-access", RefreshToken: "synthetic-excel-refresh", ExpiresIn: 3600}, nil
+}
+
+type openAIWebReauthorizationGrant struct{}
+
+func (openAIWebReauthorizationGrant) AuthorizeOAuthFromLoginSession(_ context.Context, input service.OpenAILoginToOAuthAuthorizeInput) (*service.OpenAILoginToOAuthAuthorizeResult, error) {
+	return &service.OpenAILoginToOAuthAuthorizeResult{Code: "synthetic-excel-grant", State: input.State}, nil
+}
+
+func TestOpenAILoginWebExcelReauthorizeStreamReturnsPersistedState(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("exchange_failure_%t", fail), func(t *testing.T) {
+			ctx := context.Background()
+			accountRepo := newOpenAIWebRouteAccountRepo()
+			account := &service.Account{
+				Name: "synthetic Web account", Platform: service.PlatformOpenAI, Type: service.AccountTypeWeb,
+				Status: service.StatusError, ErrorMessage: "Token revoked (401): synthetic old credential",
+				Credentials: map[string]any{"email": "synthetic@example.invalid", "client_id": openai.ExcelWebOAuthClientID,
+					"access_token": "synthetic-old-token", "login_method": service.OpenAILoginMethodEmailOTP},
+			}
+			require.NoError(t, accountRepo.Create(ctx, account))
+			oauth := service.NewOpenAIOAuthService(nil, openAIWebReauthorizationExchange{fail: fail})
+			defer oauth.Stop()
+			grant := service.NewOpenAILoginToOAuthService(accountRepo, nil, nil, nil, oauth, openAIWebReauthorizationGrant{}, nil, nil, nil)
+			login := service.ProvideOpenAILoginService(accountRepo, nil, nil, nil, nil, nil, nil, nil, nil, grant)
+			r := gin.New()
+			registerOpenAIOAuthRoutes(r.Group("/api/v1/admin"), &handler.Handlers{Admin: &handler.AdminHandlers{
+				OpenAIOAuth: admin.NewOpenAIOAuthHandler(oauth, nil, nil),
+				OpenAILogin: admin.NewOpenAILoginHandler(login, grant, nil),
+			}})
+			path := fmt.Sprintf("/api/v1/admin/openai/login/accounts/%d/reauthorize/stream", account.ID)
+			req := httptest.NewRequest(http.MethodPost, path, nil)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+
+			require.Equal(t, http.StatusOK, w.Code)
+			require.Equal(t, "text/event-stream", w.Header().Get("Content-Type"))
+			stored, err := accountRepo.GetByID(ctx, account.ID)
+			require.NoError(t, err)
+			if fail {
+				require.Contains(t, w.Body.String(), "event: error")
+				require.NotContains(t, w.Body.String(), "event: result")
+				require.Equal(t, account.Status, stored.Status)
+				require.Equal(t, account.ErrorMessage, stored.ErrorMessage)
+				return
+			}
+			require.Contains(t, w.Body.String(), "event: result")
+			require.Contains(t, w.Body.String(), `"status":"active"`)
+			require.Contains(t, w.Body.String(), `"schedulable":true`)
+			require.NotContains(t, w.Body.String(), "synthetic-excel-access")
+			require.Equal(t, service.StatusActive, stored.Status)
+			require.Empty(t, stored.ErrorMessage)
+			require.Equal(t, "synthetic-excel-access", stored.GetCredential("access_token"))
+		})
 	}
 }
 

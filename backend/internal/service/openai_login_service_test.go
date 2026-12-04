@@ -28,6 +28,7 @@ type openAILoginTokenCacheStub struct {
 	lockCalled   int32
 	deletedKeys  []string
 	deleteErr    error
+	deleteHook   func() error
 }
 
 func (s *openAILoginTokenCacheStub) GetAccessToken(ctx context.Context, cacheKey string) (string, error) {
@@ -41,6 +42,9 @@ func (s *openAILoginTokenCacheStub) SetAccessToken(ctx context.Context, cacheKey
 func (s *openAILoginTokenCacheStub) DeleteAccessToken(ctx context.Context, cacheKey string) error {
 	s.deleteCalled++
 	s.deletedKeys = append(s.deletedKeys, cacheKey)
+	if s.deleteHook != nil {
+		return s.deleteHook()
+	}
 	return s.deleteErr
 }
 func (s *openAILoginTokenCacheStub) AcquireRefreshLock(ctx context.Context, cacheKey string, ttl time.Duration) (bool, error) {
@@ -595,6 +599,24 @@ func (r *fakeOpenAILoginAccountRepo) FinalizeAccountPreservingLogin(ctx context.
 	}
 	return r.UpdateAccountPreservingLogin(ctx, account)
 }
+func (r *fakeOpenAILoginAccountRepo) FinalizeOpenAIOAuthReauthorization(ctx context.Context, previous, authorized *Account, expectedEmail string, extra map[string]any) error {
+	current, err := r.GetByID(ctx, authorized.ID)
+	if err != nil {
+		return err
+	}
+	current.Credentials = authorized.Credentials
+	if !reflect.DeepEqual(previous.ProxyID, authorized.ProxyID) && reflect.DeepEqual(previous.ProxyID, current.ProxyID) {
+		current.ProxyID = authorized.ProxyID
+	}
+	mergeAccountExtra(current, extra)
+	ApplyOpenAIOAuthAuthorizationRecovery(previous, current)
+	if err := r.FinalizeAccountPreservingLogin(ctx, current, expectedEmail); err != nil {
+		return err
+	}
+	*authorized = *current
+	return nil
+}
+
 func (r *fakeOpenAILoginAccountRepo) CompareAndSwapAccountPreservingLogin(ctx context.Context, account *Account, expected map[string]any) error {
 	return r.RestoreAccountPreservingLogin(ctx, account, expected)
 }
@@ -1459,7 +1481,7 @@ func TestOpenAILoginToOAuthService_ReauthorizeOAuthFromEmailOTPUpdatesTokenAndPr
 		Type:         AccountTypeOAuth,
 		Status:       StatusError,
 		Schedulable:  false,
-		ErrorMessage: "old error",
+		ErrorMessage: "Token refresh failed (non-retryable): invalid_grant",
 		Credentials: map[string]any{
 			"access_token":            "old-at",
 			"refresh_token":           "old-rt",
@@ -1488,7 +1510,7 @@ func TestOpenAILoginToOAuthService_ReauthorizeOAuthFromEmailOTPUpdatesTokenAndPr
 		RateLimitResetAt:        &now,
 		OverloadUntil:           &now,
 		TempUnschedulableUntil:  &now,
-		TempUnschedulableReason: "temp",
+		TempUnschedulableReason: "OAuth 401: old synthetic credential",
 	}
 
 	updated, err := svc.ReauthorizeOAuthFromEmailOTP(context.Background(), OpenAILoginReauthorizeOAuthInput{
@@ -1521,9 +1543,9 @@ func TestOpenAILoginToOAuthService_ReauthorizeOAuthFromEmailOTPUpdatesTokenAndPr
 	require.Equal(t, StatusActive, updated.Status)
 	require.True(t, updated.Schedulable)
 	require.Empty(t, updated.ErrorMessage)
-	require.Nil(t, updated.RateLimitedAt)
-	require.Nil(t, updated.RateLimitResetAt)
-	require.Nil(t, updated.OverloadUntil)
+	require.Equal(t, &now, updated.RateLimitedAt)
+	require.Equal(t, &now, updated.RateLimitResetAt)
+	require.Equal(t, &now, updated.OverloadUntil)
 	require.Nil(t, updated.TempUnschedulableUntil)
 	require.Empty(t, updated.TempUnschedulableReason)
 	require.Equal(t, 0, loginClient.startCalls)
@@ -1612,35 +1634,94 @@ func TestOpenAILoginToOAuthService_ReauthorizeOAuthFromEmailOTPProxyIDStillUpdat
 	require.Equal(t, "http://127.0.0.2:8081", authClient.last.ProxyURL)
 }
 
-func TestOpenAILoginToOAuthService_ReauthorizeOAuthFromEmailOTPRollsBackWhenTokenCacheDeleteFails(t *testing.T) {
-	svc, _, _, _, accountRepo, _ := newOpenAILoginToOAuthEmailOTPServiceForTest()
-	defer svc.oauthService.Stop()
-	cacheErr := errors.New("cache delete failed")
-	svc.tokenCache = &openAILoginTokenCacheStub{deleteErr: cacheErr}
-	accountRepo.store.accounts[42] = &Account{
-		ID:           42,
-		Name:         "existing oauth",
-		Platform:     PlatformOpenAI,
-		Type:         AccountTypeOAuth,
-		Status:       StatusActive,
-		Schedulable:  true,
-		Credentials:  map[string]any{"access_token": "old-at", "refresh_token": "old-rt", "email": "user@example.com"},
-		ErrorMessage: "old error",
+func TestOpenAILoginToOAuthService_ReauthorizeOAuthFromEmailOTPTokenCacheFailures(t *testing.T) {
+	for _, failure := range []string{"before_commit", "after_commit", "authorization_failed"} {
+		t.Run(failure, func(t *testing.T) {
+			svc, _, _, authorizer, repo, _ := newOpenAILoginToOAuthEmailOTPServiceForTest()
+			defer svc.oauthService.Stop()
+			ctx := context.Background()
+			cacheErr := errors.New("cache delete failed")
+			cache := &openAILoginTokenCacheStub{}
+			svc.tokenCache = cache
+			until := time.Now().Add(time.Hour)
+			const oldError = "Token revoked (401): old synthetic credential"
+			const oldCooldown = "OAuth 401: old synthetic credential"
+			repo.store.accounts[42] = &Account{
+				ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+				Status: StatusError, ErrorMessage: oldError,
+				TempUnschedulableUntil: &until, TempUnschedulableReason: oldCooldown,
+				Credentials: map[string]any{"access_token": "old-at", "refresh_token": "old-rt", "email": "user@example.com"},
+			}
+			if failure == "authorization_failed" {
+				authorizer.err = errors.New("synthetic authorization failed")
+			}
+			cache.deleteHook = func() error {
+				if failure == "before_commit" {
+					return cacheErr
+				}
+				if cache.deleteCalled == 2 {
+					latest, err := repo.GetByID(ctx, 42)
+					require.NoError(t, err)
+					require.Equal(t, "at", latest.GetCredential("access_token"))
+					latest.Status = StatusDisabled
+					latest.Schedulable = false
+					latest.TempUnschedulableUntil = &until
+					latest.TempUnschedulableReason = "independent pause added after commit"
+					require.NoError(t, repo.Update(ctx, latest))
+					return cacheErr
+				}
+				return nil
+			}
+			account, err := svc.ReauthorizeOAuthFromEmailOTP(ctx, OpenAILoginReauthorizeOAuthInput{AccountID: 42})
+			stored := repo.store.accounts[42]
+			if failure == "after_commit" {
+				require.NoError(t, err)
+				require.Equal(t, StatusActive, account.Status)
+				require.True(t, account.Schedulable)
+				require.Equal(t, int32(2), cache.deleteCalled)
+				require.Equal(t, "at", stored.GetCredential("access_token"))
+				require.Equal(t, StatusDisabled, stored.Status)
+				require.False(t, stored.Schedulable)
+				require.Equal(t, "independent pause added after commit", stored.TempUnschedulableReason)
+				return
+			}
+			require.Error(t, err)
+			require.Nil(t, account)
+			if failure == "before_commit" {
+				require.ErrorIs(t, err, cacheErr)
+				require.Equal(t, OpenAILoginToOAuthUpdateFailedReason, infraerrors.Reason(err))
+				require.Equal(t, int32(1), cache.deleteCalled)
+			} else {
+				require.Zero(t, cache.deleteCalled)
+			}
+			require.Equal(t, "old-at", stored.GetCredential("access_token"))
+			require.Equal(t, StatusError, stored.Status)
+			require.False(t, stored.Schedulable)
+			require.Equal(t, oldError, stored.ErrorMessage)
+			require.Equal(t, oldCooldown, stored.TempUnschedulableReason)
+		})
 	}
+}
 
-	account, err := svc.ReauthorizeOAuthFromEmailOTP(context.Background(), OpenAILoginReauthorizeOAuthInput{
-		AccountID:      42,
-		MailProviderID: 1,
-		MailboxID:      10,
-	})
-
+func TestOpenAILoginToOAuthService_ReauthorizeOAuthFromEmailOTPRequiresAnAccessTokenToRecover(t *testing.T) {
+	svc, exchange, repo := identityOAuthService(t)
+	exchange.token.AccessToken = " "
+	cache := &openAILoginTokenCacheStub{}
+	svc.tokenCache = cache
+	before := &Account{
+		ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Status: StatusError, ErrorMessage: "OAuth 401: synthetic credential",
+		Credentials: map[string]any{"access_token": "old-at", "email": "user@example.com"},
+	}
+	repo.store.accounts[before.ID] = before
+	ctx := context.Background()
+	account, err := svc.ReauthorizeOAuthFromEmailOTP(ctx, OpenAILoginReauthorizeOAuthInput{AccountID: before.ID})
+	require.Equal(t, OpenAILoginToOAuthTokenExchangeFailedReason, infraerrors.Reason(err))
 	require.Nil(t, account)
-	require.ErrorIs(t, err, cacheErr)
-	require.Equal(t, OpenAILoginToOAuthUpdateFailedReason, infraerrors.Reason(err))
-	require.Equal(t, 2, accountRepo.store.updateCalls)
-	stored := accountRepo.store.accounts[42]
-	require.Equal(t, "old-at", stored.GetCredential("access_token"))
-	require.Equal(t, "old error", stored.ErrorMessage)
+	require.Zero(t, cache.deleteCalled)
+	stored, err := repo.GetByID(ctx, before.ID)
+	require.NoError(t, err)
+	require.Equal(t, before, stored)
 }
 
 func TestOpenAILoginToOAuthService_ReauthorizeOAuthFromEmailOTPGetByIDErrorIsObservableServerError(t *testing.T) {
@@ -1855,11 +1936,15 @@ func TestOpenAILoginService_ReauthorizeWebOAuthClientRotation(t *testing.T) {
 					svc, client, fetcher, repo, _ := newOpenAILoginServiceForTest()
 					client.submitCredential = &OpenAILoginSessionCredential{AccessToken: "session-new", CookieHeader: "cookie=new"}
 					fetcher.otp = &MailCodeOTPResult{Code: "123456"}
-					previous := &Account{ID: 200, Platform: PlatformOpenAI, Type: AccountTypeWeb, Credentials: map[string]any{
-						"email": "user@example.com", "mail_provider_id": int64(1), "mailbox_id": int64(10),
-						"client_id": oldClient, "access_token": "old-access", "refresh_token": "old-refresh", "authorized_email": "user@example.com",
-						"session": map[string]any{"client_id": oldClient, "refresh_token": "old-refresh", "access_token": "old-access"},
-					}}
+					previous := &Account{
+						ID: 200, Platform: PlatformOpenAI, Type: AccountTypeWeb,
+						Status: StatusError, Schedulable: false, ErrorMessage: "Token revoked (401): old synthetic credential",
+						Credentials: map[string]any{
+							"email": "user@example.com", "mail_provider_id": int64(1), "mailbox_id": int64(10),
+							"client_id": oldClient, "access_token": "old-access", "refresh_token": "old-refresh", "authorized_email": "user@example.com",
+							"session": map[string]any{"client_id": oldClient, "refresh_token": "old-refresh", "access_token": "old-access"},
+						},
+					}
 					repo.store.accounts[200] = cloneAccountForOpenAILoginTest(previous)
 					exchange := &excelEmailOTPOAuthClient{accessToken: "oauth-new", omitRefresh: true}
 					oauth := NewOpenAIOAuthService(nil, exchange)
@@ -1880,6 +1965,13 @@ func TestOpenAILoginService_ReauthorizeWebOAuthClientRotation(t *testing.T) {
 						return
 					}
 					require.NoError(t, err)
+					require.Equal(t, StatusActive, updated.Status)
+					require.True(t, updated.Schedulable)
+					require.Empty(t, updated.ErrorMessage)
+					stored := repo.store.accounts[previous.ID]
+					require.Equal(t, StatusActive, stored.Status)
+					require.True(t, stored.Schedulable)
+					require.Empty(t, stored.ErrorMessage)
 					require.Equal(t, newClient, OpenAIWebClientIDFromAccount(updated))
 					if newClient == openai.ChatGPTWebOAuthClientID {
 						require.Equal(t, "session-new", updated.GetCredential("access_token"))
@@ -1889,12 +1981,8 @@ func TestOpenAILoginService_ReauthorizeWebOAuthClientRotation(t *testing.T) {
 						require.Equal(t, newClient, exchange.lastClientID)
 						require.Equal(t, int32(1), exchange.exchangeCalled)
 					}
-					if oldClient == newClient {
-						require.Equal(t, "old-refresh", OpenAIWebRefreshTokenFromAccount(updated))
-					} else {
-						require.Empty(t, OpenAIWebRefreshTokenFromAccount(updated))
-						require.Empty(t, openAILoginSessionCredentialFromCredentials(updated.Credentials).RefreshToken)
-					}
+					require.Empty(t, OpenAIWebRefreshTokenFromAccount(stored))
+					require.Empty(t, openAILoginSessionCredentialFromCredentials(stored.Credentials).RefreshToken)
 					require.Equal(t, []string{OpenAITokenCacheKey(previous), OpenAITokenCacheKey(updated)}, cache.deletedKeys)
 					shadow := &Account{ID: 201, ParentAccountID: &previous.ID, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
 						UpstreamProtocol: UpstreamProtocolExcel, QuotaDimension: QuotaDimensionGlobal, Credentials: map[string]any{}}
@@ -2367,7 +2455,7 @@ func TestOpenAILoginService_ReauthorizeWithEmailOTPUsesEmailOTPFlow(t *testing.T
 	require.Equal(t, "new-access", updated.GetCredential("access_token"))
 	require.Equal(t, openai.ChatGPTWebOAuthClientID, updated.GetCredential("client_id"))
 	require.Equal(t, "keep-me", updated.GetCredential("custom_model_field"))
-	require.Empty(t, updated.ErrorMessage)
+	require.Equal(t, "old error", updated.ErrorMessage)
 	require.Equal(t, 1, client.startCalls)
 	require.Equal(t, "user@example.com", client.lastEmail)
 	require.Equal(t, 1, fetcher.calls)
@@ -2759,6 +2847,30 @@ func TestOpenAIWebRefreshTokenFromAccountReadsTopLevelAndSession(t *testing.T) {
 	account.Credentials["client_id"] = "client-top"
 	require.Equal(t, "refresh-top", OpenAIWebRefreshTokenFromAccount(account))
 	require.Equal(t, "client-top", OpenAIWebClientIDFromAccount(account))
+}
+
+func TestOpenAIWebRefreshTokenDoesNotMixClientAndSession(t *testing.T) {
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeWeb, Credentials: map[string]any{
+		"client_id": openai.WebOAuthClientID,
+		"session":   map[string]any{"refresh_token": "synthetic-excel-rt", "client_id": openai.ExcelWebOAuthClientID},
+	}}
+	credential, err := OpenAIWebSessionCredentialFromAccount(account)
+	require.NoError(t, err)
+	require.Equal(t, openai.WebOAuthClientID, credential.ClientID)
+	require.Empty(t, credential.RefreshToken)
+	require.Empty(t, OpenAIWebRefreshTokenFromAccount(account))
+
+	delete(account.Credentials, "client_id")
+	account.Credentials["refresh_token"] = "synthetic-root-rt"
+	require.Equal(t, "synthetic-root-rt", OpenAIWebRefreshTokenFromAccount(account))
+	require.Equal(t, openai.WebOAuthClientID, OpenAIWebClientIDFromAccount(account))
+
+	delete(account.Credentials["session"].(map[string]any), "refresh_token")
+	require.Equal(t, openai.ExcelWebOAuthClientID, OpenAIWebClientIDFromAccount(account))
+
+	account.Credentials["session"] = map[string]any{"expires_at": []string{"legacy-invalid"}}
+	require.Equal(t, "synthetic-root-rt", OpenAIWebRefreshTokenFromAccount(account))
+	require.Equal(t, openai.WebOAuthClientID, OpenAIWebClientIDFromAccount(account))
 }
 
 func TestOpenAIWebClientIDFromAccountDefaultsToPlatformOAuthClient(t *testing.T) {
@@ -3171,7 +3283,7 @@ func TestOpenAIWebMergeOAuthTokenCredentialsPreservesRefreshOnlyForSameClient(t 
 
 	merged = MergeOpenAIWebOAuthTokenCredentials(account, &OpenAITokenInfo{AccessToken: "new-access", ClientID: "old-client"})
 	require.Equal(t, "old-refresh", merged["refresh_token"])
-	require.Equal(t, map[string]any{"cookie_header": "session=secret", "refresh_token": "session-refresh"}, merged["session"])
+	require.Equal(t, map[string]any{"cookie_header": "session=secret", "refresh_token": "old-refresh", "client_id": "old-client"}, merged["session"])
 
 	for _, clientID := range []string{"", "old-client"} {
 		merged = MergeOpenAIWebOAuthTokenCredentials(account, &OpenAITokenInfo{RefreshToken: "new-refresh", ClientID: clientID})

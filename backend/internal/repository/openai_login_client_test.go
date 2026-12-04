@@ -521,7 +521,9 @@ func TestOpenAILoginClientSubmitEmailCodeReturnsAccessSession(t *testing.T) {
 		case "https://chatgpt.com/?state=done":
 			return &openAILoginHTTPResponse{StatusCode: http.StatusOK, URL: "https://chatgpt.com/?state=done"}, nil
 		case "https://chatgpt.com/api/auth/session":
-			return fakeOpenAILoginJSONResponse(req.URL, http.StatusOK, map[string]any{"accessToken": "access-token"}), nil
+			return fakeOpenAILoginJSONResponse(req.URL, http.StatusOK, map[string]any{
+				"accessToken": "access-token", "user": map[string]any{"email": "synthetic-session@example.invalid"},
+			}), nil
 		default:
 			t.Fatalf("unexpected GET %s", req.URL)
 			return nil, nil
@@ -531,6 +533,7 @@ func TestOpenAILoginClientSubmitEmailCodeReturnsAccessSession(t *testing.T) {
 	credential, err := client.SubmitEmailCode(context.Background(), challenge, " 123456 ", "")
 	require.NoError(t, err)
 	require.Equal(t, "access-token", credential.AccessToken)
+	require.Equal(t, "synthetic-session@example.invalid", credential.AuthorizedEmail)
 	require.Equal(t, "__Secure-next-auth.session-token=cookie-value", credential.CookieHeader)
 	require.Equal(t, "2026-05-02T12:00:00Z", credential.SavedAt)
 	require.Equal(t, "StoredPassw0rd!", credential.Password)

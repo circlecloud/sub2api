@@ -216,8 +216,20 @@ func (c *SIWCClient) signingKey(ctx context.Context, kid, proxyURL string) (*rsa
 }
 
 func (c *SIWCClient) VerifyIDToken(ctx context.Context, raw, clientID, nonce, proxyURL string) (*SIWCIdentity, error) {
-	if raw == "" || len(raw) > 32768 || !ValidSIWCIssuedClientID(clientID) {
+	if !ValidSIWCIssuedClientID(clientID) {
 		return nil, errors.New("SIWC ID token is required")
+	}
+	return c.verifyOpenAIIDToken(ctx, raw, clientID, nonce, proxyURL)
+}
+
+// VerifyOAuthIDToken verifies an ID token from a standard OpenAI OAuth grant.
+func (c *SIWCClient) VerifyOAuthIDToken(ctx context.Context, raw, clientID, proxyURL string) (*SIWCIdentity, error) {
+	return c.verifyOpenAIIDToken(ctx, raw, clientID, "", proxyURL)
+}
+
+func (c *SIWCClient) verifyOpenAIIDToken(ctx context.Context, raw, clientID, nonce, proxyURL string) (*SIWCIdentity, error) {
+	if raw == "" || len(raw) > 32768 || clientID == "" {
+		return nil, errors.New("OpenAI ID token is required")
 	}
 	claims := &SIWCIdentity{}
 	token, err := jwt.ParseWithClaims(raw, claims, func(t *jwt.Token) (any, error) {

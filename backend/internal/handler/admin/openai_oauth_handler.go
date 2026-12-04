@@ -251,6 +251,7 @@ func (h *OpenAIOAuthHandler) ExchangeCode(c *gin.Context) {
 		return
 	}
 
+	h.openaiOAuthService.RememberAuthorizedIdentity(c.Request.Context(), tokenInfo)
 	response.Success(c, tokenInfo)
 }
 
@@ -370,6 +371,7 @@ func (h *OpenAIOAuthHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 
+	h.openaiOAuthService.RememberAuthorizedIdentity(c.Request.Context(), tokenInfo)
 	response.Success(c, tokenInfo)
 }
 
@@ -417,15 +419,19 @@ func (h *OpenAIOAuthHandler) RefreshAccountToken(c *gin.Context) {
 		return
 	}
 
-	if account.IsOpenAISiwc() {
-		updatedAccount, err := h.openaiOAuthService.RefreshSIWCAccount(c.Request.Context(), account.ID)
+	if service.IsOpenAIWebAccount(account) {
+		updated, err := h.openaiOAuthService.RefreshWebAccountToken(c.Request.Context(), account)
 		if err != nil {
 			response.ErrorFrom(c, err)
 			return
 		}
-		response.Success(c, dto.AccountFromService(updatedAccount))
+		if responseAccount.IsBasispointsExcelShadow() {
+			updated = responseAccount
+		}
+		response.Success(c, dto.AccountFromService(updated))
 		return
 	}
+
 	// Use OpenAI OAuth service to refresh token
 	tokenInfo, err := h.openaiOAuthService.RefreshAccountToken(c.Request.Context(), account)
 	if err != nil {
@@ -444,7 +450,8 @@ func (h *OpenAIOAuthHandler) RefreshAccountToken(c *gin.Context) {
 	}
 	newCredentials = service.NormalizeOpenAIPersonalAccessTokenCredentials(account, tokenInfo, newCredentials)
 
-	updatedAccount, err := h.adminService.UpdateAccount(c.Request.Context(), accountID, &service.UpdateAccountInput{
+	ctx := service.WithOpenAIOAuthAuthorizedIdentity(c.Request.Context(), tokenInfo, newCredentials)
+	updatedAccount, err := h.adminService.UpdateAccount(ctx, accountID, &service.UpdateAccountInput{
 		Credentials: newCredentials,
 	})
 	if err != nil {
@@ -542,7 +549,8 @@ func (h *OpenAIOAuthHandler) CreateAccountFromOAuth(c *gin.Context) {
 	}
 
 	// Create account
-	account, err := h.adminService.CreateAccount(c.Request.Context(), &service.CreateAccountInput{
+	ctx := service.WithOpenAIOAuthAuthorizedIdentity(c.Request.Context(), tokenInfo, credentials)
+	account, err := h.adminService.CreateAccount(ctx, &service.CreateAccountInput{
 		Name:            name,
 		Platform:        platform,
 		Type:            "oauth",

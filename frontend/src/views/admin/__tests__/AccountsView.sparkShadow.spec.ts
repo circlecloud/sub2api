@@ -235,10 +235,15 @@ describe('admin AccountsView — 外审 F2:spark 影子创建接线', () => {
     const refreshed = [{ ...parent, status: 'active', error_message: '' }, { ...shadow, status: 'disabled', error_message: '' }]
     listAccounts.mockResolvedValue(result(refreshed))
     const callsBefore = listAccounts.mock.calls.length
-    wrapper.getComponent(ReAuthAccountModal).vm.$emit('reauthorized', { ...parent, id, status: 'active' })
+    const updated = id === parent.id ? refreshed[0] : refreshed[1]
+    wrapper.getComponent(ReAuthAccountModal).vm.$emit('reauthorized', { ...updated, status: 'active' })
     await flushPromises()
-    expect(recoverState).toHaveBeenCalledWith(id)
-    expect(recoverState.mock.invocationCallOrder[0]).toBeLessThan(listAccounts.mock.invocationCallOrder.at(-1)!)
+    if (id === parent.id) {
+      expect(recoverState).not.toHaveBeenCalled()
+    } else {
+      expect(recoverState).toHaveBeenCalledWith(id)
+      expect(recoverState.mock.invocationCallOrder[0]).toBeLessThan(listAccounts.mock.invocationCallOrder.at(-1)!)
+    }
     expect(listAccounts).toHaveBeenCalledTimes(callsBefore + 1)
     expect(wrapper.getComponent({ name: 'DataTable' }).props('data')).toEqual(refreshed)
   })
@@ -251,13 +256,14 @@ describe('admin AccountsView — 外审 F2:spark 影子创建接线', () => {
     await flushPromises()
     wrapper.getComponent(AccountActionMenu).vm.$emit('reauth', account)
     await flushPromises()
-    wrapper.getComponent(ReAuthAccountModal).vm.$emit('reauthorized', { ...account, status: 'active' })
+    wrapper.getComponent(ReAuthAccountModal).vm.$emit('reauthorized', account)
     await flushPromises()
     expect(recoverState).not.toHaveBeenCalled()
+    expect(wrapper.getComponent({ name: 'DataTable' }).props('data')).toEqual([account])
   })
 
-  it('reports recovery failure and refreshes authoritative error state', async () => {
-    const account = { id: 42, platform: 'openai', type: 'web', status: 'error' }
+  it('reports recovery failure and refreshes the Excel shadow error state', async () => {
+    const account = { id: 42, platform: 'openai', type: 'web', status: 'error', parent_account_id: 9, upstream_protocol: 'excel' }
     listAccounts.mockResolvedValue({ items: [account], total: 1, page: 1, page_size: 20, pages: 1 })
     const wrapper = mountView()
     excelWrappers.push(wrapper)
@@ -308,7 +314,7 @@ describe('admin AccountsView — 外审 F2:spark 影子创建接线', () => {
     expect(wrapper.getComponent({ name: 'DataTable' }).props('data')).toEqual([])
   })
 
-  it('keeps existing error rows when the post-authorization list request fails', async () => {
+  it('uses the confirmed Web account snapshot when the post-authorization list request fails', async () => {
     const parent = { id: 42, platform: 'openai', type: 'web', status: 'error', error_message: 'expired' }
     const shadow = { ...parent, id: 99, parent_account_id: 42, upstream_protocol: 'excel' }
     listAccounts.mockResolvedValue({ items: [parent, shadow], total: 2, page: 1, page_size: 20, pages: 1 })
@@ -316,9 +322,11 @@ describe('admin AccountsView — 外审 F2:spark 影子创建接线', () => {
     excelWrappers.push(wrapper)
     await flushPromises()
     listAccounts.mockRejectedValueOnce(new Error('list unavailable'))
-    wrapper.getComponent(ReAuthAccountModal).vm.$emit('reauthorized', { ...parent, status: 'active' })
+    const recovered = { ...parent, status: 'active', error_message: '' }
+    wrapper.getComponent(ReAuthAccountModal).vm.$emit('reauthorized', recovered)
     await flushPromises()
-    expect(wrapper.getComponent({ name: 'DataTable' }).props('data')).toEqual([parent, shadow])
+    expect(recoverState).not.toHaveBeenCalled()
+    expect(wrapper.getComponent({ name: 'DataTable' }).props('data')).toEqual([expect.objectContaining(recovered), shadow])
     expect(showError).toHaveBeenCalledWith('admin.accounts.bulkActions.reloadFailed')
   })
 

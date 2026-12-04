@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"testing"
 	"time"
 
@@ -151,7 +152,7 @@ func TestOpenAIWebOAuthExchangeCodeHandler_AppliesTokenAndDoesNotReturnRefreshTo
 	stored := repo.account
 	require.Equal(t, service.AccountTypeWeb, stored.Type)
 	require.Equal(t, "password-handler-secret", stored.GetCredential("password"))
-	require.Equal(t, map[string]any{"cookie_header": "session-handler-secret"}, stored.Credentials["session"])
+	require.Equal(t, map[string]any{"cookie_header": "session-handler-secret", "refresh_token": "refresh-handler", "client_id": openai.ChatGPTWebOAuthClientID}, stored.Credentials["session"])
 	require.Equal(t, "refresh-handler", service.OpenAIWebRefreshTokenFromAccount(stored))
 	require.Equal(t, openai.ChatGPTWebOAuthClientID, client.lastClientID)
 	require.Equal(t, openai.ChatGPTWebOAuthClientID, service.OpenAIWebClientIDFromAccount(stored))
@@ -217,9 +218,22 @@ func (r *openAIWebOAuthHandlerAccountRepo) GetByID(ctx context.Context, id int64
 	return cloneOpenAIWebOAuthHandlerAccount(r.account), nil
 }
 
+func (r *openAIWebOAuthHandlerAccountRepo) ListAllWithFilters(context.Context, service.AccountListFilters) ([]service.Account, error) {
+	return nil, nil
+}
+
 func (r *openAIWebOAuthHandlerAccountRepo) Update(ctx context.Context, account *service.Account) error {
 	r.account = cloneOpenAIWebOAuthHandlerAccount(account)
 	return nil
+}
+
+func (r *openAIWebOAuthHandlerAccountRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(_ context.Context, id int64, expectedType string, expected map[string]any, proxyID *int64, credentials map[string]any) (bool, error) {
+	if r.account == nil || r.account.ID != id || r.account.Type != expectedType ||
+		!reflect.DeepEqual(r.account.ProxyID, proxyID) || !reflect.DeepEqual(r.account.Credentials, expected) {
+		return false, nil
+	}
+	r.account.Credentials = credentials
+	return true, nil
 }
 
 type openAIWebOAuthHandlerClientStub struct {

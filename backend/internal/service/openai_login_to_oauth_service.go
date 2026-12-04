@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -199,6 +200,7 @@ func (s *OpenAILoginToOAuthService) Convert(ctx context.Context, input OpenAILog
 	}
 	newCredentials := s.buildOpenAIOAuthAccountCredentials(tokenInfo, fallbackEmail)
 	newCredentials["authorized_email"] = normalizeOpenAILoginEmail(email)
+	recordOpenAIAuthorizedIdentity(newCredentials, tokenInfo.verifiedEmail, tokenInfo.RefreshToken)
 	newExtra := migrateOpenAILoginToOAuthExtra(account.Extra, providerID, mailboxID, s.currentTime())
 
 	original := cloneOpenAILoginToOAuthAccount(account)
@@ -300,6 +302,7 @@ func (s *OpenAILoginToOAuthService) CreateOAuthFromEmailOTP(ctx context.Context,
 		account.Credentials["password"] = result.createdPassword
 	}
 	account.Credentials["authorized_email"] = normalizeOpenAILoginEmail(result.email)
+	recordOpenAIAuthorizedIdentity(account.Credentials, result.tokenInfo.verifiedEmail, result.tokenInfo.RefreshToken)
 	if result.provider != nil && MailCodeProviderRequiresCredentials(result.provider.Type) {
 		account.Extra["openai_oauth_mail_provider_id"] = result.providerID
 		account.Extra["openai_oauth_mailbox_id"] = result.mailboxID
@@ -405,6 +408,7 @@ func (s *OpenAILoginToOAuthService) ReauthorizeOAuthFromEmailOTP(ctx context.Con
 	if loginCredentials.LoginMethod == OpenAILoginMethodPasswordTOTP {
 		providerID, mailboxID = 0, 0
 	}
+	original := cloneOpenAILoginToOAuthAccount(account)
 	result, err := s.loginAndExchangeOAuthFromEmailOTP(ctx, "oauth_reauthorize", email, providerID, mailboxID, flowProxyID, account.ID, input.Profile, password, loginCredentials)
 	if err != nil {
 		return nil, err
@@ -412,42 +416,50 @@ func (s *OpenAILoginToOAuthService) ReauthorizeOAuthFromEmailOTP(ctx context.Con
 	if workspaceID, unattended := openAILoginUnattendedWorkspace(ctx); unattended && (result.tokenInfo == nil || result.tokenInfo.ChatGPTAccountID != workspaceID) {
 		return nil, openAILoginManualRequired()
 	}
-	original := cloneOpenAILoginToOAuthAccount(account)
+	if result.tokenInfo == nil || strings.TrimSpace(result.tokenInfo.AccessToken) == "" {
+		return nil, infraerrors.New(http.StatusBadGateway, OpenAILoginToOAuthTokenExchangeFailedReason, "openai oauth exchange returned no access token")
+	}
 	newCredentials := s.buildOpenAIOAuthAccountCredentials(result.tokenInfo, result.email)
 	newCredentials["login_method"] = loginCredentials.LoginMethod
 	newCredentials["authorized_email"] = normalizeOpenAILoginEmail(result.email)
 	account.Credentials = mergeOpenAIOAuthReauthorizationCredentials(account.Credentials, newCredentials)
+	recordOpenAIAuthorizedIdentity(account.Credentials, result.tokenInfo.verifiedEmail, result.tokenInfo.RefreshToken)
+	var extra map[string]any
 	if result.provider != nil && MailCodeProviderRequiresCredentials(result.provider.Type) {
-		if account.Extra == nil {
-			account.Extra = map[string]any{}
+		extra = map[string]any{
+			"openai_oauth_mail_provider_id": result.providerID,
+			"openai_oauth_mailbox_id":       result.mailboxID,
 		}
-		account.Extra["openai_oauth_mail_provider_id"] = result.providerID
-		account.Extra["openai_oauth_mailbox_id"] = result.mailboxID
 	}
 	account.ProxyID = cloneInt64Ptr(accountProxyID)
-	account.Status = StatusActive
-	account.Schedulable = true
-	account.ErrorMessage = ""
-	account.RateLimitedAt = nil
-	account.RateLimitResetAt = nil
-	account.OverloadUntil = nil
-	account.TempUnschedulableUntil = nil
-	account.TempUnschedulableReason = ""
-	if err := finalizeOpenAILoginAccount(ctx, s.accountRepo, account, result.email); err != nil {
+	writer, ok := s.accountRepo.(openAIOAuthReauthorizationRepository)
+	if !ok {
+		return nil, infraerrors.New(http.StatusInternalServerError, OpenAILoginToOAuthUpdateFailedReason, "atomic OAuth authorization storage is unavailable")
+	}
+	if s.tokenCache != nil {
+		if err := s.tokenCache.DeleteAccessToken(ctx, OpenAITokenCacheKey(original)); err != nil {
+			return nil, infraerrors.New(http.StatusBadGateway, OpenAILoginToOAuthUpdateFailedReason, "failed to delete stale openai token cache before oauth reauthorization").WithCause(err)
+		}
+	}
+	if err := writer.FinalizeOpenAIOAuthReauthorization(ctx, original, account, result.email, extra); err != nil {
 		if infraerrors.IsConflict(err) {
 			return nil, err
 		}
 		return nil, infraerrors.New(http.StatusBadGateway, OpenAILoginToOAuthUpdateFailedReason, "failed to update openai oauth account credentials").WithCause(err)
 	}
-	writtenCredentials := cloneOpenAIWebCredentials(account.Credentials)
 	if s.tokenCache != nil {
 		emitOpenAILoginServiceFlowPhase(ctx, "oauth_reauthorize", "delete_cache", "delete stale openai token cache", nil)
 		if err := s.tokenCache.DeleteAccessToken(ctx, OpenAITokenCacheKey(account)); err != nil {
-			return nil, s.rollbackConvertedAccount(ctx, original, err, "failed to delete stale openai token cache after oauth reauthorization", false, writtenCredentials)
+			slog.Warn("openai_oauth_reauthorization_token_cache_delete_after_update_failed", "account_id", account.ID, "error", err)
 		}
 	}
 	emitOpenAILoginServiceFlowPhase(ctx, "oauth_reauthorize", "success", "reauthorized openai oauth account from email otp", map[string]string{"account_id": strconv.FormatInt(account.ID, 10)})
 	return account, nil
+}
+
+// The finalization writer returns the saved account through authorized.
+type openAIOAuthReauthorizationRepository interface {
+	FinalizeOpenAIOAuthReauthorization(ctx context.Context, previous, authorized *Account, expectedEmail string, extra map[string]any) error
 }
 
 type openAILoginToOAuthEmailOTPResult struct {

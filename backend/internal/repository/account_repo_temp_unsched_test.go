@@ -272,6 +272,7 @@ func TestAccountRepository_UpdateOpenAIOAuthCredentialsIfUnchanged_UsesExactAtte
 	applied, err := repo.UpdateOpenAIOAuthCredentialsIfUnchanged(
 		context.Background(),
 		42,
+		service.AccountTypeWeb,
 		map[string]any{"refresh_token": "attempted", "_token_version": int64(9)},
 		&proxyID,
 		map[string]any{"refresh_token": "rotated", "_token_version": int64(10)},
@@ -296,7 +297,7 @@ func TestAccountRepository_UpdateOpenAIOAuthCredentialsIfUnchanged_UsesExactAtte
 	require.JSONEq(t, `{"refresh_token":"rotated","_token_version":10}`, arg0)
 	require.Equal(t, int64(42), exec.execArgs[0][1])
 	require.Equal(t, service.PlatformOpenAI, exec.execArgs[0][2])
-	require.Equal(t, service.AccountTypeOAuth, exec.execArgs[0][3])
+	require.Equal(t, service.AccountTypeWeb, exec.execArgs[0][3])
 	arg4, ok := exec.execArgs[0][4].(string)
 	require.True(t, ok)
 	require.JSONEq(t, `{"refresh_token":"attempted","_token_version":9}`, arg4)
@@ -309,7 +310,7 @@ func TestAccountRepository_UpdateOpenAIOAuthCredentialsIfUnchanged_NoMatchDoesNo
 	repo := newAccountRepositoryWithSQL(nil, exec, nil)
 
 	applied, err := repo.UpdateOpenAIOAuthCredentialsIfUnchanged(
-		context.Background(), 42, map[string]any{"refresh_token": "attempted"}, nil,
+		context.Background(), 42, service.AccountTypeOAuth, map[string]any{"refresh_token": "attempted"}, nil,
 		map[string]any{"refresh_token": "rotated"},
 	)
 
@@ -327,7 +328,7 @@ func TestAccountRepository_UpdateOpenAIOAuthCredentialsIfUnchanged_OutboxFailure
 	repo := newAccountRepositoryWithSQL(nil, exec, nil)
 
 	applied, err := repo.UpdateOpenAIOAuthCredentialsIfUnchanged(
-		context.Background(), 42, map[string]any{"refresh_token": "attempted"}, nil,
+		context.Background(), 42, service.AccountTypeOAuth, map[string]any{"refresh_token": "attempted"}, nil,
 		map[string]any{"refresh_token": "rotated"},
 	)
 

@@ -1110,13 +1110,14 @@ func sanitizeCodexImportCredentialExtras(input map[string]any) map[string]any {
 		return nil
 	}
 	protected := map[string]struct{}{
-		"access_token":               {},
-		"refresh_token":              {},
-		"id_token":                   {},
-		"expires_at":                 {},
-		"expires_in":                 {},
-		"_token_version":             {},
-		"authorized_email":           {},
+		"access_token":     {},
+		"refresh_token":    {},
+		"id_token":         {},
+		"expires_at":       {},
+		"expires_in":       {},
+		"_token_version":   {},
+		"authorized_email": {},
+		service.OpenAIAuthorizedIdentityCredentialKey: {},
 		"email":                      {},
 		"chatgpt_account_id":         {},
 		"chatgpt_user_id":            {},

@@ -106,6 +106,10 @@ func mergeOpenAILoginRetryAccount(existing, fresh *Account) *Account {
 		freshCredentials["subscription_expires_at"] = credential.SubscriptionExpiresAt
 	}
 	updated.Credentials = MergeCredentials(updated.Credentials, freshCredentials)
+	DiscardInvalidOpenAIWebRefreshToken(existing, updated)
+	updated.Credentials["_token_version"] = nextManualTokenVersion(existing.Credentials)
+	trustedEmail := openAITrustedAuthorizedEmail(fresh)
+	recordOpenAIAuthorizedIdentity(updated.Credentials, trustedEmail, recordedOpenAIRefreshToken(fresh, OpenAIWebRefreshTokenFromAccount(updated)))
 	if planType, ok := existing.Credentials["plan_type"]; ok {
 		updated.Credentials["plan_type"] = planType
 	}
@@ -123,6 +127,8 @@ func mergeOpenAIOAuthLoginRetryAccount(existing, fresh *Account) *Account {
 		delete(updated.Credentials, "totp_secret")
 	}
 	updated.Credentials = mergeOpenAIOAuthReauthorizationCredentials(updated.Credentials, fresh.Credentials)
+	trustedEmail := openAITrustedAuthorizedEmail(fresh)
+	recordOpenAIAuthorizedIdentity(updated.Credentials, trustedEmail, recordedOpenAIRefreshToken(fresh, fresh.GetCredential("refresh_token")))
 	if planType, ok := existing.Credentials["plan_type"]; ok {
 		updated.Credentials["plan_type"] = planType
 	}

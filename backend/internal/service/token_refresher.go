@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
 
@@ -148,6 +149,50 @@ func (r *OpenAITokenRefresher) NeedsRefresh(account *Account, refreshWindow time
 	return time.Until(*expiresAt) < refreshWindow
 }
 
+// RefreshWebAccountToken shares the lock and credential CAS with background refreshes.
+func (s *OpenAIOAuthService) RefreshWebAccountToken(ctx context.Context, account *Account) (*Account, error) {
+	if !IsOpenAIWebAccount(account) || account.IsShadow() {
+		return nil, infraerrors.BadRequest("OPENAI_WEB_OAUTH_INVALID_ACCOUNT", "account is not an OpenAI Web credential owner")
+	}
+	if s.siwcRefreshAPI == nil {
+		return nil, errors.New("OpenAI Web OAuth refresh coordination is unavailable")
+	}
+	result, err := s.siwcRefreshAPI.RefreshIfNeeded(ctx, account, manualOpenAIWebRefresher{s}, 0)
+	if err != nil {
+		return nil, err
+	}
+	if result.LockHeld {
+		return nil, infraerrors.Conflict("OPENAI_WEB_REFRESH_BUSY", "OpenAI Web account refresh is already running")
+	}
+	if !IsOpenAIWebAccount(result.Account) || result.Account.IsShadow() {
+		return nil, infraerrors.Conflict("OPENAI_LOGIN_ACCOUNT_CHANGED", "OpenAI Web account changed while refreshing")
+	}
+	return result.Account, nil
+}
+
+type manualOpenAIWebRefresher struct{ oauth *OpenAIOAuthService }
+
+func (manualOpenAIWebRefresher) CacheKey(account *Account) string {
+	return OpenAITokenCacheKey(account)
+}
+func (manualOpenAIWebRefresher) CanRefresh(account *Account) bool {
+	return IsOpenAIWebAccount(account) && !account.IsShadow()
+}
+func (manualOpenAIWebRefresher) NeedsRefresh(*Account, time.Duration) bool { return true }
+func (r manualOpenAIWebRefresher) Refresh(ctx context.Context, account *Account) (map[string]any, error) {
+	tokenInfo, err := r.oauth.RefreshAccountToken(ctx, account)
+	if err != nil {
+		return nil, err
+	}
+	return buildRefreshedOpenAIWebCredentials(account, tokenInfo), nil
+}
+
+func buildRefreshedOpenAIWebCredentials(account *Account, tokenInfo *OpenAITokenInfo) map[string]any {
+	credentials := MergeOpenAIWebOAuthTokenCredentials(account, tokenInfo)
+	renewOpenAIAuthorizedIdentity(tokenInfo, credentials)
+	return credentials
+}
+
 // Refresh 执行token刷新
 // 保留原有credentials中的所有字段，只更新token相关字段
 func (r *OpenAITokenRefresher) Refresh(ctx context.Context, account *Account) (map[string]any, error) {
@@ -183,16 +228,15 @@ func (r *OpenAITokenRefresher) Refresh(ctx context.Context, account *Account) (m
 		// remain usable when the OAuth client dependency is intentionally absent.
 		tokenInfo, err = r.openaiOAuthService.ValidateCodexPersonalAccessToken(ctx, account.GetCredential("access_token"), proxyURL)
 	} else {
-		refreshToken := account.GetOpenAIRefreshToken()
-		clientID := account.GetCredential("client_id")
-		if IsOpenAIWebAccount(account) {
-			refreshToken = OpenAIWebRefreshTokenFromAccount(account)
-			clientID = OpenAIWebClientIDFromAccount(account)
-			if !openai.WebOAuthClientAllowsRefresh(clientID) {
-				return nil, OpenAIChatGPTWebOAuthReauthRequiredError()
-			}
+		refreshToken := openAIRefreshTokenForProvider(account)
+		clientID := openAIRefreshClientID(account)
+		if IsOpenAIWebAccount(account) && !openai.WebOAuthClientAllowsRefresh(clientID) {
+			return nil, OpenAIChatGPTWebOAuthReauthRequiredError()
 		}
 		tokenInfo, err = r.openaiOAuthService.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
+		if err == nil {
+			bindOpenAIRefreshedIdentity(account, tokenInfo, refreshToken)
+		}
 	}
 	if err != nil {
 		if r.proxyResolver != nil {
@@ -209,13 +253,14 @@ func (r *OpenAITokenRefresher) Refresh(ctx context.Context, account *Account) (m
 		r.proxyResolver.ReportResolvedSuccess(ctx, resolvedProxy)
 	}
 	if IsOpenAIWebAccount(account) {
-		return MergeOpenAIWebOAuthTokenCredentials(account, tokenInfo), nil
+		return buildRefreshedOpenAIWebCredentials(account, tokenInfo), nil
 	}
 
 	// 使用服务提供的方法构建新凭证，并保留原有字段
 	newCredentials := r.openaiOAuthService.BuildAccountCredentials(tokenInfo)
 	newCredentials = MergeCredentials(account.Credentials, newCredentials)
 	newCredentials = NormalizeOpenAIPersonalAccessTokenCredentials(account, tokenInfo, newCredentials)
+	renewOpenAIAuthorizedIdentity(tokenInfo, newCredentials)
 
 	return newCredentials, nil
 }

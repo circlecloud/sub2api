@@ -116,6 +116,7 @@ func TestWebAccountAccessOnlyRefreshRequiresReauthorization(t *testing.T) {
 	info, err := svc.RefreshAccountToken(context.Background(), account)
 	require.Nil(t, info)
 	require.ErrorContains(t, err, "OPENAI_OAUTH_REAUTH_REQUIRED")
+	require.ErrorContains(t, err, "has no refresh token for its OAuth client")
 	require.Zero(t, atomic.LoadInt32(&client.refreshCalls))
 	require.Equal(t, "valid-access-token", account.GetCredential("access_token"))
 }

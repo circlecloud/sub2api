@@ -1106,7 +1106,8 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 			}
 
 			isGrokOAuth := account.IsGrokOAuth()
-			if !isGrokOAuth {
+			isWeb := IsOpenAIWebAccount(account)
+			if !isGrokOAuth && !isWeb {
 				s.notifyAccountSchedulingBlocked(account, time.Time{}, "token_refresh_non_retryable")
 			}
 			s.clearAntigravityForceTokenRefresh(ctx, account, "non_retryable")
@@ -1131,6 +1132,17 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 						return errRefreshSkipped
 					}
 				}
+			} else if isWeb {
+				conditionalRepo, ok := s.accountRepo.(interface {
+					SetOpenAIWebRefreshErrorIfCredentialsUnchanged(context.Context, int64, map[string]any, *int64, string) (bool, error)
+				})
+				if !ok {
+					return &providerConfigurationRefreshError{err: errors.New("OpenAI Web conditional refresh mutation repository is not configured")}
+				}
+				persistentlyBlocked, setErr = conditionalRepo.SetOpenAIWebRefreshErrorIfCredentialsUnchanged(ctx, account.ID, account.Credentials, account.ProxyID, errorMsg)
+				if setErr == nil && !persistentlyBlocked {
+					return errRefreshSkipped
+				}
 			} else {
 				setErr = s.accountRepo.SetError(ctx, account.ID, errorMsg)
 				persistentlyBlocked = setErr == nil
@@ -1145,11 +1157,11 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 						err: fmt.Errorf("failed to conditionally persist Grok OAuth refresh failure: %w", setErr),
 					}
 				}
-			} else if isGrokOAuth && persistentlyBlocked {
+			} else if (isGrokOAuth || isWeb) && persistentlyBlocked {
 				s.notifyAccountSchedulingBlocked(account, time.Time{}, "token_refresh_non_retryable")
 			}
 			cacheInvalidationFailed := false
-			if account.Type == AccountTypeOAuth && (!isGrokOAuth || persistentlyBlocked) {
+			if account.Type == AccountTypeOAuth && (!isGrokOAuth || persistentlyBlocked) || isWeb && persistentlyBlocked {
 				if s.cacheInvalidator == nil {
 					cacheInvalidationFailed = true
 				} else if invalidateErr := s.cacheInvalidator.InvalidateToken(ctx, account); invalidateErr != nil {

@@ -369,7 +369,7 @@ func TestExportDataExcludesSparkShadow(t *testing.T) {
 			Name:        "mother",
 			Platform:    service.PlatformOpenAI,
 			Type:        service.AccountTypeOAuth,
-			Credentials: map[string]any{"token": "secret"},
+			Credentials: map[string]any{"access_token": "synthetic-parent-token", service.OpenAIAuthorizedIdentityCredentialKey: "synthetic-parent-proof"},
 			Status:      service.StatusActive,
 		},
 		{
@@ -395,6 +395,8 @@ func TestExportDataExcludesSparkShadow(t *testing.T) {
 	require.Len(t, resp.Data.Accounts, 1, "影子应被排除,仅导出母账号")
 	require.Equal(t, "mother", resp.Data.Accounts[0].Name)
 	require.Equal(t, 1, resp.Data.SkippedShadows, "跳过的影子数量应透出")
+	require.Equal(t, "synthetic-parent-token", resp.Data.Accounts[0].Credentials["access_token"])
+	require.NotContains(t, resp.Data.Accounts[0].Credentials, service.OpenAIAuthorizedIdentityCredentialKey)
 }
 
 func TestExportDataPassesAccountFiltersAndSort(t *testing.T) {

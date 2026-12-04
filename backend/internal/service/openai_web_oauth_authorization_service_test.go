@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/stretchr/testify/require"
 )
 
@@ -79,6 +80,52 @@ func TestOpenAIWebOAuthAuthorizationService_ExchangeCodeAppliesWithoutReturningT
 	require.Equal(t, "sid=1", sessionCookieHeader(updated))
 	require.Equal(t, OpenAIExchangeCodeInput{SessionID: "session-1", Code: "code-1", State: "state-1", ClientID: "client-web"}, oauth.input)
 	require.Equal(t, []string{"openai:account:12", "openai:account:12"}, cache.deletedKeys)
+}
+
+func TestOpenAIWebOAuthAuthorizationService_AccessOnlyGrantRefreshTokenEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason, clientID, newEmail, newRefresh, wantRefresh string
+	}{
+		{name: "same client", wantRefresh: "synthetic-old-rt"},
+		{name: "another client", clientID: openai.WebOAuthClientID},
+		{name: "another upstream identity", newEmail: "another@example.invalid"},
+		{name: "reused", reason: "Token refresh failed (non-retryable): refresh_token_reused"},
+		{name: "revoked", reason: "Token revoked (401): synthetic account authorization revoked"},
+		{name: "generic HTTP 401", reason: "Unauthorized (401): upstream returned an error", wantRefresh: "synthetic-old-rt"},
+		{name: "generic client failure", reason: "Token refresh failed (non-retryable): invalid_client", wantRefresh: "synthetic-old-rt"},
+		{name: "replacement issued", reason: "Token refresh failed (non-retryable): refresh_token_reused", newRefresh: "synthetic-new-rt", wantRefresh: "synthetic-new-rt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientID := tc.clientID
+			if clientID == "" {
+				clientID = openai.ExcelWebOAuthClientID
+			}
+			repo := newFakeOpenAIWebOAuthAuthorizationAccountRepo()
+			repo.account = &Account{
+				ID: 12, Platform: PlatformOpenAI, Type: AccountTypeWeb, Status: StatusError, ErrorMessage: tc.reason,
+				Credentials: map[string]any{
+					"email":   "old@example.invalid",
+					"session": map[string]any{"refresh_token": "synthetic-old-rt", "client_id": openai.ExcelWebOAuthClientID},
+				},
+			}
+			oauth := &fakeOpenAIWebOAuthExchangeService{tokenInfo: &OpenAITokenInfo{
+				AccessToken: "synthetic-new-at", ClientID: clientID, Email: tc.newEmail, RefreshToken: tc.newRefresh,
+			}}
+			svc := NewOpenAIWebOAuthAuthorizationService(repo, oauth, nil)
+			_, err := svc.ExchangeCode(context.Background(), 12, OpenAIWebOAuthExchangeCodeInput{})
+			require.NoError(t, err)
+			stored := repo.updated
+			require.Equal(t, "synthetic-new-at", stored.GetCredential("access_token"))
+			require.Equal(t, tc.wantRefresh, OpenAIWebRefreshTokenFromAccount(stored))
+			require.Equal(t, clientID, OpenAIWebClientIDFromAccount(stored))
+			if tc.wantRefresh == "" {
+				require.Empty(t, stored.GetCredential("refresh_token"))
+				if session, ok := stored.Credentials["session"].(map[string]any); ok {
+					require.NotContains(t, session, "refresh_token")
+				}
+			}
+		})
+	}
 }
 
 func TestOpenAIWebOAuthAuthorizationService_ExchangeCodeRejectsNonWebAccount(t *testing.T) {

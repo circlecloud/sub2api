@@ -211,7 +211,7 @@ func (h *AccountHandler) ExportData(c *gin.Context) {
 			Notes:              acc.Notes,
 			Platform:           acc.Platform,
 			Type:               acc.Type,
-			Credentials:        service.FilterLegacyHeaderOverrideCredentials(acc.Credentials),
+			Credentials:        service.PortableOpenAICredentials(acc.Platform, service.FilterLegacyHeaderOverrideCredentials(acc.Credentials)),
 			Extra:              service.PortableIntelligenceAccountExtra(dto.FilterLegacyAccountStateExtra(acc.Extra)),
 			ProxyKey:           proxyKey,
 			Concurrency:        acc.Concurrency,
@@ -412,7 +412,7 @@ func (h *AccountHandler) importData(ctx context.Context, req DataImportRequest) 
 
 	for i := range dataPayload.Accounts {
 		item := dataPayload.Accounts[i]
-		item.Credentials = service.FilterLegacyHeaderOverrideCredentials(item.Credentials)
+		item.Credentials = service.PortableOpenAICredentials(item.Platform, service.FilterLegacyHeaderOverrideCredentials(item.Credentials))
 		if err := validateDataAccount(item); err != nil {
 			result.AccountFailed++
 			result.Errors = append(result.Errors, DataImportError{
