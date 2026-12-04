@@ -6518,11 +6518,15 @@
         <div v-show="activeTab === 'openai'" class="space-y-6">
           <SettingsOpenAIExtension
             ref="settingsOpenAIExtensionRef"
+            :panel-visible="activeTab === 'openai'"
             :form="form"
             :responses-developer-prefix-model-options="openAIResponsesDeveloperPrefixModelOptions"
+            :siwc-model-lists="openaiSiwcModelLists"
+            @siwc-model-list-synced="applySyncedSiwcModelList"
             v-model:excel-capture-text-enabled="openaiExcelCaptureTextEnabled"
             v-model:excel-capture-image-enabled="openaiExcelCaptureImageEnabled"
             :excel-capture-available="openaiExcelCaptureSaved !== null"
+            :saving="saving"
             v-model:excel-temp-rules="openaiExcelTempRules"
             :excel-temp-rules-loaded="openaiExcelTempRulesLoaded"
             v-model:excel-tool-transport-rows="openaiExcelToolTransportRows"
@@ -9124,7 +9128,7 @@
         <div v-show="activeTab !== 'backup'" class="settings-save-dock">
           <button
             type="submit"
-            :disabled="saving || loadFailed || (activeTab === 'google' && !settingsGoogleExtensionRef?.canSave)"
+            :disabled="saving || loadFailed || (activeTab === 'google' && !settingsGoogleExtensionRef?.canSave) || (activeTab === 'openai' && settingsOpenAIExtensionRef?.siwcModelListSyncing)"
             data-testid="settings-save-button"
             class="btn btn-primary"
           >
@@ -9234,6 +9238,7 @@ import type {
   OpenAIWebBackendConfig,
   OpenAIWebBackendModelMappingSettings,
   OpenAISettings,
+  OpenAISiwcModelLists,
   OpenAIExcelToolProtocol,
   OpenAIExcelToolTransport,
   OpenAIExcelJSONRawFields,
@@ -9696,6 +9701,26 @@ const openaiExcelJSONRawFieldsDirty = computed(() => {
       excelJSONRawFieldsSnapshot(saved);
   } catch { return true; }
 });
+
+const openaiSiwcModelLists = ref<OpenAISiwcModelLists | null>(null);
+
+function applySyncedSiwcModelList(field: keyof OpenAISiwcModelLists, models: string[]) {
+  if (openaiSiwcModelLists.value) {
+    openaiSiwcModelLists.value = { ...openaiSiwcModelLists.value, [field]: models };
+  }
+}
+
+function isOpenAISiwcModelList(ids: unknown): ids is string[] {
+  return Array.isArray(ids) && ids.length > 0 && ids.every(id => typeof id === "string" && id.trim());
+}
+
+function readOpenAISiwcModelLists(settings: OpenAISettings): OpenAISiwcModelLists | null {
+  const { openai_siwc_free_model_ids, openai_siwc_paid_model_ids } = settings;
+  if (!isOpenAISiwcModelList(openai_siwc_free_model_ids) || !isOpenAISiwcModelList(openai_siwc_paid_model_ids)) {
+    return null;
+  }
+  return { openai_siwc_free_model_ids, openai_siwc_paid_model_ids };
+}
 
 const openaiExcelCaptureSaved = ref<{ textEnabled: boolean; imageEnabled: boolean } | null>(null);
 const openaiExcelCaptureTextEnabled = ref(false);
@@ -10908,6 +10933,8 @@ const openAISettingsKeys: ReadonlySet<keyof OpenAISettings> = new Set([
   "openai_model_router_block",
   "openai_free_model_ids",
   "openai_paid_model_ids",
+  "openai_siwc_free_model_ids",
+  "openai_siwc_paid_model_ids",
   "openai_image_stream_keepalive_enabled",
   "openai_image_stream_keepalive_interval_seconds",
   "openai_login_image_request_cooldown_seconds",
@@ -12259,6 +12286,7 @@ const claudeSyncedVersionLabel = computed(() => {
 async function loadSettings() {
   loading.value = true;
   loadFailed.value = false;
+  openaiSiwcModelLists.value = null;
   openaiExcelCaptureSaved.value = null;
   openaiExcelCaptureTextEnabled.value = false;
   openaiExcelCaptureImageEnabled.value = false;
@@ -12352,6 +12380,7 @@ async function loadSettings() {
 
     if (openAISettingsResult.status === "fulfilled") {
       applyReturnedSettings(openAISettingsResult.value);
+      openaiSiwcModelLists.value = readOpenAISiwcModelLists(openAISettingsResult.value);
       applyOpenAIExcelCaptureSettings(openAISettingsResult.value);
     } else {
       const defaults = createDefaultOpenAISettings();
@@ -12667,7 +12696,9 @@ function applyReturnedSettings(updated: Partial<SystemSettings> | OpenAISettings
       key === "openai_web_backend_config" ||
       key === "openai_image_backend_config" ||
       key === "openai_web_backend_model_mapping" ||
-      key === "openai_image_backend_model_mapping"
+      key === "openai_image_backend_model_mapping" ||
+      key === "openai_siwc_free_model_ids" ||
+      key === "openai_siwc_paid_model_ids"
     ) {
       continue;
     }
@@ -12935,8 +12966,9 @@ async function saveOpenAISettings() {
     settingsOpenAIExtensionRef.value?.validateExcelToolTransport();
     settingsOpenAIExtensionRef.value?.validateExcelJSONRawFields();
     settingsOpenAIExtensionRef.value?.validateExcelToolFilter();
+    const siwcModelListPatch = settingsOpenAIExtensionRef.value?.buildOpenAISiwcModelListPatch();
     // Freeze every submitted field before confirmation or asynchronous saving.
-    payload = JSON.parse(JSON.stringify(buildOpenAISettingsPayload())) as UpdateOpenAISettingsRequest;
+    payload = JSON.parse(JSON.stringify({ ...buildOpenAISettingsPayload(), ...siwcModelListPatch })) as UpdateOpenAISettingsRequest;
   } catch (error: unknown) {
     appStore.showError(
       error instanceof Error ? error.message : t("common.error"),
@@ -12972,6 +13004,18 @@ async function saveOpenAISettings() {
     (payload.openai_excel_capture_text_enabled !== undefined || payload.openai_excel_capture_image_enabled !== undefined)) {
     throw new Error(t("admin.settings.openaiExcel.captureSaveUnconfirmed"));
   }
+  const returnedSiwcModelLists = readOpenAISiwcModelLists(updated);
+  if ((payload.openai_siwc_free_model_ids &&
+      JSON.stringify(payload.openai_siwc_free_model_ids) !== JSON.stringify(returnedSiwcModelLists?.openai_siwc_free_model_ids)) ||
+    (payload.openai_siwc_paid_model_ids &&
+      JSON.stringify(payload.openai_siwc_paid_model_ids) !== JSON.stringify(returnedSiwcModelLists?.openai_siwc_paid_model_ids))) {
+    appStore.showError(t("admin.settings.openaiModelList.siwcSaveUnconfirmed"));
+    return;
+  }
+  if (returnedSiwcModelLists) {
+    openaiSiwcModelLists.value = returnedSiwcModelLists;
+    settingsOpenAIExtensionRef.value?.clearOpenAISiwcModelListDrafts();
+  }
   appStore.showSuccess(t("admin.settings.settingsSaved"));
 }
 
@@ -12987,7 +13031,7 @@ async function saveImageObjectStorageSettings() {
 }
 
 async function saveSettings() {
-  if (saving.value) return;
+  if (saving.value || (activeTab.value === "openai" && settingsOpenAIExtensionRef.value?.siwcModelListSyncing)) return;
   saving.value = true;
   try {
     if (activeTab.value === "google") {

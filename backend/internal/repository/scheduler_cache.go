@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -1438,7 +1439,14 @@ func decodeCachedAccountPayload(payload string) (*service.Account, error) {
 	if err := json.Unmarshal([]byte(payload), &account); err != nil {
 		return nil, err
 	}
+	removeLegacySIWCSchedulerCatalog(account.Extra)
 	return &account, nil
+}
+
+// Old Redis records can still contain these fields until the next write.
+func removeLegacySIWCSchedulerCatalog(extra map[string]any) {
+	delete(extra, service.OpenAISiwcModelCatalogExtraKey)
+	delete(extra, service.OpenAISiwcModelCatalogRevisionExtraKey)
 }
 
 // schedulerAccountCacheWrite 是一个已编码、待写入的账号载荷。
@@ -1732,6 +1740,12 @@ func marshalSchedulerCacheAccount(account service.Account) ([]byte, []byte, erro
 	// group objects (also repeated in AccountGroups). Keep the caller's graph intact.
 	account.Groups = nil
 	account.AccountGroups = filterSchedulerAccountGroups(account.AccountGroups)
+	_, hasCatalog := account.Extra[service.OpenAISiwcModelCatalogExtraKey]
+	_, hasCatalogRevision := account.Extra[service.OpenAISiwcModelCatalogRevisionExtraKey]
+	if hasCatalog || hasCatalogRevision {
+		account.Extra = maps.Clone(account.Extra)
+		removeLegacySIWCSchedulerCatalog(account.Extra)
+	}
 	fullPayload, err := json.Marshal(account)
 	if err != nil {
 		return nil, nil, fmt.Errorf("marshal account: %w", err)
@@ -1933,7 +1947,6 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		return nil
 	}
 	keys := []string{
-		service.OpenAISiwcModelCatalogExtraKey,
 		// Anthropic shared-window and Fable-only threshold checks run on this
 		// projection. UpdateExtra refreshes both payloads without a bucket rebuild.
 		"session_window_utilization",

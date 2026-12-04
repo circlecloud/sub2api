@@ -125,7 +125,7 @@ func mergeCodexModelsManifestBodies(bodies [][]byte) ([]byte, error) {
 func (s *OpenAIGatewayService) FetchPinnedCodexModelsManifest(ctx context.Context, group *Group, clientVersion string) (*OpenAIModelsResponse, *Account, error) {
 	results, err := s.fetchPinnedOpenAIModels(ctx, group, func(ctx context.Context, account *Account) (*OpenAIModelsResponse, error) {
 		if account.IsOpenAISiwc() {
-			return s.FetchSIWCClientModelsManifest(ctx, account, group)
+			return s.fetchPinnedSIWCModelList(ctx, account, group, true)
 		}
 		manifest, err := s.FetchCodexModelsManifest(ctx, account, clientVersion, "")
 		if err != nil {
@@ -206,6 +206,9 @@ func (s *OpenAIGatewayService) fetchPinnedOpenAIModels(ctx context.Context, grou
 	if len(usable) == 0 {
 		return nil, ErrNoPinnedCodexModelsAccounts
 	}
+	// Keep SIWC lookup failures on their individual sources so a pinned Codex
+	// peer can still serve its catalog.
+	usable, _ = projectSIWCModels(ctx, s.accountRepo, s.settingService, usable)
 
 	results := make([]pinnedOpenAIModelsResult, len(usable))
 	fetchErrs := make([]error, len(usable))

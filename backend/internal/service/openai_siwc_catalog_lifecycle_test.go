@@ -2,289 +2,220 @@ package service
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"net/http"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
 
-func TestSIWCAuthorizationCatalogConcurrentRoutesStayIndependent(t *testing.T) {
-	account := siwcInferenceAccount(1)
-	boundID := int64(8)
-	account.ProxyID = &boundID
-	account.Proxy = &Proxy{ID: boundID, Protocol: ProxyProtocolHTTP, Host: "bound-proxy.invalid", Port: 8080}
-	gateway, repo, httpClient := newSIWCModelGateway(t, account)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	entered, release := make(chan string, 3), make(chan struct{})
-	boundURL := account.Proxy.URL()
-	temporaryB := "http://synthetic-user:synthetic-password@temporary-b.invalid:8080"
-	temporaryC := "http://temporary-c.invalid:8080"
-	httpClient.do = func(req *http.Request, proxyURL string, _ int64, _ int) (*http.Response, error) {
-		entered <- proxyURL
-		select {
-		case <-release:
-		case <-req.Context().Done():
-			return nil, req.Context().Err()
-		}
-		model := map[string]string{boundURL: "bound-model", temporaryB: "b-model", temporaryC: "c-model"}[proxyURL]
-		return siwcModelsResponse(`{"models":[{"slug":"` + model + `","visibility":"list"}]}`), nil
-	}
-	start := func(ctx context.Context) <-chan error {
-		done := make(chan error, 1)
-		go func() { done <- gateway.RefreshSIWCModelCatalogAfterCredentialUpdate(ctx, account) }()
-		return done
-	}
-	waitRoute := func(want string) {
-		t.Helper()
-		select {
-		case got := <-entered:
-			require.Equal(t, want, got)
-		case <-time.After(5 * time.Second):
-			t.Fatal("model discovery reused a different authorization route")
-		}
-	}
-	boundDone := start(ctx)
-	waitRoute(boundURL)
-	bDone := start(withSIWCAuthorizationProxy(ctx, account.ID, temporaryB))
-	waitRoute(temporaryB)
-	cDone := start(withSIWCAuthorizationProxy(ctx, account.ID, temporaryC))
-	waitRoute(temporaryC)
-	close(release)
-	require.Equal(t, "OPENAI_SIWC_CATALOG_SUPERSEDED", infraerrors.Reason(<-boundDone))
-	require.Equal(t, "OPENAI_SIWC_CATALOG_SUPERSEDED", infraerrors.Reason(<-bDone))
-	require.NoError(t, <-cDone)
-	fresh, err := repo.GetByID(ctx, account.ID)
-	require.NoError(t, err)
-	require.Equal(t, []string{"c-model"}, OpenAISiwcConfiguredModelIDs(fresh))
-	require.Equal(t, &boundID, fresh.ProxyID)
+type siwcLifecycleGatewayRepo struct {
+	AccountRepository
+	calls *atomic.Int32
 }
 
-type siwcCatalogObservedContext struct {
-	context.Context
-	observed chan struct{}
-	once     sync.Once
+func (r *siwcLifecycleGatewayRepo) GetByID(ctx context.Context, id int64) (*Account, error) {
+	r.calls.Add(1)
+	return r.AccountRepository.GetByID(ctx, id)
 }
 
-func (c *siwcCatalogObservedContext) Done() <-chan struct{} {
-	c.once.Do(func() { close(c.observed) })
-	return c.Context.Done()
-}
-
-func TestSIWCCatalogConcurrentDefaultRouteCoalesces(t *testing.T) {
-	account := siwcInferenceAccount(1)
-	gateway, _, httpClient := newSIWCModelGateway(t, account)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	entered, release := make(chan struct{}), make(chan struct{})
+func wireSIWCLifecycleGateway(t *testing.T, oauth *OpenAIOAuthService, repo AccountRepository, cache GeminiTokenCache) *atomic.Int32 {
+	t.Helper()
 	var calls atomic.Int32
-	httpClient.do = func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
-		if calls.Add(1) == 1 {
-			close(entered)
-		}
-		select {
-		case <-release:
-		case <-req.Context().Done():
-			return nil, req.Context().Err()
-		}
-		return siwcModelsResponse(`{"models":[{"slug":"synthetic-model","visibility":"list"}]}`), nil
-	}
-	start := func(ctx context.Context) <-chan error {
-		done := make(chan error, 1)
-		go func() { done <- gateway.RefreshSIWCModelCatalogAfterCredentialUpdate(ctx, account) }()
-		return done
-	}
-	firstDone := start(ctx)
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("model discovery did not start")
-	}
-	observed := &siwcCatalogObservedContext{Context: ctx, observed: make(chan struct{})}
-	secondDone := start(observed)
-	// The outer request checks Done only after joining the in-flight refresh.
-	select {
-	case <-observed.observed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("second model discovery did not join the in-flight request")
-	}
-	close(release)
-	require.NoError(t, <-firstDone)
-	require.NoError(t, <-secondDone)
-	require.Equal(t, int32(1), calls.Load())
+	upstream := &siwcModelHTTP{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+		calls.Add(1)
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	}}
+	// Observe gateway-side directory work even if it fails before an HTTP request.
+	gatewayRepo := &siwcLifecycleGatewayRepo{AccountRepository: repo, calls: &calls}
+	provider := NewOpenAITokenProvider(gatewayRepo, cache, oauth)
+	provider.SetRefreshAPI(oauth.siwcRefreshAPI, NewOpenAITokenRefresher(oauth, repo))
+	gateway := ProvideOpenAIGatewayService(
+		gatewayRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		upstream, nil, provider, nil, nil, nil, nil, nil, nil, siwcTestModelSettings("visible"), nil, nil, nil, nil, nil,
+		&AccountUsageService{}, &OpenAIQuotaService{}, &AccountTestService{}, nil, nil, nil, nil, nil,
+	)
+	t.Cleanup(gateway.CloseOpenAIWSPool)
+	return &calls
 }
 
-func TestSIWCTwoInstancesRejectLateCatalogAndPreserveLatestSuccess(t *testing.T) {
-	for _, newerFails := range []bool{false, true} {
-		t.Run(map[bool]string{false: "newer success", true: "newer failure"}[newerFails], func(t *testing.T) {
-			account := siwcInferenceAccount(1)
-			first, repo, firstHTTP := newSIWCModelGateway(t, account)
-			firstHTTP.do = func(*http.Request, string, int64, int) (*http.Response, error) {
-				return siwcModelsResponse(`{"models":[{"slug":"initial-model","visibility":"list"}]}`), nil
-			}
-			_, err := first.FetchSIWCModelCatalog(context.Background(), account, true)
-			require.NoError(t, err)
-			initial, _ := json.Marshal(account.Extra[OpenAISiwcModelCatalogExtraKey])
-			entered, release := make(chan struct{}), make(chan struct{})
-			firstHTTP.do = func(*http.Request, string, int64, int) (*http.Response, error) {
-				close(entered)
-				<-release
-				return siwcModelsResponse(`{"models":[{"slug":"late-old-model","visibility":"list"}]}`), nil
-			}
-			oldDone := make(chan error, 1)
-			go func() { _, err := first.FetchSIWCModelCatalog(context.Background(), account, true); oldDone <- err }()
-			<-entered
-			second := &OpenAIGatewayService{accountRepo: repo, openAITokenProvider: NewOpenAITokenProvider(repo, nil, nil), httpUpstream: &siwcModelHTTP{do: func(*http.Request, string, int64, int) (*http.Response, error) {
-				if newerFails {
-					response := siwcModelsResponse(`{}`)
-					response.StatusCode = http.StatusServiceUnavailable
-					return response, nil
-				}
-				return siwcModelsResponse(`{"models":[{"slug":"newest-model","visibility":"list"}]}`), nil
-			}}}
-			_, err = second.FetchSIWCModelCatalog(context.Background(), account, true)
-			if newerFails {
-				require.Error(t, err)
-			} else {
+func TestSIWCCredentialLifecycleCompletesWithoutModelRequests(t *testing.T) {
+	for _, scheduling := range []struct {
+		name    string
+		enabled bool
+	}{{"disabled", false}, {"enabled", true}} {
+		t.Run(scheduling.name, func(t *testing.T) {
+			oauth, repo, client, cache := siwcTestService(t)
+			account := repo.accounts[10]
+			account.Schedulable = scheduling.enabled
+			account.Credentials["model_mapping"] = map[string]any{"alias": "visible"}
+			parentBinding := account.GetCredential(SIWCShadowParentIdentityCredentialKey)
+			const legacyKey = "openai_siwc_model_catalog"
+			account.Extra = map[string]any{legacyKey: map[string]any{"models": []string{"legacy-model"}}}
+			calls := wireSIWCLifecycleGateway(t, oauth, repo, cache)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			assertPersisted := func(status, access, refresh string, writes int) {
+				t.Helper()
+				fresh, err := repo.GetByID(ctx, account.ID)
 				require.NoError(t, err)
+				require.Equal(t, status, fresh.GetCredential("siwc_authorization_status"))
+				require.Equal(t, access, fresh.GetCredential("access_token"))
+				require.Equal(t, refresh, fresh.GetCredential("refresh_token"))
+				require.Equal(t, parentBinding, fresh.GetCredential(SIWCShadowParentIdentityCredentialKey))
+				require.EqualValues(t, siwcTestParentID, *fresh.ParentAccountID)
+				require.Equal(t, map[string]any{"alias": "visible"}, fresh.Credentials["model_mapping"])
+				require.Equal(t, map[string]any{legacyKey: map[string]any{"models": []string{"legacy-model"}}}, fresh.Extra)
+				require.Equal(t, scheduling.enabled, fresh.Schedulable)
+				require.Equal(t, writes, repo.saves)
+				require.Equal(t, writes, cache.deletes)
+				require.Empty(t, cache.owners)
+				require.Zero(t, calls.Load())
+				require.NoError(t, ctx.Err())
 			}
-			close(release)
-			require.Equal(t, "OPENAI_SIWC_CATALOG_SUPERSEDED", infraerrors.Reason(<-oldDone))
-			fresh, err := repo.GetByID(context.Background(), 1)
+
+			_, input := siwcTestStart(t, oauth, account.ID)
+			_, err := oauth.CompleteSIWCAuthorization(ctx, input)
 			require.NoError(t, err)
-			if newerFails {
-				current, _ := json.Marshal(fresh.Extra[OpenAISiwcModelCatalogExtraKey])
-				require.Equal(t, string(initial), string(current), "failed reservation never refreshes the successful catalog's TTL")
-				require.Equal(t, []string{"initial-model"}, OpenAISiwcConfiguredModelIDs(fresh))
-			} else {
-				require.Equal(t, []string{"newest-model"}, OpenAISiwcConfiguredModelIDs(fresh))
-			}
+			assertPersisted("authorized", "synthetic-access", "synthetic-refresh", 1)
+
+			client.exchangeErr = errors.New("synthetic exchange failed")
+			_, input = siwcTestStart(t, oauth, account.ID)
+			_, err = oauth.CompleteSIWCAuthorization(ctx, input)
+			require.Error(t, err)
+			assertPersisted("authorized", "synthetic-access", "synthetic-refresh", 1)
+
+			client.token.AccessToken, client.token.RefreshToken = "synthetic-import-at", "synthetic-import-rt"
+			_, err = oauth.ImportSIWCRefreshToken(ctx, OpenAISIWCRefreshInput{AccountID: account.ID, AdminID: 20, RefreshToken: "synthetic-import-grant"})
+			require.NoError(t, err)
+			assertPersisted("authorized", "synthetic-import-at", "synthetic-import-rt", 2)
+
+			client.token.AccessToken, client.token.RefreshToken = "synthetic-rotated-at", "synthetic-rotated-rt"
+			_, err = oauth.RefreshSIWCAccount(ctx, account.ID)
+			require.NoError(t, err)
+			assertPersisted("authorized", "synthetic-rotated-at", "synthetic-rotated-rt", 3)
+			require.EqualValues(t, 2, client.refreshCalls.Load())
+
+			revoked, err := oauth.RevokeSIWCAccount(ctx, account.ID)
+			require.NoError(t, err)
+			require.False(t, revoked.IsSchedulable())
+			assertPersisted("revoked", "", "", 4)
+			require.Equal(t, 1, client.revokes)
 		})
 	}
 }
 
-func TestSIWCCatalogBackgroundTickRecoversWithoutTokenRefresh(t *testing.T) {
-	for _, scenario := range []string{"authorization callback failure", "expired directory"} {
-		t.Run(scenario, func(t *testing.T) {
-			account := siwcInferenceAccount(1)
-			account.Schedulable = false
-			gateway, repo, httpClient := newSIWCModelGateway(t, account)
-			api := NewOAuthRefreshAPI(repo, nil)
-			api.SetSIWCModelCatalogRefresher(gateway.RefreshSIWCModelCatalogAfterCredentialUpdate)
-			calls := 0
-			fail := scenario == "authorization callback failure"
-			httpClient.do = func(*http.Request, string, int64, int) (*http.Response, error) {
-				calls++
-				if fail {
-					response := siwcModelsResponse(`{}`)
-					response.StatusCode = 503
-					return response, nil
-				}
-				return siwcModelsResponse(`{"models":[{"slug":"recovered-model","visibility":"list"}]}`), nil
+func TestSIWCFirstAuthorizationAndImportCompleteWithoutModelRequests(t *testing.T) {
+	for _, flow := range []string{"authorization", "import", "verification failure"} {
+		t.Run(flow, func(t *testing.T) {
+			oauth, repo, client, cache := siwcTestService(t)
+			creator := &siwcFirstAccountCreator{repo: repo}
+			oauth.siwcAccountCreator = creator
+			calls := wireSIWCLifecycleGateway(t, oauth, repo, cache)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			config := &SIWCCreateShadowInput{ParentAccountID: siwcTestParentID, Name: "synthetic new shadow"}
+			const clientID = "app_synthetic_new"
+			var account *Account
+			var err error
+			switch flow {
+			case "verification failure":
+				client.verifyErr = errors.New("synthetic identity verification failed")
+				input := siwcStartFirstAuthorization(t, oauth, 20, config, nil, clientID)
+				_, err = oauth.CompleteSIWCAuthorization(ctx, input)
+				requireSIWCCallbackReason(t, err, "INVALID_IDENTITY")
+				require.Empty(t, creator.writes)
+				require.Empty(t, cache.owners)
+				require.Zero(t, calls.Load())
+				require.NoError(t, ctx.Err())
+				return
+			case "authorization":
+				input := siwcStartFirstAuthorization(t, oauth, 20, config, nil, clientID)
+				account, err = oauth.CompleteSIWCAuthorization(ctx, input)
+				require.EqualValues(t, 1, client.exchangeCalls.Load())
+			case "import":
+				account, err = oauth.ImportSIWCRefreshToken(ctx, OpenAISIWCRefreshInput{
+					AdminID: 20, CreateShadow: config, ClientID: clientID, RefreshToken: "synthetic-first-import",
+				})
+				require.EqualValues(t, 1, client.refreshCalls.Load())
 			}
-			if fail {
-				api.refreshSIWCModelCatalog(context.Background(), account)
-				require.Equal(t, 1, calls)
-				fail = false
-			} else {
-				account.Extra = map[string]any{OpenAISiwcModelCatalogExtraKey: OpenAISiwcModelCatalogSnapshot{Version: 1, CredentialEpoch: OpenAISiwcCredentialEpoch(account), SyncedAt: time.Now().Add(-7 * time.Hour).UTC().Format(time.RFC3339), Models: []string{"expired-model"}}}
-			}
-			require.Empty(t, OpenAISiwcConfiguredModelIDs(account))
-			before := account.GetCredential("access_token")
-			background := &TokenRefreshService{accountRepo: repo, refreshAPI: api}
-			refresher := NewOpenAITokenRefresher(nil, repo)
-			state := &tokenRefreshProviderState{service: background, registration: tokenRefreshRegistration{platform: PlatformOpenAI, refresher: refresher, executor: refresher}}
-			fresh, err := repo.GetByID(context.Background(), 1)
 			require.NoError(t, err)
-			stats := background.processCandidatePage(context.Background(), []Account{*fresh}, map[string]*tokenRefreshProviderState{PlatformOpenAI: state}, time.Minute)
-			require.Zero(t, stats.needsRefresh)
-			require.Zero(t, stats.refreshed, "a directory GET does not count as a token rotation")
-			require.Zero(t, stats.failed)
-			fresh, err = repo.GetByID(context.Background(), 1)
+			fresh, err := repo.GetByID(ctx, account.ID)
 			require.NoError(t, err)
-			require.Equal(t, []string{"recovered-model"}, OpenAISiwcConfiguredModelIDs(fresh))
-			require.Equal(t, before, fresh.GetCredential("access_token"))
-			require.Equal(t, int64(1), fresh.GetCredentialAsInt64("_token_version"))
-			require.False(t, fresh.Schedulable)
-			fresh.Schedulable = true
-			require.True(t, fresh.IsSchedulable())
-			require.True(t, fresh.IsModelSupported("recovered-model"))
+			require.NoError(t, ValidateOpenAISiwcInferenceAccount(fresh))
+			require.Equal(t, clientID, fresh.GetCredential("client_id"))
+			require.Equal(t, "synthetic-refresh", fresh.GetCredential("refresh_token"))
+			require.EqualValues(t, siwcTestParentID, *fresh.ParentAccountID)
+			require.Len(t, creator.writes, 1)
+			require.Empty(t, cache.owners)
+			require.Zero(t, calls.Load())
+			require.NoError(t, ctx.Err())
 		})
 	}
 }
 
-func TestSIWCCatalogBackgroundTickUsesBoundedRetryBackoff(t *testing.T) {
-	account := siwcInferenceAccount(1)
-	gateway, repo, httpClient := newSIWCModelGateway(t, account)
-	api := NewOAuthRefreshAPI(repo, nil)
-	api.SetSIWCModelCatalogRefresher(gateway.RefreshSIWCModelCatalogAfterCredentialUpdate)
-	calls := 0
-	fail := true
-	httpClient.do = func(*http.Request, string, int64, int) (*http.Response, error) {
-		calls++
-		if fail {
-			response := siwcModelsResponse(`{}`)
-			response.StatusCode = 503
-			return response, nil
-		}
-		return siwcModelsResponse(`{"models":[{"slug":"recovered","visibility":"list"}]}`), nil
-	}
-	background := &TokenRefreshService{accountRepo: repo, refreshAPI: api}
-	refresher := NewOpenAITokenRefresher(nil, repo)
-	state := &tokenRefreshProviderState{service: background, registration: tokenRefreshRegistration{platform: PlatformOpenAI, refresher: refresher, executor: refresher}}
-	for i := 0; i < 2; i++ {
-		fresh, err := repo.GetByID(context.Background(), 1)
-		require.NoError(t, err)
-		background.processCandidatePage(context.Background(), []Account{*fresh}, map[string]*tokenRefreshProviderState{PlatformOpenAI: state}, time.Minute)
-	}
-	require.Equal(t, 1, calls, "the second tick must respect catalog-specific backoff")
-	background.siwcCatalogRetryMu.Lock()
-	retry := background.siwcCatalogRetries[1]
-	retry.nextAttempt = time.Now().Add(-time.Second)
-	background.siwcCatalogRetries[1] = retry
-	background.siwcCatalogRetryMu.Unlock()
-	fail = false
-	fresh, err := repo.GetByID(context.Background(), 1)
-	require.NoError(t, err)
-	background.processCandidatePage(context.Background(), []Account{*fresh}, map[string]*tokenRefreshProviderState{PlatformOpenAI: state}, time.Minute)
-	require.Equal(t, 2, calls)
-	fresh, err = repo.GetByID(context.Background(), 1)
-	require.NoError(t, err)
-	require.Equal(t, []string{"recovered"}, OpenAISiwcConfiguredModelIDs(fresh))
-}
-
-func TestSIWCDirectoryKeepsVisibleCodexRetirementNamedSlugAndRejectsCompact(t *testing.T) {
+func TestSIWCLocalDirectoryPreservesModelMappingAndCompactRestriction(t *testing.T) {
 	account := siwcInferenceAccount(1)
 	account.Extra = map[string]any{"openai_passthrough": true}
 	account.Credentials["model_mapping"] = map[string]any{"public-alias": "gpt-5.5", "codex": "literal-siwc-slug"}
-	gateway, repo, httpClient := newSIWCModelGateway(t, account)
-	httpClient.do = func(*http.Request, string, int64, int) (*http.Response, error) {
-		return siwcModelsResponse(`{"models":[{"slug":"gpt-5.5","visibility":"list"},{"slug":"literal-siwc-slug","visibility":"list"}]}`), nil
-	}
-	_, err := gateway.FetchOpenAIModelsList(context.Background(), account)
+	repo := &siwcTestAccountRepo{accounts: siwcRuntimeTestAccounts(account)}
+	settings := siwcTestModelSettings("gpt-5.5", "literal-siwc-slug")
+	upstream := &httpUpstreamRecorder{err: errors.New("unexpected SIWC HTTP request")}
+	gateway := &OpenAIGatewayService{accountRepo: repo, settingService: settings, httpUpstream: upstream}
+	ctx := t.Context()
+	accounts, err := projectSIWCModels(ctx, repo, settings, []Account{*account})
 	require.NoError(t, err)
-	fresh, err := repo.GetByID(context.Background(), 1)
-	require.NoError(t, err)
-	require.True(t, fresh.IsModelSupported("public-alias"))
-	require.True(t, supportsOpenAIRequestModel(fresh, "public-alias", false))
-	require.False(t, isRetiredOpenAISubscriptionModel(fresh, "gpt-5.5"))
-	require.Equal(t, "gpt-5.5", resolveOpenAIAccountUpstreamModelForRequest(fresh, "public-alias", false))
-	require.Equal(t, "literal-siwc-slug", resolveOpenAIAccountUpstreamModelForRequest(fresh, "codex", false))
-	require.Empty(t, resolveOpenAIAccountUpstreamModelForRequest(fresh, "public-alias", true))
-	billing, upstream := resolveOpenAIForwardMappedModels(fresh, "public-alias", false)
+	require.Len(t, accounts, 1)
+	projected := &accounts[0]
+	require.True(t, projected.IsModelSupported("public-alias"))
+	require.True(t, supportsOpenAIRequestModel(projected, "public-alias", false))
+	require.False(t, isRetiredOpenAISubscriptionModel(projected, "gpt-5.5"))
+	require.Equal(t, "gpt-5.5", resolveOpenAIAccountUpstreamModelForRequest(projected, "public-alias", false))
+	require.Equal(t, "literal-siwc-slug", resolveOpenAIAccountUpstreamModelForRequest(projected, "codex", false))
+	require.Empty(t, resolveOpenAIAccountUpstreamModelForRequest(projected, "public-alias", true))
+	billing, target := resolveOpenAIForwardMappedModels(projected, "public-alias", false)
 	require.Equal(t, "gpt-5.5", billing)
-	require.Equal(t, billing, upstream)
-	response, err := gateway.FetchOpenAIModelsList(context.Background(), fresh)
+	require.Equal(t, billing, target)
+	response, err := gateway.FetchOpenAIModelsList(ctx, account)
 	require.NoError(t, err)
-	projected, err := projectAccountModelsBody(response.Body, fresh, nil, false)
-	require.NoError(t, err)
-	require.Contains(t, string(projected), "public-alias", "passthrough cannot bypass SIWC account model mapping")
-	supported, known := fresh.OpenAICompactSupportKnown()
+	require.Contains(t, string(response.Body), `"id":"public-alias"`)
+	require.Contains(t, string(response.Body), `"id":"codex"`)
+	require.Empty(t, upstream.requests)
+	supported, known := projected.OpenAICompactSupportKnown()
 	require.True(t, known)
 	require.False(t, supported)
+}
+
+func TestSIWCBackgroundRefreshIgnoresLegacyCatalogState(t *testing.T) {
+	oauth, repo, client, cache := siwcTestService(t)
+	missing := siwcInferenceAccount(1)
+	expired := siwcInferenceAccount(2)
+	expired.Schedulable = false
+	expired.Extra = map[string]any{"openai_siwc_model_catalog": map[string]any{
+		"version": 1, "credential_epoch": OpenAISiwcCredentialEpoch(expired), "models": []string{"legacy-model"},
+		"synced_at": time.Now().Add(-24 * time.Hour).UTC().Format(time.RFC3339),
+	}}
+	repo.accounts = siwcRuntimeTestAccounts(missing, expired)
+	calls := wireSIWCLifecycleGateway(t, oauth, repo, cache)
+	background := &TokenRefreshService{accountRepo: repo, refreshAPI: oauth.siwcRefreshAPI}
+	refresher := NewOpenAITokenRefresher(oauth, repo)
+	state := &tokenRefreshProviderState{service: background, registration: tokenRefreshRegistration{platform: PlatformOpenAI, refresher: refresher, executor: refresher}}
+	states := map[string]*tokenRefreshProviderState{PlatformOpenAI: state}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for range 2 {
+		stats := background.processCandidatePage(ctx, []Account{*missing, *expired}, states, time.Minute)
+		require.Equal(t, tokenRefreshPageStats{total: 2, oauth: 2}, stats)
+	}
+	fresh, err := repo.GetByID(ctx, expired.ID)
+	require.NoError(t, err)
+	require.Equal(t, expired.Extra, fresh.Extra)
+	require.False(t, fresh.Schedulable)
+	require.Zero(t, repo.saves)
+	require.Zero(t, client.refreshCalls.Load())
+	require.Zero(t, calls.Load())
+	require.NoError(t, ctx.Err())
 }

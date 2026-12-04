@@ -289,6 +289,10 @@ type SystemSettings struct {
 	OpenAIExcelFastBillingModels                []string
 	OpenAIExcelFreeModels                       []string
 	OpenAIExcelPaidModels                       []string
+	OpenAISIWCFreeModelIDs                      []string
+	OpenAISIWCPaidModelIDs                      []string
+	openAISIWCFreeModelIDsSet                   bool
+	openAISIWCPaidModelIDsSet                   bool
 	OpenAIExcelContextCompactThreshold          int
 	OpenAIExcelRetryIntervals                   []int
 	OpenAIExcelRetryStatusCodes                 []int

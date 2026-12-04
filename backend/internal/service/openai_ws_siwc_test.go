@@ -74,12 +74,10 @@ func newSIWCWSService(t *testing.T, upstream http.HandlerFunc, accounts ...*Acco
 	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.IngressInterTurnIdleTimeoutSeconds = 3
 	svc := &OpenAIGatewayService{cfg: cfg, accountRepo: repo, openAITokenProvider: NewOpenAITokenProvider(repo, nil, nil), openaiWSPassthroughDialer: dialer,
+		settingService: siwcTestModelSettings("siwc-model"),
 		httpUpstream: &codexModelsHTTPUpstreamStub{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
 			models.Add(1)
-			if req.URL.String() != OpenAISiwcModelsURL {
-				return nil, fmt.Errorf("unexpected HTTP request: %s", req.URL)
-			}
-			return ordinaryModelsUpstreamResponse(`{"models":[{"id":"not-the-slug","slug":"siwc-model","display_name":"SIWC model","visibility":"list"}]}`), nil
+			return nil, fmt.Errorf("unexpected HTTP request: %s", req.URL)
 		}}}
 	return svc, repo, dialer, models
 }
@@ -230,7 +228,7 @@ func TestOpenAISiwcWebSocketDedicatedRoundTrip(t *testing.T) {
 	require.EqualValues(t, 2, after.Load())
 	require.EqualValues(t, 1, generations.Load())
 	require.EqualValues(t, 1, dialer.calls.Load())
-	require.EqualValues(t, 1, models.Load())
+	require.Zero(t, models.Load())
 	require.Nil(t, svc.openaiWSPool)
 	dialer.mu.Lock()
 	require.Equal(t, []string{"wss://api.openai.com/v1/responses"}, dialer.urls)
@@ -410,7 +408,7 @@ func TestOpenAISiwcWebSocketStrictTerminalAndNoReplay(t *testing.T) {
 			}
 			require.EqualValues(t, 1, dialer.calls.Load())
 			require.EqualValues(t, 1, requests.Load())
-			require.EqualValues(t, 1, models.Load())
+			require.Zero(t, models.Load())
 			require.Zero(t, successes.Load())
 			require.EqualValues(t, 1, afters.Load())
 			require.Equal(t, tc.pause, repo.pauses.Load())
@@ -459,15 +457,17 @@ func TestOpenAISiwcWebSocketKeyRejectionBeforeSecondSend(t *testing.T) {
 	require.EqualValues(t, 2, releases.Load())
 }
 
-func TestOpenAISiwcWebSocketRevalidatesAfterModelLookup(t *testing.T) {
+func TestOpenAISiwcWebSocketRevalidatesAfterModelSettingsRead(t *testing.T) {
 	account := siwcWSAccount(77)
-	svc, repo, dialer, _ := newSIWCWSService(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected websocket dial") }, account)
-	svc.httpUpstream = &codexModelsHTTPUpstreamStub{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
-		repo.mu.Lock()
-		repo.accounts[77].Credentials["access_token"] = "synthetic-new-token"
-		repo.mu.Unlock()
-		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"models":[{"slug":"siwc-model","visibility":"list"}]}`))}, nil
-	}}
+	svc, repo, dialer, httpCalls := newSIWCWSService(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected websocket dial") }, account)
+	svc.settingService.settingRepo = &siwcSettingsOnRead{
+		SettingRepository: svc.settingService.settingRepo,
+		onRead: func() {
+			repo.mu.Lock()
+			defer repo.mu.Unlock()
+			repo.accounts[77].Credentials["access_token"] = "synthetic-new-token"
+		},
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	client, done := siwcWSClient(t, ctx, svc, account, nil)
@@ -481,6 +481,7 @@ func TestOpenAISiwcWebSocketRevalidatesAfterModelLookup(t *testing.T) {
 		t.Fatal("relay did not terminate")
 	}
 	require.Zero(t, dialer.calls.Load())
+	require.Zero(t, httpCalls.Load())
 }
 
 func TestOpenAISiwcWebSocketIdleAndStreamingRevocation(t *testing.T) {
@@ -646,7 +647,6 @@ func TestOpenAISiwcWarmPoolEnabledSelectsWithoutUsageProbe(t *testing.T) {
 			siwc := siwcWSAccount(81281)
 			siwc.Groups = []*Group{group}
 			siwc.GroupIDs = []int64{group.ID}
-			siwc.Extra[OpenAISiwcModelCatalogExtraKey] = OpenAISiwcModelCatalogSnapshot{Version: 1, CredentialEpoch: OpenAISiwcCredentialEpoch(siwc), SyncedAt: time.Now().UTC().Format(time.RFC3339), Models: []string{"siwc-model"}}
 			accounts := []Account{*siwc, *siwcInferenceParent(siwc.ID)}
 			excluded := map[int64]struct{}{}
 			if mixed {
@@ -654,6 +654,7 @@ func TestOpenAISiwcWarmPoolEnabledSelectsWithoutUsageProbe(t *testing.T) {
 				excluded[81282] = struct{}{}
 			}
 			svc := newOpenAIWarmPoolTestService(newOpenAIWarmPoolTestConfig(), accounts, stubConcurrencyCache{acquireResults: map[int64]bool{81281: true}})
+			svc.settingService = siwcTestModelSettings("siwc-model")
 			reader := &openAIWarmPoolUsageReaderStub{}
 			svc.SetOpenAIWarmPoolUsageReader(reader)
 			pool := svc.getOpenAIWarmPool()

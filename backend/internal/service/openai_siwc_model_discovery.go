@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
@@ -39,26 +38,10 @@ func hasOpenAISiwcInventorySource(ctx context.Context, repo AccountRepository, g
 	return false, nil
 }
 
-func siwcSnapshotModelsBody(account *Account) ([]byte, error) {
-	catalog := openAISiwcModelCatalogSnapshot(account)
-	if catalog == nil {
-		return nil, siwcBadRequest("MODEL_CATALOG_UNAVAILABLE", "sync this SIWC account's model catalog before discovering models")
-	}
-	models := make([]map[string]any, 0, len(catalog.Models))
-	for _, slug := range catalog.Models {
-		if !validOpenAISiwcModelSlug(slug) {
-			return nil, siwcBadRequest("MODEL_CATALOG_INVALID", "SIWC model catalog contains an invalid model")
-		}
-		model := map[string]any{"id": slug, "object": "model", "created": 0, "owned_by": "openai"}
-		if metadata, ok := catalog.Metadata[slug]; ok {
-			if metadata.DisplayName != "" {
-				model["display_name"] = metadata.DisplayName
-			}
-			if len(metadata.Capabilities) > 0 {
-				model["capabilities"] = metadata.Capabilities
-			}
-		}
-		models = append(models, model)
+func siwcModelsListBody(ids []string) ([]byte, error) {
+	models := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		models = append(models, map[string]any{"id": id, "object": "model", "created": 0, "owned_by": "openai"})
 	}
 	return json.Marshal(struct {
 		Object string           `json:"object"`
@@ -66,43 +49,45 @@ func siwcSnapshotModelsBody(account *Account) ([]byte, error) {
 	}{"list", models})
 }
 
-func siwcModelCatalogResponseFromSnapshot(account *Account) (*OpenAIModelsResponse, error) {
-	catalog := openAISiwcModelCatalogSnapshot(account)
-	if catalog == nil {
-		return nil, siwcBadRequest("MODEL_CATALOG_UNAVAILABLE", "SIWC model catalog is unavailable")
-	}
-	body, err := siwcSnapshotModelsBody(account)
+func (s *OpenAIGatewayService) siwcDiscoveryAccount(ctx context.Context, account *Account, group *Group) (*Account, error) {
+	fresh, parent, err := resolveSIWCModelAccount(ctx, s.accountRepo, account)
 	if err != nil {
 		return nil, err
 	}
-	models := make([]map[string]any, 0, len(catalog.Models))
-	for _, slug := range catalog.Models {
-		metadata := catalog.Metadata[slug]
-		entry := map[string]any{"slug": slug, "visibility": "list"}
-		if metadata.DisplayName != "" {
-			entry["display_name"] = metadata.DisplayName
-		}
-		if len(metadata.Capabilities) > 0 {
-			entry["capabilities"] = metadata.Capabilities
-		}
-		models = append(models, entry)
+	if !isPinnedCodexModelsAccountUsable(fresh) {
+		return nil, infraerrors.New(http.StatusForbidden, "OPENAI_SIWC_SCHEDULING_DISABLED", "SIWC account scheduling is disabled")
 	}
-	source, err := json.Marshal(struct {
-		Models []map[string]any `json:"models"`
-	}{models})
-	if err != nil {
-		return nil, err
+	if group != nil {
+		members, err := s.accountRepo.ListByGroup(ctx, group.ID)
+		if err != nil {
+			return nil, err
+		}
+		bound := false
+		for i := range members {
+			bound = bound || members[i].ID == fresh.ID
+		}
+		if !bound {
+			return nil, infraerrors.New(http.StatusForbidden, "OPENAI_SIWC_GROUP_MISMATCH", "SIWC account is not accessible to this group")
+		}
 	}
-	return &OpenAIModelsResponse{Body: body, ETag: siwcModelCatalogETag(body, OpenAISiwcCredentialEpoch(account), catalog.RefreshRevision), upstreamSourceBody: source}, nil
+	copy := *fresh
+	copy.siwcModelProjection = newSIWCModelProjection(ctx, s.settingService, fresh, parent)
+	return &copy, nil
 }
 
-// siwcDiscoveryModelsBody applies existing account/channel/group restrictions to
-// a verified public catalog. Empty directories stay empty and retain source order.
+// siwcDiscoveryModelsBody applies account mapping and group/channel policy to a
+// local tier directory. The caller supplies a repository-validated projection.
 func (s *OpenAIGatewayService) siwcDiscoveryModelsBody(ctx context.Context, account *Account, group *Group) ([]byte, error) {
-	if err := ValidateOpenAISiwcInferenceAccount(account); err != nil {
-		return nil, err
+	if account.siwcModelProjection == nil {
+		return siwcModelsListBody(nil)
 	}
-	body, err := siwcSnapshotModelsBody(account)
+	ids := siwcConfiguredModelIDs(account)
+	if group == nil {
+		return siwcModelsListBody(ids)
+	}
+	// Compile aliases from the upstream IDs so channel-level mappings go through
+	// the same membership and target resolution used by inference.
+	body, err := siwcModelsListBody(account.siwcModelProjection.upstream)
 	if err != nil {
 		return nil, err
 	}
@@ -123,15 +108,12 @@ func (s *OpenAIGatewayService) siwcDiscoveryModelsBody(ctx context.Context, acco
 		var entry struct {
 			ID string `json:"id"`
 		}
-		if json.Unmarshal(raw, &entry) != nil {
-			return nil, siwcBadRequest("MODEL_CATALOG_INVALID", "SIWC model catalog contains an invalid entry")
+		if err := json.Unmarshal(raw, &entry); err != nil {
+			return nil, err
 		}
-		if group != nil {
-			if !group.ModelAllowlist.Allows(entry.ID) {
-				continue
-			}
+		if group.ModelAllowlist.Allows(entry.ID) {
+			filtered = append(filtered, raw)
 		}
-		filtered = append(filtered, raw)
 	}
 	envelope["data"], err = json.Marshal(filtered)
 	if err != nil {
@@ -145,14 +127,12 @@ func (s *OpenAIGatewayService) siwcDiscoveryModelsBody(ctx context.Context, acco
 const siwcClientToolResultTruncationBytes int64 = 10_000
 
 type siwcClientModelDescriptor struct {
-	Slug                     string  `json:"slug"`
-	DisplayName              string  `json:"display_name"`
-	Description              *string `json:"description"`
-	SupportedReasoningLevels []any   `json:"supported_reasoning_levels"`
-	ShellType                string  `json:"shell_type"`
-	Visibility               string  `json:"visibility"`
-	// This client compatibility flag means the proxy exposes Responses for the
-	// listed model; it does not grant API-key billing or private Codex access.
+	Slug                              string                          `json:"slug"`
+	DisplayName                       string                          `json:"display_name"`
+	Description                       *string                         `json:"description"`
+	SupportedReasoningLevels          []any                           `json:"supported_reasoning_levels"`
+	ShellType                         string                          `json:"shell_type"`
+	Visibility                        string                          `json:"visibility"`
 	SupportedInAPI                    bool                            `json:"supported_in_api"`
 	Priority                          int                             `json:"priority"`
 	IncludeSkillsUsageInstructions    bool                            `json:"include_skills_usage_instructions"`
@@ -174,84 +154,72 @@ func siwcClientModelsManifest(body []byte) ([]byte, error) {
 	models := make([]siwcClientModelDescriptor, 0, len(entries))
 	for _, raw := range entries {
 		var model struct {
-			ID           string          `json:"id"`
-			DisplayName  string          `json:"display_name"`
-			Capabilities map[string]bool `json:"capabilities"`
+			ID string `json:"id"`
 		}
 		if json.Unmarshal(raw, &model) != nil || !validOpenAISiwcModelSlug(model.ID) {
 			return nil, fmt.Errorf("invalid SIWC discovery model")
 		}
-		displayName := model.DisplayName
-		if displayName == "" {
-			displayName = model.ID
-		}
-		modalities := []string{"text"}
-		if model.Capabilities["vision"] || model.Capabilities["image_input"] {
-			modalities = append(modalities, "image")
-		}
-		models = append(models, siwcClientModelDescriptor{Slug: model.ID, DisplayName: displayName, SupportedReasoningLevels: []any{}, ShellType: "disabled", Visibility: "list", SupportedInAPI: true, Priority: len(models), TruncationPolicy: configuredCodexTruncationPolicy{Mode: "bytes", Limit: siwcClientToolResultTruncationBytes}, ExperimentalSupportedTools: []string{}, InputModalities: modalities, NodeREPLDisabled: true})
+		models = append(models, siwcClientModelDescriptor{Slug: model.ID, DisplayName: model.ID, SupportedReasoningLevels: []any{}, ShellType: "disabled", Visibility: "list", SupportedInAPI: true, Priority: len(models), TruncationPolicy: configuredCodexTruncationPolicy{Mode: "bytes", Limit: siwcClientToolResultTruncationBytes}, ExperimentalSupportedTools: []string{}, InputModalities: []string{"text"}, NodeREPLDisabled: true})
 	}
 	return json.Marshal(struct {
 		Models []siwcClientModelDescriptor `json:"models"`
 	}{models})
 }
 
-// FetchSIWCClientModelsManifest adapts public account discovery to the existing
-// client manifest shape without calling the private Codex manifest endpoint.
+// FetchSIWCClientModelsManifest describes the locally configured SIWC tier in
+// the existing client manifest shape.
 func (s *OpenAIGatewayService) FetchSIWCClientModelsManifest(ctx context.Context, account *Account, group *Group) (*OpenAIModelsResponse, error) {
-	if s == nil || s.accountRepo == nil || account == nil {
-		return nil, siwcBadRequest("ACCOUNT_REQUIRED", "SIWC model discovery requires an account")
-	}
-	fresh, err := s.accountRepo.GetByID(ctx, account.ID)
+	fresh, err := s.siwcDiscoveryAccount(ctx, account, group)
 	if err != nil {
 		return nil, err
-	}
-	if err := ValidateOpenAISiwcInferenceAccount(fresh); err != nil {
-		return nil, err
-	}
-	if !isPinnedCodexModelsAccountUsable(fresh) {
-		return nil, infraerrors.New(http.StatusForbidden, "OPENAI_SIWC_SCHEDULING_DISABLED", "SIWC account scheduling is disabled")
-	}
-	if openAISiwcModelCatalogSnapshot(fresh) == nil {
-		if _, err := s.FetchSIWCModelCatalog(ctx, fresh, false); err != nil {
-			return nil, err
-		}
-		fresh, err = s.accountRepo.GetByID(ctx, fresh.ID)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if group != nil {
-		members, err := s.accountRepo.ListByGroup(ctx, group.ID)
-		if err != nil {
-			return nil, err
-		}
-		bound := false
-		for i := range members {
-			bound = bound || members[i].ID == fresh.ID
-		}
-		if !bound {
-			return nil, infraerrors.New(http.StatusForbidden, "OPENAI_SIWC_GROUP_MISMATCH", "SIWC account is not accessible to this group")
-		}
 	}
 	body, err := s.siwcDiscoveryModelsBody(ctx, fresh, group)
 	if err != nil {
 		return nil, err
 	}
-	manifest, err := siwcClientModelsManifest(body)
+	return siwcDiscoveryResponse(body, true)
+}
+
+func siwcDiscoveryResponse(body []byte, manifest bool) (*OpenAIModelsResponse, error) {
+	if manifest {
+		var err error
+		body, err = siwcClientModelsManifest(body)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &OpenAIModelsResponse{Body: body, ETag: codexModelsManifestBodyETag(body)}, nil
+}
+
+// The pinned picker has already resolved group membership and loaded the
+// authoritative SIWC projections before it starts fetching the results.
+func (s *OpenAIGatewayService) fetchPinnedSIWCModelList(ctx context.Context, account *Account, group *Group, manifest bool) (*OpenAIModelsResponse, error) {
+	if account.siwcModelProjection == nil {
+		fresh, err := s.siwcDiscoveryAccount(ctx, account, group)
+		if err != nil {
+			return nil, err
+		}
+		account = fresh
+	}
+	projection := account.siwcModelProjection
+	if projection.admissionErr != nil {
+		return nil, projection.admissionErr
+	}
+	if !projection.pinnedUsable {
+		return nil, infraerrors.New(http.StatusForbidden, "OPENAI_SIWC_SCHEDULING_DISABLED", "SIWC account scheduling is disabled")
+	}
+	body, err := s.siwcDiscoveryModelsBody(ctx, account, group)
 	if err != nil {
 		return nil, err
 	}
-	return &OpenAIModelsResponse{Body: manifest, ETag: codexModelsManifestBodyETag(manifest)}, nil
+	return siwcDiscoveryResponse(body, manifest)
 }
 
 func withoutSIWCDiscoveryModels(models []string, accounts []Account) []string {
 	siwcModels := make(map[string]bool)
 	for i := range accounts {
-		if accounts[i].IsOpenAISiwc() {
-			for _, id := range OpenAISiwcConfiguredModelIDs(&accounts[i]) {
-				siwcModels[id] = true
-			}
+		for _, id := range siwcConfiguredModelIDs(&accounts[i]) {
+			siwcModels[id] = true
 		}
 	}
 	if len(siwcModels) == 0 {
@@ -278,15 +246,13 @@ func onlySIWCDiscoveryAccounts(accounts []Account) bool {
 	return true
 }
 
-// mergeSIWCClientDiscovery uses only already published directories. Putting the
-// conservative SIWC entry first also prevents a generic descriptor for the same
-// public name from advertising broader tools or context metadata.
+// mergeSIWCClientDiscovery puts SIWC entries first so generic model descriptors
+// cannot advertise broader tools or context for the same public name.
 func (s *OpenAIGatewayService) mergeSIWCClientDiscovery(ctx context.Context, base []byte, accounts []Account, group *Group) ([]byte, bool, error) {
-	// Pinned discovery already merged exactly its configured sources. A later
-	// group metadata pass must not add an account outside that selection.
 	if group != nil && group.CodexModelsManifestConfig.Enabled {
 		return base, false, nil
 	}
+	accounts, _ = projectSIWCModels(ctx, s.accountRepo, s.settingService, accounts)
 	bodies := make([][]byte, 0)
 	hasSIWC := false
 	for i := range accounts {
@@ -295,7 +261,7 @@ func (s *OpenAIGatewayService) mergeSIWCClientDiscovery(ctx context.Context, bas
 			continue
 		}
 		hasSIWC = true
-		if !isPinnedCodexModelsAccountUsable(account) || ValidateOpenAISiwcInferenceAccount(account) != nil || openAISiwcModelCatalogSnapshot(account) == nil {
+		if account.siwcModelProjection == nil || !account.siwcModelProjection.schedulable {
 			continue
 		}
 		body, err := s.siwcDiscoveryModelsBody(ctx, account, group)
@@ -314,77 +280,4 @@ func (s *OpenAIGatewayService) mergeSIWCClientDiscovery(ctx context.Context, bas
 	bodies = append(bodies, base)
 	merged, err := mergeCodexModelsManifestBodies(bodies)
 	return merged, true, err
-}
-
-// ApplySIWCModelsListMetadata only annotates already authorized response IDs.
-// It cannot add a model removed by key, group, channel or account filtering.
-func (s *GatewayService) ApplySIWCModelsListMetadata(ctx context.Context, groupID *int64, body []byte) ([]byte, error) {
-	accounts, err := s.listAccountsForAvailableModels(ctx, groupID, PlatformOpenAI)
-	if err != nil {
-		return nil, err
-	}
-	metadata := make(map[string]UpstreamModelMetadata)
-	for i := range accounts {
-		account := &accounts[i]
-		catalog := openAISiwcModelCatalogSnapshot(account)
-		if catalog == nil {
-			continue
-		}
-		for _, id := range OpenAISiwcConfiguredModelIDs(account) {
-			target, _ := account.ResolveMappedModel(id)
-			if observed, ok := catalog.Metadata[target]; ok {
-				if _, exists := metadata[id]; !exists {
-					metadata[id] = observed
-				}
-			}
-		}
-	}
-	siwcOnly := onlySIWCDiscoveryAccounts(accounts)
-	if len(metadata) == 0 && !siwcOnly {
-		return body, nil
-	}
-	envelope, entries, err := modelCatalogEntries(body, "data")
-	if err != nil {
-		return nil, err
-	}
-	for i, raw := range entries {
-		var entry map[string]json.RawMessage
-		if json.Unmarshal(raw, &entry) != nil {
-			return nil, fmt.Errorf("invalid model list entry")
-		}
-		var id string
-		_ = json.Unmarshal(entry["id"], &id)
-		if observed, ok := metadata[strings.TrimSpace(id)]; ok && observed.DisplayName != "" {
-			entry["display_name"], _ = json.Marshal(observed.DisplayName)
-			entries[i], err = json.Marshal(entry)
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-	if siwcOnly {
-		byID := make(map[string]json.RawMessage)
-		for _, raw := range entries {
-			var entry struct {
-				ID string `json:"id"`
-			}
-			_ = json.Unmarshal(raw, &entry)
-			byID[entry.ID] = raw
-		}
-		ordered := make([]json.RawMessage, 0, len(entries))
-		for i := range accounts {
-			for _, id := range OpenAISiwcConfiguredModelIDs(&accounts[i]) {
-				if raw, ok := byID[id]; ok {
-					ordered = append(ordered, raw)
-					delete(byID, id)
-				}
-			}
-		}
-		entries = ordered
-	}
-	envelope["data"], err = json.Marshal(entries)
-	if err != nil {
-		return nil, err
-	}
-	return json.Marshal(envelope)
 }

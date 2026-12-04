@@ -420,10 +420,7 @@ func TestOpenAISiwcPublicEntriesRequireAuthoritativeEligibility(t *testing.T) {
 	require.Equal(t, "OPENAI_SIWC_IDENTITY_UNVERIFIED", infraerrors.Reason(err))
 	unconfigured := &OpenAIGatewayService{accountRepo: repo, httpUpstream: upstream}
 	_, err = unconfigured.FetchOpenAIModelsList(ctx, account)
-	var syncErr *UpstreamModelSyncError
-	require.ErrorAs(t, err, &syncErr)
-	require.Equal(t, UpstreamModelSyncErrorConfiguration, syncErr.Kind)
-	require.Equal(t, "SIWC model discovery is not configured", syncErr.SafeMessage())
+	require.Equal(t, "OPENAI_SIWC_IDENTITY_UNVERIFIED", infraerrors.Reason(err))
 
 	tester := &AccountTestService{accountRepo: repo, openAITokenProvider: gateway.openAITokenProvider, openaiGatewayService: gateway, httpUpstream: upstream}
 	_, err = tester.FetchOpenAIAccountModels(ctx, account)

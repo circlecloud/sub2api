@@ -1119,7 +1119,12 @@ export interface OpenAIModelRouterBlockSettings {
   rules: { request_model: string; response_model: string; cooldown_minutes: number }[];
 }
 
-export interface OpenAISettings {
+export interface OpenAISiwcModelLists {
+  openai_siwc_free_model_ids: string[];
+  openai_siwc_paid_model_ids: string[];
+}
+
+export interface OpenAISettings extends Partial<OpenAISiwcModelLists> {
   openai_excel_capture_text_enabled: boolean;
   openai_excel_capture_image_enabled: boolean;
   /** Computed request-side Web image catalog, exposed only by GET. */
@@ -1873,9 +1878,29 @@ export async function getOpenAIModelListAccounts(
   return data;
 }
 
-export interface ExcelModelListSyncResult {
+export interface OpenAIModelListSyncResult {
   tier: OpenAIModelListTier;
   models: string[];
+}
+
+export async function getOpenAISiwcModelListAccounts(
+  params: OpenAIModelListAccountsParams,
+): Promise<OpenAIModelListAccountCandidate[]> {
+  const { data } = await apiClient.get<OpenAIModelListAccountCandidate[]>(
+    "/admin/settings/openai/siwc/model-lists/accounts",
+    { params: { tier: params.tier, q: params.q ?? "" } },
+  );
+  return data;
+}
+
+export async function syncOpenAISiwcModelList(
+  payload: SyncOpenAIModelListRequest,
+): Promise<OpenAIModelListSyncResult> {
+  const { data } = await apiClient.post<OpenAIModelListSyncResult>(
+    "/admin/settings/openai/siwc/model-lists/sync",
+    payload,
+  );
+  return data;
 }
 
 export async function getOpenAIExcelModelListAccounts(
@@ -1890,8 +1915,8 @@ export async function getOpenAIExcelModelListAccounts(
 
 export async function syncOpenAIExcelModelList(
   payload: SyncOpenAIModelListRequest,
-): Promise<ExcelModelListSyncResult> {
-  const { data } = await apiClient.post<ExcelModelListSyncResult>(
+): Promise<OpenAIModelListSyncResult> {
+  const { data } = await apiClient.post<OpenAIModelListSyncResult>(
     "/admin/settings/openai/excel/model-lists/sync",
     payload,
   );
@@ -2677,6 +2702,8 @@ export const settingsAPI = {
   updateOpenAISettings,
   getOpenAIModelListAccounts,
   syncOpenAIModelList,
+  getOpenAISiwcModelListAccounts,
+  syncOpenAISiwcModelList,
   getOpenAIExcelModelListAccounts,
   syncOpenAIExcelModelList,
   testOpenAIChatImageObjectStorage,

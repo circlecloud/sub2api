@@ -77,8 +77,9 @@ func (h *AccountHandler) GetBatchAvailableModels(c *gin.Context) {
 		return
 	}
 
-	ctx := service.WithAntigravityModelRequestSnapshot(c.Request.Context())
+	ctx := service.WithAdminAccountModelRequestSnapshot(c.Request.Context())
 	accounts = service.ProjectAccountsForModelInventory(ctx, h.settingService, accounts, h.adminService.GetAccount)
+	siwcPlans := h.projectSIWCAdminModelPlans(ctx, accounts)
 	buckets := make([][]availableModelItem, 0)
 	representatives := make([]availableModelRepresentativeItem, 0)
 	seenSignatures := make(map[string]struct{}, len(accounts))
@@ -86,15 +87,27 @@ func (h *AccountHandler) GetBatchAvailableModels(c *gin.Context) {
 		if account == nil || account.ID <= 0 {
 			continue
 		}
-		signature := service.AccountAvailableModelsSignature(account)
+		siwc := account.IsOpenAISiwc()
+		plan := siwcPlans[account.ID]
+		var signature string
+		if siwc {
+			signature = service.SIWCModelAvailableSignatureForPlan(account, plan)
+		} else {
+			signature = service.AccountAvailableModelsSignature(account)
+		}
 		if _, ok := seenSignatures[signature]; ok {
 			continue
 		}
 		seenSignatures[signature] = struct{}{}
-		items, err := service.AccountDiscoveryModelDescriptors(ctx, h.settingService, account)
-		if err != nil {
-			response.InternalError(c, "Failed to load model directory: "+err.Error())
-			return
+		var items []service.AvailableModelDescriptor
+		if siwc {
+			items = service.SIWCModelAvailableDescriptorsForPlan(ctx, h.settingService, account, plan)
+		} else {
+			items, err = service.AccountDiscoveryModelDescriptors(ctx, h.settingService, account)
+			if err != nil {
+				response.InternalError(c, "Failed to load model directory: "+err.Error())
+				return
+			}
 		}
 		buckets = append(buckets, availableModelItemsFromDescriptors(items))
 		representatives = append(representatives, availableModelRepresentativeItem{
@@ -118,6 +131,28 @@ func (h *AccountHandler) getAccountsForAvailableModels(ctx context.Context, ids 
 		return reader.GetAccountsModelProjectionByIDs(ctx, ids)
 	}
 	return h.adminService.GetAccountsByIDs(ctx, ids)
+}
+
+// projectSIWCAdminModelPlans loads the parent plans visible to this admin request.
+func (h *AccountHandler) projectSIWCAdminModelPlans(ctx context.Context, accounts []*service.Account) map[int64]string {
+	var shadows []*service.Account
+	for _, account := range accounts {
+		if account.IsSIWCShadow() && canReadShadowAccount(ctx, "accounts.read", account) {
+			shadows = append(shadows, account)
+		}
+	}
+	if len(shadows) == 0 {
+		return nil
+	}
+	parents := h.loadShadowRuntimeParents(ctx, shadows)
+	plans := make(map[int64]string, len(shadows))
+	for _, account := range shadows {
+		parent := parents[*account.ParentAccountID]
+		if canReadOpenAIShadowParent(ctx, parent) && canReadOpenAIShadowParentIdentity(ctx, account, parent) {
+			plans[account.ID] = parent.GetOpenAIPlanType()
+		}
+	}
+	return plans
 }
 
 func normalizePositiveAccountIDs(ids []int64) []int64 {

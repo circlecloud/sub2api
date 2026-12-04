@@ -26,6 +26,8 @@ const {
   updateOpenAISettings,
   getOpenAIModelListAccounts,
   syncOpenAIModelList,
+  getOpenAISiwcModelListAccounts,
+  syncOpenAISiwcModelList,
   testOpenAIChatImageObjectStorage,
   getOpenAIStreamRectifierAdaptiveStatus,
   getOpenAIStreamRectifierAdaptiveModelStatuses,
@@ -65,6 +67,8 @@ const {
   updateOpenAISettings: vi.fn(),
   getOpenAIModelListAccounts: vi.fn(),
   syncOpenAIModelList: vi.fn(),
+  getOpenAISiwcModelListAccounts: vi.fn().mockResolvedValue([]),
+  syncOpenAISiwcModelList: vi.fn(),
   testOpenAIChatImageObjectStorage: vi.fn(),
   getOpenAIStreamRectifierAdaptiveStatus: vi.fn(),
   getOpenAIStreamRectifierAdaptiveModelStatuses: vi.fn(),
@@ -131,6 +135,8 @@ vi.mock("@/api", () => ({
       updateOpenAISettings,
       getOpenAIModelListAccounts,
       syncOpenAIModelList,
+      getOpenAISiwcModelListAccounts,
+      syncOpenAISiwcModelList,
       testOpenAIChatImageObjectStorage,
       getOpenAIStreamRectifierAdaptiveStatus,
       getOpenAIStreamRectifierAdaptiveModelStatuses,
@@ -400,7 +406,7 @@ const SelectStub = defineComponent({
       default: "",
     },
   },
-  emits: ["update:modelValue", "change"],
+  emits: ["update:modelValue", "change", "search"],
   setup(props, { emit }) {
     const onChange = (event: Event) => {
       const target = event.target as HTMLSelectElement;
@@ -868,6 +874,14 @@ const baseSettingsResponse = {
     grok:        { daily: null, weekly: null, monthly: null },
     kiro:        { daily: 3, weekly: 15, monthly: 60 },
   },
+};
+
+const defaultSiwcModelLists = {
+  openai_siwc_free_model_ids: ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-6-luna"],
+  openai_siwc_paid_model_ids: [
+    "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-6-astra", "gpt-6-luna",
+    "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol",
+  ],
 };
 
 const baseOpenAISettingsResponse = {
@@ -4461,6 +4475,8 @@ describe("admin SettingsView regression guards", () => {
 
 describe("admin SettingsView payment visible method controls", () => {
   beforeEach(() => {
+    getOpenAISiwcModelListAccounts.mockReset().mockResolvedValue([]);
+    syncOpenAISiwcModelList.mockReset();
     getSettings.mockReset();
     getOpenAISettings.mockReset();
     updateSettings.mockReset();
@@ -5014,6 +5030,310 @@ describe("admin SettingsView payment visible method controls", () => {
       }),
     );
     expect(updateSettings).not.toHaveBeenCalled();
+  });
+
+  it("loads, edits, and reloads ordered Sign In With ChatGPT settings", async () => {
+    let savedSettings = { ...baseOpenAISettingsResponse, ...defaultSiwcModelLists };
+    getOpenAISettings.mockImplementation(async () => savedSettings);
+    updateOpenAISettings.mockImplementationOnce(async payload => {
+      savedSettings = { ...savedSettings, ...payload };
+      return savedSettings;
+    });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, "model-list");
+
+    const card = wrapper.get('[data-testid="openai-siwc-model-list-card"]');
+    expect(card.get('h2').text()).toBe('admin.settings.openaiModelList.siwcTitle');
+    expect(card.get('fieldset').classes()).toEqual(expect.arrayContaining(['grid-cols-1', 'lg:grid-cols-2']));
+    expect(card.get('[data-testid="openai-siwc-free-sync-button"]').element.matches(':disabled')).toBe(true);
+    expect(card.get('[data-testid="openai-siwc-paid-sync-button"]').element.matches(':disabled')).toBe(true);
+    const free = card.get<HTMLTextAreaElement>('[data-testid="openai-siwc-free-model-list"]');
+    const paid = card.get<HTMLTextAreaElement>('[data-testid="openai-siwc-paid-model-list"]');
+    expect(free.element.value).toBe(defaultSiwcModelLists.openai_siwc_free_model_ids.join('\n'));
+    expect(paid.element.value).toBe(defaultSiwcModelLists.openai_siwc_paid_model_ids.join('\n'));
+
+    await free.setValue(' custom-z\n\n custom-a, custom-z\n custom-b ');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+
+    const payload = updateOpenAISettings.mock.calls[0]?.[0];
+    expect(payload).toEqual(expect.objectContaining({ openai_siwc_free_model_ids: ['custom-z', 'custom-a', 'custom-b'] }));
+    expect(payload).not.toHaveProperty('openai_siwc_paid_model_ids');
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(syncOpenAIModelList).not.toHaveBeenCalled();
+    expect(showSuccess).toHaveBeenCalledWith('admin.settings.settingsSaved');
+    expect(free.element.value).toBe('custom-z\ncustom-a\ncustom-b');
+    expect(paid.element.value).toBe(defaultSiwcModelLists.openai_siwc_paid_model_ids.join('\n'));
+    wrapper.unmount();
+
+    const reloaded = mountView();
+    await flushPromises();
+    await openOpenAITab(reloaded);
+    await openOpenAISectionTab(reloaded, "model-list");
+    expect(reloaded.get<HTMLTextAreaElement>('[data-testid="openai-siwc-free-model-list"]').element.value).toBe('custom-z\ncustom-a\ncustom-b');
+    expect(reloaded.get<HTMLTextAreaElement>('[data-testid="openai-siwc-paid-model-list"]').element.value).toBe(defaultSiwcModelLists.openai_siwc_paid_model_ids.join('\n'));
+    reloaded.unmount();
+  });
+
+  it('saves the selected Sign In With ChatGPT tier and keeps other model drafts', async () => {
+    const savedSettings = { ...baseOpenAISettingsResponse, ...defaultSiwcModelLists };
+    getOpenAISettings.mockResolvedValueOnce(savedSettings);
+    getOpenAISiwcModelListAccounts.mockResolvedValue([{ id: 41, name: 'First account' }, { id: 42, name: 'Second account' }]);
+    const fetched = ['fetched-z', 'fetched-a'];
+    syncOpenAISiwcModelList.mockResolvedValueOnce({ tier: 'free', models: fetched });
+    updateOpenAISettings.mockImplementationOnce(async payload => ({ ...savedSettings, openai_siwc_free_model_ids: fetched, ...payload }));
+    const wrapper = mountView();
+    await flushPromises();
+    expect(getOpenAISiwcModelListAccounts).not.toHaveBeenCalled();
+    await openOpenAITab(wrapper);
+    expect(getOpenAISiwcModelListAccounts).not.toHaveBeenCalled();
+    await openOpenAISectionTab(wrapper, 'model-list');
+    await openOpenAISectionTab(wrapper, 'request-processing');
+    await openOpenAISectionTab(wrapper, 'model-list');
+    expect(getOpenAISiwcModelListAccounts.mock.calls).toEqual([[{ tier: 'free', q: '' }], [{ tier: 'paid', q: '' }]]);
+    expect(syncOpenAISiwcModelList).not.toHaveBeenCalled();
+
+    const paid = wrapper.get<HTMLTextAreaElement>('[data-testid="openai-siwc-paid-model-list"]');
+    const codex = wrapper.get<HTMLTextAreaElement>('[data-testid="openai-free-model-list"]');
+    await paid.setValue('paid-draft');
+    await codex.setValue('codex-draft');
+    await wrapper.get('[data-testid="openai-siwc-free-account-select"]').setValue('42');
+    await wrapper.get('[data-testid="openai-siwc-free-sync-button"]').trigger('click');
+    await flushPromises();
+
+    expect(syncOpenAISiwcModelList.mock.calls).toEqual([[{ tier: 'free', account_id: 42 }]]);
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(wrapper.get<HTMLTextAreaElement>('[data-testid="openai-siwc-free-model-list"]').element.value).toBe('fetched-z\nfetched-a');
+    expect(paid.element.value).toBe('paid-draft');
+    expect(codex.element.value).toBe('codex-draft');
+    expect(showSuccess).toHaveBeenCalledWith('admin.settings.openaiModelList.syncSuccess');
+
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledWith(expect.objectContaining({ openai_free_model_ids: ['codex-draft'], openai_siwc_paid_model_ids: ['paid-draft'] }));
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_siwc_free_model_ids');
+    wrapper.unmount();
+  });
+
+  it('reloads empty Sign In With ChatGPT candidates when returning to the OpenAI tab', async () => {
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, ...defaultSiwcModelLists });
+    let freeAccounts: { id: number; name: string }[] = [];
+    const paidAccounts = [{ id: 42, name: 'Paid account' }];
+    getOpenAISiwcModelListAccounts.mockImplementation(async ({ tier }) => tier === 'free' ? freeAccounts : paidAccounts);
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'model-list');
+
+    const free = wrapper.get('[data-testid="openai-siwc-free-model-card"]');
+    const paid = wrapper.get('[data-testid="openai-siwc-paid-model-card"]');
+    expect(free.get('[role="status"]').text()).toBe('admin.settings.openaiModelList.noAvailableAccount');
+    expect(paid.get('[data-testid="openai-siwc-paid-account-select"]').text()).toContain('Paid account');
+
+    const generalTab = wrapper.get('#settings-tab-general');
+    await generalTab.trigger('click');
+    expect(generalTab.attributes('aria-selected')).toBe('true');
+    freeAccounts = [{ id: 41, name: 'Newly authorized account' }];
+    await openOpenAITab(wrapper);
+
+    expect(wrapper.get('#settings-tab-openai').attributes('aria-selected')).toBe('true');
+    expect(wrapper.get('[data-testid="openai-section-tab-model-list"]').attributes('aria-selected')).toBe('true');
+    expect(getOpenAISiwcModelListAccounts.mock.calls).toEqual([
+      [{ tier: 'free', q: '' }],
+      [{ tier: 'paid', q: '' }],
+      [{ tier: 'free', q: '' }],
+    ]);
+    expect(free.get('[data-testid="openai-siwc-free-account-select"]').text()).toContain('Newly authorized account');
+    expect(free.get<HTMLButtonElement>('[data-testid="openai-siwc-free-sync-button"]').element.disabled).toBe(false);
+    expect(syncOpenAISiwcModelList).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it('retries failed Sign In With ChatGPT candidates while the other tier is still loading', async () => {
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, ...defaultSiwcModelLists });
+    const finishFree = vi.fn();
+    getOpenAISiwcModelListAccounts
+      .mockImplementationOnce(() => new Promise(resolve => finishFree.mockImplementationOnce(resolve)))
+      .mockRejectedValueOnce(new Error('Candidate lookup failed'))
+      .mockResolvedValueOnce([{ id: 42, name: 'Recovered paid account' }]);
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'model-list');
+
+    const free = wrapper.get('[data-testid="openai-siwc-free-model-card"]');
+    const paid = wrapper.get('[data-testid="openai-siwc-paid-model-card"]');
+    expect(free.get('[role="status"]').text()).toBe('common.loading');
+    expect(paid.get('[role="alert"]').text()).toBe('error');
+
+    await openOpenAISectionTab(wrapper, 'request-processing');
+    await openOpenAISectionTab(wrapper, 'model-list');
+
+    expect(getOpenAISiwcModelListAccounts.mock.calls).toEqual([
+      [{ tier: 'free', q: '' }],
+      [{ tier: 'paid', q: '' }],
+      [{ tier: 'paid', q: '' }],
+    ]);
+    expect(paid.get('[data-testid="openai-siwc-paid-account-select"]').text()).toContain('Recovered paid account');
+    expect(paid.find('[role="alert"]').exists()).toBe(false);
+    expect(free.get('[role="status"]').text()).toBe('common.loading');
+    finishFree([{ id: 41, name: 'Free account' }]);
+    await flushPromises();
+    expect(free.get('[data-testid="openai-siwc-free-account-select"]').text()).toContain('Free account');
+    expect(syncOpenAISiwcModelList).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it('merges out-of-order Sign In With ChatGPT syncs and keeps edits made while syncing', async () => {
+    const savedSettings = { ...baseOpenAISettingsResponse, ...defaultSiwcModelLists };
+    getOpenAISettings.mockResolvedValueOnce(savedSettings);
+    getOpenAISiwcModelListAccounts.mockImplementation(async ({ tier }) => [{ id: tier === 'free' ? 41 : 42, name: `${tier} account` }]);
+    const finishFree = vi.fn();
+    const finishPaid = vi.fn();
+    syncOpenAISiwcModelList.mockImplementation(({ tier }) => new Promise(resolve => {
+      (tier === 'free' ? finishFree : finishPaid).mockImplementationOnce(resolve);
+    }));
+    updateOpenAISettings.mockImplementationOnce(async payload => ({ ...savedSettings, openai_siwc_paid_model_ids: ['fetched-paid'], ...payload }));
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'model-list');
+
+    const free = wrapper.get<HTMLTextAreaElement>('[data-testid="openai-siwc-free-model-list"]');
+    const freeSync = wrapper.get<HTMLButtonElement>('[data-testid="openai-siwc-free-sync-button"]');
+    await freeSync.trigger('click');
+    expect(freeSync.element.disabled).toBe(true);
+    expect(freeSync.text()).toBe('common.loading');
+    await wrapper.get('[data-testid="openai-siwc-paid-sync-button"]').trigger('click');
+    expect(syncOpenAISiwcModelList.mock.calls).toEqual([[{ tier: 'free', account_id: 41 }], [{ tier: 'paid', account_id: 42 }]]);
+    expect(wrapper.get<HTMLButtonElement>('[data-testid="settings-save-button"]').element.disabled).toBe(true);
+    await wrapper.get('form').trigger('submit.prevent');
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+
+    const olderModels = defaultSiwcModelLists.openai_siwc_free_model_ids;
+    await free.setValue('new draft');
+    await free.setValue(olderModels.join('\n'));
+    finishPaid({ tier: 'paid', models: ['fetched-paid'] });
+    await flushPromises();
+    finishFree({ tier: 'free', models: ['fetched-free'] });
+    await flushPromises();
+    expect(free.element.value).toBe(olderModels.join('\n'));
+    expect(wrapper.get<HTMLTextAreaElement>('[data-testid="openai-siwc-paid-model-list"]').element.value).toBe('fetched-paid');
+
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledWith(expect.objectContaining({ openai_siwc_free_model_ids: olderModels }));
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_siwc_paid_model_ids');
+    wrapper.unmount();
+  });
+
+  it('shows Sign In With ChatGPT account search and sync states and ignores older search results', async () => {
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, ...defaultSiwcModelLists });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'model-list');
+    const card = wrapper.get('[data-testid="openai-siwc-paid-model-card"]');
+    const account = card.getComponent('[data-testid="openai-siwc-paid-account-select"]');
+    const sync = card.get<HTMLButtonElement>('[data-testid="openai-siwc-paid-sync-button"]');
+    expect(card.get('[role="status"]').text()).toBe('admin.settings.openaiModelList.noAvailableAccount');
+    expect(sync.element.disabled).toBe(true);
+
+    getOpenAISiwcModelListAccounts.mockRejectedValueOnce({});
+    account.vm.$emit('search', 'account');
+    await flushPromises();
+    expect(card.get('[role="alert"]').text()).toBe('error');
+    const finishOlderSearch = vi.fn();
+    getOpenAISiwcModelListAccounts.mockImplementationOnce(() => new Promise(resolve => finishOlderSearch.mockImplementationOnce(resolve)));
+    account.vm.$emit('search', 'older');
+    await wrapper.vm.$nextTick();
+    expect(card.get('[role="status"]').text()).toBe('common.loading');
+    getOpenAISiwcModelListAccounts.mockResolvedValueOnce([{ id: 52, name: 'Latest account', email: 'latest@example.com' }]);
+    account.vm.$emit('search', 'latest');
+    await flushPromises();
+    expect(getOpenAISiwcModelListAccounts).toHaveBeenLastCalledWith({ tier: 'paid', q: 'latest' });
+    finishOlderSearch([]);
+    await flushPromises();
+    expect(card.text()).toContain('Latest account');
+    expect(sync.element.disabled).toBe(false);
+    expect(syncOpenAISiwcModelList).not.toHaveBeenCalled();
+
+    syncOpenAISiwcModelList.mockRejectedValueOnce(new Error('Catalog unavailable'));
+    await sync.trigger('click');
+    await flushPromises();
+    expect(syncOpenAISiwcModelList.mock.calls).toEqual([[{ tier: 'paid', account_id: 52 }]]);
+    expect(card.get('[role="alert"]').text()).toBe('error');
+    expect(showError).toHaveBeenLastCalledWith('error');
+    expect(card.get<HTMLTextAreaElement>('textarea').element.value).toBe(defaultSiwcModelLists.openai_siwc_paid_model_ids.join('\n'));
+    expect(sync.element.disabled).toBe(false);
+    wrapper.unmount();
+  });
+
+  it.each(['free', 'paid'])('requires a nonempty Sign In With ChatGPT %s list before saving', async tier => {
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, ...defaultSiwcModelLists });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, "model-list");
+
+    await wrapper.get(`[data-testid="openai-siwc-${tier}-model-list"]`).setValue('  \n , ');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalledWith('admin.settings.openaiModelList.siwcEmpty');
+    expect(showSuccess).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it('keeps Sign In With ChatGPT fields out of saves against an older API', async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, "model-list");
+
+    const card = wrapper.get('[data-testid="openai-siwc-model-list-card"]');
+    expect(card.get('[role="status"]').text()).toBe('admin.settings.openaiModelList.siwcUnavailable');
+    expect(getOpenAISiwcModelListAccounts).not.toHaveBeenCalled();
+    for (const input of card.findAll('textarea')) {
+      expect(input.element.matches(':disabled')).toBe(true);
+      expect(input.element.value).toBe('');
+    }
+    await wrapper.get('[data-testid="openai-free-model-list"]').setValue('ordinary-model');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+
+    const payload = updateOpenAISettings.mock.calls[0]?.[0];
+    expect(payload.openai_free_model_ids).toEqual(['ordinary-model']);
+    expect(payload).not.toHaveProperty('openai_siwc_free_model_ids');
+    expect(payload).not.toHaveProperty('openai_siwc_paid_model_ids');
+    expect(showSuccess).toHaveBeenCalledWith('admin.settings.settingsSaved');
+    wrapper.unmount();
+  });
+
+  it.each([
+    baseOpenAISettingsResponse,
+    { ...baseOpenAISettingsResponse, ...defaultSiwcModelLists, openai_siwc_paid_model_ids: ['custom-a', 'custom-z'] },
+  ])('keeps the Sign In With ChatGPT draft when the API does not confirm its save', async response => {
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, ...defaultSiwcModelLists });
+    updateOpenAISettings.mockResolvedValueOnce(response);
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, "model-list");
+
+    const paid = wrapper.get<HTMLTextAreaElement>('[data-testid="openai-siwc-paid-model-list"]');
+    await paid.setValue('custom-z\ncustom-a');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+
+    expect(updateOpenAISettings).toHaveBeenCalledWith(expect.objectContaining({ openai_siwc_paid_model_ids: ['custom-z', 'custom-a'] }));
+    expect(showError).toHaveBeenLastCalledWith('admin.settings.openaiModelList.siwcSaveUnconfirmed');
+    expect(showSuccess).not.toHaveBeenCalled();
+    expect(paid.element.value).toBe('custom-z\ncustom-a');
+    wrapper.unmount();
   });
 
   it.each([undefined, "", "   ", " Asia/Tokyo "])("normalizes backend timezone %s in the form and canonical payload", async (timezone) => {

@@ -74,7 +74,8 @@ type SettingHandler struct {
 	openAIModelListService              openAIModelListService
 	googleModelListService              googleModelListService
 	googleQuotaBucketService            GoogleQuotaBucketFetcher
-	openAIExcelModelListService         openAIExcelModelListService
+	openAIExcelModelListService         openAISettingsModelListService
+	openAISIWCModelListService          openAISettingsModelListService
 	adminService                        service.AdminService
 	kiroModelService                    kiroLiveModelService
 }

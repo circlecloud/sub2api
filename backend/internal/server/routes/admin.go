@@ -703,6 +703,8 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 		adminSettings.POST("/openai/model-lists/sync", h.Admin.Setting.SyncOpenAIModelList)
 		adminSettings.GET("/openai/excel/model-lists/accounts", h.Admin.Setting.SearchOpenAIExcelModelListAccounts)
 		adminSettings.POST("/openai/excel/model-lists/sync", h.Admin.Setting.SyncOpenAIExcelModelList)
+		adminSettings.GET("/openai/siwc/model-lists/accounts", h.Admin.Setting.SearchOpenAISIWCModelListAccounts)
+		adminSettings.POST("/openai/siwc/model-lists/sync", h.Admin.Setting.SyncOpenAISIWCModelList)
 		adminSettings.GET("/image-upscale", h.Admin.Setting.GetImageUpscaleSettings)
 		adminSettings.PUT("/image-upscale", h.Admin.Setting.UpdateImageUpscaleSettings)
 		adminSettings.POST("/image-upscale/health", h.Admin.Setting.CheckImageUpscaleHealth)

@@ -272,6 +272,7 @@ func ProvideAdminSettingHandler(
 	adminService service.AdminService,
 	kiroModelService *service.KiroModelService,
 	openAIExcelModelListService *service.OpenAIExcelModelListService,
+	openAISIWCModelListService *service.OpenAISIWCModelListService,
 	imageUpscaleService *service.ImageUpscaleService,
 	googleModelListService *service.GoogleModelListService,
 	googleQuotaBucketService *service.GoogleQuotaBucketService,
@@ -295,6 +296,7 @@ func ProvideAdminSettingHandler(
 		kiroModelService,
 	)
 	h.SetOpenAIExcelModelListService(openAIExcelModelListService)
+	h.SetOpenAISIWCModelListService(openAISIWCModelListService)
 	h.SetImageUpscaleService(imageUpscaleService)
 	h.SetGoogleModelListService(googleModelListService)
 	h.SetGoogleQuotaBucketService(googleQuotaBucketService)

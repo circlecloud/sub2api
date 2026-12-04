@@ -5,7 +5,11 @@ import type { TempUnschedulableRule } from '@/types'
 
 const { get, put, post } = vi.hoisted(() => ({ get: vi.fn(), put: vi.fn(), post: vi.fn() }))
 vi.mock('@/api/client', () => ({ apiClient: { get, put, post } }))
-import { getSettings, updateSettings, getOpenAISettings, updateOpenAISettings, getOpenAIExcelModelListAccounts, syncOpenAIExcelModelList } from '@/api/admin/settings'
+import {
+  getSettings, updateSettings, getOpenAISettings, updateOpenAISettings,
+  getOpenAIExcelModelListAccounts, syncOpenAIExcelModelList,
+  getOpenAISiwcModelListAccounts, syncOpenAISiwcModelList,
+} from '@/api/admin/settings'
 
 describe('Excel automatic retry settings API contract', () => {
   beforeEach(() => { get.mockReset(); put.mockReset(); post.mockReset() })
@@ -178,13 +182,19 @@ describe('Excel automatic retry settings API contract', () => {
     }
   })
 
-  it('uses independent Excel discovery endpoints and a narrow sync result', async () => {
-    get.mockResolvedValue({ data: [{ id: 42, name: 'Excel shadow', type: 'oauth', plan_type: 'free', status: 'active' }] })
-    expect(await getOpenAIExcelModelListAccounts({ tier: 'free', q: 'excel' })).toEqual([{ id: 42, name: 'Excel shadow', type: 'oauth', plan_type: 'free', status: 'active' }])
-    expect(get).toHaveBeenCalledWith('/admin/settings/openai/excel/model-lists/accounts', { params: { tier: 'free', q: 'excel' } })
-    post.mockResolvedValue({ data: { tier: 'free', models: ['future-model'] } })
-    expect(await syncOpenAIExcelModelList({ tier: 'free', account_id: 42 })).toEqual({ tier: 'free', models: ['future-model'] })
-    expect(post).toHaveBeenCalledWith('/admin/settings/openai/excel/model-lists/sync', { tier: 'free', account_id: 42 })
+  it.each([
+    ['excel', getOpenAIExcelModelListAccounts, syncOpenAIExcelModelList],
+    ['siwc', getOpenAISiwcModelListAccounts, syncOpenAISiwcModelList],
+  ] as const)('uses independent %s discovery endpoints and a narrow sync result', async (kind, listAccounts, syncModels) => {
+    const account = { id: 42, name: 'Candidate account', type: 'oauth', plan_type: 'free', status: 'active' }
+    const accountsQuery = { tier: 'free', q: 'account' } as const
+    get.mockResolvedValue({ data: [account] })
+    expect(await listAccounts(accountsQuery)).toEqual([account])
+    expect(get).toHaveBeenCalledWith(`/admin/settings/openai/${kind}/model-lists/accounts`, { params: accountsQuery })
+    const result = { tier: 'free', models: ['future-model'] }
+    post.mockResolvedValue({ data: result })
+    expect(await syncModels({ tier: 'free', account_id: 42 })).toEqual(result)
+    expect(post).toHaveBeenCalledWith(`/admin/settings/openai/${kind}/model-lists/sync`, { tier: 'free', account_id: 42 })
     expect(put).not.toHaveBeenCalled()
   })
 

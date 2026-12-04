@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -239,37 +238,6 @@ func TestSIWCTokenProviderConcurrentRefreshUsesSingleRotation(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Equal(t, int32(1), client.refreshCalls.Load())
-}
-
-func TestSIWCRefreshCatalogCallbackRunsAfterLocksAndFailurePreservesChoice(t *testing.T) {
-	for _, enabled := range []bool{false, true} {
-		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
-			s, repo, _, _ := siwcTestService(t)
-			repo.accounts[10].Schedulable = enabled
-			callbacks := 0
-			s.siwcRefreshAPI.SetSIWCModelCatalogRefresher(func(ctx context.Context, account *Account) error {
-				callbacks++
-				// Reentering the same local/distributed lease would deadlock if the
-				// callback ran before credential coordination had been released.
-				require.NoError(t, s.siwcRefreshAPI.withSIWCLock(ctx, account.ID, func(context.Context) error { return nil }))
-				return errors.New("synthetic model discovery failure")
-			})
-			_, input := siwcTestStart(t, s, 10)
-			account, err := s.CompleteSIWCAuthorization(context.Background(), input)
-			require.NoError(t, err)
-			require.Equal(t, enabled, account.Schedulable)
-			require.Equal(t, 1, callbacks)
-			account, err = s.RefreshSIWCAccount(context.Background(), 10)
-			require.NoError(t, err)
-			require.Equal(t, enabled, account.Schedulable)
-			require.Equal(t, 2, callbacks)
-			account, err = s.RevokeSIWCAccount(context.Background(), 10)
-			require.NoError(t, err)
-			require.Equal(t, enabled, account.Schedulable)
-			require.False(t, account.IsSchedulable())
-			require.Equal(t, 2, callbacks)
-		})
-	}
 }
 
 func TestSIWCTokenProviderRefreshFailsClosedWithoutOwnedLock(t *testing.T) {

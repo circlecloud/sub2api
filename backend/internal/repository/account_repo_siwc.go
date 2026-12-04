@@ -348,51 +348,9 @@ func (r *accountRepository) ListSIWCShadowsByParents(ctx context.Context, parent
 // HasOpenAISiwcModelInventorySource distinguishes an intentionally empty SIWC
 // group inventory from a group that has no SIWC directory source at all.
 func (r *accountRepository) HasOpenAISiwcModelInventorySource(ctx context.Context, groupID *int64) (bool, error) {
-	query := r.client.Account.Query().Where(dbaccount.DeletedAtIsNil(), formalAccountPredicate(), dbaccount.PlatformEQ(service.PlatformOpenAI), dbaccount.TypeEQ(service.AccountTypeOAuth), func(s *sql.Selector) { s.Where(sql.ExprP(openAISiwcFlowSQL)) })
+	query := r.client.Account.Query().Where(dbaccount.DeletedAtIsNil(), openAISiwcShadowPredicate)
 	if groupID != nil {
 		query = query.Where(dbaccount.HasAccountGroupsWith(dbaccountgroup.GroupIDEQ(*groupID)))
 	}
 	return query.Exist(ctx)
-}
-
-// BeginOpenAISiwcModelCatalogRefresh reserves an ordering revision under the
-// database row lock, shared across application instances. The last successful
-// directory remains intact while a new GET is pending or fails.
-func (r *accountRepository) BeginOpenAISiwcModelCatalogRefresh(ctx context.Context, id int64, epoch string) (int64, error) {
-	var revision int64
-	err := r.WithLockedAccount(ctx, id, func(txCtx context.Context, current *service.Account) error {
-		if service.ValidateOpenAISiwcInferenceAccount(current) != nil || epoch == "" || service.OpenAISiwcCredentialEpoch(current) != epoch {
-			return nil
-		}
-		body, _ := json.Marshal(current.Extra[service.OpenAISiwcModelCatalogRevisionExtraKey])
-		_ = json.Unmarshal(body, &revision)
-		if revision < 0 || revision == int64(1<<63-1) {
-			return errors.New("SIWC model catalog revision is invalid")
-		}
-		revision++
-		return r.UpdateExtra(txCtx, id, map[string]any{service.OpenAISiwcModelCatalogRevisionExtraKey: revision})
-	})
-	return revision, err
-}
-
-// UpdateOpenAISiwcModelCatalogIfUnchanged publishes a directory only while its
-// authoritative registration/identity/credential epoch still matches.
-func (r *accountRepository) UpdateOpenAISiwcModelCatalogIfUnchanged(ctx context.Context, id int64, epoch string, snapshot service.OpenAISiwcModelCatalogSnapshot) (bool, error) {
-	applied := false
-	err := r.WithLockedAccount(ctx, id, func(txCtx context.Context, current *service.Account) error {
-		if current == nil || service.ValidateOpenAISiwcInferenceAccount(current) != nil || epoch == "" || snapshot.CredentialEpoch != epoch || service.OpenAISiwcCredentialEpoch(current) != epoch {
-			return nil
-		}
-		var revision int64
-		body, _ := json.Marshal(current.Extra[service.OpenAISiwcModelCatalogRevisionExtraKey])
-		if json.Unmarshal(body, &revision) != nil || revision <= 0 || snapshot.RefreshRevision != revision {
-			return nil
-		}
-		if err := r.UpdateExtra(txCtx, id, map[string]any{service.OpenAISiwcModelCatalogExtraKey: snapshot}); err != nil {
-			return err
-		}
-		applied = true
-		return nil
-	})
-	return applied, err
 }

@@ -166,6 +166,7 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	if err := appendOpenAIExcelSettingsUpdates(updates, settings); err != nil {
 		return nil, err
 	}
+	settings.appendOpenAISIWCModelListUpdates(updates)
 
 	// 注册与前端访问设置
 	updates[SettingKeyFrontendAccessVerificationEnabled] = strconv.FormatBool(settings.FrontendAccessVerificationEnabled)

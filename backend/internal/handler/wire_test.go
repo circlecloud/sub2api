@@ -65,6 +65,20 @@ func (s *wireOpenAIModelListAdminStub) GetAccount(ctx context.Context, id int64)
 	return nil, nil
 }
 
+func (s *wireOpenAIModelListAdminStub) GetAccountsByIDs(ctx context.Context, ids []int64) ([]*service.Account, error) {
+	accounts := make([]*service.Account, 0, len(ids))
+	for _, id := range ids {
+		account, err := s.GetAccount(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if account != nil {
+			accounts = append(accounts, account)
+		}
+	}
+	return accounts, nil
+}
+
 type wireGoogleTokenProviderStub struct{}
 
 func (wireGoogleTokenProviderStub) GetAccessToken(context.Context, *service.Account) (string, error) {
@@ -103,6 +117,7 @@ func TestProvideAdminSettingHandlerInjectsOpenAIModelListService(t *testing.T) {
 		nil,
 		nil,
 		service.NewOpenAIExcelModelListService(adminSvc, service.NewSettingService(nil, &config.Config{}), nil),
+		service.NewOpenAISIWCModelListService(adminSvc, nil, nil),
 		nil,
 		service.NewGoogleModelListService(adminSvc, nil, nil, nil, nil),
 		service.NewGoogleQuotaBucketService(adminSvc, wireGoogleTokenProviderStub{}, nil),
@@ -112,6 +127,7 @@ func TestProvideAdminSettingHandlerInjectsOpenAIModelListService(t *testing.T) {
 	router := gin.New()
 	router.GET("/model-list-accounts", settingHandler.SearchOpenAIModelListAccounts)
 	router.GET("/excel-model-list-accounts", settingHandler.SearchOpenAIExcelModelListAccounts)
+	router.GET("/siwc-model-list-accounts", settingHandler.SearchOpenAISIWCModelListAccounts)
 	router.GET("/google-model-list-accounts", settingHandler.SearchGoogleModelListAccounts)
 	router.POST("/google-quota-buckets", settingHandler.FetchGoogleQuotaBuckets)
 	googleRec := httptest.NewRecorder()
@@ -126,6 +142,9 @@ func TestProvideAdminSettingHandlerInjectsOpenAIModelListService(t *testing.T) {
 	excelRec := httptest.NewRecorder()
 	router.ServeHTTP(excelRec, httptest.NewRequest(http.MethodGet, "/excel-model-list-accounts?tier=free", nil))
 	require.Equal(t, http.StatusOK, excelRec.Code)
+	siwcRec := httptest.NewRecorder()
+	router.ServeHTTP(siwcRec, httptest.NewRequest(http.MethodGet, "/siwc-model-list-accounts?tier=free", nil))
+	require.Equal(t, http.StatusOK, siwcRec.Code, siwcRec.Body.String())
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/model-list-accounts?tier=free", nil)

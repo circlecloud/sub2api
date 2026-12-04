@@ -1021,8 +1021,7 @@ func lockAndMergeAccountProbeExtra(
 		}
 	}
 	extra = preserveIntelligenceCooldownExtra(currentExtra, extra)
-	// SIWC discovery owns these fields. Preserve the latest locked row even
-	// when a configuration form was loaded before a concurrent catalog refresh.
+	// Preserve any legacy SIWC catalog fields from the locked row when editing account settings.
 	for _, key := range []string{service.OpenAISiwcModelCatalogExtraKey, service.OpenAISiwcModelCatalogRevisionExtraKey} {
 		delete(extra, key)
 		if value, ok := currentExtra[key]; ok {

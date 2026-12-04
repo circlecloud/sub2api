@@ -27,9 +27,8 @@ func siwcIdentityHTTPFixture(t *testing.T) (*OpenAIGatewayService, *siwcHTTPFixt
 	svc, repo, _ := siwcHTTPFixture(t, siwcCompletedTextSSE())
 	wire := &[]siwcIdentityWireRequest{}
 	svc.httpUpstream = &codexModelsHTTPUpstreamStub{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
-		if req.Method == http.MethodGet && req.URL.String() == OpenAISiwcModelsURL {
-			return ordinaryModelsUpstreamResponse(`{"models":[{"slug":"visible","visibility":"list"}]}`), nil
-		}
+		require.Equal(t, http.MethodPost, req.Method)
+		require.Equal(t, OpenAISiwcResponsesURL, req.URL.String())
 		body, err := io.ReadAll(req.Body)
 		if err != nil {
 			return nil, err

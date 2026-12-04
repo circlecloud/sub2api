@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/url"
 	"sync"
 	"sync/atomic"
@@ -527,50 +526,7 @@ func TestSIWCRefreshImportUsesAuthorizationProxy(t *testing.T) {
 	}
 }
 
-func TestSIWCAuthorizationCatalogUsesTemporaryProxy(t *testing.T) {
-	for _, flow := range []string{"manual", "refresh import"} {
-		for _, selected := range []int64{2, 3} {
-			t.Run(fmt.Sprint(flow, "/", selected), func(t *testing.T) {
-				s, repo, _, _ := siwcTestService(t)
-				bound := &Proxy{ID: 1, Protocol: ProxyProtocolHTTP, Host: "bound-proxy.invalid", Port: 8080}
-				repo.accounts[10].ProxyID, repo.accounts[10].Proxy = siwcTestProxyID(1), bound
-				s.proxyRepo = &siwcAuthorizationProxyRepo{proxies: map[int64]*Proxy{
-					1: bound,
-					2: {ID: 2, Protocol: ProxyProtocolHTTP, Host: "selected-proxy.invalid", Port: 8080},
-					3: {ID: 3, Protocol: ProxyProtocolDirect},
-				}}
-				var routes []string
-				catalogRepo := &siwcModelRepo{siwcTestAccountRepo: repo}
-				gateway := &OpenAIGatewayService{accountRepo: catalogRepo, openAITokenProvider: NewOpenAITokenProvider(catalogRepo, nil, nil), httpUpstream: &siwcModelHTTP{do: func(_ *http.Request, proxyURL string, _ int64, _ int) (*http.Response, error) {
-					routes = append(routes, proxyURL)
-					return siwcModelsResponse(`{"models":[{"slug":"synthetic-model","visibility":"list"}]}`), nil
-				}}}
-				s.siwcRefreshAPI.SetSIWCModelCatalogRefresher(gateway.RefreshSIWCModelCatalogAfterCredentialUpdate)
-				var account *Account
-				var err error
-				if flow == "manual" {
-					_, input := siwcTestStartWithProxy(t, s, 10, &selected)
-					account, err = s.CompleteSIWCAuthorization(context.Background(), input)
-				} else {
-					account, err = s.ImportSIWCRefreshToken(context.Background(), OpenAISIWCRefreshInput{AccountID: 10, RefreshToken: "synthetic-import", ClientID: "app_synthetic_registered", ProxyID: &selected})
-				}
-				require.NoError(t, err)
-				want := "http://selected-proxy.invalid:8080"
-				if selected == 3 {
-					want = ""
-				}
-				require.Equal(t, []string{want}, routes, "authorization discovery must reuse the selected route, including direct")
-				require.Equal(t, siwcTestProxyID(1), account.ProxyID)
-				require.NoError(t, gateway.RefreshSIWCModelCatalogAfterCredentialUpdate(context.Background(), account))
-				_, err = gateway.FetchSIWCModelCatalog(context.Background(), account, true)
-				require.NoError(t, err)
-				require.Equal(t, []string{want, bound.URL(), bound.URL()}, routes, "subsequent background and inference discovery use the bound proxy")
-			})
-		}
-	}
-}
-
-func TestSIWCCompleteBindsAccountAndConsumesCallback(t *testing.T) {
+func TestSIWCCompleteReauthorizesBoundAccountAndConsumesCallback(t *testing.T) {
 	s, repo, client, cache := siwcTestService(t)
 	result, input := siwcTestStart(t, s, 10)
 	input.LoginCredentials = map[string]any{"email": "synthetic@example.invalid", "password": "synthetic-password", "login_method": "password_totp", "totp_secret": "synthetic-totp"}

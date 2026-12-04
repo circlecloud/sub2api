@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -61,22 +60,13 @@ func (r *siwcDiscoveryInventoryRepo) HasOpenAISiwcModelInventorySource(_ context
 	return false, nil
 }
 
-func siwcPublishedDiscoveryAccount(id int64, models []string) *Account {
-	account := siwcInferenceAccount(id)
-	metadata := make(map[string]UpstreamModelMetadata)
-	for _, slug := range models {
-		metadata[slug] = UpstreamModelMetadata{ID: slug, DisplayName: "Display " + slug}
-	}
-	account.Extra = map[string]any{OpenAISiwcModelCatalogExtraKey: OpenAISiwcModelCatalogSnapshot{Version: 1, CredentialEpoch: OpenAISiwcCredentialEpoch(account), SyncedAt: time.Now().UTC().Format(time.RFC3339), Models: models, Metadata: metadata}}
-	return account
-}
-
-func TestSIWCGatewayInventoryUsesExactAccountCatalogAndSourceOrder(t *testing.T) {
-	account := siwcPublishedDiscoveryAccount(1, []string{"z-visible", "a-visible"})
+func TestSIWCGatewayInventoryUsesTierSettingsAndSourceOrder(t *testing.T) {
+	account := siwcInferenceAccount(1)
 	gateway, baseRepo, _ := newSIWCModelGateway(t, account)
+	gateway.settingService = siwcTestModelSettings("z-visible", "a-visible")
 	repo := &siwcDiscoveryInventoryRepo{siwcModelRepo: baseRepo, byGroup: map[int64][]Account{11: {*account}}}
 	gateway.accountRepo = repo
-	local := &GatewayService{accountRepo: repo}
+	local := &GatewayService{accountRepo: repo, settingService: gateway.settingService}
 	groupID := int64(11)
 	for _, discovery := range []bool{false, true} {
 		var loadErr error
@@ -99,30 +89,29 @@ func TestSIWCGatewayInventoryUsesExactAccountCatalogAndSourceOrder(t *testing.T)
 	require.NoError(t, json.Unmarshal(manifest.Body, &response))
 	require.Len(t, response.Models, 1)
 	require.Equal(t, "a-alias", response.Models[0]["slug"])
-	require.Equal(t, "Display a-visible", response.Models[0]["display_name"])
+	require.Equal(t, "a-alias", response.Models[0]["display_name"])
 }
 
-func TestSIWCGatewayInventoryEmptyUnknownRevokedAndDisabledFailClosed(t *testing.T) {
-	for _, state := range []string{"empty", "missing", "expired", "revoked", "disabled"} {
+func TestSIWCGatewayInventoryUnavailableSettingsOrAccountFailClosed(t *testing.T) {
+	for _, state := range []string{"settings read error", "mapping outside tier", "parent missing", "revoked", "disabled"} {
 		t.Run(state, func(t *testing.T) {
-			account := siwcPublishedDiscoveryAccount(1, []string{"z-visible"})
+			account := siwcInferenceAccount(1)
+			_, base, _ := newSIWCModelGateway(t, account)
+			settings := siwcTestModelSettings("z-visible")
 			switch state {
-			case "empty":
-				account = siwcPublishedDiscoveryAccount(1, []string{})
-			case "missing":
-				account.Extra = nil
-			case "expired":
-				snapshot := account.Extra[OpenAISiwcModelCatalogExtraKey].(OpenAISiwcModelCatalogSnapshot)
-				snapshot.SyncedAt = time.Now().Add(-7 * time.Hour).UTC().Format(time.RFC3339)
-				account.Extra[OpenAISiwcModelCatalogExtraKey] = snapshot
+			case "settings read error":
+				settings = &SettingService{settingRepo: &modelRouterBlockRepo{err: errors.New("synthetic settings read error")}}
+			case "mapping outside tier":
+				account.Credentials["model_mapping"] = map[string]any{"alias": "absent"}
+			case "parent missing":
+				delete(base.accounts, *account.ParentAccountID)
 			case "revoked":
 				account.Credentials["siwc_authorization_status"] = "revoked"
 			case "disabled":
 				account.Schedulable = false
 			}
-			_, base, _ := newSIWCModelGateway(t, account)
 			repo := &siwcDiscoveryInventoryRepo{siwcModelRepo: base, byGroup: map[int64][]Account{11: {*account}}}
-			local := &GatewayService{accountRepo: repo}
+			local := &GatewayService{accountRepo: repo, settingService: settings}
 			groupID := int64(11)
 			models, err := local.GetDiscoveryModelsWithError(context.Background(), &groupID, PlatformOpenAI)
 			require.NoError(t, err)
@@ -133,7 +122,7 @@ func TestSIWCGatewayInventoryEmptyUnknownRevokedAndDisabledFailClosed(t *testing
 }
 
 func TestSIWCInventorySourceIsolationAndReadFailure(t *testing.T) {
-	account := siwcPublishedDiscoveryAccount(1, []string{"private-other-group"})
+	account := siwcInferenceAccount(1)
 	account.Schedulable = false
 	_, base, _ := newSIWCModelGateway(t, account)
 	repo := &siwcDiscoveryInventoryRepo{siwcModelRepo: base, byGroup: map[int64][]Account{22: {*account}}}
@@ -178,8 +167,9 @@ type siwcRequiredClientModelFixture struct {
 }
 
 func TestSIWCClientManifestUsesConservativeRequiredSchemaWithoutGuessedCapabilities(t *testing.T) {
-	account := siwcPublishedDiscoveryAccount(1, []string{"gpt-5.5", "z-visible"})
+	account := siwcInferenceAccount(1)
 	gateway, base, upstream := newSIWCModelGateway(t, account)
+	gateway.settingService = siwcTestModelSettings("gpt-5.5", "z-visible")
 	gateway.accountRepo = &siwcDiscoveryInventoryRepo{siwcModelRepo: base, byGroup: map[int64][]Account{11: {*account}}}
 	requests := 0
 	upstream.do = func(*http.Request, string, int64, int) (*http.Response, error) {
@@ -196,7 +186,7 @@ func TestSIWCClientManifestUsesConservativeRequiredSchemaWithoutGuessedCapabilit
 	require.NoError(t, decoder.Decode(&strict))
 	require.Len(t, strict.Models, 2)
 	require.Equal(t, "gpt-5.5", strict.Models[0].Slug)
-	require.Equal(t, "Display gpt-5.5", strict.Models[0].DisplayName)
+	require.Equal(t, "gpt-5.5", strict.Models[0].DisplayName)
 	require.Equal(t, "list", strict.Models[0].Visibility)
 	require.True(t, strict.Models[0].SupportedInAPI)
 	var manifest struct {

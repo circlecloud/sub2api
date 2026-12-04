@@ -23,7 +23,6 @@ import (
 
 type siwcHTTPFixtureRepo struct {
 	AccountRepository
-	catalogRevision int64
 	account     *Account
 	parent      *Account
 	reads       int
@@ -61,25 +60,6 @@ func (r *siwcHTTPFixtureRepo) SetTempUnschedulable(_ context.Context, _ int64, u
 	return nil
 }
 
-func (r *siwcHTTPFixtureRepo) BeginOpenAISiwcModelCatalogRefresh(_ context.Context, _ int64, epoch string) (int64, error) {
-	if OpenAISiwcCredentialEpoch(r.account) != epoch {
-		return 0, nil
-	}
-	r.catalogRevision++
-	if r.account.Extra == nil {
-		r.account.Extra = map[string]any{}
-	}
-	r.account.Extra[OpenAISiwcModelCatalogRevisionExtraKey] = r.catalogRevision
-	return r.catalogRevision, nil
-}
-func (r *siwcHTTPFixtureRepo) UpdateOpenAISiwcModelCatalogIfUnchanged(_ context.Context, _ int64, epoch string, snapshot OpenAISiwcModelCatalogSnapshot) (bool, error) {
-	if OpenAISiwcCredentialEpoch(r.account) != epoch || snapshot.RefreshRevision != r.catalogRevision {
-		return false, nil
-	}
-	r.account.Extra[OpenAISiwcModelCatalogExtraKey] = snapshot
-	return true, nil
-}
-
 func siwcHTTPAccountFixture() *Account {
 	account := siwcInferenceAccount(731)
 	account.Name, account.Concurrency = "synthetic subscription", 3
@@ -95,10 +75,9 @@ func siwcHTTPFixture(t *testing.T, sse string) (*OpenAIGatewayService, *siwcHTTP
 	account := siwcHTTPAccountFixture()
 	repo := &siwcHTTPFixtureRepo{account: account, parent: siwcInferenceParent(account.ID)}
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{
-		{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"models":[{"id":"different-id","slug":"visible","visibility":"list","display_name":"Visible model"}]}`))},
 		{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"req_synthetic"}}, Body: io.NopCloser(strings.NewReader(sse))},
 	}}
-	svc := &OpenAIGatewayService{cfg: &config.Config{}, accountRepo: repo, openAITokenProvider: &OpenAITokenProvider{accountRepo: repo}, httpUpstream: upstream}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, accountRepo: repo, openAITokenProvider: &OpenAITokenProvider{accountRepo: repo}, httpUpstream: upstream, settingService: siwcTestModelSettings("visible")}
 	return svc, repo, upstream
 }
 
@@ -158,10 +137,8 @@ func TestOpenAISiwcHTTPThreeProtocolsBothStreamModes(t *testing.T) {
 				require.Equal(t, 4, result.Usage.CacheReadInputTokens)
 				require.Equal(t, "visible", result.UpstreamModel)
 				require.Equal(t, "req_synthetic", result.RequestID)
-				require.Len(t, upstream.requests, 2, "one catalog GET and one inference POST")
-				require.Equal(t, "https://api.openai.com/v1/models", upstream.requests[0].URL.String())
-				require.Equal(t, http.MethodGet, upstream.requests[0].Method)
-				req := upstream.requests[1]
+				require.Len(t, upstream.requests, 1, "one inference POST")
+				req := upstream.requests[0]
 				out := upstream.lastBody
 				require.Equal(t, OpenAISiwcResponsesURL, req.URL.String())
 				require.Equal(t, http.MethodPost, req.Method)
@@ -244,7 +221,7 @@ func TestOpenAISiwcHTTPFailureDoesNotRetryOrChangeCredentialFlow(t *testing.T) {
 				case 503:
 					code = "subscription_sharing_usage_unavailable"
 				}
-				upstream.responses[1] = &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {"req_http_failure"}}, Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{"error":{"code":%q,"param":"model","message":"synthetic rejection"}}`, code)))}
+				upstream.responses[0] = &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {"req_http_failure"}}, Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{"error":{"code":%q,"param":"model","message":"synthetic rejection"}}`, code)))}
 				body := []byte(`{"model":"alias","input":"hello"}`)
 				if protocol != "responses" {
 					body = []byte(`{"model":"alias","max_tokens":12,"messages":[{"role":"user","content":"hello"}]}`)
@@ -252,7 +229,7 @@ func TestOpenAISiwcHTTPFailureDoesNotRetryOrChangeCredentialFlow(t *testing.T) {
 				c, recorder := siwcHTTPContext(body, "/v1/"+protocol)
 				_, err := runSIWCHTTP(t, svc, c, repo.account, body, protocol)
 				require.Error(t, err)
-				require.Len(t, upstream.requests, 2)
+				require.Len(t, upstream.requests, 1)
 				require.Equal(t, "synthetic_access", repo.account.GetCredential("access_token"))
 				require.Equal(t, "synthetic_refresh", repo.account.GetCredential("refresh_token"))
 				require.Equal(t, "authorized", repo.account.GetCredential("siwc_authorization_status"))
@@ -470,9 +447,9 @@ func TestOpenAISiwcHTTPUsesAuthoritativeCredentialAndAccountProxy(t *testing.T) 
 	c, _ := siwcHTTPContext(body, "/v1/responses")
 	_, err := svc.Forward(context.Background(), c, &stale, body)
 	require.NoError(t, err)
-	require.Len(t, upstream.requests, 2)
+	require.Len(t, upstream.requests, 1)
 	require.Equal(t, "Bearer synthetic_access", upstream.lastReq.Header.Get("Authorization"))
-	require.Equal(t, []string{repo.account.Proxy.URL(), repo.account.Proxy.URL()}, upstream.proxyURLs)
+	require.Equal(t, []string{repo.account.Proxy.URL()}, upstream.proxyURLs)
 }
 
 func TestOpenAISiwcHTTPRevalidatesAfterModelSettingsRead(t *testing.T) {
@@ -509,7 +486,7 @@ func TestOpenAISiwcHTTPNativeToolHistoryTwoRoundTrip(t *testing.T) {
 	c, _ = siwcHTTPContext(second, "/v1/responses")
 	_, err = svc.Forward(context.Background(), c, repo.account, second)
 	require.NoError(t, err)
-	require.Len(t, upstream.requests, 3)
+	require.Len(t, upstream.requests, 2)
 	require.Equal(t, "call_original", gjson.GetBytes(upstream.lastBody, "input.1.call_id").String())
 	require.Equal(t, "team", gjson.GetBytes(upstream.lastBody, "input.1.namespace").String())
 	require.Equal(t, "call_original", gjson.GetBytes(upstream.lastBody, "input.2.call_id").String())
@@ -528,7 +505,7 @@ func TestOpenAISiwcCodexClientTextDoesNotInjectHostedImageTool(t *testing.T) {
 	result, err := svc.Forward(context.Background(), c, repo.account, body)
 	require.NoError(t, err)
 	require.NotNil(t, result)
-	require.Len(t, upstream.requests, 2)
+	require.Len(t, upstream.requests, 1)
 	require.NotContains(t, string(upstream.lastBody), "image_generation")
 	require.Equal(t, OpenAISiwcResponsesURL, upstream.lastReq.URL.String())
 	require.True(t, HTTPUpstreamRedirectsDisabled(upstream.lastReq.Context()))
@@ -607,7 +584,7 @@ func TestOpenAISiwcMessagesKeepsDocumentsAndURLImages(t *testing.T) {
 	c, _ := siwcHTTPContext(body, "/v1/messages")
 	_, err := svc.ForwardAsAnthropic(context.Background(), c, repo.account, body, "", "")
 	require.NoError(t, err)
-	require.Len(t, upstream.requests, 2)
+	require.Len(t, upstream.requests, 1)
 	require.Contains(t, string(upstream.lastBody), `"type":"input_file"`)
 	require.Contains(t, string(upstream.lastBody), `"filename":"report.pdf"`)
 	require.Contains(t, string(upstream.lastBody), `data:application/pdf;base64,c3ludGhldGlj`)
@@ -703,7 +680,7 @@ func TestOpenAISiwcHTTPErrorMeasuredUsageIsBillableOnceWithoutReplay(t *testing.
 				require.Equal(t, 17, result.Usage.InputTokens)
 				require.Equal(t, 6, result.Usage.OutputTokens)
 				require.Equal(t, "resp_error_usage", result.ResponseID)
-				require.Len(t, upstream.requests, 2)
+				require.Len(t, upstream.requests, 1)
 				require.Equal(t, status, recorder.Code)
 				var retry *UpstreamFailoverError
 				require.False(t, errors.As(err, &retry))

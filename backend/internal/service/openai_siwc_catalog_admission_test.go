@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,50 +13,41 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestSIWCCachedCatalogRejectsConcurrentPublishedModelRemoval(t *testing.T) {
+func TestSIWCModelRemovalAppliesToSubsequentRequests(t *testing.T) {
 	account := siwcInferenceAccount(1)
-	first, repo, httpClient := newSIWCModelGateway(t, account)
-	httpClient.do = func(*http.Request, string, int64, int) (*http.Response, error) {
-		return siwcModelsResponse(`{"models":[{"slug":"removed-model","visibility":"list"}]}`), nil
-	}
-	_, err := first.FetchOpenAIModelsList(context.Background(), account)
+	gateway, _, _ := newSIWCModelGateway(t, account)
+	gateway.settingService = siwcTestModelSettings("removed-model")
+	ctx := t.Context()
+	first, err := gateway.FetchOpenAIModelsList(ctx, account)
 	require.NoError(t, err)
-	entered, release := make(chan struct{}), make(chan struct{})
-	var reads atomic.Int32
-	repo.beforeGet = func() {
-		// GetAuth reads twice; the next read is the cache-hit's final
-		// authoritative account check, after it chose the old revision key.
-		if reads.Add(1) == 3 {
-			close(entered)
-			<-release
-		}
-	}
-	oldDone := make(chan error, 1)
-	go func() {
-		_, err := first.ValidateSIWCModel(context.Background(), account, "removed-model")
-		oldDone <- err
-	}()
-	<-entered
-	second := &OpenAIGatewayService{accountRepo: repo, openAITokenProvider: NewOpenAITokenProvider(repo, nil, nil), httpUpstream: &siwcModelHTTP{do: func(*http.Request, string, int64, int) (*http.Response, error) {
-		return siwcModelsResponse(`{"models":[{"slug":"replacement-model","visibility":"list"}]}`), nil
-	}}}
-	_, err = second.FetchSIWCModelCatalog(context.Background(), account, true)
-	close(release)
+	require.Contains(t, string(first.Body), `"id":"removed-model"`)
+	_, err = siwcTestDispatchModel(ctx, gateway, account, "removed-model")
 	require.NoError(t, err)
-	require.Equal(t, "OPENAI_SIWC_CATALOG_CHANGED", infraerrors.Reason(<-oldDone))
-	fresh, err := repo.GetByID(context.Background(), 1)
+
+	require.NoError(t, gateway.settingService.settingRepo.SetMultiple(ctx, map[string]string{
+		SettingKeyOpenAISIWCFreeModelIDs: `["replacement-model"]`,
+		SettingKeyOpenAISIWCPaidModelIDs: `["replacement-model"]`,
+	}))
+	_, err = siwcTestDispatchModel(ctx, gateway, account, "removed-model")
+	require.Equal(t, "OPENAI_SIWC_MODEL_NOT_AVAILABLE", infraerrors.Reason(err))
+	slug, err := siwcTestDispatchModel(ctx, gateway, account, "replacement-model")
 	require.NoError(t, err)
-	require.False(t, fresh.IsModelSupported("removed-model"))
-	require.True(t, fresh.IsModelSupported("replacement-model"))
+	require.Equal(t, "replacement-model", slug)
+	latest, err := gateway.FetchOpenAIModelsList(ctx, account)
+	require.NoError(t, err)
+	require.Contains(t, string(latest.Body), `"id":"replacement-model"`)
+	require.NotContains(t, string(latest.Body), `"id":"removed-model"`)
+	require.NotEqual(t, first.ETag, latest.ETag)
 }
 
 type siwcBlockingProxyMembers struct {
 	ProxyPoolMemberRepository
 	entered, release chan struct{}
+	once             sync.Once
 }
 
 func (m *siwcBlockingProxyMembers) ListAvailableMembers(ctx context.Context, _ int64, _ time.Time) ([]ProxyPoolMember, error) {
-	close(m.entered)
+	m.once.Do(func() { close(m.entered) })
 	select {
 	case <-m.release:
 	case <-ctx.Done():
@@ -63,7 +56,7 @@ func (m *siwcBlockingProxyMembers) ListAvailableMembers(ctx context.Context, _ i
 	return []ProxyPoolMember{{ID: 1, ProxyID: 8, Scheme: "http", NormalizedURL: "http://synthetic-proxy.invalid:8080", Status: StatusActive, Enabled: true, Weight: 1}}, nil
 }
 
-func TestSIWCModelCatalogRevalidatesAfterBlockingProxyResolution(t *testing.T) {
+func TestSIWCInferenceRevalidatesAfterBlockingProxyResolution(t *testing.T) {
 	for _, change := range []string{"revocation", "rotation"} {
 		t.Run(change, func(t *testing.T) {
 			account := siwcInferenceAccount(1)
@@ -71,17 +64,31 @@ func TestSIWCModelCatalogRevalidatesAfterBlockingProxyResolution(t *testing.T) {
 			account.ProxyID = &proxyID
 			account.Proxy = &Proxy{ID: 8, Protocol: ProxyProtocolPool, Status: StatusActive, PoolStrategy: "random"}
 			gateway, repo, httpClient := newSIWCModelGateway(t, account)
+			gateway.settingService = siwcTestModelSettings("visible")
+			attempt, err := repo.GetByID(t.Context(), account.ID)
+			require.NoError(t, err)
 			members := &siwcBlockingProxyMembers{entered: make(chan struct{}), release: make(chan struct{})}
 			gateway.proxyResolver = NewProxyResolver(members)
 			t.Cleanup(gateway.proxyResolver.Stop)
 			var upstreamCalls atomic.Int32
 			httpClient.do = func(*http.Request, string, int64, int) (*http.Response, error) {
 				upstreamCalls.Add(1)
-				return siwcModelsResponse(`{"models":[]}`), nil
+				return nil, errors.New("unexpected inference request")
 			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			payload := []byte(`{"model":"visible","input":"hello"}`)
+			c, _ := siwcHTTPContext(payload, "/v1/responses")
+			c.Request = c.Request.WithContext(ctx)
 			done := make(chan error, 1)
-			go func() { _, err := gateway.FetchOpenAIModelsList(context.Background(), account); done <- err }()
-			<-members.entered
+			go func() { _, err := gateway.Forward(ctx, c, attempt, payload); done <- err }()
+			select {
+			case <-members.entered:
+			case err := <-done:
+				t.Fatalf("forward returned before proxy admission: %v", err)
+			case <-ctx.Done():
+				t.Fatal("forward did not enter proxy admission")
+			}
 			repo.mu.Lock()
 			if change == "revocation" {
 				account.Credentials = siwcCredentialsAfterRevocation(account, "revoked")
@@ -93,11 +100,17 @@ func TestSIWCModelCatalogRevalidatesAfterBlockingProxyResolution(t *testing.T) {
 			}
 			repo.mu.Unlock()
 			close(members.release)
-			err := <-done
+			select {
+			case err = <-done:
+			case <-ctx.Done():
+				t.Fatal("forward did not finish after proxy admission")
+			}
+			var failure *OpenAISiwcProtocolError
+			require.ErrorAs(t, err, &failure)
 			if change == "revocation" {
-				require.Equal(t, "OPENAI_SIWC_REVOKED", infraerrors.Reason(err))
+				require.Equal(t, "OPENAI_SIWC_REVOKED", failure.Code)
 			} else {
-				require.Equal(t, "OPENAI_SIWC_CREDENTIAL_CHANGED", infraerrors.Reason(err))
+				require.Equal(t, "OPENAI_SIWC_CREDENTIAL_CHANGED", failure.Code)
 			}
 			require.Zero(t, upstreamCalls.Load(), "the stale Bearer must never leave the process")
 		})

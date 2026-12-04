@@ -63,9 +63,6 @@ func TestSIWCIntelligenceFinalWireParametersAndBudgets(t *testing.T) {
 			repo := newSIWCProbeTestRepo(account)
 			var sends atomic.Int32
 			service, upstream := newSIWCProbeTestService(t, repo, func(w http.ResponseWriter, r *http.Request) {
-				if serveSIWCProbeTestCatalog(w, r, siwcProbeTestCatalog()) {
-					return
-				}
 				sends.Add(1)
 				require.Equal(t, "/v1/responses", r.URL.Path)
 				require.Equal(t, "api.openai.com", r.Host)
@@ -116,9 +113,6 @@ func TestSIWCIntelligenceRejectsEngineModelOrContinuationChange(t *testing.T) {
 		t.Run(field, func(t *testing.T) {
 			account := siwcProbeTestAccount(611)
 			service, upstream := newSIWCProbeTestService(t, newSIWCProbeTestRepo(account), func(w http.ResponseWriter, r *http.Request) {
-				if serveSIWCProbeTestCatalog(w, r, siwcProbeTestCatalog()) {
-					return
-				}
 				t.Error("invalid engine request reached inference")
 				w.WriteHeader(500)
 			})
@@ -156,9 +150,6 @@ func TestSIWCIntelligenceStrictTextTerminal(t *testing.T) {
 			account := siwcProbeTestAccount(621)
 			repo := newSIWCProbeTestRepo(account)
 			service, _ := newSIWCProbeTestService(t, repo, func(w http.ResponseWriter, r *http.Request) {
-				if serveSIWCProbeTestCatalog(w, r, siwcProbeTestCatalog()) {
-					return
-				}
 				if tc.contentType != "" {
 					w.Header().Set("Content-Type", tc.contentType)
 				} else {
@@ -202,9 +193,6 @@ func TestSIWCIntelligence429StopsAndPreservesEvidenceAndHealth(t *testing.T) {
 				sends := 0
 				realLimit := time.Now().Add(time.Hour)
 				service, _ := newSIWCProbeTestService(t, repo, func(w http.ResponseWriter, r *http.Request) {
-					if serveSIWCProbeTestCatalog(w, r, siwcProbeTestCatalog()) {
-						return
-					}
 					sends++
 					if sends <= completed {
 						w.Header().Set("Content-Type", "text/event-stream")
@@ -260,9 +248,6 @@ func TestSIWCIntelligence529PhysicalBudgetAcrossTriggers(t *testing.T) {
 			repo := newSIWCProbeTestRepo(account)
 			var sends atomic.Int32
 			service, upstream := newSIWCProbeTestService(t, repo, func(w http.ResponseWriter, r *http.Request) {
-				if serveSIWCProbeTestCatalog(w, r, siwcProbeTestCatalog()) {
-					return
-				}
 				sends.Add(1)
 				w.Header().Set("Retry-After", "0")
 				w.WriteHeader(529)
@@ -299,9 +284,6 @@ func TestSIWCIntelligenceSerialAndParallelEarlyStop(t *testing.T) {
 			account := siwcProbeTestAccount(651)
 			var sends atomic.Int32
 			service, _ := newSIWCProbeTestService(t, newSIWCProbeTestRepo(account), func(w http.ResponseWriter, r *http.Request) {
-				if serveSIWCProbeTestCatalog(w, r, siwcProbeTestCatalog()) {
-					return
-				}
 				sends.Add(1)
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, _ = io.WriteString(w, siwcProbeTestSample(outputs[0].Text))
@@ -322,77 +304,97 @@ func TestSIWCIntelligenceSerialAndParallelEarlyStop(t *testing.T) {
 
 func TestSIWCIntelligenceFinalAuthorizationAndModelGate(t *testing.T) {
 	bank, _ := intelligenceLMFixture(t)
-	for _, change := range []string{"revoked", "mapping"} {
+	for _, change := range []string{"revoked", "mapping", "parent plan", "SIWC settings"} {
 		t.Run(change, func(t *testing.T) {
 			account := siwcProbeTestAccount(661)
 			repo := newSIWCProbeTestRepo(account)
+			repo.mutate(*account.ParentAccountID, func(parent *Account) { parent.Credentials["plan_type"] = "plus" })
 			service, upstream := newSIWCProbeTestService(t, repo, func(w http.ResponseWriter, r *http.Request) {
-				if serveSIWCProbeTestCatalog(w, r, siwcProbeTestCatalog()) {
-					return
-				}
 				t.Error("changed account reached inference")
-				w.WriteHeader(500)
+				w.WriteHeader(http.StatusInternalServerError)
 			})
+			settings := service.settingService.settingRepo
+			require.NoError(t, settings.SetMultiple(t.Context(), map[string]string{SettingKeyOpenAISIWCFreeModelIDs: `["free-only-model"]`}))
 			checks := 0
-			guard := func(context.Context) error {
+			guard := func(ctx context.Context) error {
 				checks++
-				if checks == 2 {
-					repo.mutate(account.ID, func(a *Account) {
-						if change == "revoked" {
-							a.Credentials["siwc_authorization_status"] = "revoked"
-						} else {
-							a.Credentials["model_mapping"] = map[string]any{"siwc-text": "unavailable-target"}
-						}
-					})
+				if checks != 2 {
+					return nil
+				}
+				switch change {
+				case "revoked":
+					repo.mutate(account.ID, func(a *Account) { a.Credentials["siwc_authorization_status"] = "revoked" })
+				case "mapping":
+					repo.mutate(account.ID, func(a *Account) { a.Credentials["model_mapping"] = map[string]any{"siwc-text": "unavailable-target"} })
+				case "parent plan":
+					repo.mutate(*account.ParentAccountID, func(parent *Account) { parent.Credentials["plan_type"] = "free" })
+				case "SIWC settings":
+					return settings.SetMultiple(ctx, map[string]string{SettingKeyOpenAISIWCPaidModelIDs: `["different-paid-model"]`})
 				}
 				return nil
 			}
 			rule := siwcProbeTestRule(false)
 			raw := service.executeIntelligenceProbe(t.Context(), account, "siwc-text", rule, nil, guard, intelligenceSampleBudget{initial: time.Second, extended: time.Second}, siwcProbeTestRound(bank, rule, 0))
+			require.GreaterOrEqual(t, checks, 2)
 			require.Equal(t, "failed", raw.LMDetector.Execution.Status)
+			if change == "revoked" {
+				require.Equal(t, "credentials_unavailable", raw.LMDetector.Execution.Reason)
+			} else {
+				require.Equal(t, "configuration_changed", raw.LMDetector.Execution.Reason)
+			}
 			require.Zero(t, raw.LMDetector.Execution.Requests)
 			require.Empty(t, upstream.inferenceRequests())
 		})
 	}
 }
 
-func TestSIWCIntelligenceLinkedModelsUseCatalogAndCredentialIdentity(t *testing.T) {
+func TestSIWCIntelligenceLinkedModelsUseLocalConfigAndCredentialIdentity(t *testing.T) {
 	account := siwcProbeTestAccount(671)
+	const alias = "gpt-image-personal-alias"
+	account.Credentials["model_mapping"] = map[string]any{alias: "siwc-text"}
 	repo := newSIWCProbeTestRepo(account)
-	service, _ := newSIWCProbeTestService(t, repo, func(w http.ResponseWriter, r *http.Request) {
-		require.True(t, serveSIWCProbeTestCatalog(w, r, siwcProbeTestCatalog()))
-	})
-	_, err := service.FetchOpenAIAccountModels(t.Context(), account)
+	settings := siwcTestModelSettings("siwc-text")
+	projected, err := projectSIWCModels(t.Context(), repo, settings, []Account{*account})
 	require.NoError(t, err)
-	fresh, err := repo.GetByID(t.Context(), account.ID)
-	require.NoError(t, err)
+	fresh := &projected[0]
 	cfg := DefaultOpenAIIntelligenceDetectionConfig()
 	cfg.Enabled = true
 	cfg.GlobalDefaultEnabled = true
 	cfg.LinkedModelRulesOAuthOnly = true
 	require.True(t, intelligenceLinkedAccountAllowed(fresh, cfg))
-	require.Empty(t, intelligenceTextModelUnsupported(fresh, "gpt-image-personal-alias", "siwc-text"), "SIWC model admission uses its directory instead of guessing from an alias")
-	require.Equal(t, []string{"siwc-text"}, intelligenceSupportedModels(t.Context(), nil, fresh))
+	require.Empty(t, intelligenceTextModelUnsupported(fresh, alias, "siwc-text"))
+	require.Equal(t, []string{alias}, intelligenceSupportedModels(t.Context(), settings, fresh))
 	require.Empty(t, intelligenceCredentialAdmissionReason(IntelligenceAccountTarget{Account: fresh}))
-	cfg.Rules = []OpenAIIntelligenceDetectionRule{{Model: "siwc-text", Mode: IntelligenceModeEnable}, {Model: "hidden-model", Mode: IntelligenceModeEnable}}
-	targets, err := resolveIntelligenceRoutes(t.Context(), nil, fresh, cfg, false, false, intelligenceTargetReference{available: true, resolve: func(rule OpenAIIntelligenceDetectionRule, _ OpenAIIntelligenceDetectionConfig) OpenAIIntelligenceDetectionRule {
+	cfg.Rules = []OpenAIIntelligenceDetectionRule{{Model: alias, Mode: IntelligenceModeEnable}, {Model: "unconfigured-model", Mode: IntelligenceModeEnable}}
+	targets, err := resolveIntelligenceRoutes(t.Context(), settings, fresh, cfg, false, false, intelligenceTargetReference{available: true, resolve: func(rule OpenAIIntelligenceDetectionRule, _ OpenAIIntelligenceDetectionConfig) OpenAIIntelligenceDetectionRule {
 		return rule
 	}})
 	require.NoError(t, err)
+	require.Len(t, targets, 4)
 	for _, target := range targets {
-		if target.Rule.Model == "hidden-model" {
+		if target.Rule.Model == "unconfigured-model" {
 			require.Equal(t, "unsupported_model", target.UnsupportedReason)
 		} else if target.RequireCompact {
 			require.Equal(t, "compact_unsupported", target.UnsupportedReason)
 		} else {
+			require.Equal(t, "siwc-text", target.Target.Model)
 			require.Empty(t, target.UnsupportedReason)
 		}
 	}
 	identity := intelligenceAccountIdentity(fresh)
-	fresh.Credentials["verified_subject"] = "new-verified-subject"
+	repo.mutate(account.ID, func(a *Account) { a.Credentials["verified_subject"] = "new-verified-subject" })
+	fresh, err = repo.GetByID(t.Context(), account.ID)
+	require.NoError(t, err)
 	require.NotEqual(t, identity, intelligenceAccountIdentity(fresh))
-	require.Empty(t, intelligenceSupportedModels(t.Context(), nil, fresh), "a prior identity's catalog cannot grant the new identity model access")
-	fresh.Credentials["siwc_authorization_status"] = "revoked"
+	projected, err = projectSIWCModels(t.Context(), repo, settings, []Account{*fresh})
+	require.NoError(t, err)
+	require.Equal(t, []string{alias}, intelligenceSupportedModels(t.Context(), settings, &projected[0]))
+	repo.mutate(account.ID, func(a *Account) { a.Credentials["siwc_authorization_status"] = "revoked" })
+	projected, err = projectSIWCModels(t.Context(), repo, settings, []Account{*fresh})
+	require.NoError(t, err)
+	require.Empty(t, intelligenceSupportedModels(t.Context(), settings, &projected[0]))
+	fresh, err = repo.GetByID(t.Context(), account.ID)
+	require.NoError(t, err)
 	require.False(t, intelligenceLinkedAccountAllowed(fresh, cfg))
 	require.Equal(t, "credentials_unavailable", intelligenceCredentialAdmissionReason(IntelligenceAccountTarget{Account: fresh}))
 }
@@ -403,9 +405,6 @@ func TestSIWCIntelligenceMixedPlatformRouting(t *testing.T) {
 	api := &Account{ID: 682, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "fixture-api-key", "base_url": "https://api.openai.com"}, Extra: map[string]any{"openai_responses_mode": "force_responses"}}
 	anthropic := &Account{ID: 683, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "fixture-anthropic-key"}}
 	service, upstream := newSIWCProbeTestService(t, newSIWCProbeTestRepo(siwc, api, anthropic), func(w http.ResponseWriter, r *http.Request) {
-		if serveSIWCProbeTestCatalog(w, r, siwcProbeTestCatalog()) {
-			return
-		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		if r.URL.Path == "/v1/messages" {
 			require.Equal(t, "fixture-anthropic-key", r.Header.Get("X-Api-Key"))

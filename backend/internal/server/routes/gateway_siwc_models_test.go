@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	servermiddleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -25,12 +26,20 @@ import (
 type siwcModelRoutesRepo struct {
 	service.AccountRepository
 	byGroup   map[int64][]service.Account
+	plans     map[int64]string
 	sourceErr error
 }
 
 func (r *siwcModelRoutesRepo) GetByID(_ context.Context, id int64) (*service.Account, error) {
 	for _, accounts := range r.byGroup {
 		for _, account := range accounts {
+			if account.IsSIWCShadow() && *account.ParentAccountID == id {
+				parent := siwcModelRoutesParent(account.ID)
+				if plan, ok := r.plans[account.ID]; ok {
+					parent.Credentials["plan_type"] = plan
+				}
+				return &parent, nil
+			}
 			if account.ID == id {
 				copy := account
 				copy.Credentials = maps.Clone(account.Credentials)
@@ -41,6 +50,22 @@ func (r *siwcModelRoutesRepo) GetByID(_ context.Context, id int64) (*service.Acc
 	}
 	return nil, service.ErrAccountNotFound
 }
+
+func (r *siwcModelRoutesRepo) GetByIDs(ctx context.Context, ids []int64) ([]*service.Account, error) {
+	accounts := make([]*service.Account, 0, len(ids))
+	for _, id := range ids {
+		account, err := r.GetByID(ctx, id)
+		if errors.Is(err, service.ErrAccountNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		accounts = append(accounts, account)
+	}
+	return accounts, nil
+}
+
 func (r *siwcModelRoutesRepo) ListByGroup(_ context.Context, id int64) ([]service.Account, error) {
 	return append([]service.Account(nil), r.byGroup[id]...), nil
 }
@@ -106,7 +131,6 @@ func (r *siwcModelRoutesRepo) HasOpenAISiwcModelInventorySource(_ context.Contex
 }
 
 type siwcModelRoutesTransport struct {
-	service.HTTPUpstream
 	calls atomic.Int32
 	do    func(*http.Request, int64) (*http.Response, error)
 }
@@ -116,30 +140,90 @@ func (t *siwcModelRoutesTransport) Do(req *http.Request, _ string, id int64, _ i
 	if t.do != nil {
 		return t.do(req, id)
 	}
-	return nil, errors.New("SIWC route discovery must use its published public catalog")
+	return nil, errors.New("unexpected HTTP request during SIWC model discovery")
 }
 
-func siwcModelRoutesAccount(id int64, models []string) service.Account {
-	account := service.Account{ID: id, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{
-		"oauth_flow": "siwc", "client_id": "synthetic-issued-client-" + strings.Repeat("x", int(id)), "ext_agent_host_id": "synthetic-host", "verified_issuer": openai.SIWCIssuer, "verified_subject": "synthetic-subject", "siwc_authorization_status": "authorized", "scope": openai.SIWCScopes, "refresh_token": "synthetic-refresh", "access_token": "synthetic-access", "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
-	}}
-	metadata := make(map[string]service.UpstreamModelMetadata)
-	for _, model := range models {
-		metadata[model] = service.UpstreamModelMetadata{ID: model, DisplayName: "Display " + model}
+func (t *siwcModelRoutesTransport) DoWithTLS(req *http.Request, proxy string, id int64, concurrency int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return t.Do(req, proxy, id, concurrency)
+}
+
+func siwcModelRoutesParent(childID int64) service.Account {
+	credentials := map[string]any{"access_token": "synthetic-model-parent-access", "plan_type": "free"}
+	service.RecordOpenAIAuthorizedIdentity(credentials, "siwc-model-parent@example.invalid")
+	return service.Account{ID: 100000 + childID, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusError, Credentials: credentials}
+}
+
+func siwcModelRoutesAccount(id int64) service.Account {
+	parent := siwcModelRoutesParent(id)
+	identity, err := service.SIWCShadowParentIdentity(&parent)
+	if err != nil {
+		panic(err)
 	}
-	account.Extra = map[string]any{service.OpenAISiwcModelCatalogExtraKey: service.OpenAISiwcModelCatalogSnapshot{Version: 1, CredentialEpoch: service.OpenAISiwcCredentialEpoch(&account), SyncedAt: time.Now().UTC().Format(time.RFC3339), Models: models, Metadata: metadata}}
+	account := service.Account{ID: id, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true,
+		ParentAccountID: &parent.ID, QuotaDimension: service.QuotaDimensionGlobal, UpstreamProtocol: service.UpstreamProtocolSIWC, Credentials: map[string]any{
+			service.SIWCShadowParentIdentityCredentialKey: identity,
+			"oauth_flow": "siwc", "client_id": "synthetic-issued-client-" + strings.Repeat("x", int(id)), "ext_agent_host_id": "synthetic-host", "verified_issuer": openai.SIWCIssuer, "verified_subject": "synthetic-subject", "siwc_authorization_status": "authorized", "scope": openai.SIWCScopes, "refresh_token": "synthetic-refresh", "access_token": "synthetic-access", "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+		}}
 	return account
 }
 
-func newSIWCModelRoutes(t *testing.T, repo *siwcModelRoutesRepo, groups map[string]*service.Group, keyAllowlists ...map[string]*service.APIKeyModelAllowlist) (*gin.Engine, *siwcModelRoutesTransport) {
+func setSIWCModelRoutesLegacyCatalog(account *service.Account, syncedAt time.Time, models []string) {
+	account.Extra = map[string]any{service.OpenAISiwcModelCatalogExtraKey: map[string]any{
+		"version":          1,
+		"credential_epoch": service.OpenAISiwcCredentialEpoch(account),
+		"synced_at":        syncedAt.UTC().Format(time.RFC3339),
+		"models":           models,
+		"metadata": map[string]any{
+			"z-visible": map[string]any{"id": "z-visible", "display_name": "legacy-forged-display-name"},
+		},
+	}}
+}
+
+type siwcModelRoutesSettings struct {
+	service.SettingRepository
+	err error
+}
+
+func (r siwcModelRoutesSettings) GetValue(context.Context, string) (string, error) {
+	return "", service.ErrSettingNotFound
+}
+
+func (r siwcModelRoutesSettings) GetMultiple(_ context.Context, keys []string) (map[string]string, error) {
+	values := make(map[string]string)
+	for _, key := range keys {
+		switch key {
+		case service.SettingKeyOpenAISIWCFreeModelIDs:
+			values[key] = `["z-visible","a-visible"]`
+		case service.SettingKeyOpenAISIWCPaidModelIDs:
+			values[key] = `["paid-visible","different-model"]`
+		}
+	}
+	if len(values) > 0 && r.err != nil {
+		return nil, r.err
+	}
+	return values, nil
+}
+
+type siwcModelRoutesOptions struct {
+	keyAllowlists   map[string]*service.APIKeyModelAllowlist
+	candidateGroups map[string][]*service.Group
+	settingsErr     error
+}
+
+func newSIWCModelRoutes(t *testing.T, repo *siwcModelRoutesRepo, groups map[string]*service.Group, options ...siwcModelRoutesOptions) (*gin.Engine, *siwcModelRoutesTransport) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
+	var opts siwcModelRoutesOptions
+	if len(options) > 0 {
+		opts = options[0]
+	}
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	upstream := &siwcModelRoutesTransport{}
+	settings := service.NewSettingService(siwcModelRoutesSettings{err: opts.settingsErr}, cfg)
 	provider := service.NewOpenAITokenProvider(repo, nil, nil)
-	openAIGateway := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil, nil, nil, upstream, nil, provider, nil, nil, nil)
-	gateway := service.NewGatewayService(repo, nil, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil, nil, nil, nil, upstream, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	h := &handler.Handlers{Gateway: handler.NewGatewayHandler(gateway, openAIGateway, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cfg, nil), OpenAIGateway: handler.NewOpenAIGatewayHandler(openAIGateway, nil, nil, nil, nil, nil, nil, nil, cfg), AsyncImage: handler.NewAsyncImageHandler(nil, nil)}
+	openAIGateway := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil, nil, nil, upstream, nil, provider, nil, nil, nil, settings)
+	gateway := service.NewGatewayService(repo, nil, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil, nil, nil, nil, upstream, nil, nil, nil, nil, nil, settings, nil, nil, nil, nil, nil)
+	h := &handler.Handlers{Gateway: handler.NewGatewayHandler(gateway, openAIGateway, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cfg, settings), OpenAIGateway: handler.NewOpenAIGatewayHandler(openAIGateway, cfg, settings), AsyncImage: handler.NewAsyncImageHandler(nil, nil)}
 	router := gin.New()
 	RegisterGatewayRoutes(router, h, servermiddleware.APIKeyAuthMiddleware(func(c *gin.Context) {
 		key := strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
@@ -148,11 +232,14 @@ func newSIWCModelRoutes(t *testing.T, repo *siwcModelRoutesRepo, groups map[stri
 			c.AbortWithStatus(http.StatusUnauthorized)
 			return
 		}
-		var allowlist *service.APIKeyModelAllowlist
-		if len(keyAllowlists) > 0 {
-			allowlist = keyAllowlists[0][key]
+		c.Set(string(servermiddleware.ContextKeyAPIKey), &service.APIKey{GroupID: &group.ID, Group: group, ModelAllowlist: opts.keyAllowlists[key]})
+		if groups, ok := opts.candidateGroups[key]; ok {
+			candidates := make([]*service.APIKeyGroupSelection, 0, len(groups))
+			for _, candidate := range groups {
+				candidates = append(candidates, &service.APIKeyGroupSelection{Group: candidate})
+			}
+			c.Set(string(servermiddleware.ContextKeyBillingGroupCandidates), candidates)
 		}
-		c.Set(string(servermiddleware.ContextKeyAPIKey), &service.APIKey{GroupID: &group.ID, Group: group, ModelAllowlist: allowlist})
 		c.Next()
 	}), nil, nil, nil, nil, nil, cfg)
 	return router, upstream
@@ -199,69 +286,99 @@ func siwcModelsRouteIDs(t *testing.T, response *httptest.ResponseRecorder, codex
 	return ids, names
 }
 
-func TestGatewayRoutesSIWCModelsPreservePublicCatalogAcrossClientVersionAndPinnedModes(t *testing.T) {
+func TestGatewayRoutesSIWCModelsUseParentTierAcrossClientVersionAndPinnedModes(t *testing.T) {
 	for _, pinned := range []bool{false, true} {
 		for _, mapped := range []bool{false, true} {
 			group := &service.Group{ID: 11, Platform: service.PlatformOpenAI, CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{Enabled: pinned, AccountIDs: []int64{1}}}
-			account := siwcModelRoutesAccount(1, []string{"z-visible", "a-visible"})
+			free := siwcModelRoutesAccount(1)
+			free.Credentials["plan_type"] = "plus"
+			paid := siwcModelRoutesAccount(2)
+			paid.Credentials["plan_type"] = "free"
 			want := []string{"z-visible", "a-visible"}
 			if mapped {
-				account.Credentials["model_mapping"] = map[string]any{"z-alias": "z-visible", "a-alias": "a-visible", "forged": "not-in-directory"}
+				free.Credentials["model_mapping"] = map[string]any{"z-alias": "z-visible", "a-alias": "a-visible", "forged": "legacy-forged-model", "paid-alias": "paid-visible"}
+				setSIWCModelRoutesLegacyCatalog(&free, time.Now(), []string{"z-visible", "legacy-forged-model", "paid-visible"})
 				want = []string{"z-alias", "a-alias"}
 			}
-			members := []service.Account{account}
+			members := []service.Account{free}
 			if pinned {
-				members = append(members, siwcModelRoutesAccount(3, []string{"same-group-unpinned-model"}))
+				members = append(members, siwcModelRoutesAccount(3))
 			}
-			repo := &siwcModelRoutesRepo{byGroup: map[int64][]service.Account{11: members, 22: {siwcModelRoutesAccount(2, []string{"other-key-model"})}}}
+			repo := &siwcModelRoutesRepo{
+				byGroup: map[int64][]service.Account{11: members, 22: {paid}},
+				plans:   map[int64]string{2: "plus", 3: "pro"},
+			}
 			router, upstream := newSIWCModelRoutes(t, repo, map[string]*service.Group{"first-key": group, "other-key": {ID: 22, Platform: service.PlatformOpenAI}})
 			for _, path := range []string{"/v1/models", "/models", "/v1/models?client_version=" + service.CodexCanonicalClientVersion(), "/models?client_version=" + service.CodexCanonicalClientVersion()} {
 				codex := strings.Contains(path, "client_version")
 				response := siwcModelsRouteRequest(router, path, "first-key")
 				ids, names := siwcModelsRouteIDs(t, response, codex)
-				require.Equal(t, want, ids, path)
-				require.Equal(t, []string{"Display z-visible", "Display a-visible"}, names, path)
-				require.NotContains(t, response.Body.String(), "other-key-model")
-				require.NotContains(t, response.Body.String(), "same-group-unpinned-model")
+				require.ElementsMatch(t, want, ids, path)
+				if codex || !pinned {
+					require.Equal(t, ids, names, path)
+				}
 				require.NotContains(t, response.Body.String(), "forged")
 				if codex {
 					require.NotContains(t, response.Body.String(), "context_window")
 					require.NotContains(t, response.Body.String(), "default_reasoning_level")
 					require.NotContains(t, response.Body.String(), "model_messages")
 				}
+				other, _ := siwcModelsRouteIDs(t, siwcModelsRouteRequest(router, path, "other-key"), codex)
+				require.ElementsMatch(t, []string{"paid-visible", "different-model"}, other)
 			}
 			require.Equal(t, http.StatusUnauthorized, siwcModelsRouteRequest(router, "/v1/models?client_version=x", "wrong-key").Code)
-			other, _ := siwcModelsRouteIDs(t, siwcModelsRouteRequest(router, "/v1/models?client_version=x", "other-key"), true)
-			require.Equal(t, []string{"other-key-model"}, other)
-			require.Zero(t, upstream.calls.Load(), "public snapshots never contact private Codex transport")
+			require.Zero(t, upstream.calls.Load())
 		}
 	}
 }
 
-func TestGatewayRoutesSIWCModelsEffectiveEmptyNeverFallsBack(t *testing.T) {
-	for _, state := range []string{"empty", "missing", "expired", "revoked", "disabled", "mapping outside catalog", "group rejects all"} {
+func TestGatewayRoutesSIWCModelsIgnoreLegacyCatalog(t *testing.T) {
+	for _, state := range []string{"empty", "missing", "expired", "forged"} {
 		t.Run(state, func(t *testing.T) {
-			account := siwcModelRoutesAccount(1, []string{"only-visible"})
-			group := &service.Group{ID: 11, Platform: service.PlatformOpenAI}
+			account := siwcModelRoutesAccount(1)
 			switch state {
 			case "empty":
-				account = siwcModelRoutesAccount(1, []string{})
-			case "missing":
-				account.Extra = nil
+				setSIWCModelRoutesLegacyCatalog(&account, time.Now(), []string{})
 			case "expired":
-				catalog := account.Extra[service.OpenAISiwcModelCatalogExtraKey].(service.OpenAISiwcModelCatalogSnapshot)
-				catalog.SyncedAt = time.Now().Add(-7 * time.Hour).UTC().Format(time.RFC3339)
-				account.Extra[service.OpenAISiwcModelCatalogExtraKey] = catalog
+				setSIWCModelRoutesLegacyCatalog(&account, time.Now().Add(-24*time.Hour), []string{"legacy-forged-model"})
+			case "forged":
+				setSIWCModelRoutesLegacyCatalog(&account, time.Now(), []string{"z-visible", "legacy-forged-model"})
+			}
+			for _, pinned := range []bool{false, true} {
+				group := &service.Group{ID: 11, Platform: service.PlatformOpenAI, CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{Enabled: pinned, AccountIDs: []int64{1}}}
+				router, upstream := newSIWCModelRoutes(t, &siwcModelRoutesRepo{byGroup: map[int64][]service.Account{11: {account}}}, map[string]*service.Group{"key": group})
+				for _, path := range []string{"/v1/models", "/models?client_version=x"} {
+					response := siwcModelsRouteRequest(router, path, "key")
+					ids, _ := siwcModelsRouteIDs(t, response, strings.Contains(path, "client_version"))
+					require.ElementsMatch(t, []string{"z-visible", "a-visible"}, ids, path)
+					require.NotContains(t, response.Body.String(), "legacy-forged")
+				}
+				require.Zero(t, upstream.calls.Load())
+			}
+		})
+	}
+}
+
+func TestGatewayRoutesSIWCModelsEffectiveEmptyKeepsOtherModelsOut(t *testing.T) {
+	for _, state := range []string{"revoked", "disabled", "mapping outside catalog", "group rejects all", "settings unavailable"} {
+		t.Run(state, func(t *testing.T) {
+			account := siwcModelRoutesAccount(1)
+			setSIWCModelRoutesLegacyCatalog(&account, time.Now(), []string{"legacy-forged-model"})
+			group := &service.Group{ID: 11, Platform: service.PlatformOpenAI}
+			var options siwcModelRoutesOptions
+			switch state {
 			case "revoked":
 				account.Credentials["siwc_authorization_status"] = "revoked"
 			case "disabled":
 				account.Schedulable = false
 			case "mapping outside catalog":
-				account.Credentials["model_mapping"] = map[string]any{"forged": "not-visible"}
+				account.Credentials["model_mapping"] = map[string]any{"forged": "legacy-forged-model"}
 			case "group rejects all":
 				group.ModelAllowlist = service.GroupModelAllowlist{Enabled: true, Models: []string{"forged"}}
+			case "settings unavailable":
+				options.settingsErr = errors.New("synthetic SIWC settings failure")
 			}
-			router, upstream := newSIWCModelRoutes(t, &siwcModelRoutesRepo{byGroup: map[int64][]service.Account{11: {account}}}, map[string]*service.Group{"key": group})
+			router, upstream := newSIWCModelRoutes(t, &siwcModelRoutesRepo{byGroup: map[int64][]service.Account{11: {account}}}, map[string]*service.Group{"key": group}, options)
 			for _, path := range []string{"/v1/models", "/models", "/v1/models?client_version=x", "/models?client_version=x"} {
 				ids, _ := siwcModelsRouteIDs(t, siwcModelsRouteRequest(router, path, "key"), strings.Contains(path, "client_version"))
 				require.Empty(t, ids, path)
@@ -272,8 +389,8 @@ func TestGatewayRoutesSIWCModelsEffectiveEmptyNeverFallsBack(t *testing.T) {
 }
 
 func TestGatewayRoutesSIWCModelsMixedGroupOnlyAddsVerifiedContribution(t *testing.T) {
-	siwc := siwcModelRoutesAccount(1, []string{"siwc-visible"})
-	siwc.Credentials["model_mapping"] = map[string]any{"siwc-alias": "siwc-visible", "forged": "not-visible"}
+	siwc := siwcModelRoutesAccount(1)
+	siwc.Credentials["model_mapping"] = map[string]any{"siwc-alias": "z-visible", "forged": "not-visible"}
 	ordinary := service.Account{ID: 3, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{"api_key": "synthetic-key", "model_mapping": map[string]any{"ordinary-model": "ordinary-upstream"}}}
 	group := &service.Group{ID: 11, Platform: service.PlatformOpenAI}
 	router, upstream := newSIWCModelRoutes(t, &siwcModelRoutesRepo{byGroup: map[int64][]service.Account{11: {siwc, ordinary}}}, map[string]*service.Group{"key": group})
@@ -285,13 +402,34 @@ func TestGatewayRoutesSIWCModelsMixedGroupOnlyAddsVerifiedContribution(t *testin
 }
 
 func TestGatewayRoutesSIWCModelsGroupAllowlistOnlyNarrowsObservedCatalog(t *testing.T) {
-	account := siwcModelRoutesAccount(1, []string{"z-visible", "a-visible"})
+	account := siwcModelRoutesAccount(1)
 	group := &service.Group{ID: 11, Platform: service.PlatformOpenAI, ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"a-visible", "forged"}}}
 	router, upstream := newSIWCModelRoutes(t, &siwcModelRoutesRepo{byGroup: map[int64][]service.Account{11: {account}}}, map[string]*service.Group{"key": group})
 	for _, path := range []string{"/v1/models", "/models?client_version=x"} {
 		ids, names := siwcModelsRouteIDs(t, siwcModelsRouteRequest(router, path, "key"), strings.Contains(path, "client_version"))
 		require.Equal(t, []string{"a-visible"}, ids)
-		require.Equal(t, []string{"Display a-visible"}, names)
+		require.Equal(t, []string{"a-visible"}, names)
+	}
+	require.Zero(t, upstream.calls.Load())
+}
+
+func TestGatewayRoutesSIWCModelsHonorAuthorizedGroupCandidates(t *testing.T) {
+	freeGroup := &service.Group{ID: 11, Platform: service.PlatformOpenAI, ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"a-visible"}}}
+	paidGroup := &service.Group{ID: 22, Platform: service.PlatformOpenAI, CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{2}}}
+	hiddenGroup := &service.Group{ID: 33, Platform: service.PlatformOpenAI}
+	hiddenAccount := siwcModelRoutesAccount(3)
+	hiddenAccount.Credentials["model_mapping"] = map[string]any{"hidden-group-model": "z-visible"}
+	repo := &siwcModelRoutesRepo{
+		byGroup: map[int64][]service.Account{11: {siwcModelRoutesAccount(1)}, 22: {siwcModelRoutesAccount(2)}, 33: {hiddenAccount}},
+		plans:   map[int64]string{2: "plus"},
+	}
+	router, upstream := newSIWCModelRoutes(t, repo, map[string]*service.Group{"candidate-key": hiddenGroup}, siwcModelRoutesOptions{
+		candidateGroups: map[string][]*service.Group{"candidate-key": {freeGroup, paidGroup}},
+		keyAllowlists:   map[string]*service.APIKeyModelAllowlist{"candidate-key": {Enabled: true, Models: []string{"a-visible", "paid-visible", "hidden-group-model"}}},
+	})
+	for _, path := range []string{"/v1/models", "/models?client_version=x"} {
+		ids, _ := siwcModelsRouteIDs(t, siwcModelsRouteRequest(router, path, "candidate-key"), strings.Contains(path, "client_version"))
+		require.ElementsMatch(t, []string{"a-visible", "paid-visible"}, ids)
 	}
 	require.Zero(t, upstream.calls.Load())
 }
@@ -299,7 +437,7 @@ func TestGatewayRoutesSIWCModelsGroupAllowlistOnlyNarrowsObservedCatalog(t *test
 func TestGatewayRoutesSIWCPinnedOrdinaryAccountDoesNotMergeUnpinnedSIWC(t *testing.T) {
 	group := &service.Group{ID: 11, Platform: service.PlatformOpenAI, CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{3}}}
 	ordinary := service.Account{ID: 3, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{"api_key": "synthetic-key", "base_url": "https://ordinary.example.invalid/v1"}}
-	repo := &siwcModelRoutesRepo{byGroup: map[int64][]service.Account{11: {ordinary, siwcModelRoutesAccount(1, []string{"unpinned-siwc-only"})}}}
+	repo := &siwcModelRoutesRepo{byGroup: map[int64][]service.Account{11: {ordinary, siwcModelRoutesAccount(1)}}}
 	router, upstream := newSIWCModelRoutes(t, repo, map[string]*service.Group{"key": group})
 	upstream.do = func(req *http.Request, id int64) (*http.Response, error) {
 		require.Equal(t, int64(3), id)
@@ -314,7 +452,7 @@ func TestGatewayRoutesSIWCPinnedOrdinaryAccountDoesNotMergeUnpinnedSIWC(t *testi
 		response := siwcModelsRouteRequest(router, path, "key")
 		ids, _ := siwcModelsRouteIDs(t, response, strings.Contains(path, "client_version"))
 		require.Equal(t, []string{"ordinary-only"}, ids)
-		require.NotContains(t, response.Body.String(), "unpinned-siwc-only")
+		require.NotContains(t, response.Body.String(), "z-visible")
 	}
 	require.Equal(t, int32(2), upstream.calls.Load())
 }
@@ -322,17 +460,19 @@ func TestGatewayRoutesSIWCPinnedOrdinaryAccountDoesNotMergeUnpinnedSIWC(t *testi
 func TestGatewayRoutesSIWCModelsSameGroupKeyAllowlistAndETagIsolation(t *testing.T) {
 	for _, pinned := range []bool{false, true} {
 		group := &service.Group{ID: 11, Platform: service.PlatformOpenAI, CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{Enabled: pinned, AccountIDs: []int64{1}}}
-		repo := &siwcModelRoutesRepo{byGroup: map[int64][]service.Account{11: {siwcModelRoutesAccount(1, []string{"z-visible", "a-visible"})}}}
-		router, upstream := newSIWCModelRoutes(t, repo, map[string]*service.Group{"full": group, "limited": group}, map[string]*service.APIKeyModelAllowlist{"limited": {Enabled: true, Models: []string{"a-visible"}}})
+		repo := &siwcModelRoutesRepo{byGroup: map[int64][]service.Account{11: {siwcModelRoutesAccount(1)}}}
+		router, upstream := newSIWCModelRoutes(t, repo, map[string]*service.Group{"full": group, "limited": group}, siwcModelRoutesOptions{keyAllowlists: map[string]*service.APIKeyModelAllowlist{"limited": {Enabled: true, Models: []string{"a-visible", "paid-visible"}}}})
 		for _, path := range []string{"/v1/models", "/models?client_version=x"} {
 			codex := strings.Contains(path, "client_version")
 			full := siwcModelsRouteRequest(router, path, "full")
 			ids, _ := siwcModelsRouteIDs(t, full, codex)
-			require.Equal(t, []string{"z-visible", "a-visible"}, ids)
+			require.ElementsMatch(t, []string{"z-visible", "a-visible"}, ids)
 			limited := siwcModelsRouteRequest(router, path, "limited", full.Header().Get("ETag"))
 			ids, names := siwcModelsRouteIDs(t, limited, codex)
 			require.Equal(t, []string{"a-visible"}, ids)
-			require.Equal(t, []string{"Display a-visible"}, names)
+			if codex || !pinned {
+				require.Equal(t, ids, names)
+			}
 			require.NotEmpty(t, full.Header().Get("ETag"))
 			require.NotEmpty(t, limited.Header().Get("ETag"))
 			require.NotEqual(t, full.Header().Get("ETag"), limited.Header().Get("ETag"))
@@ -343,7 +483,7 @@ func TestGatewayRoutesSIWCModelsSameGroupKeyAllowlistAndETagIsolation(t *testing
 			require.Empty(t, unchanged.Body.String())
 			fullAgain := siwcModelsRouteRequest(router, path, "full", limited.Header().Get("ETag"))
 			ids, _ = siwcModelsRouteIDs(t, fullAgain, codex)
-			require.Equal(t, []string{"z-visible", "a-visible"}, ids)
+			require.ElementsMatch(t, []string{"z-visible", "a-visible"}, ids)
 		}
 		require.Zero(t, upstream.calls.Load())
 	}
@@ -351,11 +491,14 @@ func TestGatewayRoutesSIWCModelsSameGroupKeyAllowlistAndETagIsolation(t *testing
 
 func TestGatewayRoutesSIWCModelPriorityKeepsFallbackDiscoveryVisible(t *testing.T) {
 	for _, priorityAvailable := range []bool{false, true} {
-		fallback := siwcModelRoutesAccount(1, []string{"fallback-model"})
-		priority := siwcModelRoutesAccount(2, []string{"different-model"})
+		fallback := siwcModelRoutesAccount(1)
+		fallback.Credentials["model_mapping"] = map[string]any{"fallback-model": "z-visible"}
+		priority := siwcModelRoutesAccount(2)
+		priority.Credentials["model_mapping"] = map[string]any{"different-model": "different-model"}
 		priority.Schedulable = priorityAvailable
 		group := &service.Group{ID: 11, Platform: service.PlatformOpenAI, ModelRoutingEnabled: true, ModelRouting: map[string][]int64{"fallback-model": {2}}}
-		router, upstream := newSIWCModelRoutes(t, &siwcModelRoutesRepo{byGroup: map[int64][]service.Account{11: {fallback, priority}}}, map[string]*service.Group{"key": group})
+		repo := &siwcModelRoutesRepo{byGroup: map[int64][]service.Account{11: {fallback, priority}}, plans: map[int64]string{2: "plus"}}
+		router, upstream := newSIWCModelRoutes(t, repo, map[string]*service.Group{"key": group})
 		for _, path := range []string{"/v1/models", "/v1/models?client_version=x"} {
 			ids, _ := siwcModelsRouteIDs(t, siwcModelsRouteRequest(router, path, "key"), strings.Contains(path, "client_version"))
 			require.Contains(t, ids, "fallback-model")

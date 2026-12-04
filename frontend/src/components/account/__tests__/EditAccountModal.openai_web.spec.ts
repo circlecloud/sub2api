@@ -487,7 +487,6 @@ describe('EditAccountModal', () => {
     }))
     const wrapper = mountModal(account)
     await flushPromises()
-    expect(getAvailableModelsMock).toHaveBeenCalledWith(account.id)
     expect(wrapper.get('[data-testid="shadow-inheritance-info"]').text()).toContain('parent@example.invalid')
     const parentAttributes = wrapper.get('[data-testid="siwc-parent-attributes"]')
     expect(parentAttributes.get('[data-testid="plan-badge"]').text()).toBe('Plus')
@@ -498,6 +497,7 @@ describe('EditAccountModal', () => {
     for (const setting of ['account-compact-mode', 'raw-account-credentials-preview', 'account-rate-multiplier', 'shadow-runtime-settings', 'shadow-openai-settings']) {
       expect(wrapper.find(`[data-testid="${setting}"]`).exists()).toBe(false)
     }
+    expect(getAvailableModelsMock).toHaveBeenCalledWith(account.id, { refresh: true })
     expect(wrapper.get<HTMLTextAreaElement>('#edit-account-notes').element.value).toBe('Stored notes')
     expect(wrapper.get<HTMLInputElement>('[data-testid="account-concurrency"]').element.value).toBe('16')
     expect(wrapper.get<HTMLInputElement>('[data-testid="account-load-factor"]').element.value).toBe('8')
@@ -543,12 +543,12 @@ describe('EditAccountModal', () => {
     wrapper.unmount()
   })
 
-  it.each(['pending', 'scope_insufficient', 'revoked', 'unknown', 'reauthorization_required'])('keeps SIWC %s model discovery closed', async status => {
-    const wrapper = mountModal(buildAccount({ type: 'oauth', credentials: { oauth_flow: 'siwc', siwc_authorization_status: status } }))
+  it.each(['pending', 'scope_insufficient', 'revoked', 'unknown', 'reauthorization_required'])('loads only editable model candidates for SIWC authorization state %s', async status => {
+    const account = buildAccount({ type: 'oauth', credentials: { oauth_flow: 'siwc', siwc_authorization_status: status } })
+    const wrapper = mountModal(account)
     await flushPromises()
-    expect(getAvailableModelsMock).not.toHaveBeenCalled()
-    expect(wrapper.get('[data-testid="siwc-sync-models"]').attributes()).toHaveProperty('disabled')
-    expect(wrapper.get('[data-testid="siwc-model-config"] fieldset').attributes()).toHaveProperty('disabled')
+    expect(getAvailableModelsMock.mock.calls).toEqual([[account.id, { refresh: true }]])
+    expect(wrapper.get('[data-testid="openai-model-settings"] [data-testid="fetch-upstream-models"]').attributes()).not.toHaveProperty('disabled')
     expect(wrapper.find('[data-testid="intelligence-account-settings"]').exists()).toBe(false)
     if (status === 'pending') {
       expect(wrapper.text()).not.toContain('admin.accounts.siwc.status.pending')
@@ -562,19 +562,21 @@ describe('EditAccountModal', () => {
     const credentials = { oauth_flow: 'siwc', client_id: 'own-registration', siwc_authorization_status: 'authorized', model_mapping: { alias: 'slug-a', 'slug-b': 'slug-b' } }
     const account = buildAccount({ type: 'oauth', credentials, extra: { intelligence_detection_lm_detector_config: { mode: 'disabled' } } })
     getAvailableModelsMock.mockResolvedValue([{ id: 'slug-b', display_name: 'Second in alphabet' }, { id: 'slug-a', display_name: 'First in alphabet' }])
-    if (outcome === 'error') syncUpstreamModelsMock.mockRejectedValue(new Error('catalog unavailable'))
-    else syncUpstreamModelsMock.mockResolvedValue({ models: [], metadata: {} })
     updateAccountMock.mockResolvedValue(account)
     const wrapper = mountModal(account)
     await flushPromises()
     const selector = wrapper.findComponent(ModelWhitelistSelectorStub)
-    expect(selector.props('availableModels')).toEqual([{ value: 'slug-b', label: 'Second in alphabet' }, { value: 'slug-a', label: 'First in alphabet' }])
-    await wrapper.get('[data-testid="siwc-sync-models"]').trigger('click')
+    const savedOptions = [{ value: 'slug-b', label: 'Second in alphabet' }, { value: 'slug-a', label: 'First in alphabet' }]
+    expect(selector.props('availableModels')).toEqual(savedOptions)
+    if (outcome === 'error') getAvailableModelsMock.mockRejectedValueOnce(new Error('catalog unavailable'))
+    else getAvailableModelsMock.mockResolvedValueOnce([])
+    await wrapper.get('[data-testid="fetch-upstream-models"]').trigger('click')
     await flushPromises()
-    expect(syncUpstreamModelsMock).toHaveBeenCalledWith(account.id)
+    expect(getAvailableModelsMock).toHaveBeenLastCalledWith(account.id, { refresh: true })
+    expect(syncUpstreamModelsMock).not.toHaveBeenCalled()
     expect(selector.props('modelValue')).toEqual(['slug-b'])
-    if (outcome === 'error') expect(wrapper.get('[role="alert"]').text()).toContain('catalog unavailable')
-    else expect(selector.props('availableModels')).toEqual([])
+    expect(selector.props('availableModels')).toEqual(outcome === 'error' ? savedOptions : [])
+    if (outcome === 'error') expect(showErrorMock).toHaveBeenCalledWith('admin.accounts.fetchUpstreamModelsFailed')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(updateAccountMock.mock.calls[0][1].credentials).toEqual({ model_mapping: credentials.model_mapping })
@@ -589,12 +591,12 @@ describe('EditAccountModal', () => {
     { version: 1, eligible: false, reason: 'OPENAI_SIWC_SCOPE_INSUFFICIENT' },
     { version: 1, eligible: false, reason: 'OPENAI_SIWC_IDENTITY_UNVERIFIED' },
     { version: 1, eligible: false, reason: 'OPENAI_SIWC_REGISTRATION_INVALID' }
-  ])('requires the full SIWC server eligibility projection before model discovery: %j', async eligibility => {
-    const wrapper = mountModal(buildAccount({ type: 'oauth', credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' }, openai_siwc_eligibility: eligibility }))
+  ])('keeps inference prerequisites independent from model editing for SIWC eligibility %j', async eligibility => {
+    const account = buildAccount({ type: 'oauth', credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' }, openai_siwc_eligibility: eligibility })
+    const wrapper = mountModal(account)
     await flushPromises()
-    expect(getAvailableModelsMock).not.toHaveBeenCalled()
-    expect(wrapper.get('[data-testid="siwc-sync-models"]').attributes()).toHaveProperty('disabled')
-    expect(wrapper.get('[data-testid="siwc-model-config"] fieldset').attributes()).toHaveProperty('disabled')
+    expect(getAvailableModelsMock.mock.calls).toEqual([[account.id, { refresh: true }]])
+    expect(wrapper.get('[data-testid="fetch-upstream-models"]').attributes()).not.toHaveProperty('disabled')
     expect(wrapper.find('[data-testid="intelligence-account-settings"]').exists()).toBe(false)
     wrapper.unmount()
   })
@@ -648,7 +650,7 @@ describe('EditAccountModal', () => {
     expect((wrapper.get('#edit-account-name').element as HTMLInputElement).value).toBe('Draft name')
     expect(wrapper.findComponent(ModelWhitelistSelectorStub).props('modelValue')).toEqual(['draft-slug'])
     expect((wrapper.vm as any).modelMappings).toEqual([{ from: 'draft-alias', to: 'draft-upstream' }])
-    expect(wrapper.get('[data-testid="siwc-sync-models"]').attributes()).toHaveProperty('disabled')
+    expect(wrapper.get('[data-testid="fetch-upstream-models"]').attributes()).not.toHaveProperty('disabled')
     expect(wrapper.find('[data-testid="intelligence-account-settings"]').exists()).toBe(false)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
@@ -661,22 +663,30 @@ describe('EditAccountModal', () => {
     wrapper.unmount()
   })
 
-  it('syncs SIWC display names in upstream order and ignores a different account’s late catalog', async () => {
+  it('uses SIWC candidates in OpenAI catalog order and ignores a different account’s late refresh', async () => {
     const account = buildAccount({ type: 'oauth', credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' } })
-    syncUpstreamModelsMock.mockResolvedValueOnce({ models: ['slug-z', 'slug-a'], metadata: { 'slug-z': { display_name: 'Visible Z' }, 'slug-a': { display_name: 'Visible A' } } })
+    getAvailableModelsMock.mockImplementation(async (id, options) => options?.refresh && id === account.id
+      ? [{ id: 'slug-z', display_name: 'Visible Z' }, { id: 'slug-a', display_name: 'Visible A' }]
+      : [])
     const wrapper = mountModal(account)
     await flushPromises()
-    await wrapper.get('[data-testid="siwc-sync-models"]').trigger('click')
+    const selector = wrapper.findComponent(ModelWhitelistSelectorStub)
+    expect(selector.props('availableModels')).toEqual([{ value: 'slug-z', label: 'Visible Z' }, { value: 'slug-a', label: 'Visible A' }])
+    expect(selector.props('modelValue')).toEqual([])
+    await wrapper.get('[data-testid="fetch-upstream-models"]').trigger('click')
     await flushPromises()
-    expect(wrapper.findComponent(ModelWhitelistSelectorStub).props('availableModels')).toEqual([{ value: 'slug-z', label: 'Visible Z' }, { value: 'slug-a', label: 'Visible A' }])
+    expect(selector.props('modelValue')).toEqual(['slug-z', 'slug-a'])
     let resolve!: (value: unknown) => void
-    syncUpstreamModelsMock.mockImplementationOnce(() => new Promise(done => { resolve = done }))
-    await wrapper.get('[data-testid="siwc-sync-models"]').trigger('click')
+    getAvailableModelsMock.mockImplementationOnce(() => new Promise(done => { resolve = done }))
+    await wrapper.get('[data-testid="fetch-upstream-models"]').trigger('click')
     await wrapper.setProps({ account: { ...account, id: 2 } })
     await flushPromises()
-    resolve({ models: ['stale'], metadata: {} })
+    expect(getAvailableModelsMock).toHaveBeenCalledWith(2, { refresh: true })
+    resolve([{ id: 'stale' }])
     await flushPromises()
-    expect(wrapper.findComponent(ModelWhitelistSelectorStub).props('availableModels')).toEqual([])
+    expect(selector.props('availableModels')).toEqual([])
+    expect(selector.props('modelValue')).toEqual([])
+    expect(syncUpstreamModelsMock).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -53,7 +54,14 @@ func intelligenceSupportedModels(ctx context.Context, settings *SettingService, 
 		return nil
 	}
 	if account.IsOpenAISiwc() {
-		return OpenAISiwcConfiguredModelIDs(account)
+		if account.siwcModelProjection != nil {
+			return siwcConfiguredModelIDs(account)
+		}
+		if settings == nil || settings.intelligenceStore == nil {
+			return nil
+		}
+		models, _ := ResolveSIWCModelIDs(ctx, settings.intelligenceStore.accounts, settings, account)
+		return models
 	}
 	if !account.IsBasispointsExcelShadow() && account.Platform != PlatformAntigravity {
 		if mapping := account.GetModelMapping(); len(mapping) > 0 {
@@ -201,8 +209,8 @@ func resolveIntelligenceRoutes(ctx context.Context, settings *SettingService, ac
 			unsupported := ""
 			if account.IsOpenAISiwc() && !ProjectOpenAISiwcEligibility(account).Eligible {
 				unsupported = "credentials_unavailable"
-			} else if account.IsOpenAISiwc() && openAISiwcModelCatalogSnapshot(account) == nil {
-				unsupported = "model_catalog_unavailable"
+			} else if account.IsOpenAISiwc() && !slices.Contains(supportedModels, strings.TrimSpace(rule.Model)) {
+				unsupported = "unsupported_model"
 			} else if (!account.IsBasispointsExcelShadow() && !intelligenceSupportsModel(supportedModels, rule.Model)) || model == "" {
 				unsupported = "unsupported_model"
 				model = rule.Model // Preserve configured routes for management projection only.
@@ -256,6 +264,25 @@ func BuildIntelligenceStatuses(ctx context.Context, settings *SettingService, st
 	detector, err := IntelligenceDetectorByID(cfg.engine())
 	if err != nil {
 		return out
+	}
+	if store != nil && store.accounts != nil {
+		var siwc []Account
+		for _, account := range accounts {
+			if account.IsOpenAISiwc() {
+				siwc = append(siwc, *account)
+			}
+		}
+		if len(siwc) > 0 {
+			projected, _ := projectSIWCModels(ctx, store.accounts, settings, siwc)
+			accounts = slices.Clone(accounts)
+			i := 0
+			for j, account := range accounts {
+				if account.IsOpenAISiwc() {
+					accounts[j] = &projected[i]
+					i++
+				}
+			}
+		}
 	}
 	return detector.Statuses(ctx, settings, store, accounts, cfg)
 }
@@ -456,6 +483,12 @@ func (s *OpenAIGatewayService) intelligenceBlocked(ctx context.Context, account 
 	fresh, err := loadIntelligenceAccount(ctx, s.accountRepo, account.ID)
 	if err != nil || !effectiveIntelligenceAccountEnabled(fresh, latest) {
 		return false
+	}
+	if projection := account.siwcModelProjection; projection != nil && fresh.IsSIWCShadow() &&
+		OpenAISiwcCredentialEpoch(account) == OpenAISiwcCredentialEpoch(fresh) && maps.Equal(projection.mapping, fresh.GetModelMapping()) {
+		copy := *fresh
+		copy.siwcModelProjection = projection
+		fresh = &copy
 	}
 	account = fresh
 	if account.IsBasispointsExcelShadow() {

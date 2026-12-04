@@ -5,13 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
 
-// OpenAIModelListSettings 是 OpenAI OAuth/Web free/paid 账号可用模型列表设置。
+// OpenAIModelListSettings holds the ordered catalogs for free and paid accounts.
 type OpenAIModelListSettings struct {
 	FreeModelIDs []string
 	PaidModelIDs []string
@@ -84,6 +86,173 @@ func PrepareOpenAIModelListSettingsUpdates(in *OpenAIModelListSettings) (map[str
 	}, normalized, nil
 }
 
+// DefaultOpenAISIWCModelListSettings returns the ordered SIWC model catalogs.
+func DefaultOpenAISIWCModelListSettings() OpenAIModelListSettings {
+	return OpenAIModelListSettings{
+		FreeModelIDs: []string{"gpt-5.6-luna", "gpt-5.6-terra", "gpt-6-luna"},
+		PaidModelIDs: []string{
+			"gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-6-astra", "gpt-6-luna",
+			"gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol",
+		},
+	}
+}
+
+func openAISIWCModelListSettingsFromMap(values map[string]string) OpenAIModelListSettings {
+	settings := DefaultOpenAISIWCModelListSettings()
+	if raw, configured := values[SettingKeyOpenAISIWCFreeModelIDs]; configured {
+		settings.FreeModelIDs = parseOpenAISIWCModelIDs(raw)
+	}
+	if raw, configured := values[SettingKeyOpenAISIWCPaidModelIDs]; configured {
+		settings.PaidModelIDs = parseOpenAISIWCModelIDs(raw)
+	}
+	return settings
+}
+
+func parseOpenAISIWCModelIDs(raw string) []string {
+	ids := parseOpenAIModelIDs(raw)
+	if err := validateOpenAISIWCModelIDs(ids); err != nil {
+		return nil
+	}
+	return ids
+}
+
+func validateOpenAISIWCModelIDs(ids []string) error {
+	if len(ids) == 0 {
+		return errors.New("cannot be empty")
+	}
+	for _, id := range ids {
+		if !validOpenAISiwcModelSlug(id) {
+			return fmt.Errorf("contains invalid SIWC model ID %q", id)
+		}
+	}
+	return nil
+}
+
+// SetOpenAISIWCModelListPatch records only the explicitly supplied list updates.
+func (settings *SystemSettings) SetOpenAISIWCModelListPatch(free, paid *[]string) error {
+	var freeIDs, paidIDs []string
+	if free != nil {
+		freeIDs = normalizeOpenAIModelIDs(*free)
+		if err := validateOpenAISIWCModelIDs(freeIDs); err != nil {
+			return fmt.Errorf("%s %w", SettingKeyOpenAISIWCFreeModelIDs, err)
+		}
+	}
+	if paid != nil {
+		paidIDs = normalizeOpenAIModelIDs(*paid)
+		if err := validateOpenAISIWCModelIDs(paidIDs); err != nil {
+			return fmt.Errorf("%s %w", SettingKeyOpenAISIWCPaidModelIDs, err)
+		}
+	}
+	settings.openAISIWCFreeModelIDsSet = free != nil
+	settings.openAISIWCPaidModelIDsSet = paid != nil
+	if free != nil {
+		settings.OpenAISIWCFreeModelIDs = freeIDs
+	}
+	if paid != nil {
+		settings.OpenAISIWCPaidModelIDs = paidIDs
+	}
+	return nil
+}
+
+func (settings *SystemSettings) appendOpenAISIWCModelListUpdates(updates map[string]string) {
+	if settings.openAISIWCFreeModelIDsSet {
+		encoded, _ := json.Marshal(settings.OpenAISIWCFreeModelIDs)
+		updates[SettingKeyOpenAISIWCFreeModelIDs] = string(encoded)
+	}
+	if settings.openAISIWCPaidModelIDsSet {
+		encoded, _ := json.Marshal(settings.OpenAISIWCPaidModelIDs)
+		updates[SettingKeyOpenAISIWCPaidModelIDs] = string(encoded)
+	}
+}
+
+// UpdateOpenAISIWCModelList writes one tier and returns the stored ordered model IDs.
+func (s *SettingService) UpdateOpenAISIWCModelList(ctx context.Context, tier string, models []string) ([]string, error) {
+	var key string
+	switch tier {
+	case "free":
+		key = SettingKeyOpenAISIWCFreeModelIDs
+	case "paid":
+		key = SettingKeyOpenAISIWCPaidModelIDs
+	default:
+		return nil, infraerrors.BadRequest("SIWC_MODEL_TIER", "tier must be free or paid")
+	}
+	if s == nil || s.settingRepo == nil {
+		return nil, errSIWCModelListConfig
+	}
+	ids := normalizeOpenAIModelIDs(models)
+	if len(ids) == 0 {
+		return nil, infraerrors.BadRequest("SIWC_MODEL_EMPTY", "SIWC model catalog is empty")
+	}
+	if err := validateOpenAISIWCModelIDs(ids); err != nil {
+		return nil, infraerrors.New(http.StatusBadGateway, "SIWC_MODEL_INVALID", "SIWC model catalog contains an invalid model ID")
+	}
+	encoded, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.settingRepo.SetMultiple(ctx, map[string]string{key: string(encoded)}); err != nil {
+		return nil, fmt.Errorf("persist SIWC model list: %w", err)
+	}
+	s.triggerOnUpdate()
+	return ids, nil
+}
+
+// GetOpenAISIWCModelListSettings uses defaults for absent keys and empty catalogs for invalid stored lists.
+func (s *SettingService) GetOpenAISIWCModelListSettings(ctx context.Context) (OpenAIModelListSettings, error) {
+	if s == nil || s.settingRepo == nil {
+		return DefaultOpenAISIWCModelListSettings(), nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	values, err := s.settingRepo.GetMultiple(ctx, []string{
+		SettingKeyOpenAISIWCFreeModelIDs,
+		SettingKeyOpenAISIWCPaidModelIDs,
+	})
+	if err != nil {
+		return OpenAIModelListSettings{}, fmt.Errorf("get openai siwc model list settings: %w", err)
+	}
+	return openAISIWCModelListSettingsFromMap(values), nil
+}
+
+// WithSIWCModelListSnapshot shares one lazy SIWC catalog read within a request.
+func (s *SettingService) WithSIWCModelListSnapshot(ctx context.Context) context.Context {
+	return withOpenAIModelListRequestSnapshot(ctx)
+}
+
+// SIWCModelIDsForPlan returns a copy of the catalog for the plan's tier.
+func (s *SettingService) SIWCModelIDsForPlan(ctx context.Context, plan string) []string {
+	settings := s.openAISIWCModelListSettingsForRequest(ctx)
+	if siwcModelListTierForPlan(plan) == "free" {
+		return append([]string(nil), settings.FreeModelIDs...)
+	}
+	return append([]string(nil), settings.PaidModelIDs...)
+}
+
+func siwcModelListTierForPlan(plan string) string {
+	switch normalizeOpenAIPlanType(plan) {
+	case "free", "basic":
+		return "free"
+	default:
+		// Preserve the paid catalog fallback for unknown or missing plans.
+		return "paid"
+	}
+}
+
+func (s *SettingService) openAISIWCModelListSettingsForRequest(ctx context.Context) OpenAIModelListSettings {
+	if ctx != nil {
+		if snapshot, ok := ctx.Value(openAIModelListSnapshotContextKey{}).(*openAIModelListRequestSnapshot); ok {
+			snapshot.siwcOnce.Do(func() {
+				// A failed read leaves an empty catalog for both tiers for this request.
+				snapshot.siwcSettings, _ = s.GetOpenAISIWCModelListSettings(ctx)
+			})
+			return snapshot.siwcSettings
+		}
+	}
+	settings, _ := s.GetOpenAISIWCModelListSettings(ctx)
+	return settings
+}
+
 // OpenAIModelIDsForAccount 返回账号目录副本：普通 Web 使用图片目录，OAuth/Agent Identity 按 plan 分层。
 // Free plan 使用 free list；其它/未知 plan 使用 paid list。其它 OpenAI 账号保持既有默认模型语义。
 func (s *SettingService) OpenAIModelIDsForAccount(ctx context.Context, account *Account) []string {
@@ -108,6 +277,9 @@ type openAIModelListRequestSnapshot struct {
 	once     sync.Once
 	settings *OpenAIModelListSettings
 	err      error
+
+	siwcOnce     sync.Once
+	siwcSettings OpenAIModelListSettings
 }
 
 func withOpenAIModelListRequestSnapshot(ctx context.Context) context.Context {
@@ -207,7 +379,7 @@ func (s *SettingService) openAIModelIDsForAccount(ctx context.Context, account *
 		return nil
 	}
 	if account.IsOpenAISiwc() {
-		return OpenAISiwcConfiguredModelIDs(account)
+		return siwcConfiguredModelIDs(account)
 	}
 	if isOpenAIBackendOnlyWebAccount(account) {
 		return OpenAIImageBackendModelIDsForModelsList(ctx, s)

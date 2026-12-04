@@ -82,16 +82,11 @@ func TestSIWCWSRejectedCandidateReleasesPoolLeaseBeforeIdleSuccess(t *testing.T)
 				account.UpdatedAt = time.Now().UTC()
 				account.Credentials["model_mapping"] = map[string]any{"gpt-4o-mini": "gpt-4o-mini"}
 				account.Extra[service.AccountProxyPoolConfigExtraKey] = service.AccountProxyPoolConfig{Count: 1, Concurrency: 1}
-				account.Extra[service.OpenAISiwcModelCatalogExtraKey] = service.OpenAISiwcModelCatalogSnapshot{
-					Version: 1, CredentialEpoch: service.OpenAISiwcCredentialEpoch(&account),
-					SyncedAt: time.Now().UTC().Format(time.RFC3339), Models: []string{"gpt-4o-mini"},
-				}
 				return account
 			}
 			first, second := newCandidate(firstID, 0), newCandidate(secondID, 1)
 			accountRepo := &siwcHandlerAccountRepo{
 				openAIHandlerAccountRepoStub: &openAIHandlerAccountRepoStub{accounts: []service.Account{first, second}},
-				revisions:                    map[int64]int64{},
 			}
 			schedulerCache := &siwcWSCandidateProfitCache{
 				fakeSchedulerCache: &fakeSchedulerCache{accounts: []*service.Account{&first, &second}},
@@ -156,7 +151,7 @@ func TestSIWCWSRejectedCandidateReleasesPoolLeaseBeforeIdleSuccess(t *testing.T)
 			}
 			resolver := service.NewProxyResolverWithAssignmentCache(members, nil, assignmentCache)
 			t.Cleanup(resolver.Stop)
-			settings := service.NewSettingService(&siwcHandlerSettingRepo{}, cfg)
+			settings := newSIWCHandlerSettings(cfg, nil)
 			require.NoError(t, settings.UpdateSettings(context.Background(), &service.SystemSettings{
 				OpenAIAdvancedSchedulerEnabled: advanced, OpenAIAdvancedSchedulerLBTopK: "1",
 			}))

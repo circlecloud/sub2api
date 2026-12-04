@@ -15,17 +15,9 @@ import (
 func siwcCountTokensFixture(t *testing.T) (*OpenAIGatewayService, *siwcHTTPFixtureRepo, *httpUpstreamRecorder) {
 	t.Helper()
 	account := siwcHTTPAccountFixture()
-	account.Extra = map[string]any{
-		OpenAISiwcModelCatalogRevisionExtraKey: int64(1),
-		OpenAISiwcModelCatalogExtraKey: OpenAISiwcModelCatalogSnapshot{
-			Version: 1, CredentialEpoch: OpenAISiwcCredentialEpoch(account),
-			SyncedAt: time.Now().UTC().Format(time.RFC3339), RefreshRevision: 1,
-			Models: []string{"visible"},
-		},
-	}
 	repo := &siwcHTTPFixtureRepo{account: account}
 	upstream := &httpUpstreamRecorder{err: errors.New("SIWC token counting must not call an upstream endpoint")}
-	gateway := &OpenAIGatewayService{accountRepo: repo, openAITokenProvider: NewOpenAITokenProvider(repo, nil, nil), httpUpstream: upstream}
+	gateway := &OpenAIGatewayService{accountRepo: repo, openAITokenProvider: NewOpenAITokenProvider(repo, nil, nil), httpUpstream: upstream, settingService: siwcTestModelSettings("visible")}
 	// Prove these fixtures can authenticate; a nil or broken provider must not
 	// accidentally protect the unsupported public input_tokens endpoint.
 	token, mode, err := gateway.GetAccessToken(context.Background(), account)
@@ -33,7 +25,6 @@ func siwcCountTokensFixture(t *testing.T) (*OpenAIGatewayService, *siwcHTTPFixtu
 	require.Equal(t, "synthetic_access", token)
 	require.Equal(t, "siwc", mode)
 	require.Empty(t, upstream.requests)
-	require.NotNil(t, openAISiwcModelCatalogSnapshot(account))
 	return gateway, repo, upstream
 }
 
@@ -99,11 +90,9 @@ func TestOpenAISiwcCountTokensPreservesAuthoritativeAdmissionAndModelGate(t *tes
 			a.TempUnschedulableUntil = &until
 			a.TempUnschedulableReason = "siwc_local_usage_retry_pause"
 		}, 503, "OPENAI_SIWC_ACCOUNT_COOLDOWN"},
-		{"unknown catalog", func(a *Account) { delete(a.Extra, OpenAISiwcModelCatalogExtraKey) }, 400, "OPENAI_SIWC_MODEL_NOT_AVAILABLE"},
-		{"stale catalog", func(a *Account) {
-			snapshot := a.Extra[OpenAISiwcModelCatalogExtraKey].(OpenAISiwcModelCatalogSnapshot)
-			snapshot.SyncedAt = time.Now().Add(-7 * time.Hour).Format(time.RFC3339)
-			a.Extra[OpenAISiwcModelCatalogExtraKey] = snapshot
+		{"legacy-only model", func(a *Account) {
+			a.Extra = map[string]any{OpenAISiwcModelCatalogExtraKey: map[string]any{"models": []string{"legacy"}}}
+			a.Credentials["model_mapping"] = map[string]any{"alias": "legacy"}
 		}, 400, "OPENAI_SIWC_MODEL_NOT_AVAILABLE"},
 		{"mapping outside catalog", func(a *Account) { a.Credentials["model_mapping"] = map[string]any{"alias": "not-visible"} }, 400, "OPENAI_SIWC_MODEL_NOT_AVAILABLE"},
 	}

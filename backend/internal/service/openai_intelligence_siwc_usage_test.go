@@ -43,9 +43,6 @@ func TestSIWCIntelligenceFailureTerminalUsageAndCost(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			account := siwcProbeTestAccount(701)
 			service, _ := newSIWCProbeTestService(t, newSIWCProbeTestRepo(account), func(w http.ResponseWriter, r *http.Request) {
-				if serveSIWCProbeTestCatalog(w, r, siwcProbeTestCatalog()) {
-					return
-				}
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, _ = io.WriteString(w, siwcProbeFailureUsageFrame(kind))
 			})
@@ -88,9 +85,6 @@ func TestSIWCIntelligenceLateParallelFailureUsageIsAccounted(t *testing.T) {
 			account := siwcProbeTestAccount(711)
 			twoSamples := make(chan struct{})
 			service, _ := newSIWCProbeTestService(t, newSIWCProbeTestRepo(account), func(w http.ResponseWriter, r *http.Request) {
-				if serveSIWCProbeTestCatalog(w, r, siwcProbeTestCatalog()) {
-					return
-				}
 				body, _ := io.ReadAll(r.Body)
 				if strings.Contains(string(body), "slot-2") {
 					select {
@@ -149,10 +143,10 @@ func TestSIWCIntelligenceFrozenConclusionAccountsLateFailureUsage(t *testing.T) 
 			var sent atomic.Int32
 			allSent := make(chan struct{})
 			upstream := &intelligenceConcurrentHTTP{do: func(request *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
-				if request.Method == http.MethodGet {
-					return newJSONResponse(200, siwcProbeTestCatalog()), nil
+				if request.Method != http.MethodPost || request.URL.String() != OpenAISiwcResponsesURL {
+					t.Errorf("unexpected upstream request %s %s", request.Method, request.URL)
+					return nil, fmt.Errorf("unexpected upstream request for %s", request.URL.Path)
 				}
-				require.Equal(t, OpenAISiwcResponsesURL, request.URL.String())
 				body, err := io.ReadAll(request.Body)
 				require.NoError(t, err)
 				if sent.Add(1) == 3 {

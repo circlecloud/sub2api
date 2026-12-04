@@ -36,20 +36,7 @@ func AccountAvailableModelDescriptors(ctx context.Context, settingService *Setti
 	}
 
 	if account.IsOpenAISiwc() {
-		ids := OpenAISiwcConfiguredModelIDs(account)
-		items := make([]AvailableModelDescriptor, 0, len(ids))
-		snapshot := openAISiwcModelCatalogSnapshot(account)
-		for _, id := range ids {
-			displayName := id
-			if snapshot != nil {
-				target, _ := account.ResolveMappedModel(id)
-				if metadata, ok := snapshot.Metadata[target]; ok && metadata.DisplayName != "" {
-					displayName = metadata.DisplayName
-				}
-			}
-			items = append(items, AvailableModelDescriptor{ID: id, Type: "model", DisplayName: displayName})
-		}
-		return items
+		return siwcModelDescriptors(siwcConfiguredModelIDs(account))
 	}
 	if account.IsBasispointsExcelShadow() {
 		return excelShadowAvailableModelDescriptors(hydrateExcelModelDefaults(ctx, settingService, account))
@@ -463,12 +450,7 @@ func AccountAvailableModelsSignature(account *Account) string {
 		return ""
 	}
 	if account.IsOpenAISiwc() {
-		catalog := openAISiwcModelCatalogSnapshot(account)
-		catalogVersion := "unknown"
-		if catalog != nil {
-			catalogVersion = catalog.SyncedAt + "|models=" + strings.Join(catalog.Models, ",")
-		}
-		return "siwc|epoch=" + OpenAISiwcCredentialEpoch(account) + "|catalog=" + catalogVersion + "|mapping=" + stableAccountModelMappingSignature(account.GetModelMapping())
+		return "siwc|models=" + strings.Join(siwcConfiguredModelIDs(account), ",") + "|mapping=" + stableAccountModelMappingSignature(account.GetModelMapping())
 	}
 	if account.IsBasispointsExcelShadow() {
 		return "excel|plan=" + account.excelParentPlanType + "|mapping=" + stableAccountModelMappingSignature(excelEffectiveModelMapping(account))

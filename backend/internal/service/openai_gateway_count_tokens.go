@@ -189,8 +189,13 @@ func (s *OpenAIGatewayService) forwardOpenAISiwcCountTokens(ctx context.Context,
 	if requested == "" {
 		return writeError(http.StatusBadRequest, "invalid_request_error", "model is required")
 	}
-	if !openAISiwcConfiguredModelSupported(fresh, requested) {
-		return writeError(http.StatusBadRequest, "OPENAI_SIWC_MODEL_NOT_AVAILABLE", "model is not present in this SIWC account's current visible catalog and configuration")
+	parent, err := siwcModelParent(ctx, repo, fresh)
+	if err != nil {
+		return writeError(infraerrors.Code(err), infraerrors.Reason(err), err.Error())
+	}
+	slug, err := s.validateSIWCDispatchModel(ctx, fresh, parent, requested)
+	if err != nil {
+		return writeError(infraerrors.Code(err), infraerrors.Reason(err), err.Error())
 	}
 	var prepared *openAIInputTokensCountPrepared
 	if anthropic {
@@ -201,7 +206,6 @@ func (s *OpenAIGatewayService) forwardOpenAISiwcCountTokens(ctx context.Context,
 	if err != nil {
 		return writeError(http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 	}
-	slug, _ := fresh.ResolveMappedModel(requested)
 	prepared.Request.Model = slug
 	prepared.UpstreamModel = slug
 	prepared.BillingModel = slug

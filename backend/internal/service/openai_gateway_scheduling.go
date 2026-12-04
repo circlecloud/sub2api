@@ -1881,7 +1881,7 @@ func (s *OpenAIGatewayService) listSchedulableAccountsForPlatformWithOptions(ctx
 			}
 		}
 		if len(accounts) > 0 {
-			return accounts, nil
+			return projectSIWCModels(ctx, s.accountRepo, s.settingService, accounts)
 		}
 		freshAccounts, freshErr := s.listSchedulableAccountsFromDBForPlatformWithOptions(ctx, groupID, platform, options)
 		if freshErr != nil {
@@ -1911,14 +1911,15 @@ func (s *OpenAIGatewayService) listSchedulableAccountsFromDBForPlatformWithOptio
 		return nil, fmt.Errorf("query accounts failed: %w", err)
 	}
 	if options.preserveSchedulerFilterCandidates {
-		return s.filterOpenAIAccountsForInterfaceWithPlatform(ctx, accounts, platform, AccountInterfaceCapabilityText, false), nil
+		accounts = s.filterOpenAIAccountsForInterfaceWithPlatform(ctx, accounts, platform, AccountInterfaceCapabilityText, false)
+		return projectSIWCModels(ctx, s.accountRepo, s.settingService, accounts)
 	}
 	accounts = filterOpenAICompatibleAccountsForPlatform(accounts, platform)
 	accounts = s.filterOpenAIAccountsBySchedulingThreshold(ctx, accounts)
 	if platform == PlatformGrok {
 		accounts = s.filterGrokFreeQuotaAccountsForOpenAI(ctx, accounts)
 	}
-	return accounts, nil
+	return projectSIWCModels(ctx, s.accountRepo, s.settingService, accounts)
 }
 
 func filterNativeOpenAIAccounts(accounts []Account) []Account {
@@ -2039,7 +2040,7 @@ func (s *OpenAIGatewayService) listSchedulableAccountsForOpenAIInterfaceWithOpti
 			accounts = s.filterOpenAIAccountsForInterface(ctx, accounts, capability)
 		}
 		if len(accounts) > 0 {
-			return accounts, nil
+			return projectSIWCModels(ctx, s.accountRepo, s.settingService, accounts)
 		}
 		freshAccounts, freshErr := s.listSchedulableAccountsFromDBForOpenAIInterfaceWithOptions(ctx, groupID, capability, options)
 		if freshErr != nil {
@@ -2083,9 +2084,11 @@ func (s *OpenAIGatewayService) listSchedulableAccountsFromDBForOpenAIInterfaceWi
 		accounts = append(accounts, platformAccounts...)
 	}
 	if options.preserveSchedulerFilterCandidates {
-		return s.filterOpenAIAccountsForInterfaceBeforeSchedulerVetoes(ctx, accounts, capability), nil
+		accounts = s.filterOpenAIAccountsForInterfaceBeforeSchedulerVetoes(ctx, accounts, capability)
+	} else {
+		accounts = s.filterOpenAIAccountsForInterface(ctx, accounts, capability)
 	}
-	return s.filterOpenAIAccountsForInterface(ctx, accounts, capability), nil
+	return projectSIWCModels(ctx, s.accountRepo, s.settingService, accounts)
 }
 
 func wrapAccountQueryError(ctx context.Context, message string, err error) error {
@@ -2130,7 +2133,7 @@ func (s *OpenAIGatewayService) resolveFreshSchedulableOpenAIAccountBeforeProfit(
 		return nil
 	}
 	if s != nil && s.schedulerSnapshot != nil {
-		current, err := s.getSchedulableAccount(ctx, account.ID)
+		current, err := s.getSchedulableAccountWithSIWCProjection(ctx, account.ID, account.siwcModelProjection)
 		if err != nil || current == nil {
 			recordOpenAIImageSizeScanError(ctx, err)
 			return nil
@@ -2215,6 +2218,18 @@ func (s *OpenAIGatewayService) finalRecheckOpenAIAccountWithError(ctx context.Co
 		return nil, nil
 	}
 	resolve := func(current *Account) (*Account, error) {
+		if current.IsOpenAISiwc() {
+			if s == nil || s.accountRepo == nil {
+				return nil, nil
+			}
+			parent, err := siwcModelParent(ctx, s.accountRepo, current)
+			if err != nil {
+				return nil, err
+			}
+			copy := *current
+			copy.siwcModelProjection = newSIWCModelProjection(ctx, s.settingService, current, parent)
+			return &copy, nil
+		}
 		latest, err := s.resolveOpenAIExcelSchedulingAccount(ctx, current)
 		return latest, recordOpenAIImageSizeScanError(ctx, err)
 	}
@@ -2286,7 +2301,7 @@ func (s *OpenAIGatewayService) resolveFreshSchedulableOpenAIAccountForScheduleWi
 		return nil, resourceErr
 	}
 	if s.schedulerSnapshot != nil {
-		current, err := s.getSchedulableAccount(ctx, account.ID)
+		current, err := s.getSchedulableAccountWithSIWCProjection(ctx, account.ID, account.siwcModelProjection)
 		if err != nil {
 			return nil, err
 		}
@@ -2337,6 +2352,10 @@ func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDBForScheduleWith
 }
 
 func (s *OpenAIGatewayService) getSchedulableAccount(ctx context.Context, accountID int64) (*Account, error) {
+	return s.getSchedulableAccountWithSIWCProjection(ctx, accountID, nil)
+}
+
+func (s *OpenAIGatewayService) getSchedulableAccountWithSIWCProjection(ctx context.Context, accountID int64, siwc *siwcModelProjection) (*Account, error) {
 	var (
 		account *Account
 		err     error
@@ -2352,6 +2371,18 @@ func (s *OpenAIGatewayService) getSchedulableAccount(ctx context.Context, accoun
 	account, err = s.resolveOpenAIExcelSchedulingAccount(ctx, account)
 	if err != nil || account == nil {
 		return account, err
+	}
+	if account.IsOpenAISiwc() {
+		if siwc == nil {
+			fresh, parent, err := resolveSIWCModelAccount(ctx, s.accountRepo, account)
+			if err != nil {
+				return nil, err
+			}
+			siwc = newSIWCModelProjection(ctx, s.settingService, fresh, parent)
+		}
+		copy := *account
+		copy.siwcModelProjection = siwc
+		account = &copy
 	}
 	if s.isOpenAIAccountBlockedBySchedulingThreshold(ctx, account) {
 		return nil, nil

@@ -45,21 +45,18 @@ func (s *OpenAIGatewayService) buildOpenAISiwcUpstreamRequest(ctx context.Contex
 			}
 		}
 	}
-	slug, err := s.ValidateSIWCModel(ctx, snapshot.Account, requested)
+	modelCtx := withLoadedSIWCModelSettings(ctx, s.settingService)
 	fresh, parent, err := s.openAITokenProvider.revalidateSIWCAuthSnapshot(ctx, snapshot, true)
+	if err != nil {
+		return nil, err
+	}
+	slug, err := s.validateSIWCDispatchModel(modelCtx, fresh, parent, requested)
 	if err != nil {
 		return nil, err
 	}
 	body, err = sjson.SetBytes(body, "model", slug)
 	if err != nil {
 		return nil, err
-	}
-	if err != nil {
-		return nil, err
-	}
-	mapped, matched := fresh.ResolveMappedModel(requested)
-	if mapped != slug || len(fresh.GetModelMapping()) > 0 && !matched {
-		return nil, siwcParameterError("model", "SIWC model configuration changed before dispatch")
 	}
 	var inbound http.Header
 	if c != nil && c.Request != nil {

@@ -14,7 +14,6 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
-	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	coderws "github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
@@ -43,7 +42,7 @@ func (r *siwcProxyMembers) ListAvailableMembers(ctx context.Context, id int64, n
 
 func siwcProxyFixture(t *testing.T, mode string) (*OpenAIOAuthService, *OpenAIGatewayService, *Account, *siwcProxyLeaseCache, *siwcProxyMembers) {
 	t.Helper()
-	oauth, base, client, tokenCache := siwcTestService(t)
+	oauth, repo, client, tokenCache := siwcTestService(t)
 	account := siwcInferenceAccount(10)
 	cache := &siwcProxyLeaseCache{adminAccountProxyPoolCache: newAdminAccountProxyPoolCache()}
 	members := &siwcProxyMembers{proxyResolverMemberRepoStub: proxyResolverMemberRepoStub{members: []ProxyPoolMember{
@@ -59,17 +58,14 @@ func siwcProxyFixture(t *testing.T, mode string) (*OpenAIOAuthService, *OpenAIGa
 		account.Proxy = &Proxy{ID: 8, Protocol: ProxyProtocolPool}
 		account.Extra = map[string]any{AccountProxyPoolConfigExtraKey: AccountProxyPoolConfig{Count: 2, Concurrency: 1}}
 	}
-	base.accounts[10] = account
-	repo := &siwcModelRepo{siwcTestAccountRepo: base}
-	oauth.siwcAccountRepo, oauth.siwcRefreshAPI.accountRepo = repo, repo
+	repo.accounts[account.ID] = account
 	repo.accounts[*account.ParentAccountID] = siwcInferenceParent(account.ID)
 	oauth.proxyRepo = &siwcAuthorizationProxyRepo{proxies: map[int64]*Proxy{8: account.Proxy}}
 	oauth.proxyResolver = NewProxyResolverWithAssignmentCache(members, nil, cache)
 	t.Cleanup(oauth.proxyResolver.Stop)
 	client.identity.Subject = account.GetCredential("verified_subject")
 	client.token.AccessToken, client.token.RefreshToken = "synthetic-rotated-at", "synthetic-rotated-rt"
-	gateway := &OpenAIGatewayService{cfg: &config.Config{}, accountRepo: repo, proxyResolver: oauth.proxyResolver, openAITokenProvider: NewOpenAITokenProvider(repo, tokenCache, oauth)}
-	oauth.siwcRefreshAPI.SetSIWCModelCatalogRefresher(gateway.RefreshSIWCModelCatalogAfterCredentialUpdate)
+	gateway := &OpenAIGatewayService{cfg: &config.Config{}, accountRepo: repo, proxyResolver: oauth.proxyResolver, openAITokenProvider: NewOpenAITokenProvider(repo, tokenCache, oauth), settingService: siwcTestModelSettings("visible")}
 	return oauth, gateway, account, cache, members
 }
 
@@ -93,7 +89,7 @@ func TestSIWCProxyRefreshRetainsAccountPoolLease(t *testing.T) {
 	require.EqualValues(t, 1, cache.releases.Load())
 }
 
-func TestSIWCProxyHTTPRefreshCatalogInferenceSameExit(t *testing.T) {
+func TestSIWCProxyHTTPRefreshAndInferenceSameExit(t *testing.T) {
 	for _, mode := range []string{"direct", "single", "pool"} {
 		for _, expired := range []bool{false, true} {
 			for _, protocol := range []string{"responses", "chat", "messages"} {
@@ -103,7 +99,6 @@ func TestSIWCProxyHTTPRefreshCatalogInferenceSameExit(t *testing.T) {
 						account.Credentials["expires_at"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
 					}
 					upstream := &httpUpstreamRecorder{responses: []*http.Response{
-						siwcModelsResponse(`{"models":[{"slug":"visible","visibility":"list"}]}`),
 						{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(siwcCompletedTextSSE()))},
 					}}
 					gateway.httpUpstream = upstream
@@ -115,8 +110,8 @@ func TestSIWCProxyHTTPRefreshCatalogInferenceSameExit(t *testing.T) {
 					result, err := runSIWCHTTP(t, gateway, c, account, body, protocol)
 					require.NoError(t, err)
 					require.NotNil(t, result)
-					require.Len(t, upstream.proxyURLs, 2)
-					require.Equal(t, upstream.proxyURLs[0], upstream.proxyURLs[1])
+					require.Len(t, upstream.requests, 1)
+					require.Equal(t, OpenAISiwcResponsesURL, upstream.requests[0].URL.String())
 					switch mode {
 					case "direct":
 						require.Empty(t, upstream.proxyURLs[0])
@@ -159,7 +154,7 @@ func TestSIWCProxyLifecycleReusesSchedulerAndNestedTimeout(t *testing.T) {
 	timeout, stop := context.WithTimeout(ctx, time.Minute)
 	nested, nestedRelease, err := gateway.prepareSIWCProxyRequest(timeout, account)
 	require.NoError(t, err)
-	first, err := resolveSIWCProxyURL(nested, gateway.proxyResolver, account, OpenAISiwcModelsURL)
+	first, err := resolveSIWCProxyURL(nested, gateway.proxyResolver, account, openai.SIWCTokenURL)
 	require.NoError(t, err)
 	require.NotEmpty(t, first)
 	nestedRelease()
@@ -234,44 +229,34 @@ func TestSIWCProxyRejectsConfigurationAndMemberChanges(t *testing.T) {
 	}
 }
 
-func TestSIWCProxyCatalogConcurrentLeasesDoNotShareExitOrCancellation(t *testing.T) {
+func TestSIWCProxyOverlappingRequestsKeepIndependentLeases(t *testing.T) {
 	_, gateway, account, cache, _ := siwcProxyFixture(t, "pool")
-	entered := make(chan string, 2)
-	finish := make(chan struct{})
-	gateway.httpUpstream = &siwcModelHTTP{do: func(req *http.Request, proxy string, _ int64, _ int) (*http.Response, error) {
-		entered <- proxy
-		select {
-		case <-req.Context().Done():
-			return nil, req.Context().Err()
-		case <-finish:
-			return siwcModelsResponse(`{"models":[{"slug":"visible","visibility":"list"}]}`), nil
-		}
-	}}
-	first, cancelFirst := context.WithCancel(context.WithValue(context.Background(), ctxkey.RequestID, "siwc-first"))
+	first, cancelFirst := context.WithCancel(context.WithValue(t.Context(), ctxkey.RequestID, "siwc-first"))
 	defer cancelFirst()
-	second, cancelSecond := context.WithCancel(context.WithValue(context.Background(), ctxkey.RequestID, "siwc-second"))
-	defer cancelSecond()
-	doneOne, doneTwo := make(chan error, 1), make(chan error, 1)
-	go func() { _, err := gateway.FetchSIWCModelCatalog(first, account, true); doneOne <- err }()
-	var one string
-	select {
-	case one = <-entered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("first catalog did not reach fake upstream")
-	}
-	go func() { _, err := gateway.FetchSIWCModelCatalog(second, account, true); doneTwo <- err }()
-	select {
-	case two := <-entered:
-		require.NotEqual(t, one, two)
-	case <-time.After(3 * time.Second):
-		t.Fatal("second request reused another lease's singleflight")
-	}
+	second := context.WithValue(t.Context(), ctxkey.RequestID, "siwc-second")
+	first, releaseFirst, err := gateway.prepareSIWCProxyRequest(first, account)
+	require.NoError(t, err)
+	defer releaseFirst()
+	second, releaseSecond, err := gateway.prepareSIWCProxyRequest(second, account)
+	require.NoError(t, err)
+	defer releaseSecond()
+	firstProxy, err := resolveSIWCProxyURL(first, gateway.proxyResolver, account, OpenAISiwcResponsesURL)
+	require.NoError(t, err)
+	secondProxy, err := resolveSIWCProxyURL(second, gateway.proxyResolver, account, OpenAISiwcResponsesURL)
+	require.NoError(t, err)
+	require.NotEqual(t, firstProxy, secondProxy)
 	require.Equal(t, 2, siwcProxyActive(cache))
+
 	cancelFirst()
-	require.ErrorIs(t, <-doneOne, context.Canceled)
-	close(finish)
-	require.NoError(t, <-doneTwo)
-	require.Eventually(t, func() bool { return siwcProxyActive(cache) == 0 }, time.Second, time.Millisecond)
+	_, err = resolveSIWCProxyURL(first, gateway.proxyResolver, account, OpenAISiwcResponsesURL)
+	require.ErrorIs(t, err, context.Canceled)
+	releaseFirst()
+	proxyAfterCancel, err := resolveSIWCProxyURL(second, gateway.proxyResolver, account, OpenAISiwcResponsesURL)
+	require.NoError(t, err)
+	require.Equal(t, secondProxy, proxyAfterCancel)
+	require.Equal(t, 1, siwcProxyActive(cache))
+	releaseSecond()
+	require.Zero(t, siwcProxyActive(cache))
 	require.EqualValues(t, 2, cache.releases.Load())
 }
 
@@ -313,7 +298,7 @@ func TestSIWCProxyWebSocketRejectedCandidateReleasesBeforeSelectedConnection(t *
 	second := siwcInferenceAccount(20)
 	second.ProxyID, second.Proxy = siwcTestProxyID(int64(9)), &Proxy{ID: 9, Protocol: ProxyProtocolPool}
 	second.Extra = map[string]any{AccountProxyPoolConfigExtraKey: AccountProxyPoolConfig{Count: 1, Concurrency: 1}}
-	gateway.accountRepo.(*siwcModelRepo).accounts[second.ID] = second
+	gateway.accountRepo.(*siwcTestAccountRepo).accounts[second.ID] = second
 	members.members = append(members.members, ProxyPoolMember{ID: 91, ProxyID: 9, Scheme: ProxyProtocolHTTP, NormalizedURL: "http://synthetic-selected.invalid:8080", Enabled: true, Status: StatusActive, Weight: 1})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -349,12 +334,14 @@ func TestSIWCProxyWebSocketRejectedCandidateReleasesBeforeSelectedConnection(t *
 
 func TestSIWCProxyPoolFailureReleasesLease(t *testing.T) {
 	_, gateway, account, cache, _ := siwcProxyFixture(t, "pool")
-	gateway.httpUpstream = &siwcModelHTTP{do: func(*http.Request, string, int64, int) (*http.Response, error) {
-		return nil, errors.New("synthetic network failure")
-	}}
-	_, err := gateway.FetchSIWCModelCatalog(context.Background(), account, true)
+	upstream := &httpUpstreamRecorder{err: errors.New("synthetic network failure")}
+	gateway.httpUpstream = upstream
+	payload := []byte(`{"model":"visible","input":"hello"}`)
+	c, _ := siwcHTTPContext(payload, "/v1/responses")
+	_, err := gateway.Forward(t.Context(), c, account, payload)
 	require.Error(t, err)
-	require.NotEqual(t, "OPENAI_SIWC_PROXY_CHANGED", infraerrors.Reason(err))
+	require.Len(t, upstream.requests, 1)
+	require.Equal(t, OpenAISiwcResponsesURL, upstream.requests[0].URL.String())
 	require.Zero(t, siwcProxyActive(cache))
 	require.EqualValues(t, 1, cache.releases.Load())
 }
@@ -379,7 +366,6 @@ func TestSIWCProxyHTTPStreamLeaseLivesUntilCompletionOrCancel(t *testing.T) {
 			defer writer.Close()
 			body := &siwcProxyReadSignal{ReadCloser: reader, entered: make(chan struct{})}
 			gateway.httpUpstream = &httpUpstreamRecorder{responses: []*http.Response{
-				siwcModelsResponse(`{"models":[{"slug":"visible","visibility":"list"}]}`),
 				{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: body},
 			}}
 			payload := []byte(`{"model":"visible","input":"hello","stream":true}`)
@@ -422,17 +408,16 @@ func TestSIWCProxyAccountTestRefreshAndInferenceSameExit(t *testing.T) {
 	oauth, gateway, account, cache, _ := siwcProxyFixture(t, "pool")
 	account.Credentials["expires_at"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{
-		siwcModelsResponse(`{"models":[{"slug":"visible","visibility":"list"}]}`),
 		{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(siwcCompletedTextSSE()))},
 	}}
 	gateway.httpUpstream = upstream
-	tests := &AccountTestService{cfg: gateway.cfg, accountRepo: gateway.accountRepo, openaiGatewayService: gateway, openAITokenProvider: gateway.openAITokenProvider, proxyResolver: gateway.proxyResolver, httpUpstream: upstream}
+	tests := &AccountTestService{cfg: gateway.cfg, accountRepo: gateway.accountRepo, openaiGatewayService: gateway, openAITokenProvider: gateway.openAITokenProvider, proxyResolver: gateway.proxyResolver, httpUpstream: upstream, settingService: gateway.settingService}
 	c, recorder := siwcHTTPContext(nil, "/test")
 	require.NoError(t, tests.testOpenAISiwcAccountConnection(c, account, "visible", "hello", AccountTestModeDefault, AccountTestOptions{}))
 	require.Contains(t, recorder.Body.String(), "test_complete")
-	require.Len(t, upstream.proxyURLs, 2)
-	require.Equal(t, upstream.proxyURLs[0], upstream.proxyURLs[1])
-	require.Equal(t, oauth.siwcClient.(*siwcTestOAuthClient).refreshProxy, upstream.proxyURLs[1])
+	require.Len(t, upstream.requests, 1)
+	require.Equal(t, OpenAISiwcResponsesURL, upstream.requests[0].URL.String())
+	require.Equal(t, oauth.siwcClient.(*siwcTestOAuthClient).refreshProxy, upstream.proxyURLs[0])
 	require.Zero(t, siwcProxyActive(cache))
 	require.EqualValues(t, 1, cache.releases.Load())
 }
@@ -511,12 +496,10 @@ func testSIWCProxyWebSocketTwoTurns(t *testing.T, cancelConnection bool) {
 		}
 	}, account)
 	svc.proxyResolver = gateway.proxyResolver
-	var catalogRoute atomic.Value
-	svc.httpUpstream = &siwcModelHTTP{do: func(_ *http.Request, proxy string, _ int64, _ int) (*http.Response, error) {
-		catalogRoute.Store(proxy)
-		return siwcModelsResponse(`{"models":[{"slug":"siwc-model","visibility":"list"}]}`), nil
-	}}
-	dialer := &siwcProxyWSDialer{localURL: local.localURL, cache: cache, routes: make(chan string, 1), closed: make(chan int, 1)}
+	upstream := &httpUpstreamRecorder{err: errors.New("unexpected SIWC HTTP request")}
+	svc.httpUpstream = upstream
+	svc.settingService = siwcTestModelSettings("siwc-model")
+	dialer := &siwcProxyWSDialer{localURL: local.localURL, cache: cache, routes: make(chan string, 2), closed: make(chan int, 1)}
 	svc.openaiWSPassthroughDialer = dialer
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -547,7 +530,8 @@ func testSIWCProxyWebSocketTwoTurns(t *testing.T, cancelConnection bool) {
 	require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","previous_response_id":"resp_pool_1","input":[]}`)))
 	readSIWCWSEvent(t, ctx, client)
 	require.Equal(t, 1, <-turns)
-	require.Equal(t, catalogRoute.Load(), <-dialer.routes)
+	require.Contains(t, []string{"http://synthetic-pool-a.invalid:8080", "http://synthetic-pool-b.invalid:8080"}, <-dialer.routes)
+	require.Empty(t, dialer.routes)
 	require.Zero(t, cache.releases.Load())
 	if cancelConnection {
 		cancel()
@@ -559,6 +543,7 @@ func testSIWCProxyWebSocketTwoTurns(t *testing.T, cancelConnection bool) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("websocket relay did not stop")
 	}
+	require.Empty(t, upstream.requests)
 	require.Equal(t, 1, <-dialer.closed, "physical upstream closes before its proxy lease")
 	closeLifecycle()
 	require.Zero(t, siwcProxyActive(cache))

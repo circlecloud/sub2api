@@ -74,6 +74,8 @@ type Account struct {
 	excelParentPlanType      string
 	excelParentResolved      bool
 	excelDefaultModelMapping map[string]string
+	// SIWC model settings and parent identity are resolved for the current request.
+	siwcModelProjection *siwcModelProjection
 	// Antigravity inheritance is resolved into a request-local account copy.
 	antigravityResolvedModelMapping map[string]string
 	// Freeze the Excel policy used by a request when it enters the queue.
@@ -699,6 +701,9 @@ func stringMappingFromRaw(raw any) map[string]string {
 }
 
 func (a *Account) GetModelMapping() map[string]string {
+	if a.siwcModelProjection != nil {
+		return a.siwcModelProjection.mapping
+	}
 	if a.Platform == PlatformAntigravity {
 		return antigravityEffectiveModelMapping(a)
 	}

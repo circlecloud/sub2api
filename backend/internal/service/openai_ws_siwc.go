@@ -87,9 +87,9 @@ func OpenAISiwcWSAccountFailure(c *gin.Context) bool {
 	return c != nil && c.GetBool("openai_siwc_ws_account_failure")
 }
 
-func validateOpenAISiwcWSModelSnapshot(account *Account, requested, actual string) error {
-	mapped, matched := account.ResolveMappedModel(requested)
-	if mapped != actual || len(account.GetModelMapping()) > 0 && !matched || !account.IsModelSupported(requested) {
+func (s *OpenAIGatewayService) validateOpenAISiwcWSModel(ctx context.Context, account, parent *Account, requested, actual string) error {
+	mapped, err := s.validateSIWCDispatchModel(ctx, account, parent, requested)
+	if err != nil || mapped != actual {
 		return siwcParameterError("model", "SIWC model configuration changed before dispatch")
 	}
 	return nil
@@ -189,7 +189,12 @@ func (s *OpenAIGatewayService) prepareOpenAISiwcWSTurn(ctx context.Context, c *g
 			requestModel = mapped
 		}
 	}
-	actual, err := s.ValidateSIWCModel(ctx, snapshot.Account, requestModel)
+	modelCtx := withLoadedSIWCModelSettings(ctx, s.settingService)
+	latest, parent, err := s.openAITokenProvider.revalidateSIWCAuthSnapshot(ctx, snapshot, true)
+	if err != nil {
+		return nil, err
+	}
+	actual, err := s.validateSIWCDispatchModel(modelCtx, latest, parent, requestModel)
 	if err != nil {
 		return nil, err
 	}
@@ -226,11 +231,11 @@ func (s *OpenAIGatewayService) prepareOpenAISiwcWSTurn(ctx context.Context, c *g
 			return nil, siwcParameterError("previous_response_id", "previous_response_id is not from this authenticated connection; send complete input history")
 		}
 	}
-	latest, err := s.openAITokenProvider.RevalidateSIWCAuthSnapshot(ctx, snapshot, true)
+	latest, parent, err = s.openAITokenProvider.revalidateSIWCAuthSnapshot(ctx, snapshot, true)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateOpenAISiwcWSModelSnapshot(latest, requestModel, actual); err != nil {
+	if err := s.validateOpenAISiwcWSModel(modelCtx, latest, parent, requestModel, actual); err != nil {
 		return nil, err
 	}
 	if s.isOpenAIAccountRequestRuntimeBlockedWithContext(ctx, latest, actual, false) || latest.isModelRateLimitedWithContext(ctx, actual) {
@@ -449,11 +454,12 @@ func (s *OpenAIGatewayService) proxyOpenAISiwcWebSocket(ctx context.Context, c *
 		return fail(errors.New("SIWC websocket dial returned no connection"))
 	}
 	session.epoch = current.snapshot.CredentialEpoch
-	latest, err := s.openAITokenProvider.RevalidateSIWCAuthSnapshot(ctx, current.snapshot, true)
+	modelCtx := withLoadedSIWCModelSettings(ctx, s.settingService)
+	latest, parent, err := s.openAITokenProvider.revalidateSIWCAuthSnapshot(ctx, current.snapshot, true)
 	if err != nil {
 		return fail(err)
 	}
-	if err := validateOpenAISiwcWSModelSnapshot(latest, current.requestedModel, current.upstreamModel); err != nil {
+	if err := s.validateOpenAISiwcWSModel(modelCtx, latest, parent, current.requestedModel, current.upstreamModel); err != nil {
 		return fail(err)
 	}
 	current.usageLedger = newOpenAISiwcUsageLedger(latest, parent)

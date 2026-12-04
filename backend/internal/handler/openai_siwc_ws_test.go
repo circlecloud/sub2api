@@ -138,8 +138,9 @@ func (c *siwcLeaseLossCache) ReleaseOpenAIWSIngressLease(context.Context, int64,
 
 // Settings refresh can outlive the handler and overlap fixture cleanup.
 type siwcHandlerSettingRepo struct {
-	mu     sync.RWMutex
-	values map[string]string
+	mu           sync.RWMutex
+	values       map[string]string
+	modelReadErr error
 }
 
 var _ service.SettingRepository = (*siwcHandlerSettingRepo)(nil)
@@ -170,6 +171,9 @@ func (r *siwcHandlerSettingRepo) GetMultiple(_ context.Context, keys []string) (
 	defer r.mu.RUnlock()
 	out := make(map[string]string, len(keys))
 	for _, key := range keys {
+		if r.modelReadErr != nil && (key == service.SettingKeyOpenAISIWCFreeModelIDs || key == service.SettingKeyOpenAISIWCPaidModelIDs) {
+			return nil, r.modelReadErr
+		}
 		if value, ok := r.values[key]; ok {
 			out[key] = value
 		}
@@ -206,6 +210,18 @@ func (r *siwcHandlerSettingRepo) Delete(_ context.Context, key string) error {
 	return nil
 }
 
+type siwcHandlerModelSettingsFailure struct{ err error }
+
+func newSIWCHandlerSettings(cfg *config.Config, modelReadErr error) *service.SettingService {
+	return service.NewSettingService(&siwcHandlerSettingRepo{
+		values: map[string]string{
+			service.SettingKeyOpenAISIWCFreeModelIDs: `["siwc-model","gpt-4o-mini","gpt-5.6-luna"]`,
+			service.SettingKeyOpenAISIWCPaidModelIDs: `["paid-only-model"]`,
+		},
+		modelReadErr: modelReadErr,
+	}, cfg)
+}
+
 type siwcHandlerWSFixture struct {
 	h          *OpenAIGatewayHandler
 	dialer     *siwcHandlerWSDialer
@@ -224,12 +240,15 @@ func newSIWCWSHandlerFixture(t *testing.T, advanced bool, respond func(*coderws.
 	t.Helper()
 	var enableRPM bool
 	var leaseLoss *siwcLeaseLossCache
+	var modelSettingsErr error
 	for _, option := range options {
 		switch value := option.(type) {
 		case bool:
 			enableRPM = value
 		case *siwcLeaseLossCache:
 			leaseLoss = value
+		case siwcHandlerModelSettingsFailure:
+			modelSettingsErr = value.err
 		}
 	}
 	var requests atomic.Int32
@@ -265,9 +284,14 @@ func newSIWCWSHandlerFixture(t *testing.T, advanced bool, respond func(*coderws.
 	require.NoError(t, err)
 	account := siwcHandlerAccount(91, 1)
 	account.GroupIDs = []int64{wsGroupPricingGroupID}
-	account.Credentials["model_mapping"] = map[string]any{"gpt-4o-mini": "gpt-4o-mini"}
-	account.Extra[service.OpenAISiwcModelCatalogExtraKey] = service.OpenAISiwcModelCatalogSnapshot{Version: 1, CredentialEpoch: service.OpenAISiwcCredentialEpoch(&account), SyncedAt: time.Now().UTC().Format(time.RFC3339), Models: []string{"gpt-4o-mini"}}
-	repo := &siwcHandlerAccountRepo{openAIHandlerAccountRepoStub: &openAIHandlerAccountRepoStub{accounts: []service.Account{account}}, revisions: map[int64]int64{}}
+	account.Credentials["model_mapping"] = map[string]any{
+		"gpt-4o-mini":         "gpt-4o-mini",
+		"gpt-5.6-luna":        "gpt-5.6-luna",
+		"legacy-forged-model": "legacy-forged-model",
+		"paid-only-model":     "paid-only-model",
+	}
+	setSIWCHandlerLegacyCatalog(&account)
+	repo := &siwcHandlerAccountRepo{openAIHandlerAccountRepoStub: &openAIHandlerAccountRepoStub{accounts: []service.Account{account}}}
 	cfg := &config.Config{}
 	cfg.Default.RateMultiplier = 1
 	cfg.Gateway.OpenAIWS.Enabled = true
@@ -281,7 +305,7 @@ func newSIWCWSHandlerFixture(t *testing.T, advanced bool, respond func(*coderws.
 		cfg.Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey = 1
 		cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 60
 	}
-	settingSvc := service.NewSettingService(&siwcHandlerSettingRepo{}, cfg)
+	settingSvc := newSIWCHandlerSettings(cfg, modelSettingsErr)
 	require.NoError(t, settingSvc.UpdateSettings(context.Background(), &service.SystemSettings{OpenAIAdvancedSchedulerEnabled: advanced, OpenAIAdvancedSchedulerLBTopK: "1"}))
 	t.Cleanup(func() { _ = settingSvc.UpdateSettings(context.Background(), &service.SystemSettings{}) })
 	slots := &concurrencyCacheMock{acquireUserSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil }, acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil }}
@@ -306,17 +330,16 @@ func newSIWCWSHandlerFixture(t *testing.T, advanced bool, respond func(*coderws.
 		applied <- cmd
 		return &service.UsageBillingApplyResult{Applied: true}, nil
 	}}
-	models := &openAIHandlerHTTPUpstreamStub{responder: func(req *http.Request, _ int64) (*http.Response, error) {
-		if req.URL.String() != service.OpenAISiwcModelsURL {
-			return nil, fmt.Errorf("unexpected HTTP fallback %s", req.URL)
-		}
-		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"models":[{"slug":"gpt-4o-mini","visibility":"list"}]}`))}, nil
+	httpUpstream := &openAIHandlerHTTPUpstreamStub{responder: func(req *http.Request, _ int64) (*http.Response, error) {
+		err := fmt.Errorf("unexpected SIWC HTTP request %s %s", req.Method, req.URL)
+		t.Error(err)
+		return nil, err
 	}}
-	gateway := service.NewOpenAIGatewayService(repo, usage, billingRepo, nil, nil, nil, nil, cfg, nil, concurrency, service.NewBillingService(cfg, nil), nil, billing, models, &service.DeferredService{}, service.NewOpenAITokenProvider(repo, nil, nil), nil, nil, nil, settingSvc)
+	gateway := service.NewOpenAIGatewayService(repo, usage, billingRepo, nil, nil, nil, nil, cfg, nil, concurrency, service.NewBillingService(cfg, nil), nil, billing, httpUpstream, &service.DeferredService{}, service.NewOpenAITokenProvider(repo, nil, nil), nil, nil, nil, settingSvc)
 	dialer := &siwcHandlerWSDialer{t: t, target: "ws" + strings.TrimPrefix(upstream.URL, "http")}
 	gateway.SetOpenAIWSClientDialer(dialer)
 	h := NewOpenAIGatewayHandler(gateway, concurrency, billing, keyService, cfg)
-	return siwcHandlerWSFixture{h: h, dialer: dialer, slots: slots, usage: usage, applied: applied, keyService: keyService, keyRepo: keyRepo, requests: &requests, admission: admission, http: models, gateway: gateway}
+	return siwcHandlerWSFixture{h: h, dialer: dialer, slots: slots, usage: usage, applied: applied, keyService: keyService, keyRepo: keyRepo, requests: &requests, admission: admission, http: httpUpstream, gateway: gateway}
 }
 
 func siwcHandlerWSClient(t *testing.T, ctx context.Context, f siwcHandlerWSFixture) (*coderws.Conn, <-chan *gin.Context) {
@@ -568,15 +591,21 @@ func TestOpenAISiwcWSHandlerLocalParameterDoesNotAffectAccountHealth(t *testing.
 	require.Empty(t, f.applied)
 }
 
+func requireSIWCHandlerInferenceRequest(t *testing.T, req *http.Request, id int64) {
+	t.Helper()
+	require.Equal(t, http.MethodPost, req.Method)
+	require.Equal(t, service.OpenAISiwcResponsesURL, req.URL.String())
+	require.Equal(t, int64(91), id)
+	require.Equal(t, "Bearer synthetic-siwc-at", req.Header.Get("Authorization"))
+}
+
 func TestOpenAISiwcHTTPMeasuredFailureBillsOnceWithoutRetry(t *testing.T) {
 	for _, endpoint := range []string{"responses", "chat", "messages"} {
 		for _, status := range []int{429, 503} {
 			t.Run(fmt.Sprintf("%s/%d", endpoint, status), func(t *testing.T) {
 				f := newSIWCWSHandlerFixture(t, true, func(*coderws.Conn, context.Context, []byte) { t.Error("HTTP failure dialed websocket") })
-				f.http.responder = func(req *http.Request, _ int64) (*http.Response, error) {
-					if req.URL.String() == service.OpenAISiwcModelsURL {
-						return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"models":[{"slug":"gpt-4o-mini","visibility":"list"}]}`))}, nil
-					}
+				f.http.responder = func(req *http.Request, id int64) (*http.Response, error) {
+					requireSIWCHandlerInferenceRequest(t, req, id)
 					return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {"measured-http-error"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"code":"synthetic_measured_failure","message":"upstream rejected"},"response":{"id":"resp_measured_http","usage":{"input_tokens":9,"output_tokens":3}}}`))}, nil
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
@@ -621,13 +650,7 @@ func TestOpenAISiwcHTTPMeasuredFailureBillsOnceWithoutRetry(t *testing.T) {
 				require.Equal(t, 1, f.usage.snapshot().calls)
 				require.Empty(t, f.usage.created)
 				require.Empty(t, f.applied)
-				inference := 0
-				for _, req := range f.http.requests {
-					if req.URL.Path == "/v1/responses" {
-						inference++
-					}
-				}
-				require.Equal(t, 1, inference)
+				require.Len(t, f.http.requests, 1)
 				require.Zero(t, f.dialer.calls.Load())
 			})
 		}

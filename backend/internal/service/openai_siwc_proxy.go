@@ -42,9 +42,6 @@ func beginSIWCProxyRequest(ctx context.Context, resolver *ProxyResolver, proxyRe
 	if account == nil || !account.IsOpenAISiwc() {
 		return ctx, noop, nil
 	}
-	if _, selected := siwcAuthorizationProxyURLFromContext(ctx, account.ID); selected {
-		return ctx, noop, nil
-	}
 	if pinned, _ := ctx.Value(siwcProxyContextKey{}).(*siwcRequestProxy); pinned != nil {
 		if _, err := pinned.url(ctx, account); err != nil {
 			return ctx, noop, err
@@ -154,9 +151,6 @@ func (p *siwcRequestProxy) url(ctx context.Context, account *Account) (string, e
 }
 
 func resolveSIWCProxyURL(ctx context.Context, resolver *ProxyResolver, account *Account, target string) (string, error) {
-	if proxy, selected := siwcAuthorizationProxyURLFromContext(ctx, account.ID); selected {
-		return proxy, nil
-	}
 	if pinned, _ := ctx.Value(siwcProxyContextKey{}).(*siwcRequestProxy); pinned != nil {
 		return pinned.url(ctx, account)
 	}

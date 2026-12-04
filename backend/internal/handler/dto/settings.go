@@ -402,6 +402,8 @@ type SystemSettings struct {
 	OpenAIExcelFastBillingModels                []string                              `json:"openai_excel_fast_billing_models"`
 	OpenAIExcelFreeModels                       []string                              `json:"openai_excel_free_models"`
 	OpenAIExcelPaidModels                       []string                              `json:"openai_excel_paid_models"`
+	OpenAISIWCFreeModelIDs                      []string                              `json:"openai_siwc_free_model_ids"`
+	OpenAISIWCPaidModelIDs                      []string                              `json:"openai_siwc_paid_model_ids"`
 	OpenAIExcelContextCompactThreshold          int                                   `json:"openai_excel_context_compact_threshold"`
 	OpenAIExcelRetryIntervals                   []int                                 `json:"openai_excel_retry_intervals"`
 	OpenAIExcelRetryStatusCodes                 []int                                 `json:"openai_excel_retry_status_codes"`
@@ -720,6 +722,8 @@ type OpenAISettings struct {
 	OpenAILoginImageRequestCooldownSeconds      int                                      `json:"openai_login_image_request_cooldown_seconds"`
 	OpenAIFreeModelIDs                          []string                                 `json:"openai_free_model_ids"`
 	OpenAIPaidModelIDs                          []string                                 `json:"openai_paid_model_ids"`
+	OpenAISIWCFreeModelIDs                      []string                                 `json:"openai_siwc_free_model_ids"`
+	OpenAISIWCPaidModelIDs                      []string                                 `json:"openai_siwc_paid_model_ids"`
 	OpenAISchedulingMode                        string                                   `json:"openai_scheduling_mode"`
 	OpenAISubscriptionPriorityResetEnabled      bool                                     `json:"openai_subscription_priority_reset_enabled"`
 	OpenAISubscriptionPriorityExpiryEnabled     bool                                     `json:"openai_subscription_priority_expiry_enabled"`

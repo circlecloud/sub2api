@@ -2,436 +2,240 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
+	"errors"
+	"slices"
 	"sort"
 	"strings"
-	"time"
 	"unicode"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
-const OpenAISiwcModelsURL = "https://api.openai.com/v1/models"
+// These keys are retained to protect the legacy extra fields on existing rows.
 const OpenAISiwcModelCatalogExtraKey = "openai_siwc_model_catalog"
 const OpenAISiwcModelCatalogRevisionExtraKey = "openai_siwc_model_catalog_revision"
-const openAISiwcModelCatalogTTL = 6 * time.Hour
-
-// OpenAISiwcModelCatalogSnapshot is account-specific and tied to its current
-// registration/credential epoch, including authoritative empty catalogs.
-type OpenAISiwcModelCatalogSnapshot struct {
-	Version         int                              `json:"version"`
-	CredentialEpoch string                           `json:"credential_epoch"`
-	SyncedAt        string                           `json:"synced_at"`
-	RefreshRevision int64                            `json:"refresh_revision,omitempty"`
-	Models          []string                         `json:"models"`
-	Metadata        map[string]UpstreamModelMetadata `json:"metadata,omitempty"`
-}
-
-type openAISiwcModelCatalogRepository interface {
-	BeginOpenAISiwcModelCatalogRefresh(context.Context, int64, string) (int64, error)
-	UpdateOpenAISiwcModelCatalogIfUnchanged(context.Context, int64, string, OpenAISiwcModelCatalogSnapshot) (bool, error)
-}
 
 func validOpenAISiwcModelSlug(slug string) bool {
 	return slug != "" && len(slug) <= 256 && slug == strings.TrimSpace(slug) && !strings.ContainsAny(slug, "*?\\") && strings.IndexFunc(slug, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) < 0
 }
 
-// parseOpenAISiwcModelCatalog accepts only the public SIWC .models contract.
-// The slug is the request ID; id and display_name never grant model access.
-func parseOpenAISiwcModelCatalog(body []byte) (*UpstreamModelCatalog, []byte, error) {
-	_, entries, err := modelCatalogEntries(body, "models")
-	if err != nil {
-		return nil, nil, err
-	}
-	catalog := &UpstreamModelCatalog{Models: make([]string, 0, len(entries)), Metadata: make(map[string]UpstreamModelMetadata), DiscoverySource: "openai_siwc"}
-	public := make([]map[string]any, 0, len(entries))
-	seen := make(map[string]bool)
-	for _, raw := range entries {
-		var object map[string]json.RawMessage
-		if json.Unmarshal(raw, &object) != nil || object == nil {
-			return nil, nil, fmt.Errorf("SIWC model entry must be an object")
-		}
-		var entry struct {
-			Slug         string          `json:"slug"`
-			DisplayName  string          `json:"display_name"`
-			Visibility   string          `json:"visibility"`
-			Capabilities json.RawMessage `json:"capabilities"`
-		}
-		if err := json.Unmarshal(raw, &entry); err != nil {
-			return nil, nil, fmt.Errorf("invalid SIWC model entry")
-		}
-		if entry.Visibility == "" {
-			return nil, nil, fmt.Errorf("SIWC model entry has no visibility")
-		}
-		if entry.Visibility != "list" {
-			continue
-		}
-		if !validOpenAISiwcModelSlug(entry.Slug) {
-			return nil, nil, fmt.Errorf("invalid visible SIWC model slug")
-		}
-		if seen[entry.Slug] {
-			continue
-		}
-		seen[entry.Slug] = true
-		metadata := UpstreamModelMetadata{ID: entry.Slug, DisplayName: strings.TrimSpace(entry.DisplayName)}
-		// Only explicit boolean capability facts are retained. Unknown fields and
-		// malformed values cannot manufacture capabilities from the model name.
-		var capabilities map[string]json.RawMessage
-		if len(entry.Capabilities) > 0 && json.Unmarshal(entry.Capabilities, &capabilities) == nil {
-			metadata.Capabilities = make(map[string]bool)
-			for _, key := range []string{"reasoning", "vision", "image_input", "file_input", "web_search", "function_calling", "custom_tools"} {
-				var supported bool
-				value, exists := capabilities[key]
-				if exists && string(value) != "null" && json.Unmarshal(value, &supported) == nil {
-					metadata.Capabilities[key] = supported
-				}
-			}
-			if reasoning, ok := metadata.Capabilities["reasoning"]; ok {
-				metadata.Reasoning = &reasoning
-			}
-		}
-		catalog.Models = append(catalog.Models, entry.Slug)
-		catalog.Metadata[entry.Slug] = metadata
-		model := map[string]any{"id": entry.Slug, "object": "model", "created": 0, "owned_by": "openai"}
-		if metadata.DisplayName != "" {
-			model["display_name"] = metadata.DisplayName
-		}
-		if len(metadata.Capabilities) > 0 {
-			model["capabilities"] = metadata.Capabilities
-		}
-		public = append(public, model)
-	}
-	standard, err := json.Marshal(struct {
-		Object string           `json:"object"`
-		Data   []map[string]any `json:"data"`
-	}{"list", public})
-	return catalog, standard, err
+// SIWCModelAvailableDescriptorsForPlan retains all mapping keys in the admin
+// editor. Its caller supplies the plan of the authorized parent account.
+func SIWCModelAvailableDescriptorsForPlan(ctx context.Context, settings *SettingService, account *Account, plan string) []AvailableModelDescriptor {
+	return availableModelDescriptorsFromMapping(account.GetModelMapping(), SIWCModelCandidateDescriptorsForPlan(ctx, settings, plan))
 }
 
-func openAISiwcModelCatalogSnapshot(account *Account) *OpenAISiwcModelCatalogSnapshot {
-	if account == nil || !account.IsOpenAISiwc() || !openAISiwcSchedulingEligible(account) || account.Extra == nil {
-		return nil
-	}
-	body, err := json.Marshal(account.Extra[OpenAISiwcModelCatalogExtraKey])
-	if err != nil {
-		return nil
-	}
-	var snapshot OpenAISiwcModelCatalogSnapshot
-	if json.Unmarshal(body, &snapshot) != nil || snapshot.Version != 1 || snapshot.Models == nil || snapshot.CredentialEpoch == "" || snapshot.CredentialEpoch != OpenAISiwcCredentialEpoch(account) {
-		return nil
-	}
-	syncedAt, err := time.Parse(time.RFC3339, snapshot.SyncedAt)
-	if err != nil || syncedAt.After(time.Now().Add(time.Minute)) || !time.Now().Before(syncedAt.Add(openAISiwcModelCatalogTTL)) {
-		return nil
-	}
-	return &snapshot
+func SIWCModelAvailableSignatureForPlan(account *Account, plan string) string {
+	return "siwc|plan=" + siwcModelListTierForPlan(plan) + "|mapping=" + stableAccountModelMappingSignature(account.GetModelMapping())
 }
 
-// OpenAISiwcConfiguredModelIDs returns only this account's observed models,
-// narrowed by its mapping. Unknown or stale catalogs return no models.
-func OpenAISiwcConfiguredModelIDs(account *Account) []string {
-	snapshot := openAISiwcModelCatalogSnapshot(account)
-	if snapshot == nil {
-		return nil
+// SIWCModelCandidateDescriptorsForPlan returns the targets available to the editor.
+func SIWCModelCandidateDescriptorsForPlan(ctx context.Context, settings *SettingService, plan string) []AvailableModelDescriptor {
+	return siwcModelDescriptors(settings.SIWCModelIDsForPlan(ctx, plan))
+}
+
+func siwcModelDescriptors(ids []string) []AvailableModelDescriptor {
+	items := make([]AvailableModelDescriptor, 0, len(ids))
+	for _, id := range ids {
+		items = append(items, AvailableModelDescriptor{ID: id, Type: "model", DisplayName: id})
 	}
-	models := make([]string, 0, len(snapshot.Models))
-	mapping := account.GetModelMapping()
-	aliases := make([]string, 0, len(mapping))
+	return items
+}
+
+func siwcPublicModelIDs(mapping map[string]string, upstream []string) []string {
+	if len(mapping) == 0 {
+		return slices.Clone(upstream)
+	}
+	aliases := make(map[string][]string)
+	keys := make([]string, 0, len(mapping))
 	for alias := range mapping {
-		aliases = append(aliases, alias)
+		if validOpenAISiwcModelSlug(alias) {
+			keys = append(keys, alias)
+		}
 	}
-	sort.Strings(aliases)
-	for _, slug := range snapshot.Models {
-		if len(mapping) == 0 {
-			models = append(models, slug)
-			continue
+	sort.Strings(keys)
+	for _, alias := range keys {
+		target := mapping[alias]
+		if target != alias {
+			aliases[target] = append(aliases[target], alias)
 		}
-		if target, matched := account.ResolveMappedModel(slug); matched && target == slug {
-			models = append(models, slug)
+	}
+	models := make([]string, 0, len(upstream))
+	for _, model := range upstream {
+		if target, matched := resolveRequestedModelInMapping(mapping, model); matched && target == model {
+			models = append(models, model)
 		}
-		// Public aliases keep their actual target's upstream order.
-		for _, alias := range aliases {
-			if strings.ContainsAny(alias, "*?") || siwcCatalogContains(models, alias) {
-				continue
-			}
-			if target, matched := account.ResolveMappedModel(alias); matched && target == slug {
-				models = append(models, alias)
-			}
-		}
+		models = append(models, aliases[model]...)
 	}
 	return models
 }
 
-func siwcCatalogContains(models []string, model string) bool {
-	for _, candidate := range models {
-		if candidate == model {
-			return true
-		}
+func siwcMappedModel(mapping map[string]string, upstream []string, requested string) (string, error) {
+	target := strings.TrimSpace(requested)
+	matched := true
+	if len(mapping) > 0 {
+		target, matched = resolveRequestedModelInMapping(mapping, target)
 	}
-	return false
+	if matched && target != "" && slices.Contains(upstream, target) {
+		return target, nil
+	}
+	return "", siwcBadRequest("MODEL_NOT_AVAILABLE", "model is outside this SIWC account's configured models")
 }
 
-func openAISiwcConfiguredModelSupported(account *Account, model string) bool {
-	snapshot := openAISiwcModelCatalogSnapshot(account)
-	if snapshot == nil {
-		return false
-	}
-	target, matched := account.ResolveMappedModel(strings.TrimSpace(model))
-	if len(account.GetModelMapping()) > 0 && !matched {
-		return false
-	}
-	return siwcCatalogContains(snapshot.Models, target)
-}
-
-// FetchSIWCModelCatalog returns the current account catalog without permitting
-// Codex defaults, registry enrichment, custom URLs or cross-account fallback.
-func (s *OpenAIGatewayService) FetchSIWCModelCatalog(ctx context.Context, account *Account, force bool) (*OpenAIModelsResponse, error) {
-	if s == nil || s.openAITokenProvider == nil || s.httpUpstream == nil {
-		return nil, newUpstreamModelSyncConfigError("SIWC model discovery is not configured", nil)
-	}
-	ctx, releaseProxy, err := s.prepareSIWCProxyRequest(ctx, account)
-	if err != nil {
+func siwcModelParent(ctx context.Context, repo AccountRepository, account *Account) (*Account, error) {
+	if err := ValidateOpenAISiwcInferenceAccount(account); err != nil {
 		return nil, err
 	}
-	defer releaseProxy()
-	auth, err := s.openAITokenProvider.GetSIWCAuthSnapshot(ctx, account)
-	if err != nil {
+	parent, err := repo.GetByID(ctx, *account.ParentAccountID)
+	if err != nil && !errors.Is(err, ErrAccountNotFound) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, infraerrors.ServiceUnavailable("OPENAI_SIWC_PARENT_IDENTITY_UNAVAILABLE", "SIWC parent account identity could not be verified").WithCause(err)
+	}
+	if err := validateSIWCModelParent(account, parent); err != nil {
 		return nil, err
 	}
-	if !force && openAISiwcModelCatalogSnapshot(auth.Account) != nil {
-		response, err := siwcModelCatalogResponseFromSnapshot(auth.Account)
-		if err != nil {
-			return nil, err
-		}
-		fresh, err := s.openAITokenProvider.RevalidateSIWCAuthSnapshot(ctx, auth, false)
-		if err != nil {
-			return nil, err
-		}
-		if err := validateSIWCModelCatalogResponse(fresh, response); err != nil {
-			return nil, err
-		}
-		return response, nil
-	}
-	return s.fetchSIWCModelCatalogWithAuth(ctx, auth, force)
+	return parent, nil
 }
 
-func (s *OpenAIGatewayService) fetchSIWCModelCatalogWithAuth(ctx context.Context, auth *OpenAISiwcAuthSnapshot, force bool) (*OpenAIModelsResponse, error) {
-	ctx, releaseProxy, err := s.prepareSIWCProxyRequest(ctx, auth.Account)
-	if err != nil {
-		return nil, err
+func validateSIWCModelParent(account, parent *Account) error {
+	if parent == nil || parent.ID != *account.ParentAccountID {
+		return siwcBadRequest("PARENT_IDENTITY_MISMATCH", "SIWC parent account identity is unavailable")
 	}
-	defer releaseProxy()
-	catalogRepo, ok := s.accountRepo.(openAISiwcModelCatalogRepository)
-	if !ok {
-		return nil, newUpstreamModelSyncConfigError("SIWC model catalog persistence is unavailable", nil)
-	}
-	cachePrefix := "siwc:" + fmt.Sprint(auth.Account.ID) + ":" + auth.CredentialEpoch + ":"
-	var publishedRevision int64
-	if catalog := openAISiwcModelCatalogSnapshot(auth.Account); catalog != nil {
-		publishedRevision = catalog.RefreshRevision
-	}
-	cacheKey := cachePrefix + fmt.Sprint(publishedRevision)
-	if force {
-		s.openAIModelsCache.mu.Lock()
-		delete(s.openAIModelsCache.entries, cacheKey)
-		s.openAIModelsCache.mu.Unlock()
-	}
-	if cached, state := s.openAIModelsCache.get(cacheKey, time.Now()); state == openAIModelsCacheFresh && !force {
-		fresh, err := s.openAITokenProvider.RevalidateSIWCAuthSnapshot(ctx, auth, false)
-		if err != nil {
-			return nil, err
-		}
-		if err := validateSIWCModelCatalogResponse(fresh, cached); err != nil {
-			return nil, err
-		}
-		return openAIModelsResponseForClient(cached, ""), nil
-	}
-	refreshKey := cacheKey
-	if proxyURL, selected := siwcAuthorizationProxyURLFromContext(ctx, auth.Account.ID); selected {
-		refreshKey += fmt.Sprintf(":authorization:%x", sha256.Sum256([]byte(proxyURL)))
-	} else if pinned, _ := ctx.Value(siwcProxyContextKey{}).(*siwcRequestProxy); pinned != nil && pinned.resolved != nil && pinned.resolved.IsPool {
-		refreshKey += fmt.Sprintf(":lease:%s:%s:%p", pinned.resolved.requestID, pinned.resolved.leaseToken, proxyPoolRequestDone(ctx))
-	}
-	resultCh := s.openAIModelsCache.refresh.DoChan(refreshKey, func() (any, error) {
-		if !force {
-			if cached, state := s.openAIModelsCache.get(cacheKey, time.Now()); state == openAIModelsCacheFresh {
-				return cached, nil
-			}
-		}
-		requestCtx, cancel := context.WithTimeout(ctx, codexModelsManifestRequestTimeout)
-		defer cancel()
-		fresh, err := s.openAITokenProvider.RevalidateSIWCAuthSnapshot(requestCtx, auth, false)
-		if err != nil {
-			return nil, err
-		}
-		revision, err := catalogRepo.BeginOpenAISiwcModelCatalogRefresh(requestCtx, fresh.ID, auth.CredentialEpoch)
-		if err != nil {
-			return nil, err
-		}
-		if revision <= 0 {
-			return nil, infraerrors.New(http.StatusConflict, "OPENAI_SIWC_CREDENTIAL_CHANGED", "SIWC credentials changed before model discovery")
-		}
-		req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, OpenAISiwcModelsURL, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Authorization", "Bearer "+auth.AccessToken)
-		req.Header.Set("Accept", "application/json")
-		proxyURL, selected := siwcAuthorizationProxyURLFromContext(requestCtx, fresh.ID)
-		if !selected {
-			proxyURL, err = resolveSIWCProxyURL(requestCtx, s.proxyResolver, fresh, OpenAISiwcModelsURL)
-			if err != nil {
-				return nil, err
-			}
-		}
-		// Preserve the normal OpenAI transport's proxy, TLS and safety profile;
-		// no Codex plugin or private account headers participate in this request.
-		req = req.WithContext(WithHTTPUpstreamRedirectsDisabled(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI)))
-		if fresh, err = s.openAITokenProvider.RevalidateSIWCAuthSnapshot(requestCtx, auth, false); err != nil {
-			return nil, err
-		}
-		resp, err := s.httpUpstream.Do(req, proxyURL, fresh.ID, fresh.Concurrency)
-		if err != nil {
-			return nil, newUpstreamModelSyncUpstreamError("Failed to fetch SIWC model catalog", err)
-		}
-		if resp == nil || resp.Body == nil {
-			return nil, newUpstreamModelSyncUpstreamError("Invalid SIWC model catalog response", nil)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: resp.StatusCode, Message: fmt.Sprintf("SIWC model catalog request failed with HTTP %d", resp.StatusCode)}
-		}
-		limit := resolveModelsListReadLimit(s.cfg)
-		body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-		if err != nil {
-			return nil, newUpstreamModelSyncUpstreamError("Failed to read SIWC model catalog", err)
-		}
-		if int64(len(body)) > limit {
-			return nil, newUpstreamModelSyncUpstreamError("SIWC model catalog exceeds the response limit", nil)
-		}
-		catalog, standard, err := parseOpenAISiwcModelCatalog(body)
-		if err != nil {
-			return nil, newUpstreamModelSyncUpstreamError("Invalid SIWC model catalog", err)
-		}
-		if _, err := s.openAITokenProvider.RevalidateSIWCAuthSnapshot(requestCtx, auth, false); err != nil {
-			return nil, err
-		}
-		snapshot := OpenAISiwcModelCatalogSnapshot{Version: 1, CredentialEpoch: auth.CredentialEpoch, SyncedAt: time.Now().UTC().Format(time.RFC3339), RefreshRevision: revision, Models: catalog.Models, Metadata: catalog.Metadata}
-		applied, err := catalogRepo.UpdateOpenAISiwcModelCatalogIfUnchanged(requestCtx, fresh.ID, auth.CredentialEpoch, snapshot)
-		if err != nil {
-			return nil, newUpstreamModelSyncInternalError("Failed to save SIWC model catalog", err)
-		}
-		if !applied {
-			return nil, infraerrors.New(http.StatusConflict, "OPENAI_SIWC_CATALOG_SUPERSEDED", "SIWC model discovery was superseded by a newer refresh")
-		}
-		response := &OpenAIModelsResponse{Body: standard, ETag: siwcModelCatalogETag(standard, auth.CredentialEpoch, revision), upstreamSourceBody: body}
-		s.openAIModelsCache.set(cachePrefix+fmt.Sprint(revision), response, time.Now())
-		return response, nil
-	})
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case result := <-resultCh:
-		if result.Err != nil {
-			return nil, result.Err
-		}
-		fresh, err := s.openAITokenProvider.RevalidateSIWCAuthSnapshot(ctx, auth, false)
-		if err != nil {
-			return nil, err
-		}
-		response, ok := result.Val.(*OpenAIModelsResponse)
-		if !ok || response == nil {
-			return nil, newUpstreamModelSyncInternalError("Invalid SIWC model discovery result", nil)
-		}
-		if err := validateSIWCModelCatalogResponse(fresh, response); err != nil {
-			return nil, err
-		}
-		return openAIModelsResponseForClient(response, ""), nil
-	}
-}
-
-func siwcModelCatalogETag(body []byte, epoch string, revision int64) string {
-	versioned := append([]byte(fmt.Sprint(revision)+":"+epoch+"\n"), body...)
-	return codexModelsManifestBodyETag(versioned)
-}
-
-func validateSIWCModelCatalogResponse(fresh *Account, response *OpenAIModelsResponse) error {
-	catalog := openAISiwcModelCatalogSnapshot(fresh)
-	if catalog == nil || response == nil || response.ETag != siwcModelCatalogETag(response.Body, OpenAISiwcCredentialEpoch(fresh), catalog.RefreshRevision) {
-		return infraerrors.New(http.StatusConflict, "OPENAI_SIWC_CATALOG_CHANGED", "SIWC model catalog changed during discovery; retry with the current catalog")
+	identity, err := SIWCShadowParentIdentity(parent)
+	if err != nil || identity != account.GetCredential(SIWCShadowParentIdentityCredentialKey) {
+		return siwcBadRequest("PARENT_IDENTITY_MISMATCH", "SIWC parent account identity changed; complete SIWC authorization again")
 	}
 	return nil
 }
 
-// ValidateSIWCModel resolves a configured alias only when its actual target was
-// explicitly listed by this account's current SIWC registration.
-func (s *OpenAIGatewayService) ValidateSIWCModel(ctx context.Context, account *Account, requestedModel string) (string, error) {
-	if s == nil || s.openAITokenProvider == nil {
-		return "", newUpstreamModelSyncConfigError("SIWC model discovery is not configured", nil)
+func resolveSIWCModelAccount(ctx context.Context, repo AccountRepository, account *Account) (*Account, *Account, error) {
+	if repo == nil || !account.IsSIWCShadow() {
+		return nil, nil, siwcBadRequest("ACCOUNT_MISMATCH", "a SIWC account and repository are required")
 	}
-	ctx, releaseProxy, err := s.prepareSIWCProxyRequest(ctx, account)
+	fresh, err := repo.GetByID(ctx, account.ID)
 	if err != nil {
-		return "", err
+		return nil, nil, err
 	}
-	defer releaseProxy()
-	auth, err := s.openAITokenProvider.GetSIWCAuthSnapshot(ctx, account)
-	if err != nil {
-		return "", err
+	if fresh == nil || fresh.ID != account.ID {
+		return nil, nil, siwcBadRequest("ACCOUNT_MISMATCH", "SIWC account is unavailable")
 	}
-	response, err := s.fetchSIWCModelCatalogWithAuth(ctx, auth, false)
-	if err != nil {
-		return "", err
-	}
-	fresh, err := s.openAITokenProvider.RevalidateSIWCAuthSnapshot(ctx, auth, false)
-	if err != nil {
-		return "", err
-	}
-	if err := validateSIWCModelCatalogResponse(fresh, response); err != nil {
-		return "", err
-	}
-	_, entries, err := modelCatalogEntries(response.Body, "data")
-	if err != nil {
-		return "", err
-	}
-	target, matched := fresh.ResolveMappedModel(strings.TrimSpace(requestedModel))
-	if len(fresh.GetModelMapping()) > 0 && !matched {
-		return "", siwcBadRequest("MODEL_NOT_AVAILABLE", "model is outside this SIWC account's model configuration")
-	}
-	for _, raw := range entries {
-		var entry struct {
-			ID string `json:"id"`
-		}
-		if json.Unmarshal(raw, &entry) == nil && target == entry.ID {
-			return target, nil
-		}
-	}
-	return "", siwcBadRequest("MODEL_NOT_AVAILABLE", "model is not present in this SIWC account's visible catalog")
+	parent, err := siwcModelParent(ctx, repo, fresh)
+	return fresh, parent, err
 }
 
-// RefreshSIWCModelCatalogAfterCredentialUpdate never refreshes credentials. The
-// caller invokes it only after all credential locks have been released.
-func (s *OpenAIGatewayService) RefreshSIWCModelCatalogAfterCredentialUpdate(ctx context.Context, account *Account) error {
-	if s == nil || s.openAITokenProvider == nil || s.httpUpstream == nil || account == nil {
-		return newUpstreamModelSyncConfigError("SIWC model discovery is not configured", nil)
-	}
-	fresh, err := s.accountRepo.GetByID(ctx, account.ID)
+// ResolveSIWCModelIDs resolves public model IDs for an authorized SIWC account
+// using current repository records. Listing never refreshes either credential.
+func ResolveSIWCModelIDs(ctx context.Context, repo AccountRepository, settings *SettingService, account *Account) ([]string, error) {
+	fresh, parent, err := resolveSIWCModelAccount(ctx, repo, account)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err := ValidateOpenAISiwcInferenceAccount(fresh); err != nil {
-		return err
+	return siwcPublicModelIDs(fresh.GetModelMapping(), settings.SIWCModelIDsForPlan(ctx, parent.GetOpenAIPlanType())), nil
+}
+
+// SIWC model information on Account is request-local. It contains only model
+// IDs and uses the authoritative child's configured mapping.
+type siwcModelProjection struct {
+	upstream     []string
+	mapping      map[string]string
+	admissionErr error
+	pinnedUsable bool
+	schedulable  bool
+}
+
+func siwcConfiguredModelIDs(account *Account) []string {
+	if account == nil || account.siwcModelProjection == nil {
+		return nil
 	}
-	if OpenAISiwcCredentialEpoch(fresh) != OpenAISiwcCredentialEpoch(account) {
-		return siwcBadRequest("CREDENTIAL_CHANGED", "SIWC credentials changed before model discovery")
+	projection := account.siwcModelProjection
+	return siwcPublicModelIDs(projection.mapping, projection.upstream)
+}
+
+func siwcInventoryModelIDs(account *Account) []string {
+	if account.siwcModelProjection == nil || !account.siwcModelProjection.schedulable {
+		return nil
 	}
-	expiresAt := fresh.GetCredentialAsTime("expires_at")
-	if expiresAt == nil || !time.Now().Before(*expiresAt) || strings.TrimSpace(fresh.GetCredential("access_token")) == "" {
-		return siwcBadRequest("TOKEN_EXPIRED", "SIWC access token has expired")
+	return siwcConfiguredModelIDs(account)
+}
+
+func openAISiwcConfiguredModelSupported(account *Account, model string) bool {
+	if account == nil || account.siwcModelProjection == nil {
+		return false
 	}
-	_, err = s.fetchSIWCModelCatalogWithAuth(ctx, &OpenAISiwcAuthSnapshot{Account: fresh, AccessToken: strings.TrimSpace(fresh.GetCredential("access_token")), CredentialEpoch: OpenAISiwcCredentialEpoch(fresh)}, true)
-	return err
+	projection := account.siwcModelProjection
+	_, err := siwcMappedModel(projection.mapping, projection.upstream, model)
+	return err == nil
+}
+
+func projectSIWCModels(ctx context.Context, repo AccountRepository, settings *SettingService, accounts []Account) ([]Account, error) {
+	var ids []int64
+	for i := range accounts {
+		if accounts[i].IsSIWCShadow() && accounts[i].siwcModelProjection == nil {
+			ids = append(ids, accounts[i].ID, *accounts[i].ParentAccountID)
+		}
+	}
+	if len(ids) == 0 || repo == nil {
+		return accounts, nil
+	}
+	rows, err := repo.GetByIDs(ctx, NormalizePositiveInt64IDs(ids))
+	byID := make(map[int64]*Account, len(rows))
+	for _, row := range rows {
+		if row != nil {
+			byID[row.ID] = row
+		}
+	}
+	ctx = settings.WithSIWCModelListSnapshot(ctx)
+	projected := slices.Clone(accounts)
+	for i := range projected {
+		account := &projected[i]
+		if !account.IsSIWCShadow() || account.siwcModelProjection != nil {
+			continue
+		}
+		projection := &siwcModelProjection{admissionErr: err}
+		account.siwcModelProjection = projection
+		if err != nil {
+			continue
+		}
+		fresh := byID[account.ID]
+		projection.admissionErr = ValidateOpenAISiwcInferenceAccount(fresh)
+		if projection.admissionErr != nil {
+			continue
+		}
+		if *fresh.ParentAccountID != *account.ParentAccountID {
+			projection.admissionErr = siwcBadRequest("PARENT_IDENTITY_MISMATCH", "SIWC parent account identity changed")
+			continue
+		}
+		parent := byID[*fresh.ParentAccountID]
+		projection.admissionErr = validateSIWCModelParent(fresh, parent)
+		if projection.admissionErr != nil {
+			continue
+		}
+		account.siwcModelProjection = newSIWCModelProjection(ctx, settings, fresh, parent)
+	}
+	return projected, err
+}
+
+func newSIWCModelProjection(ctx context.Context, settings *SettingService, child, parent *Account) *siwcModelProjection {
+	// Retain only a local mapping copy, never either account's bearer.
+	copy := *child
+	return &siwcModelProjection{
+		upstream:     settings.SIWCModelIDsForPlan(ctx, parent.GetOpenAIPlanType()),
+		mapping:      copy.GetModelMapping(),
+		pinnedUsable: isPinnedCodexModelsAccountUsable(child),
+		schedulable:  child.IsSchedulable(),
+	}
+}
+
+// Read both tiers before the final credential check so a slow settings read
+// cannot hold an already validated bearer while it is rotated or revoked.
+func withLoadedSIWCModelSettings(ctx context.Context, settings *SettingService) context.Context {
+	ctx = settings.WithSIWCModelListSnapshot(ctx)
+	settings.openAISIWCModelListSettingsForRequest(ctx)
+	return ctx
+}
+
+func (s *OpenAIGatewayService) validateSIWCDispatchModel(ctx context.Context, fresh, parent *Account, requested string) (string, error) {
+	return siwcMappedModel(fresh.GetModelMapping(), s.settingService.SIWCModelIDsForPlan(ctx, parent.GetOpenAIPlanType()), requested)
 }

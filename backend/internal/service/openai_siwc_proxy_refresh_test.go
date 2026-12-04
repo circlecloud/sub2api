@@ -38,13 +38,13 @@ func TestSIWCProxyProductionRefreshWrappersRetainExit(t *testing.T) {
 			oauth, gateway, account, cache, _ := siwcProxyFixture(t, "pool")
 			account.Credentials["expires_at"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
 			client := oauth.siwcClient.(*siwcTestOAuthClient)
-			var catalogProxy string
-			gateway.httpUpstream = &siwcModelHTTP{do: func(_ *http.Request, proxy string, _ int64, _ int) (*http.Response, error) {
+			upstream := &httpUpstreamRecorder{err: errors.New("unexpected SIWC HTTP request")}
+			gateway.httpUpstream = upstream
+			client.refreshFn = func(_, _ string) (*openai.TokenResponse, error) {
 				require.Equal(t, 1, siwcProxyActive(cache))
 				require.Zero(t, cache.releases.Load())
-				catalogProxy = proxy
-				return siwcModelsResponse(`{"models":[{"slug":"visible","visibility":"list"}]}`), nil
-			}}
+				return client.token, nil
+			}
 			executor := NewOpenAITokenRefresher(oauth, gateway.accountRepo)
 			switch entry {
 			case "background_rate_gate":
@@ -58,9 +58,12 @@ func TestSIWCProxyProductionRefreshWrappersRetainExit(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, result.Refreshed)
 			}
-			require.NotEmpty(t, catalogProxy)
+			require.Contains(t, client.refreshProxy, "synthetic-pool-")
 			require.Equal(t, client.refreshProxy, client.verifyProxy)
-			require.Equal(t, client.refreshProxy, catalogProxy)
+			fresh, err := gateway.accountRepo.GetByID(t.Context(), account.ID)
+			require.NoError(t, err)
+			require.Equal(t, "synthetic-rotated-rt", fresh.GetCredential("refresh_token"))
+			require.Empty(t, upstream.requests)
 			require.Zero(t, siwcProxyActive(cache))
 			require.EqualValues(t, 1, cache.releases.Load())
 		})
@@ -81,7 +84,7 @@ func TestSIWCProxyMissingServicesPrecedePoolFailure(t *testing.T) {
 			if protocol == "account_test" {
 				tests := &AccountTestService{proxyResolver: gateway.proxyResolver}
 				err := tests.testOpenAISiwcAccountConnection(c, account, "visible", "hello", AccountTestModeDefault, AccountTestOptions{})
-				require.ErrorContains(t, err, "SIWC account test authentication and model discovery are unavailable")
+				require.ErrorContains(t, err, "SIWC account test authentication is unavailable")
 			} else {
 				_, err := runSIWCHTTP(t, gateway, c, account, payload, protocol)
 				require.ErrorContains(t, err, "SIWC token provider is unavailable")
@@ -148,7 +151,7 @@ func (c *siwcCancelledResponseClient) VerifyIDToken(ctx context.Context, token, 
 }
 
 type siwcRefreshCleanupRepo struct {
-	*siwcModelRepo
+	*siwcTestAccountRepo
 	savedDeadline atomic.Int64
 }
 
@@ -159,7 +162,7 @@ func (r *siwcRefreshCleanupRepo) UpdateOpenAISIWCCredentialsIfUnchanged(ctx cont
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	return r.siwcModelRepo.UpdateOpenAISIWCCredentialsIfUnchanged(ctx, id, expected, proxy, credentials)
+	return r.siwcTestAccountRepo.UpdateOpenAISIWCCredentialsIfUnchanged(ctx, id, expected, proxy, credentials)
 }
 
 // Both token and uncached JWKS traffic use a local CONNECT proxy and TLS server.
@@ -224,7 +227,7 @@ func TestSIWCProxyCancelledResponseVerifiesUncachedJWKSBeforeSave(t *testing.T) 
 			require.NoError(t, err)
 			parent, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			var jwksCalls atomic.Int32
+			var jwksCalls, unexpectedCalls atomic.Int32
 			tokenEntered := make(chan struct{})
 			releaseHandlers := make(chan struct{})
 			defer close(releaseHandlers)
@@ -254,16 +257,16 @@ func TestSIWCProxyCancelledResponseVerifiesUncachedJWKSBeforeSave(t *testing.T) 
 					}
 					_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{map[string]string{"kty": "RSA", "kid": "synthetic-key", "alg": "RS256", "use": "sig", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes())}}})
 				default:
+					unexpectedCalls.Add(1)
 					http.Error(w, "unexpected synthetic path", 400)
 				}
 			})
 			members.members = members.members[:1]
 			members.members[0].NormalizedURL = proxyURL
-			repo := &siwcRefreshCleanupRepo{siwcModelRepo: gateway.accountRepo.(*siwcModelRepo)}
+			repo := &siwcRefreshCleanupRepo{siwcTestAccountRepo: gateway.accountRepo.(*siwcTestAccountRepo)}
 			oauth.siwcAccountRepo, oauth.siwcRefreshAPI.accountRepo, gateway.accountRepo = repo, repo, repo
 			client := &siwcCancelledResponseClient{SIWCClient: openai.NewSIWCClient(), cancel: cancel}
 			oauth.siwcClient = client
-			oauth.siwcRefreshAPI.SetSIWCModelCatalogRefresher(nil)
 			started := time.Now()
 			done := make(chan error, 1)
 			go func() { _, err := oauth.RefreshSIWCAccount(parent, account.ID); done <- err }()
@@ -292,6 +295,7 @@ func TestSIWCProxyCancelledResponseVerifiesUncachedJWKSBeforeSave(t *testing.T) 
 				require.Equal(t, account.GetCredential("refresh_token"), fresh.GetCredential("refresh_token"))
 				require.Zero(t, repo.savedDeadline.Load())
 			}
+			require.Zero(t, unexpectedCalls.Load())
 			if mode == "cancel_before_response" {
 				require.Zero(t, jwksCalls.Load())
 			} else {

@@ -134,6 +134,7 @@ type OpenAIModelsResponse struct {
 // BuildLocalCodexModelsManifest is used only after discovery reports that no
 // account is available. Explicitly empty inventories remain authoritative.
 func (s *OpenAIGatewayService) BuildLocalCodexModelsManifest(ctx context.Context, group *Group, ifNoneMatch string) (*OpenAIModelsResponse, error) {
+	ctx = s.settingService.WithSIWCModelListSnapshot(ctx)
 	local := &GatewayService{accountRepo: s.accountRepo, settingService: s.settingService, channelService: s.channelService}
 	models, err := local.GetAvailableModelsWithError(ctx, &group.ID, group.Platform)
 	if err != nil {
@@ -145,15 +146,16 @@ func (s *OpenAIGatewayService) BuildLocalCodexModelsManifest(ctx context.Context
 		}
 	}
 	models = FilterCodexModelIDsForGroup(models, group)
-	_, catalog, err := loadCodexGroupCatalogAccounts(ctx, s.accountRepo, group.ID)
+	visible, catalog, err := loadCodexGroupCatalogAccounts(ctx, s.accountRepo, group.ID)
 	if err != nil {
 		return nil, err
 	}
-	body, err := buildCodexModelsManifestForAccounts(group.Platform, withoutSIWCDiscoveryModels(models, catalog), catalog, group, nil, false)
+	visible, _ = projectSIWCModels(ctx, s.accountRepo, s.settingService, visible)
+	body, err := buildCodexModelsManifestForAccounts(group.Platform, withoutSIWCDiscoveryModels(models, visible), catalog, group, nil, false)
 	if err != nil {
 		return nil, err
 	}
-	body, _, err = s.mergeSIWCClientDiscovery(ctx, body, catalog, group)
+	body, _, err = s.mergeSIWCClientDiscovery(ctx, body, visible, group)
 	if err != nil {
 		return nil, err
 	}

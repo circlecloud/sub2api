@@ -20,37 +20,6 @@ import (
 
 const SettingKeyOpenAISIWCHostID = "openai_siwc_host_id"
 
-// SetSIWCModelCatalogRefresher installs a GET-only callback during startup.
-// It runs after SIWC credential coordination locks have been released.
-func (api *OAuthRefreshAPI) SetSIWCModelCatalogRefresher(refresh func(context.Context, *Account) error) {
-	if api != nil {
-		api.siwcModelCatalogMu.Lock()
-		defer api.siwcModelCatalogMu.Unlock()
-		api.siwcModelCatalogRefresher = refresh
-	}
-}
-
-func (api *OAuthRefreshAPI) siwcModelCatalogRefresherFunc() func(context.Context, *Account) error {
-	if api == nil {
-		return nil
-	}
-	api.siwcModelCatalogMu.RLock()
-	defer api.siwcModelCatalogMu.RUnlock()
-	return api.siwcModelCatalogRefresher
-}
-
-func (api *OAuthRefreshAPI) refreshSIWCModelCatalog(ctx context.Context, account *Account) {
-	refresh := api.siwcModelCatalogRefresherFunc()
-	if refresh == nil || ctx.Err() != nil || ValidateOpenAISiwcInferenceAccount(account) != nil {
-		return
-	}
-	catalogCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	// Discovery failure leaves the rotated credential and administrator choice
-	// intact. Its old epoch cannot be mistaken for an authorized new catalog.
-	_ = refresh(catalogCtx, account)
-}
-
 func (s *OpenAIOAuthService) SetSIWCClient(client SIWCOAuthClient) {
 	if client != nil {
 		s.siwcClient = client
@@ -234,21 +203,6 @@ func (s *OpenAIOAuthService) resolveSIWCAuthorizationProxyURL(ctx context.Contex
 		return "", siwcBadRequest("INVALID_PROXY", "invalid authorization proxy URL")
 	}
 	return proxyURL, nil
-}
-
-type siwcAuthorizationProxyContextKey struct{}
-type siwcAuthorizationProxy struct {
-	accountID int64
-	proxyURL  string
-}
-
-func withSIWCAuthorizationProxy(ctx context.Context, accountID int64, proxyURL string) context.Context {
-	return context.WithValue(ctx, siwcAuthorizationProxyContextKey{}, siwcAuthorizationProxy{accountID: accountID, proxyURL: proxyURL})
-}
-
-func siwcAuthorizationProxyURLFromContext(ctx context.Context, accountID int64) (string, bool) {
-	proxy, ok := ctx.Value(siwcAuthorizationProxyContextKey{}).(siwcAuthorizationProxy)
-	return proxy.proxyURL, ok && proxy.accountID == accountID
 }
 
 func (s *OpenAIOAuthService) generateSIWCAuthURL(ctx context.Context, input OpenAIAuthURLInput) (*OpenAIAuthURLResult, error) {
@@ -554,7 +508,6 @@ func (s *OpenAIOAuthService) CompleteSIWCAuthorization(ctx context.Context, inpu
 				return nil, infraerrors.New(http.StatusServiceUnavailable, "OPENAI_SIWC_REFRESH_LOCK_UNAVAILABLE", "SIWC account coordination is unavailable")
 			}
 		}
-		s.siwcRefreshAPI.refreshSIWCModelCatalog(withSIWCAuthorizationProxy(ctx, result.ID, session.ProxyURL), result)
 		return nil, err
 	}
 	return result, nil
@@ -737,9 +690,6 @@ func (s *OpenAIOAuthService) ImportSIWCRefreshToken(ctx context.Context, input O
 		result, err = s.saveExplicitSIWCAuthorization(lockCtx, account, binding, credentials)
 		return err
 	})
-	if err == nil {
-		s.siwcRefreshAPI.refreshSIWCModelCatalog(withSIWCAuthorizationProxy(ctx, result.ID, proxyURL), result)
-	}
 	return result, normalizeSIWCOAuthError(err)
 }
 
@@ -883,9 +833,6 @@ func (s *OpenAIOAuthService) RevokeSIWCAccount(ctx context.Context, accountID in
 		result, err = s.saveSIWCCredentials(revokeCtx, account, siwcCredentialsAfterRevocation(account, "revoked"))
 		return err
 	})
-	if err == nil {
-		s.siwcRefreshAPI.refreshSIWCModelCatalog(ctx, result)
-	}
 	return result, normalizeSIWCOAuthError(err)
 }
 
@@ -958,8 +905,5 @@ func (api *OAuthRefreshAPI) refreshSIWC(ctx context.Context, account *Account, e
 		result = &OAuthRefreshResult{Refreshed: refreshErr == nil, Account: durable, NewCredentials: credentials}
 		return refreshErr
 	})
-	if err == nil && result != nil && result.Refreshed {
-		api.refreshSIWCModelCatalog(ctx, result.Account)
-	}
 	return result, normalizeSIWCOAuthError(err)
 }

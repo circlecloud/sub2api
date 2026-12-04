@@ -17,9 +17,6 @@ func TestSIWCAccountTestTextAttachmentsUsePublicInput(t *testing.T) {
 	account := siwcProbeTestAccount(741)
 	image := "data:image/png;base64,aW1hZ2U="
 	service, upstream := newSIWCProbeTestService(t, newSIWCProbeTestRepo(account), func(w http.ResponseWriter, r *http.Request) {
-		if serveSIWCProbeTestCatalog(w, r, siwcProbeTestCatalog()) {
-			return
-		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, siwcProbeTestCompleted("attachments received"))
 	})

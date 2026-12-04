@@ -20,16 +20,16 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func runSIWCEligibilityHTTPHandler(t *testing.T, ctx context.Context, f siwcHandlerWSFixture, endpoint string, stream bool) (*gin.Context, *httptest.ResponseRecorder) {
+func runSIWCEligibilityHTTPHandler(t *testing.T, ctx context.Context, f siwcHandlerWSFixture, endpoint, model string, stream bool) (*gin.Context, *httptest.ResponseRecorder) {
 	t.Helper()
 	key, err := f.keyService.GetByKey(ctx, wsGroupPricingKey)
 	require.NoError(t, err)
-	path, body := "/v1/responses", fmt.Sprintf(`{"model":"gpt-4o-mini","input":[],"stream":%t}`, stream)
+	path, body := "/v1/responses", fmt.Sprintf(`{"model":%q,"input":[],"stream":%t}`, model, stream)
 	if endpoint == "chat" {
-		path, body = "/v1/chat/completions", fmt.Sprintf(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hello"}],"stream":%t}`, stream)
+		path, body = "/v1/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hello"}],"stream":%t}`, model, stream)
 	}
 	if endpoint == "messages" {
-		path, body = "/v1/messages", fmt.Sprintf(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hello"}],"max_tokens":16,"stream":%t}`, stream)
+		path, body = "/v1/messages", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hello"}],"max_tokens":16,"stream":%t}`, model, stream)
 		key.Group.AllowMessagesDispatch = true
 	}
 	ops := newSIWCEligibilityOps(t)
@@ -137,6 +137,48 @@ func requireSIWCEligibilityUsage(t *testing.T, ctx context.Context, f siwcHandle
 	require.Empty(t, f.applied)
 }
 
+func TestOpenAISiwcHandlersRequireParentTierAdmission(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		model string
+		err   error
+	}{
+		{name: "forged legacy model", model: "legacy-forged-model"},
+		{name: "paid model on free parent", model: "paid-only-model"},
+		{name: "settings unavailable", model: "gpt-5.6-luna", err: fmt.Errorf("synthetic SIWC settings failure")},
+	} {
+		for _, endpoint := range []string{"responses", "chat", "messages", "websocket"} {
+			t.Run(endpoint+"/"+test.name, func(t *testing.T) {
+				f := newSIWCWSHandlerFixture(t, true, func(*coderws.Conn, context.Context, []byte) { t.Error("unavailable model reached SIWC inference") }, siwcHandlerModelSettingsFailure{err: test.err})
+				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+				defer cancel()
+				if endpoint == "websocket" {
+					client, done := siwcHandlerWSClient(t, ctx, f)
+					require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(fmt.Sprintf(`{"model":%q,"input":[]}`, test.model))))
+					_, event, err := client.Read(ctx)
+					require.NoError(t, err)
+					require.Equal(t, "failed", gjson.GetBytes(event, "response.status").String())
+					require.Equal(t, "unsupported_model", gjson.GetBytes(event, "response.error.code").String())
+					_, _, err = client.Read(ctx)
+					require.Equal(t, coderws.StatusPolicyViolation, coderws.CloseStatus(err))
+					select {
+					case <-done:
+					case <-ctx.Done():
+						t.Fatal("handler did not finish rejecting the request")
+					}
+				} else {
+					_, response := runSIWCEligibilityHTTPHandler(t, ctx, f, endpoint, test.model, false)
+					require.GreaterOrEqual(t, response.Code, http.StatusBadRequest, response.Body.String())
+				}
+				require.Zero(t, f.requests.Load())
+				require.Zero(t, f.dialer.calls.Load())
+				require.Empty(t, f.http.requests)
+				requireSIWCEligibilityUsage(t, ctx, f, false)
+			})
+		}
+	}
+}
+
 func TestOpenAISiwcEligibilityHTTPHandlersPreserveNeutralHealth(t *testing.T) {
 	for _, endpoint := range []string{"responses", "chat", "messages"} {
 		for _, test := range []struct {
@@ -165,11 +207,8 @@ func TestOpenAISiwcEligibilityHTTPHandlersPreserveNeutralHealth(t *testing.T) {
 					f.h.cfg.Gateway.LogUpstreamErrorBody = true
 					inferences := 0
 					f.http.responder = func(req *http.Request, id int64) (*http.Response, error) {
-						if req.URL.String() == service.OpenAISiwcModelsURL {
-							return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"models":[{"slug":"gpt-4o-mini","visibility":"list"}]}`))}, nil
-						}
+						requireSIWCHandlerInferenceRequest(t, req, id)
 						inferences++
-						require.Equal(t, int64(91), id)
 						body := `{"error":` + test.errorObject
 						if measured {
 							body += `,"response":{"id":"resp_eligibility","usage":{"input_tokens":9,"output_tokens":3}}`
@@ -179,7 +218,7 @@ func TestOpenAISiwcEligibilityHTTPHandlersPreserveNeutralHealth(t *testing.T) {
 					}
 					ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 					defer cancel()
-					c, w := runSIWCEligibilityHTTPHandler(t, ctx, f, endpoint, false)
+					c, w := runSIWCEligibilityHTTPHandler(t, ctx, f, endpoint, "gpt-4o-mini", false)
 					require.Equal(t, test.status, w.Code)
 					require.Equal(t, 1, inferences, "denials and measured failures must not replay")
 					require.Zero(t, f.dialer.calls.Load())
@@ -268,10 +307,8 @@ func TestOpenAISiwcEligibilityHTTPStreamEndsWithoutReplay(t *testing.T) {
 				t.Run(fmt.Sprintf("%s/started=%t/measured=%t", endpoint, started, measured), func(t *testing.T) {
 					f := newSIWCWSHandlerFixture(t, true, func(*coderws.Conn, context.Context, []byte) { t.Error("HTTP stream reached websocket") })
 					inferences := 0
-					f.http.responder = func(req *http.Request, _ int64) (*http.Response, error) {
-						if req.URL.String() == service.OpenAISiwcModelsURL {
-							return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"models":[{"slug":"gpt-4o-mini","visibility":"list"}]}`))}, nil
-						}
+					f.http.responder = func(req *http.Request, id int64) (*http.Response, error) {
+						requireSIWCHandlerInferenceRequest(t, req, id)
 						inferences++
 						body := ""
 						if started {
@@ -286,7 +323,7 @@ func TestOpenAISiwcEligibilityHTTPStreamEndsWithoutReplay(t *testing.T) {
 					}
 					ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 					defer cancel()
-					c, w := runSIWCEligibilityHTTPHandler(t, ctx, f, endpoint, true)
+					c, w := runSIWCEligibilityHTTPHandler(t, ctx, f, endpoint, "gpt-4o-mini", true)
 					require.Contains(t, w.Body.String(), "subscription_sharing_user_not_eligible")
 					require.NotContains(t, w.Body.String(), "private")
 					requireSIWCEligibilityHTTPWireTerminal(t, w, started)

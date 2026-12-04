@@ -312,6 +312,17 @@ func (s *AccountTestService) SetOpenAIGatewayService(gateway *OpenAIGatewayServi
 // It only fills picker-only gaps (local display-name fallbacks, OAuth image choices)
 // on its own copy; the shared catalog and its cache stay untouched.
 func (s *AccountTestService) FetchOpenAIAccountModels(ctx context.Context, account *Account) ([]openai.Model, error) {
+	if s != nil && account.IsOpenAISiwc() {
+		ids, err := ResolveSIWCModelIDs(ctx, s.siwcModelRepo(), s.siwcModelSettings(), account)
+		if err != nil {
+			return nil, err
+		}
+		models := make([]openai.Model, 0, len(ids))
+		for _, id := range ids {
+			models = append(models, openai.Model{ID: id, Type: "model", DisplayName: id})
+		}
+		return models, nil
+	}
 	if account != nil && account.IsBasispointsExcelShadow() {
 		ids := s.excelLocalModelInventory(ctx, account)
 		models := make([]openai.Model, 0, len(ids))
@@ -347,11 +358,7 @@ func (s *AccountTestService) FetchOpenAIAccountModels(ctx context.Context, accou
 	for i := range payload.Data {
 		model := &payload.Data[i]
 		if strings.TrimSpace(model.DisplayName) == "" {
-			if account.IsOpenAISiwc() {
-				model.DisplayName = model.ID
-			} else {
-				model.DisplayName = openaiCodexDisplayName(model.ID)
-			}
+			model.DisplayName = openaiCodexDisplayName(model.ID)
 		}
 		if strings.TrimSpace(model.Type) == "" {
 			model.Type = "model"

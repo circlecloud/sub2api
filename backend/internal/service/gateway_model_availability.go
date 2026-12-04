@@ -127,6 +127,10 @@ func (s *GatewayService) DiagnoseModelAvailabilityForPlatform(
 	for i := range projected {
 		accounts[i] = *projected[i]
 	}
+	accounts, err = projectSIWCModels(ctx, s.accountRepo, s.settingService, accounts)
+	if err != nil {
+		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
+	}
 	accounts, err = hydrateAntigravityModelAccounts(WithAntigravityModelRequestSnapshot(ctx), s.settingService, accounts)
 	if err != nil {
 		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
@@ -239,6 +243,9 @@ func (s *GatewayService) filterAvailableModelsByChannelRestriction(ctx context.C
 func (s *GatewayService) availableModelAllowedByUpstreamChannel(ctx context.Context, groupID int64, requestedModel string, accounts []Account) bool {
 	for i := range accounts {
 		account := &accounts[i]
+		if account.IsOpenAISiwc() && (account.siwcModelProjection == nil || !account.siwcModelProjection.schedulable) {
+			continue
+		}
 		if !s.modelInventoryAccountSupports(ctx, account, requestedModel) {
 			continue
 		}
@@ -602,8 +609,9 @@ func (s *GatewayService) getModelsInventory(ctx context.Context, groupID *int64,
 			break
 		}
 	}
-	// Excel settings and parent plans are authoritative on every request.
+	// Tier settings and parent plans are authoritative on every request.
 	accounts = s.projectModelInventoryAccounts(ctx, accounts)
+	accounts, _ = projectSIWCModels(ctx, s.accountRepo, s.settingService, accounts)
 
 	// Filter by external interface compatibility if specified.
 	if platform != "" {
@@ -638,7 +646,7 @@ func (s *GatewayService) getModelsInventory(ctx context.Context, groupID *int64,
 		models := make([]string, 0)
 		seen := make(map[string]bool)
 		for i := range accounts {
-			for _, model := range OpenAISiwcConfiguredModelIDs(&accounts[i]) {
+			for _, model := range siwcInventoryModelIDs(&accounts[i]) {
 				if !seen[model] {
 					seen[model] = true
 					models = append(models, model)
@@ -683,6 +691,8 @@ func (s *GatewayService) getModelsInventory(ctx context.Context, groupID *int64,
 			var modelIDs []string
 			if projected, ok := agModels[i]; ok {
 				modelIDs = projected
+			} else if accounts[i].IsOpenAISiwc() {
+				modelIDs = siwcInventoryModelIDs(&accounts[i])
 			} else if platform == PlatformGemini && accounts[i].Platform == PlatformAntigravity {
 				// The shared admin catalog contains defaults only for Antigravity;
 				// gateway inventory must include the account's effective aliases.
@@ -743,7 +753,7 @@ func (s *GatewayService) getModelsInventory(ctx context.Context, groupID *int64,
 	for i, acc := range accounts {
 		if acc.IsOpenAISiwc() {
 			hasAnyMapping = true
-			for _, model := range OpenAISiwcConfiguredModelIDs(&acc) {
+			for _, model := range siwcInventoryModelIDs(&acc) {
 				modelSet[model] = struct{}{}
 			}
 			continue
@@ -895,7 +905,7 @@ func modelInventoryAccountMatchesScheduler(account *Account, interfacePlatform s
 func (s *GatewayService) appendDefaultModelInventoryForAccount(ctx context.Context, interfacePlatform string, acc Account, add func([]string), openAIModelIDsForAccount func(*Account) []string) accountModelInventoryDecision {
 	decision := accountModelInventoryDecision{}
 	if acc.IsOpenAISiwc() {
-		add(OpenAISiwcConfiguredModelIDs(&acc))
+		add(siwcInventoryModelIDs(&acc))
 		decision.skipMapping = true
 		return decision
 	}
@@ -937,7 +947,7 @@ func (s *GatewayService) appendOpenAIDefaultModelInventory(ctx context.Context, 
 		return
 	}
 	if acc.IsOpenAISiwc() {
-		add(OpenAISiwcConfiguredModelIDs(&acc))
+		add(siwcInventoryModelIDs(&acc))
 		return
 	}
 	if IsOpenAIModelListAccount(&acc) {

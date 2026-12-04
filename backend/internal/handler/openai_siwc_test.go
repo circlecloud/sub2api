@@ -2,9 +2,9 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,41 +25,31 @@ import (
 
 type siwcHandlerAccountRepo struct {
 	*openAIHandlerAccountRepoStub
-	mu        sync.Mutex
-	revisions map[int64]int64
 }
 
 func (r *siwcHandlerAccountRepo) GetByID(ctx context.Context, id int64) (*service.Account, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	for _, child := range r.accounts {
+		if child.IsSIWCShadow() && *child.ParentAccountID == id {
+			parent := siwcHandlerParentAccount(child.ID)
+			return &parent, nil
+		}
+	}
 	return r.openAIHandlerAccountRepoStub.GetByID(ctx, id)
 }
-func (r *siwcHandlerAccountRepo) BeginOpenAISiwcModelCatalogRefresh(_ context.Context, id int64, epoch string) (int64, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for i := range r.accounts {
-		a := &r.accounts[i]
-		if a.ID == id && service.OpenAISiwcCredentialEpoch(a) == epoch {
-			r.revisions[id]++
-			a.Extra = maps.Clone(a.Extra)
-			a.Extra[service.OpenAISiwcModelCatalogRevisionExtraKey] = r.revisions[id]
-			return r.revisions[id], nil
+
+func (r *siwcHandlerAccountRepo) GetByIDs(ctx context.Context, ids []int64) ([]*service.Account, error) {
+	accounts := make([]*service.Account, 0, len(ids))
+	for _, id := range ids {
+		account, err := r.GetByID(ctx, id)
+		if errors.Is(err, service.ErrAccountNotFound) {
+			continue
 		}
-	}
-	return 0, nil
-}
-func (r *siwcHandlerAccountRepo) UpdateOpenAISiwcModelCatalogIfUnchanged(_ context.Context, id int64, epoch string, snapshot service.OpenAISiwcModelCatalogSnapshot) (bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for i := range r.accounts {
-		a := &r.accounts[i]
-		if a.ID == id && service.OpenAISiwcCredentialEpoch(a) == epoch && r.revisions[id] == snapshot.RefreshRevision {
-			a.Extra = maps.Clone(a.Extra)
-			a.Extra[service.OpenAISiwcModelCatalogExtraKey] = snapshot
-			return true, nil
+		if err != nil {
+			return nil, err
 		}
+		accounts = append(accounts, account)
 	}
-	return false, nil
+	return accounts, nil
 }
 
 type siwcHandlerWireRequest struct {
@@ -83,8 +73,8 @@ func (u *siwcHandlerUpstream) Do(req *http.Request, _ string, id int64, _ int) (
 	u.mu.Lock()
 	u.requests = append(u.requests, siwcHandlerWireRequest{id, req.URL.String(), req.Header.Clone(), body})
 	u.mu.Unlock()
-	if req.URL.String() == service.OpenAISiwcModelsURL {
-		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"models":[{"slug":"siwc-model","visibility":"list"}]}`))}, nil
+	if req.Method != http.MethodPost || req.URL.String() != service.OpenAISiwcResponsesURL {
+		return nil, fmt.Errorf("unexpected SIWC HTTP request %s %s", req.Method, req.URL)
 	}
 	return &http.Response{StatusCode: u.status, Header: http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {"synthetic-upstream-request"}}, Body: io.NopCloser(strings.NewReader(u.errorBody))}, nil
 }
@@ -110,20 +100,31 @@ func siwcHandlerAccount(id int64, priority int) service.Account {
 	return a
 }
 
+func setSIWCHandlerLegacyCatalog(account *service.Account) {
+	account.Extra[service.OpenAISiwcModelCatalogExtraKey] = map[string]any{
+		"version":          1,
+		"credential_epoch": service.OpenAISiwcCredentialEpoch(account),
+		"synced_at":        time.Now().Add(-24 * time.Hour).UTC().Format(time.RFC3339),
+		"models":           []string{"legacy-forged-model"},
+	}
+}
+
 func newSIWCHandler(t *testing.T, upstream *siwcHandlerUpstream) (*OpenAIGatewayHandler, *concurrencyCacheMock) {
 	t.Helper()
 	first, last := siwcHandlerAccount(1, 1), siwcHandlerAccount(4, 4)
+	setSIWCHandlerLegacyCatalog(&last)
 	api := service.Account{ID: 2, Name: "api-key", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 1, Priority: 2, GroupIDs: []int64{1}, Credentials: map[string]any{"api_key": "synthetic-api-key", "model_mapping": map[string]any{"public-model": "siwc-model"}}}
 	codex := service.Account{ID: 3, Name: "codex", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true, Concurrency: 1, Priority: 3, GroupIDs: []int64{1}, Credentials: map[string]any{"access_token": "synthetic-codex-at", "refresh_token": "synthetic-codex-rt", "model_mapping": map[string]any{"public-model": "siwc-model"}}}
-	repo := &siwcHandlerAccountRepo{openAIHandlerAccountRepoStub: &openAIHandlerAccountRepoStub{accounts: []service.Account{first, api, codex, last}}, revisions: map[int64]int64{}}
+	repo := &siwcHandlerAccountRepo{openAIHandlerAccountRepoStub: &openAIHandlerAccountRepoStub{accounts: []service.Account{first, api, codex, last}}}
 	cfg := &config.Config{RunMode: config.RunModeSimple}
+	settings := newSIWCHandlerSettings(cfg, nil)
 	cfg.Gateway.OpenAIWS.LBTopK = 1
 	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Priority = 1
 	slots := &concurrencyCacheMock{acquireUserSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil }, acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil }}
 	concurrency := service.NewConcurrencyService(slots)
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg)
 	t.Cleanup(billing.Stop)
-	gateway := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, cfg, nil, concurrency, service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{}, service.NewOpenAITokenProvider(repo, nil, nil), nil, nil, nil)
+	gateway := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, cfg, nil, concurrency, service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{}, service.NewOpenAITokenProvider(repo, nil, nil), nil, nil, nil, settings)
 	h := NewOpenAIGatewayHandler(gateway, concurrency, billing, &service.APIKeyService{}, cfg)
 	h.maxAccountSwitches = 4
 	return h, slots
@@ -172,14 +173,9 @@ func TestOpenAISiwcHTTPHandlersKeepBillingProtocol(t *testing.T) {
 				requests := append([]siwcHandlerWireRequest(nil), upstream.requests...)
 				upstream.mu.Unlock()
 				counts := map[int64]int{}
-				inferences := 0
 				for _, req := range requests {
-					require.Contains(t, []string{service.OpenAISiwcModelsURL, service.OpenAISiwcResponsesURL}, req.url)
+					require.Equal(t, service.OpenAISiwcResponsesURL, req.url)
 					require.Contains(t, []int64{1, 4}, req.account, "candidate escaped the SIWC billing protocol")
-					if req.url != service.OpenAISiwcResponsesURL {
-						continue
-					}
-					inferences++
 					counts[req.account]++
 					require.Equal(t, "Bearer synthetic-siwc-at", req.headers.Get("Authorization"))
 					require.Equal(t, "trace-public", req.headers.Get("X-Client-Request-Id"))
@@ -192,7 +188,7 @@ func TestOpenAISiwcHTTPHandlersKeepBillingProtocol(t *testing.T) {
 					require.True(t, gjson.GetBytes(req.body, "input").IsArray())
 					require.False(t, gjson.GetBytes(req.body, "max_tokens").Exists())
 				}
-				require.Equal(t, failure.attempts, inferences)
+				require.Len(t, requests, failure.attempts)
 				for _, count := range counts {
 					require.LessOrEqual(t, count, 2, "same-account retry exceeds the SIWC limit")
 				}
@@ -208,7 +204,7 @@ func TestOpenAISiwcHTTPHandlersKeepBillingProtocol(t *testing.T) {
 				selected, _ := middleware2.GetBillingGroupSelectionFromContext(c)
 				require.Equal(t, int64(1), selected.Group.ID)
 				require.EqualValues(t, 1, atomic.LoadInt32(&slots.releaseUserCalled))
-				require.GreaterOrEqual(t, atomic.LoadInt32(&slots.releaseAccountCalled), int32(inferences))
+				require.GreaterOrEqual(t, atomic.LoadInt32(&slots.releaseAccountCalled), int32(failure.attempts))
 			})
 		}
 	}
@@ -362,7 +358,6 @@ func TestOpenAISiwcTokenCountRoutesUseLocalEstimate(t *testing.T) {
 			t.Run(protocol+"/"+kind, func(t *testing.T) {
 				account := siwcHandlerAccount(2201, 1)
 				account.Credentials["model_mapping"] = map[string]any{"gpt-4o-mini": "gpt-4o-mini"}
-				account.Extra[service.OpenAISiwcModelCatalogExtraKey] = service.OpenAISiwcModelCatalogSnapshot{Version: 1, CredentialEpoch: service.OpenAISiwcCredentialEpoch(&account), SyncedAt: time.Now().UTC().Format(time.RFC3339), Models: []string{"gpt-4o-mini"}}
 				if kind != "siwc" {
 					account.ParentAccountID = nil
 					account.UpstreamProtocol = service.UpstreamProtocolDefault
@@ -376,8 +371,7 @@ func TestOpenAISiwcTokenCountRoutesUseLocalEstimate(t *testing.T) {
 					account.Extra = nil
 				}
 				require.True(t, account.IsSchedulable())
-				require.True(t, account.IsModelSupported("gpt-4o-mini"))
-				repo := &siwcHandlerAccountRepo{openAIHandlerAccountRepoStub: &openAIHandlerAccountRepoStub{accounts: []service.Account{account}}, revisions: map[int64]int64{}}
+				repo := &siwcHandlerAccountRepo{openAIHandlerAccountRepoStub: &openAIHandlerAccountRepoStub{accounts: []service.Account{account}}}
 				provider := service.NewOpenAITokenProvider(repo, nil, nil)
 				if kind == "siwc" {
 					require.NoError(t, service.ValidateOpenAISiwcInferenceAccount(&account))
@@ -395,7 +389,7 @@ func TestOpenAISiwcTokenCountRoutesUseLocalEstimate(t *testing.T) {
 				t.Cleanup(billing.Stop)
 				usage := &openAIHandlerUsageLogRepoStub{}
 				settlement := &openAIHandlerUsageBillingRepoStub{}
-				gateway := service.NewOpenAIGatewayService(repo, usage, settlement, userRepo, nil, nil, nil, cfg, nil, concurrency, service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{}, provider, nil, nil, nil)
+				gateway := service.NewOpenAIGatewayService(repo, usage, settlement, userRepo, nil, nil, nil, cfg, nil, concurrency, service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{}, provider, nil, nil, nil, newSIWCHandlerSettings(cfg, nil))
 				h := NewOpenAIGatewayHandler(gateway, concurrency, billing, &service.APIKeyService{}, cfg)
 				group := &service.Group{ID: 1, Platform: service.PlatformOpenAI, Status: service.StatusActive, Hydrated: true, RateMultiplier: 1, AllowMessagesDispatch: true}
 				key := &service.APIKey{ID: 2202, UserID: 2203, Status: service.StatusActive, GroupID: &group.ID, Group: group, User: user}

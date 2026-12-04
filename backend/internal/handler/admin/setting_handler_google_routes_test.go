@@ -69,12 +69,13 @@ func TestGoogleSettingsRegisteredRoutesRequireAdminAuthAndAudit(t *testing.T) {
 	require.Equal(t, 1, repo.writes)
 }
 
-func TestGoogleCatalogRoutesRequireAdminAuthAndAudit(t *testing.T) {
+func TestSettingsCatalogRoutesRequireAdminAuthAndAudit(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	settingHandler := adminhandler.NewSettingHandler(nil, nil, nil, nil, nil, nil)
 	stub := googleCatalogRouteStub{}
 	settingHandler.SetGoogleModelListService(stub)
 	settingHandler.SetGoogleQuotaBucketService(stub)
+	settingHandler.SetOpenAISIWCModelListService(siwcCatalogRouteStub{})
 	h := &handler.Handlers{Admin: &handler.AdminHandlers{Setting: settingHandler}}
 	auditCalls := 0
 	auth := middleware.AdminAuthMiddleware(func(c *gin.Context) {
@@ -91,6 +92,8 @@ func TestGoogleCatalogRoutesRequireAdminAuthAndAudit(t *testing.T) {
 		{http.MethodGet, "/api/v1/admin/settings/google/model-lists/accounts", ""},
 		{http.MethodPost, "/api/v1/admin/settings/google/model-lists/sync", `{"tier":"free","account_id":7}`},
 		{http.MethodPost, "/api/v1/admin/settings/google/quota-buckets/fetch", `{"account_id":7}`},
+		{http.MethodGet, "/api/v1/admin/settings/openai/siwc/model-lists/accounts?tier=free", ""},
+		{http.MethodPost, "/api/v1/admin/settings/openai/siwc/model-lists/sync", `{"tier":"free","account_id":7}`},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			for _, authenticated := range []bool{false, true} {
@@ -126,6 +129,16 @@ func (googleCatalogRouteStub) Sync(context.Context, string, int64) (*service.Goo
 
 func (googleCatalogRouteStub) Fetch(context.Context, int64) (*service.GoogleQuotaBucketFetchResult, error) {
 	return &service.GoogleQuotaBucketFetchResult{Buckets: []service.GoogleQuotaBucket{}}, nil
+}
+
+type siwcCatalogRouteStub struct{}
+
+func (siwcCatalogRouteStub) SearchCandidates(context.Context, string, string) ([]service.OpenAIModelListAccountCandidate, error) {
+	return []service.OpenAIModelListAccountCandidate{}, nil
+}
+
+func (siwcCatalogRouteStub) Sync(context.Context, string, int64) ([]string, error) {
+	return []string{"fixture-model"}, nil
 }
 
 func TestGoogleSettingsRouteAllowedMatchesOpenAISettings(t *testing.T) {
@@ -164,6 +177,8 @@ func TestGoogleSettingsRouteAllowedMatchesOpenAISettings(t *testing.T) {
 				{http.MethodGet, "/api/v1/admin/settings/google/model-lists/accounts"},
 				{http.MethodPost, "/api/v1/admin/settings/google/model-lists/sync"},
 				{http.MethodPost, "/api/v1/admin/settings/google/quota-buckets/fetch"},
+				{http.MethodGet, "/api/v1/admin/settings/openai/siwc/model-lists/accounts"},
+				{http.MethodPost, "/api/v1/admin/settings/openai/siwc/model-lists/sync"},
 			} {
 				require.Equal(t, tc.allowed, adminaccess.RouteAllowed(tc.policy, route.method, route.path), route.path)
 			}

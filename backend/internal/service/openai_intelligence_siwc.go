@@ -35,7 +35,7 @@ func (s *OpenAIIntelligenceService) prepareSIWCIntelligenceTarget(ctx context.Co
 		return target, err
 	}
 	provider := s.tests.siwcTestTokenProvider()
-	if provider == nil || s.tests.openaiGatewayService == nil {
+	if provider == nil {
 		return target, intelligenceRunError("transport_unavailable")
 	}
 	auth, err := provider.GetSIWCAuthSnapshotForExpected(ctx, fresh)
@@ -48,14 +48,7 @@ func (s *OpenAIIntelligenceService) prepareSIWCIntelligenceTarget(ctx context.Co
 	if siwcIntelligenceStableIdentity(fresh) != siwcIntelligenceStableIdentity(auth.Account) || !sameSIWCIntelligencePolicy(fresh, auth.Account, target.Target.Engine) {
 		return changed()
 	}
-	actual, err := s.tests.openaiGatewayService.ValidateSIWCModel(ctx, auth.Account, target.Rule.Model)
-	if err != nil {
-		return target, intelligenceRunError(intelligenceSIWCAdmissionReason(err))
-	}
-	if actual != target.Target.Model {
-		return changed()
-	}
-	current, err := s.tests.revalidateSIWCProbeAccount(ctx, auth, target.Rule.Model, actual)
+	current, err := s.tests.revalidateSIWCProbeAccount(ctx, auth, target.Rule.Model, target.Target.Model)
 	if err != nil {
 		return target, intelligenceRunError(intelligenceSIWCAdmissionReason(err))
 	}
@@ -67,11 +60,7 @@ func (s *OpenAIIntelligenceService) prepareSIWCIntelligenceTarget(ctx context.Co
 	}
 	accepted := intelligenceSnapshotAccount(target.Account)
 	accepted.Credentials = intelligenceSnapshotAccount(current).Credentials
-	if accepted.Extra == nil {
-		accepted.Extra = make(map[string]any)
-	}
-	accepted.Extra[OpenAISiwcModelCatalogExtraKey] = intelligenceSnapshotValue(current.Extra[OpenAISiwcModelCatalogExtraKey])
-	accepted.Extra[OpenAISiwcModelCatalogRevisionExtraKey] = intelligenceSnapshotValue(current.Extra[OpenAISiwcModelCatalogRevisionExtraKey])
+
 	target.Account = accepted
 	target.Target.Identity = intelligenceAccountIdentity(accepted)
 	target.request = &intelligenceRequestSnapshot{accountID: accepted.ID, credential: accepted, siwcAuth: auth}
@@ -119,7 +108,7 @@ func intelligenceSIWCAdmissionReason(err error) string {
 		return "account_unavailable"
 	case "OPENAI_SIWC_MODEL_NOT_AVAILABLE":
 		return "unsupported_model"
-	case "OPENAI_SIWC_MODEL_CHANGED", "OPENAI_SIWC_MODEL_CATALOG_UNAVAILABLE", "OPENAI_SIWC_CREDENTIAL_CHANGED", "OPENAI_SIWC_CATALOG_SUPERSEDED", "OPENAI_SIWC_CATALOG_CHANGED":
+	case "OPENAI_SIWC_MODEL_CHANGED", "OPENAI_SIWC_CREDENTIAL_CHANGED":
 		return "configuration_changed"
 	}
 	return "credentials_unavailable"

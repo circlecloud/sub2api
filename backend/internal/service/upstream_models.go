@@ -229,15 +229,17 @@ func (s *AccountTestService) FetchUpstreamSupportedModels(ctx context.Context, a
 // weakening this complete metadata contract.
 func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, account *Account) (*UpstreamModelCatalog, error) {
 	if account.IsOpenAISiwc() {
-		if s == nil || s.openaiGatewayService == nil {
-			return nil, newUpstreamModelSyncConfigError("SIWC model discovery is not configured", nil)
+		if s == nil {
+			return nil, newUpstreamModelSyncConfigError("Account test service is not configured", nil)
 		}
-		response, err := s.openaiGatewayService.FetchSIWCModelCatalog(ctx, account, true)
+		_, parent, err := resolveSIWCModelAccount(ctx, s.siwcModelRepo(), account)
 		if err != nil {
 			return nil, err
 		}
-		catalog, _, err := parseOpenAISiwcModelCatalog(response.upstreamSourceBody)
-		return catalog, err
+		return &UpstreamModelCatalog{
+			Models:          s.siwcModelSettings().SIWCModelIDsForPlan(ctx, parent.GetOpenAIPlanType()),
+			DiscoverySource: "openai_siwc_settings",
+		}, nil
 	}
 	if isExcelModelDiscoveryAccount(account) {
 		return s.FetchExcelModelCatalog(ctx, account)
@@ -879,18 +881,12 @@ func (s *AccountTestService) fetchUpstreamModelListWithObservation(ctx context.C
 
 func (s *AccountTestService) fetchUpstreamModelListRequest(ctx context.Context, account *Account) ([]string, []byte, *http.Request, error) {
 	if account.IsOpenAISiwc() {
-		if s == nil || s.openaiGatewayService == nil {
-			return nil, nil, nil, newUpstreamModelSyncConfigError("SIWC model discovery is not configured", nil)
-		}
-		response, err := s.openaiGatewayService.FetchSIWCModelCatalog(ctx, account, false)
+		catalog, err := s.SyncUpstreamModelCatalog(ctx, account)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		catalog, _, err := parseOpenAISiwcModelCatalog(response.upstreamSourceBody)
-		if err != nil {
-			return nil, nil, nil, newUpstreamModelSyncUpstreamError("Invalid SIWC model catalog", err)
-		}
-		return catalog.Models, response.upstreamSourceBody, nil, nil
+		body, err := siwcModelsListBody(catalog.Models)
+		return catalog.Models, body, nil, err
 	}
 	if s == nil {
 		return nil, nil, nil, newUpstreamModelSyncConfigError("Account test service is not configured", nil)

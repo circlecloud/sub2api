@@ -26,7 +26,15 @@ func (s *OpenAIGatewayService) FetchOpenAIModelsList(ctx context.Context, accoun
 		return nil, fmt.Errorf("resolve model list credentials: %w", err)
 	}
 	if credentialAccount.IsOpenAISiwc() {
-		return s.FetchSIWCModelCatalog(ctx, credentialAccount, false)
+		fresh, err := s.siwcDiscoveryAccount(ctx, credentialAccount, nil)
+		if err != nil {
+			return nil, err
+		}
+		body, err := s.siwcDiscoveryModelsBody(ctx, fresh, nil)
+		if err != nil {
+			return nil, err
+		}
+		return &OpenAIModelsResponse{Body: body, ETag: codexModelsManifestBodyETag(body)}, nil
 	}
 	if credentialAccount.IsOpenAIOAuth() {
 		clientVersion := CodexCanonicalClientVersion()
@@ -454,7 +462,11 @@ func ApplyPinnedCodexModelsMapping(response *OpenAIModelsResponse, account *Acco
 // FetchPinnedOpenAIModelsList includes explicitly enabled scheduler fallback.
 // An authoritative empty catalog is success, including after group filtering.
 func (s *OpenAIGatewayService) FetchPinnedOpenAIModelsList(ctx context.Context, group *Group, maxAccountSwitches int, ifNoneMatch string) (*OpenAIModelsResponse, *Account, error) {
+	ctx = s.settingService.WithSIWCModelListSnapshot(ctx)
 	fetch := func(ctx context.Context, account *Account) (*OpenAIModelsResponse, error) {
+		if account.IsOpenAISiwc() {
+			return s.fetchPinnedSIWCModelList(ctx, account, group, false)
+		}
 		response, err := s.FetchOpenAIModelsList(ctx, account)
 		if err != nil {
 			return nil, err

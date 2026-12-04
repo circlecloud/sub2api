@@ -478,6 +478,10 @@ func ProvideOpenAIExcelModelListService(adminService AdminService, settingServic
 	return NewOpenAIExcelModelListService(adminService, settingService, accountTestService)
 }
 
+func ProvideOpenAISIWCModelListService(adminService AdminService, settingService *SettingService, openAIGatewayService *OpenAIGatewayService) *OpenAISIWCModelListService {
+	return NewOpenAISIWCModelListService(adminService, settingService, openAIGatewayService)
+}
+
 // ProvideAccountUsageService wires account usage without depending on the
 // OpenAI gateway. The gateway injects the gateway-dependent agent identity
 // invalidator after both services have been constructed.
@@ -906,9 +910,6 @@ func ProvideOpenAIGatewayService(
 	openAIQuotaService.agentIdentityWS = svc
 	accountTestService.agentIdentityWS = svc
 	accountTestService.SetOpenAIGatewayService(svc)
-	if openAITokenProvider != nil && openAITokenProvider.refreshAPI != nil {
-		openAITokenProvider.refreshAPI.SetSIWCModelCatalogRefresher(svc.RefreshSIWCModelCatalogAfterCredentialUpdate)
-	}
 	svc.SetOpenAIWarmPoolUsageReader(newOpenAIWarmPoolAccountUsageReader(accountUsageService))
 	if openAIOAuthRecoveryQueue != nil {
 		openAIOAuthRecoveryQueue.SetAccountRuntimeBlocker(svc)
@@ -1445,6 +1446,7 @@ var ProviderSet = wire.NewSet(
 	ProvideGoogleModelListService,
 	ProvideGoogleQuotaBucketService,
 	ProvideOpenAIExcelModelListService,
+	ProvideOpenAISIWCModelListService,
 	ProvideImageStorageSettingService,
 	NewImageUpscaleService,
 	ProvideImageTaskService,

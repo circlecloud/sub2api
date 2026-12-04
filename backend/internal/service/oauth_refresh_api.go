@@ -137,12 +137,10 @@ func snapshotOAuthRefreshAccount(account *Account) *Account {
 // OAuthRefreshAPI 统一的 OAuth Token 刷新入口
 // 封装分布式锁、进程内互斥锁、DB 重读、已刷新检查、竞争恢复等通用逻辑
 type OAuthRefreshAPI struct {
-	accountRepo               AccountRepository
-	tokenCache                GeminiTokenCache // 可选，nil = 无分布式锁
-	lockTTL                   time.Duration
-	localLocks                sync.Map // key: cacheKey string -> value: *contextMutex
-	siwcModelCatalogMu        sync.RWMutex
-	siwcModelCatalogRefresher func(context.Context, *Account) error
+	accountRepo AccountRepository
+	tokenCache  GeminiTokenCache // 可选，nil = 无分布式锁
+	lockTTL     time.Duration
+	localLocks  sync.Map // key: cacheKey string -> value: *contextMutex
 }
 
 // NewOAuthRefreshAPI 创建统一刷新 API

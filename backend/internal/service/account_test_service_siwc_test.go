@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,24 +26,26 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// Each fixture owns its repository, catalog cache and local HTTP server.
-// No production credentials, database or Redis connections participate.
+// Each fixture owns its repository and local HTTP server.
 type siwcProbeTestRepo struct {
 	AccountRepository
 	mu           sync.Mutex
 	accounts     map[int64]*Account
-	revisions    map[int64]int64
+	beforeLookup func(context.Context, int64)
 	healthWrites atomic.Int32
 }
 
 func newSIWCProbeTestRepo(accounts ...*Account) *siwcProbeTestRepo {
-	r := &siwcProbeTestRepo{accounts: make(map[int64]*Account), revisions: make(map[int64]int64)}
-	for _, account := range accounts {
-		r.accounts[account.ID] = intelligenceSnapshotAccount(account)
+	r := &siwcProbeTestRepo{accounts: make(map[int64]*Account)}
+	for id, account := range siwcRuntimeTestAccounts(accounts...) {
+		r.accounts[id] = intelligenceSnapshotAccount(account)
 	}
 	return r
 }
-func (r *siwcProbeTestRepo) GetByID(_ context.Context, id int64) (*Account, error) {
+func (r *siwcProbeTestRepo) GetByID(ctx context.Context, id int64) (*Account, error) {
+	if r.beforeLookup != nil {
+		r.beforeLookup(ctx, id)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.accounts[id] == nil {
@@ -50,36 +53,21 @@ func (r *siwcProbeTestRepo) GetByID(_ context.Context, id int64) (*Account, erro
 	}
 	return intelligenceSnapshotAccount(r.accounts[id]), nil
 }
+func (r *siwcProbeTestRepo) GetByIDs(_ context.Context, ids []int64) ([]*Account, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	accounts := make([]*Account, 0, len(ids))
+	for _, id := range ids {
+		if account := r.accounts[id]; account != nil {
+			accounts = append(accounts, intelligenceSnapshotAccount(account))
+		}
+	}
+	return accounts, nil
+}
 func (r *siwcProbeTestRepo) mutate(id int64, update func(*Account)) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	update(r.accounts[id])
-}
-func (r *siwcProbeTestRepo) BeginOpenAISiwcModelCatalogRefresh(_ context.Context, id int64, epoch string) (int64, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.accounts[id] == nil || OpenAISiwcCredentialEpoch(r.accounts[id]) != epoch {
-		return 0, fmt.Errorf("fixture credential epoch changed")
-	}
-	r.revisions[id]++
-	if r.accounts[id].Extra == nil {
-		r.accounts[id].Extra = make(map[string]any)
-	}
-	r.accounts[id].Extra[OpenAISiwcModelCatalogRevisionExtraKey] = r.revisions[id]
-	return r.revisions[id], nil
-}
-func (r *siwcProbeTestRepo) UpdateOpenAISiwcModelCatalogIfUnchanged(_ context.Context, id int64, epoch string, catalog OpenAISiwcModelCatalogSnapshot) (bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	account := r.accounts[id]
-	if account == nil || epoch != OpenAISiwcCredentialEpoch(account) || catalog.RefreshRevision != r.revisions[id] {
-		return false, nil
-	}
-	if account.Extra == nil {
-		account.Extra = make(map[string]any)
-	}
-	account.Extra[OpenAISiwcModelCatalogExtraKey] = catalog
-	return true, nil
 }
 func (r *siwcProbeTestRepo) UpdateOpenAISIWCCredentialsIfUnchanged(_ context.Context, id int64, expected map[string]any, proxy *int64, credentials map[string]any) (bool, error) {
 	r.mu.Lock()
@@ -113,12 +101,13 @@ func (r *siwcProbeTestRepo) UpdateExtra(context.Context, int64, map[string]any) 
 }
 
 type siwcProbeTestRequest struct {
-	method, url string
-	header      http.Header
-	body        []byte
-	budget      *proberequest.Budget
+	url    string
+	header http.Header
+	body   []byte
+	budget *proberequest.Budget
 }
 type siwcProbeTestHTTP struct {
+	t        *testing.T
 	client   *http.Client
 	local    *url.URL
 	mu       sync.Mutex
@@ -126,6 +115,10 @@ type siwcProbeTestHTTP struct {
 }
 
 func (u *siwcProbeTestHTTP) Do(request *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	if request.Method != http.MethodPost || request.URL.Path == "/v1/models" {
+		u.t.Errorf("unexpected upstream request %s %s", request.Method, request.URL.Path)
+		return nil, fmt.Errorf("unexpected upstream request for %s", request.URL.Path)
+	}
 	var body []byte
 	if request.GetBody != nil {
 		reader, err := request.GetBody()
@@ -139,7 +132,9 @@ func (u *siwcProbeTestHTTP) Do(request *http.Request, _ string, _ int64, _ int) 
 		}
 	}
 	u.mu.Lock()
-	u.requests = append(u.requests, siwcProbeTestRequest{request.Method, request.URL.String(), request.Header.Clone(), body, proberequest.FromContext(request.Context())})
+	u.requests = append(u.requests, siwcProbeTestRequest{
+		url: request.URL.String(), header: request.Header.Clone(), body: body, budget: proberequest.FromContext(request.Context()),
+	})
 	u.mu.Unlock()
 	wire := request.Clone(request.Context())
 	wire.URL.Scheme, wire.URL.Host = u.local.Scheme, u.local.Host
@@ -151,13 +146,7 @@ func (u *siwcProbeTestHTTP) DoWithTLS(request *http.Request, proxy string, id in
 func (u *siwcProbeTestHTTP) inferenceRequests() []siwcProbeTestRequest {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	var requests []siwcProbeTestRequest
-	for _, request := range u.requests {
-		if request.method == http.MethodPost {
-			requests = append(requests, request)
-		}
-	}
-	return requests
+	return slices.Clone(u.requests)
 }
 func newSIWCProbeTestService(t *testing.T, repo *siwcProbeTestRepo, handler http.HandlerFunc) (*AccountTestService, *siwcProbeTestHTTP) {
 	t.Helper()
@@ -165,23 +154,13 @@ func newSIWCProbeTestService(t *testing.T, repo *siwcProbeTestRepo, handler http
 	t.Cleanup(server.Close)
 	local, err := url.Parse(server.URL)
 	require.NoError(t, err)
-	upstream := &siwcProbeTestHTTP{client: server.Client(), local: local}
+	upstream := &siwcProbeTestHTTP{t: t, client: server.Client(), local: local}
 	provider := &OpenAITokenProvider{accountRepo: repo}
-	gateway := &OpenAIGatewayService{cfg: &config.Config{}, accountRepo: repo, openAITokenProvider: provider, httpUpstream: upstream}
-	return &AccountTestService{cfg: &config.Config{}, accountRepo: repo, openAITokenProvider: provider, openaiGatewayService: gateway, httpUpstream: upstream}, upstream
+	settings := siwcTestModelSettings("siwc-text")
+	gateway := &OpenAIGatewayService{cfg: &config.Config{}, accountRepo: repo, openAITokenProvider: provider, httpUpstream: upstream, settingService: settings}
+	return &AccountTestService{cfg: &config.Config{}, accountRepo: repo, openAITokenProvider: provider, openaiGatewayService: gateway, httpUpstream: upstream, settingService: settings}, upstream
 }
 func siwcProbeTestAccount(id int64) *Account {
-}
-func serveSIWCProbeTestCatalog(w http.ResponseWriter, r *http.Request, models string) bool {
-	if r.Method != http.MethodGet || r.URL.Path != "/v1/models" {
-		return false
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_, _ = io.WriteString(w, models)
-	return true
-}
-func siwcProbeTestCatalog() string {
-	return `{"models":[{"id":"not-the-slug","slug":"siwc-text","display_name":"SIWC text","visibility":"list"},{"slug":"hidden-model","visibility":"hide"}]}`
 	account := siwcInferenceAccount(id)
 	account.Schedulable, account.Concurrency = false, 1
 	maps.Copy(account.Credentials, map[string]any{
@@ -229,9 +208,6 @@ func TestSIWCAccountTestSingleBatchScheduledPublicProtocol(t *testing.T) {
 	repo := newSIWCProbeTestRepo(a, b)
 	var sends atomic.Int32
 	service, upstream := newSIWCProbeTestService(t, repo, func(w http.ResponseWriter, r *http.Request) {
-		if serveSIWCProbeTestCatalog(w, r, siwcProbeTestCatalog()) {
-			return
-		}
 		sends.Add(1)
 		require.Equal(t, "/v1/responses", r.URL.Path)
 		require.Equal(t, "api.openai.com", r.Host)
@@ -270,27 +246,34 @@ func TestSIWCAccountTestSingleBatchScheduledPublicProtocol(t *testing.T) {
 	require.False(t, stored.Schedulable)
 }
 
-func TestSIWCAccountTestPickerUsesEachAccountCatalog(t *testing.T) {
+func TestSIWCAccountTestPickerUsesParentPlanAndChildMapping(t *testing.T) {
 	a, b := siwcProbeTestAccount(511), siwcProbeTestAccount(512)
+	a.Credentials["plan_type"] = "free"
+	b.Credentials["plan_type"] = "plus"
+	a.Credentials["model_mapping"] = map[string]any{"z-first-alias": "z-first", "a-second": "a-second"}
+	b.Credentials["model_mapping"] = map[string]any{"free-alias": "free-model", "paid-alias": "z-first"}
 	repo := newSIWCProbeTestRepo(a, b)
+	repo.mutate(*a.ParentAccountID, func(parent *Account) { parent.Credentials["plan_type"] = "plus" })
+	repo.mutate(*b.ParentAccountID, func(parent *Account) { parent.Credentials["plan_type"] = "free" })
 	service, upstream := newSIWCProbeTestService(t, repo, func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/v1/models", r.URL.Path)
-		catalog := `{"models":[{"id":"wrong","slug":"z-first","display_name":"First label","visibility":"list"},{"slug":"hidden","visibility":"hide"},{"slug":"a-second","visibility":"list"}]}`
-		if r.Header.Get("Authorization") == "Bearer "+b.GetCredential("access_token") {
-			catalog = `{"models":[{"slug":"other-registration-model","display_name":"Other","visibility":"list"}]}`
-		}
-		serveSIWCProbeTestCatalog(w, r, catalog)
+		t.Errorf("unexpected inference %s", r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
 	})
+	require.NoError(t, service.settingService.settingRepo.SetMultiple(t.Context(), map[string]string{
+		SettingKeyOpenAISIWCPaidModelIDs: `["z-first", "a-second"]`,
+		SettingKeyOpenAISIWCFreeModelIDs: `["free-model"]`,
+	}))
 	models, err := service.FetchOpenAIAccountModels(t.Context(), a)
 	require.NoError(t, err)
-	require.Equal(t, []string{"z-first", "a-second"}, pickerModelIDs(models))
-	require.Equal(t, "First label", models[0].DisplayName)
+	require.Equal(t, []string{"z-first-alias", "a-second"}, pickerModelIDs(models))
+	require.Equal(t, "z-first-alias", models[0].DisplayName)
 	require.Equal(t, "a-second", models[1].DisplayName)
 	other, err := service.FetchOpenAIAccountModels(t.Context(), b)
 	require.NoError(t, err)
-	require.Equal(t, []string{"other-registration-model"}, pickerModelIDs(other))
-	_, err = runSIWCProbeAccountTest(service, t.Context(), b.ID, "z-first", AccountTestModeDefault)
+	require.Equal(t, []string{"free-alias"}, pickerModelIDs(other))
+	body, err := runSIWCProbeAccountTest(service, t.Context(), b.ID, "paid-alias", AccountTestModeDefault)
 	require.Error(t, err)
+	require.Contains(t, body, "OPENAI_SIWC_MODEL_NOT_AVAILABLE")
 	require.Empty(t, upstream.inferenceRequests())
 }
 
@@ -343,9 +326,6 @@ func TestSIWCAccountTestStrictTextTerminal(t *testing.T) {
 			account := siwcProbeTestAccount(531)
 			repo := newSIWCProbeTestRepo(account)
 			service, upstream := newSIWCProbeTestService(t, repo, func(w http.ResponseWriter, r *http.Request) {
-				if serveSIWCProbeTestCatalog(w, r, siwcProbeTestCatalog()) {
-					return
-				}
 				if tc.contentType != "" {
 					w.Header().Set("Content-Type", tc.contentType)
 				} else {
@@ -374,20 +354,23 @@ func TestSIWCAccountTestStrictTextTerminal(t *testing.T) {
 	}
 }
 
-// The server can revoke authorization while the catalog request is in flight.
 func TestSIWCAccountTestRechecksAuthorizationBeforeInference(t *testing.T) {
 	account := siwcProbeTestAccount(541)
 	repo := newSIWCProbeTestRepo(account)
-	service, upstream := newSIWCProbeTestService(t, repo, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/models" {
-			repo.mutate(account.ID, func(a *Account) { a.Credentials["siwc_authorization_status"] = "revoked" })
-			serveSIWCProbeTestCatalog(w, r, siwcProbeTestCatalog())
-			return
+	var revoked bool
+	repo.beforeLookup = func(ctx context.Context, id int64) {
+		// The final check runs with the inference budget after request preparation.
+		if id == account.ID && proberequest.Enabled(ctx) && !revoked {
+			revoked = true
+			repo.mutate(id, func(a *Account) { a.Credentials["siwc_authorization_status"] = "revoked" })
 		}
+	}
+	service, upstream := newSIWCProbeTestService(t, repo, func(w http.ResponseWriter, r *http.Request) {
 		t.Error("revoked bearer reached inference")
-		w.WriteHeader(500)
+		w.WriteHeader(http.StatusInternalServerError)
 	})
 	body, err := runSIWCProbeAccountTest(service, t.Context(), account.ID, "siwc-text", AccountTestModeDefault)
+	require.True(t, revoked)
 	require.Error(t, err)
 	require.Contains(t, body, "OPENAI_SIWC_REVOKED")
 	require.Empty(t, upstream.inferenceRequests())
@@ -431,15 +414,12 @@ func (e *siwcProbeRefreshExecutor) Refresh(_ context.Context, a *Account) (map[s
 	credentials["expires_at"] = time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 	return credentials, nil
 }
-func TestSIWCAccountTestRefreshesExpiredCredentialBeforeCatalogAndInference(t *testing.T) {
+func TestSIWCAccountTestRefreshesExpiredCredentialBeforeInference(t *testing.T) {
 	account := siwcProbeTestAccount(551)
 	account.Credentials["expires_at"] = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 	repo := newSIWCProbeTestRepo(account)
 	service, upstream := newSIWCProbeTestService(t, repo, func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "Bearer fixture-rotated-token", r.Header.Get("Authorization"))
-		if serveSIWCProbeTestCatalog(w, r, siwcProbeTestCatalog()) {
-			return
-		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, siwcProbeTestCompleted("refreshed"))
 	})

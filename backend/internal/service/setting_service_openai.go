@@ -62,6 +62,7 @@ func appendOpenAISettingsUpdates(updates map[string]string, settings *SystemSett
 	if err := appendOpenAIExcelSettingsUpdates(updates, settings); err != nil {
 		return err
 	}
+	settings.appendOpenAISIWCModelListUpdates(updates)
 	intelligence, err := NormalizeOpenAIIntelligenceDetectionConfig(settings.OpenAIIntelligenceDetection)
 	if err != nil {
 		return err
@@ -179,6 +180,9 @@ func applyOpenAISettingsFromMap(result *SystemSettings, settings map[string]stri
 	result.OpenAIExcelFastBillingModels = excel.FastBillingModels
 	result.OpenAIExcelFreeModels = excel.FreeModels
 	result.OpenAIExcelPaidModels = excel.PaidModels
+	siwc := openAISIWCModelListSettingsFromMap(settings)
+	result.OpenAISIWCFreeModelIDs = siwc.FreeModelIDs
+	result.OpenAISIWCPaidModelIDs = siwc.PaidModelIDs
 	result.OpenAIExcelContextCompactThreshold = excel.ContextCompactThreshold
 	result.OpenAIExcelRetryIntervals = excel.RetryIntervals
 	result.OpenAIExcelRetryStatusCodes = excel.RetryStatusCodes
@@ -318,6 +322,12 @@ func copyOpenAISettings(target *SystemSettings, source *SystemSettings) {
 	}
 	if source.OpenAIExcelPaidModels != nil {
 		target.OpenAIExcelPaidModels = append([]string{}, source.OpenAIExcelPaidModels...)
+	}
+	if source.OpenAISIWCFreeModelIDs != nil {
+		target.OpenAISIWCFreeModelIDs = append([]string(nil), source.OpenAISIWCFreeModelIDs...)
+	}
+	if source.OpenAISIWCPaidModelIDs != nil {
+		target.OpenAISIWCPaidModelIDs = append([]string(nil), source.OpenAISIWCPaidModelIDs...)
 	}
 	if source.OpenAIExcelContextCompactThreshold != 0 {
 		target.OpenAIExcelContextCompactThreshold = source.OpenAIExcelContextCompactThreshold

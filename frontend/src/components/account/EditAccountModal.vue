@@ -1009,7 +1009,7 @@
       <div
         v-if="(account.platform === 'openai' && (account.type === 'oauth' || isOpenAILoginAccount)) || (account.platform === 'grok' && account.type === 'oauth')"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
-        :data-testid="account.platform === 'grok' ? 'grok-model-settings' : undefined"
+        :data-testid="account.platform === 'grok' ? 'grok-model-settings' : 'openai-model-settings'"
       >
         <label class="input-label">{{ t('admin.accounts.modelRestriction') }}</label>
 
@@ -1093,9 +1093,10 @@
             :account-id="account?.id"
             :account-type="account?.type || null"
             :available-models="effectiveAvailableModels"
-            :show-sync-button="account.platform !== 'grok' || !account.id"
+            :show-sync-button="!isSIWC && (account.platform !== 'grok' || !account.id)"
             :show-upstream-models-button="canFetchUpstreamModels"
             :upstream-models-loading="fetchingUpstreamModels"
+            :model-draft-key="String(show)"
             @upstream-catalog="acceptExcelUpstreamCatalog"
             @fetch-upstream-models="fetchUpstreamModelsIntoWhitelist"
             @upstream-sync-finished="refreshGrokDiagnostics"
@@ -4186,41 +4187,9 @@ const acceptExcelUpstreamCatalog = (catalog: SyncUpstreamModelsResult) => {
   availableModelsLoadSeq.value++
   excelUpstreamCatalog.value = catalog
 }
-const upstreamAvailableModels = ref<string[] | null>(null)
+const upstreamModelOptions = ref<Array<{ value: string; label: string }> | null>(null)
+const upstreamAvailableModels = computed(() => upstreamModelOptions.value?.map(model => model.value) ?? null)
 const availableModelsLoadSeq = ref(0)
-const siwcModelOptions = ref<Array<{ value: string; label: string }>>([])
-const siwcMappingOptions = (saved: string) => saved && !siwcModelOptions.value.some(option => option.value === saved)
-  ? [...siwcModelOptions.value, { value: saved, label: saved }]
-  : siwcModelOptions.value
-const siwcModelsLoading = ref(false)
-const siwcModelsError = ref('')
-let siwcModelsGeneration = 0
-const loadSIWCModels = async (refresh = false) => {
-  const account = props.account
-  if (!props.show || !isOpenAISiwcAccount(account) || !canUseAccountInference(account) || !account) return
-  const generation = ++siwcModelsGeneration
-  const current = () => generation === siwcModelsGeneration && props.show && props.account?.id === account.id && canUseAccountInference(props.account)
-  siwcModelsLoading.value = true
-  siwcModelsError.value = ''
-  try {
-    const models = refresh
-      ? await adminAPI.accounts.syncUpstreamModels(account.id).then(catalog => catalog.models.map(id => ({ id, display_name: catalog.metadata?.[id]?.display_name || id })))
-      : await adminAPI.accounts.getAvailableModels(account.id)
-    if (!current()) return
-    const options: Array<{ value: string; label: string }> = []
-    const seen = new Set<string>()
-    for (const model of models) {
-      if (!model.id || seen.has(model.id)) continue
-      seen.add(model.id)
-      options.push({ value: model.id, label: model.display_name || model.id })
-    }
-    siwcModelOptions.value = options
-  } catch (error) {
-    if (current()) siwcModelsError.value = extractApiErrorMessage(error, t('admin.accounts.syncUpstreamModelsFailed'))
-  } finally {
-    if (current()) siwcModelsLoading.value = false
-  }
-}
 let editSession = 0
 const DEFAULT_POOL_MODE_RETRY_COUNT = 3
 const MAX_POOL_MODE_RETRY_COUNT = 10
@@ -4422,7 +4391,7 @@ watch(
 
 onBeforeUnmount(() => {
   resetGrokDiagnostics()
-  siwcModelsGeneration++
+  availableModelsLoadSeq.value++
   editSession++
 })
 
@@ -4908,12 +4877,19 @@ const effectiveAvailableModels = computed(() => {
     const catalog = excelUpstreamCatalog.value
     return catalog.models.map(id => ({ value: id, label: catalog.metadata?.[id]?.display_name || id }))
   }
+  if (isSIWC.value) return upstreamModelOptions.value ?? []
   return upstreamAvailableModels.value ?? openAIAvailableModels.value
 })
 const canFetchUpstreamModels = computed(() => Boolean(props.account?.id) && props.account?.platform !== 'grok' && !isExcelShadow.value)
 
-const normalizeUpstreamModelIds = (models: Array<{ id?: string }>): string[] => {
-  return Array.from(new Set(models.map(model => model.id?.trim()).filter((id): id is string => Boolean(id))))
+const applyUpstreamAvailableModels = (models: Array<{ id?: string; display_name?: string }>) => {
+  const labels = new Map<string, string>()
+  for (const model of models) {
+    const id = model.id?.trim()
+    if (id && !labels.has(id)) labels.set(id, model.display_name?.trim() || id)
+  }
+  upstreamModelOptions.value = Array.from(labels, ([value, label]) => ({ value, label }))
+  return [...labels.keys()]
 }
 
 const loadOpenAIOAuthAvailableModels = async (account: Account) => {
@@ -4925,35 +4901,37 @@ const loadOpenAIOAuthAvailableModels = async (account: Account) => {
   const seq = availableModelsLoadSeq.value + 1
   availableModelsLoadSeq.value = seq
   try {
-    const models = await adminAPI.accounts.getAvailableModels(account.id)
-    if (availableModelsLoadSeq.value !== seq) return
-    upstreamAvailableModels.value = normalizeUpstreamModelIds(models)
+    const models = isOpenAISiwcAccount(account)
+      ? await adminAPI.accounts.getAvailableModels(account.id, { refresh: true })
+      : await adminAPI.accounts.getAvailableModels(account.id)
+    if (availableModelsLoadSeq.value !== seq || !props.show || props.account?.id !== account.id) return
+    applyUpstreamAvailableModels(models)
   } catch {
     if (availableModelsLoadSeq.value === seq) {
-      upstreamAvailableModels.value = null
+      upstreamModelOptions.value = null
     }
   }
 }
 
 const fetchUpstreamModelsIntoWhitelist = async () => {
-  if (!props.account || !canFetchUpstreamModels.value || fetchingUpstreamModels.value) return
+  if (!props.show || !props.account || !canFetchUpstreamModels.value || fetchingUpstreamModels.value) return
 
   const seq = ++availableModelsLoadSeq.value
   const accountId = props.account.id
+  const current = () => availableModelsLoadSeq.value === seq && props.show && props.account?.id === accountId
   fetchingUpstreamModels.value = true
   try {
     const models = await adminAPI.accounts.getAvailableModels(accountId, { refresh: true })
-    if (availableModelsLoadSeq.value !== seq || props.account?.id !== accountId) return
-    const modelIds = normalizeUpstreamModelIds(models)
-    upstreamAvailableModels.value = modelIds
+    if (!current()) return
+    const modelIds = applyUpstreamAvailableModels(models)
     allowedModels.value = Array.from(new Set([...allowedModels.value, ...modelIds]))
     appStore.showSuccess(t('admin.accounts.fetchUpstreamModelsSuccess', { count: modelIds.length }))
   } catch (error) {
-    if (availableModelsLoadSeq.value !== seq || props.account?.id !== accountId) return
+    if (!current()) return
     console.error('Failed to fetch upstream models:', error)
     appStore.showError(t('admin.accounts.fetchUpstreamModelsFailed'))
   } finally {
-    if (availableModelsLoadSeq.value === seq) fetchingUpstreamModels.value = false
+    if (current()) fetchingUpstreamModels.value = false
   }
 }
 
@@ -4973,7 +4951,7 @@ const applyOpenAICompactModelMapping = (credentials: Record<string, unknown>) =>
 }
 
 // Computed: current preset mappings based on platform
-const presetMappings = computed(() => isOpenAIBackendOnlyWebAccount(props.account)
+const presetMappings = computed(() => isSIWC.value || isOpenAIBackendOnlyWebAccount(props.account)
   ? getModelCatalogPresets(upstreamAvailableModels.value ?? [])
   : getPresetMappingsByPlatform(props.account?.platform || 'anthropic', googleSettingsStore.settings?.antigravity_model_ids))
 const tempUnschedScopeOptions = computed<Array<{ value: TempUnschedulableScope; label: string; description: string }>>(() => [
@@ -5255,11 +5233,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   })
   antigravityMixedChannelConfirmed.value = false
   fetchingUpstreamModels.value = false
-  upstreamAvailableModels.value = null
-  siwcModelsGeneration++
-  siwcModelsLoading.value = false
-  siwcModelsError.value = ''
-  siwcModelOptions.value = []
+  upstreamModelOptions.value = null
   excelUpstreamCatalog.value = null
   showMixedChannelWarning.value = false
   mixedChannelWarningDetails.value = null
@@ -5718,20 +5692,12 @@ watch(
   [() => props.show, () => props.account],
   ([show, newAccount], [wasShow, previousAccount]) => {
     if (!show || !newAccount) {
-      siwcModelsGeneration++
-      siwcModelsLoading.value = false
+      availableModelsLoadSeq.value++
+      fetchingUpstreamModels.value = false
       editSession++
       submitting.value = false
       return
     }
-      const authorizationChanged = previousAccount.credentials?.client_id !== newAccount.credentials?.client_id || siwcAuthorizationStatus(previousAccount) !== siwcAuthorizationStatus(newAccount) || JSON.stringify(previousAccount.openai_siwc_eligibility) !== JSON.stringify(newAccount.openai_siwc_eligibility)
-      if (authorizationChanged) {
-        siwcModelsGeneration++
-        siwcModelsLoading.value = false
-        siwcModelsError.value = ''
-        siwcModelOptions.value = []
-      }
-      if (authorizationChanged || previousAccount.updated_at !== newAccount.updated_at) void loadSIWCModels()
     const sameAccount = wasShow && previousAccount?.id === newAccount.id &&
       previousAccount?.upstream_protocol === newAccount.upstream_protocol
     if (sameAccount && isOpenAISiwcAccount(newAccount)) return
@@ -5741,9 +5707,8 @@ watch(
     }
     if (!wasShow || newAccount !== previousAccount) {
       syncFormFromAccount(newAccount)
-      if (isOpenAISiwcAccount(newAccount)) void loadSIWCModels()
-      else loadOpenAIOAuthAvailableModels(newAccount)
       if (!isOpenAISiwcAccount(newAccount)) loadTLSProfiles()
+      void loadOpenAIOAuthAvailableModels(newAccount)
       if (newAccount.platform === 'antigravity') {
         void googleSettingsStore.load({ force: true }).catch(() => {})
         void loadAntigravitySupportedModels().catch(error => {
@@ -6198,6 +6163,8 @@ const parseDateTimeLocal = parseDateTimeLocalInput
 // Methods
 const handleClose = () => {
   editSession++
+  availableModelsLoadSeq.value++
+  fetchingUpstreamModels.value = false
   submitting.value = false
   fireflyCookie.value = ''
   antigravityMixedChannelConfirmed.value = false

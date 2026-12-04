@@ -12,8 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The shared LM fixture uses isolated in-memory test storage. The SIWC bearer
-// and model traffic additionally use the local-only HTTP transport above.
+// The shared LM fixture uses isolated in-memory storage and local HTTP transport.
 func siwcIntelligenceLifecycleFixture(t *testing.T) (*OpenAIIntelligenceService, *siwcProbeTestRepo, *siwcProbeTestHTTP, IntelligenceAccountTarget, *siwcProbeRefreshExecutor, *siwcProbeOwnedCache) {
 	t.Helper()
 	owner, _, base := lmTestFixture(t)
@@ -21,12 +20,12 @@ func siwcIntelligenceLifecycleFixture(t *testing.T) (*OpenAIIntelligenceService,
 	account.Schedulable = true
 	account.Credentials["expires_at"] = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 	account.Credentials["model_mapping"] = map[string]any{base.Rule.Model: "siwc-text"}
-	account.Extra = map[string]any{OpenAISiwcModelCatalogExtraKey: OpenAISiwcModelCatalogSnapshot{Version: 1, CredentialEpoch: OpenAISiwcCredentialEpoch(account), SyncedAt: time.Now().UTC().Format(time.RFC3339), Models: []string{"siwc-text"}}}
+	require.NoError(t, owner.settings.settingRepo.SetMultiple(t.Context(), map[string]string{
+		SettingKeyOpenAISIWCFreeModelIDs: `["siwc-text"]`,
+		SettingKeyOpenAISIWCPaidModelIDs: `["siwc-text"]`,
+	}))
 	repo := newSIWCProbeTestRepo(account)
 	service, upstream := newSIWCProbeTestService(t, repo, func(w http.ResponseWriter, r *http.Request) {
-		if serveSIWCProbeTestCatalog(w, r, siwcProbeTestCatalog()) {
-			return
-		}
 		require.Equal(t, "Bearer fixture-rotated-token", r.Header.Get("Authorization"))
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, siwcProbeTestSample(intelligenceRoundTextForFixture()))
@@ -134,19 +133,32 @@ func TestSIWCIntelligencePreparationRejectsReauthorizationBeforeOwnedLock(t *tes
 	require.Empty(t, upstream.inferenceRequests())
 }
 
-func TestSIWCAccountTestEmptyOrMalformedCatalogNeverFallsBack(t *testing.T) {
-	for _, catalog := range []string{`{"models":[]}`, `{"data":[{"id":"static-looking-model"}]}`, `{"models":[{"slug":"hidden-model","visibility":"hide"}]}`} {
-		t.Run(catalog, func(t *testing.T) {
+func TestSIWCAccountTestDefaultSelectionRequiresConfiguredModel(t *testing.T) {
+	for name, paidModels := range map[string]string{
+		"empty":     `[]`,
+		"malformed": `{"ids":["legacy-model"]}`,
+		"different": `["configured-model"]`,
+	} {
+		t.Run(name, func(t *testing.T) {
 			account := siwcProbeTestAccount(721)
-			service, upstream := newSIWCProbeTestService(t, newSIWCProbeTestRepo(account), func(w http.ResponseWriter, r *http.Request) {
-				if serveSIWCProbeTestCatalog(w, r, catalog) {
-					return
-				}
-				t.Error("catalog fallback reached inference")
-				w.WriteHeader(500)
+			account.Credentials["model_mapping"] = map[string]any{"legacy-alias": "legacy-model"}
+			account.Extra = map[string]any{"openai_siwc_model_catalog": map[string]any{"models": []string{"legacy-model"}}}
+			repo := newSIWCProbeTestRepo(account)
+			repo.mutate(*account.ParentAccountID, func(parent *Account) { parent.Credentials["plan_type"] = "plus" })
+			service, upstream := newSIWCProbeTestService(t, repo, func(w http.ResponseWriter, r *http.Request) {
+				t.Error("unconfigured model reached inference")
+				w.WriteHeader(http.StatusInternalServerError)
 			})
-			_, err := runSIWCProbeAccountTest(service, t.Context(), account.ID, "", AccountTestModeDefault)
+			require.NoError(t, service.settingService.settingRepo.SetMultiple(t.Context(), map[string]string{
+				SettingKeyOpenAIPaidModelIDs:     `["legacy-model"]`,
+				SettingKeyOpenAISIWCPaidModelIDs: paidModels,
+			}))
+			models, err := service.FetchOpenAIAccountModels(t.Context(), account)
+			require.NoError(t, err)
+			require.Empty(t, models)
+			body, err := runSIWCProbeAccountTest(service, t.Context(), account.ID, "", AccountTestModeDefault)
 			require.Error(t, err)
+			require.Contains(t, body, "OPENAI_SIWC_MODEL_UNAVAILABLE")
 			require.Empty(t, upstream.inferenceRequests())
 		})
 	}

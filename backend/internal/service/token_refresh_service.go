@@ -76,18 +76,16 @@ type TokenRefreshService struct {
 	proxyRepo            ProxyRepository
 	proxyResolver        *ProxyResolver
 
-	stopCh             chan struct{}
-	stopOnce           sync.Once
-	wg                 sync.WaitGroup
-	runCtx             context.Context
-	runCancel          context.CancelFunc
-	candidateMu        sync.Mutex
-	afterID            int64
-	providerMu         sync.Mutex
-	providerGates      map[string]*tokenRefreshRateGate
-	providerPools      map[string]*tokenRefreshConcurrencyGate
-	siwcCatalogRetryMu sync.Mutex
-	siwcCatalogRetries map[int64]siwcCatalogRetryState
+	stopCh        chan struct{}
+	stopOnce      sync.Once
+	wg            sync.WaitGroup
+	runCtx        context.Context
+	runCancel     context.CancelFunc
+	candidateMu   sync.Mutex
+	afterID       int64
+	providerMu    sync.Mutex
+	providerGates map[string]*tokenRefreshRateGate
+	providerPools map[string]*tokenRefreshConcurrencyGate
 
 	// Test-only duration seam; production uses TokenRefreshConfig seconds.
 	attemptTimeoutOverride time.Duration
@@ -687,9 +685,6 @@ func (s *TokenRefreshService) processCandidatePage(
 		}
 		stats.oauth++
 		if !state.registration.refresher.NeedsRefresh(account, refreshWindow) {
-			if s.needsSIWCModelCatalogMaintenance(account) {
-				groups[account.Platform] = append(groups[account.Platform], account)
-			}
 			continue
 		}
 		stats.needsRefresh++
@@ -756,7 +751,6 @@ func (s *TokenRefreshService) processProviderAccounts(
 					continue
 				}
 				if account.IsOpenAISiwc() && !state.registration.refresher.NeedsRefresh(account, refreshWindow) {
-					s.maintainSIWCModelCatalog(ctx, account, state)
 					results <- refreshResult{accountID: account.ID, err: errRefreshSkipped}
 					continue
 				}

@@ -28,50 +28,67 @@ func (s *AccountTestService) siwcTestTokenProvider() *OpenAITokenProvider {
 	return nil
 }
 
-// Account tests share the authoritative account catalog with ordinary inference.
-// An empty picker cannot silently select a model from the Codex catalog.
+func (s *AccountTestService) siwcModelSettings() *SettingService {
+	if s.settingService == nil && s.openaiGatewayService != nil {
+		return s.openaiGatewayService.settingService
+	}
+	return s.settingService
+}
+
+func (s *AccountTestService) siwcModelRepo() AccountRepository {
+	if s.accountRepo == nil {
+		if provider := s.siwcTestTokenProvider(); provider != nil {
+			return provider.accountRepo
+		}
+	}
+	return s.accountRepo
+}
+
+// Account tests share the configured model boundary with ordinary inference.
 func (s *AccountTestService) prepareSIWCTestAuth(ctx context.Context, account *Account, requested string) (*OpenAISiwcAuthSnapshot, string, string, error) {
 	if err := ValidateOpenAISiwcInferenceAccount(account); err != nil {
 		return nil, "", "", err
 	}
 	provider := s.siwcTestTokenProvider()
-	if provider == nil || s.openaiGatewayService == nil {
-		return nil, "", "", errors.New("SIWC account test authentication and model discovery are unavailable")
+	if provider == nil {
+		return nil, "", "", errors.New("SIWC account test authentication is unavailable")
 	}
 	snapshot, err := provider.GetSIWCAuthSnapshotForExpected(ctx, account)
 	if err != nil {
 		return nil, "", "", err
 	}
+	fresh, parent, err := provider.revalidateSIWCAuthSnapshot(ctx, snapshot, false)
+	if err != nil {
+		return nil, "", "", err
+	}
+	mapping := fresh.GetModelMapping()
+	upstream := s.siwcModelSettings().SIWCModelIDsForPlan(ctx, parent.GetOpenAIPlanType())
 	requested = strings.TrimSpace(requested)
 	if requested == "" {
-		models, err := s.FetchOpenAIAccountModels(ctx, snapshot.Account)
-		if err != nil {
-			return nil, "", "", err
-		}
+		models := siwcPublicModelIDs(mapping, upstream)
 		if len(models) == 0 {
-			return nil, "", "", &OpenAISiwcProtocolError{StatusCode: http.StatusBadRequest, Type: "invalid_request_error", Code: "OPENAI_SIWC_MODEL_UNAVAILABLE", Param: "model", Message: "SIWC account has no available test model; synchronize the account model catalog"}
+			return nil, "", "", &OpenAISiwcProtocolError{StatusCode: http.StatusBadRequest, Type: "invalid_request_error", Code: "OPENAI_SIWC_MODEL_UNAVAILABLE", Param: "model", Message: "SIWC account has no configured test model"}
 		}
-		requested = models[0].ID
+		requested = models[0]
 	}
-	model, err := s.openaiGatewayService.ValidateSIWCModel(ctx, snapshot.Account, requested)
+	model, err := siwcMappedModel(mapping, upstream, requested)
 	if err != nil {
 		return nil, "", "", err
 	}
 	return snapshot, model, requested, nil
 }
 
-// This final gate performs no catalog HTTP request inside an inference budget.
-// The catalog observed before sampling must still belong to the fresh account.
+// Revalidate the credential and configured model before every probe dispatch.
 func (s *AccountTestService) revalidateSIWCProbeAccount(ctx context.Context, snapshot *OpenAISiwcAuthSnapshot, requested, model string) (*Account, error) {
-	fresh, err := s.siwcTestTokenProvider().RevalidateSIWCAuthSnapshot(ctx, snapshot, false)
+	settings := s.siwcModelSettings()
+	modelCtx := withLoadedSIWCModelSettings(ctx, settings)
+	fresh, parent, err := s.siwcTestTokenProvider().revalidateSIWCAuthSnapshot(ctx, snapshot, false)
 	if err != nil {
 		return nil, err
 	}
-	models := OpenAISiwcConfiguredModelIDs(fresh)
-	if !siwcCatalogContains(models, requested) {
-		return nil, infraerrors.New(http.StatusConflict, "OPENAI_SIWC_MODEL_CATALOG_UNAVAILABLE", "SIWC model catalog is unavailable or the model configuration changed; synchronize the account models")
-	}
-	if fresh.GetMappedModel(requested) != model {
+	upstream := settings.SIWCModelIDsForPlan(modelCtx, parent.GetOpenAIPlanType())
+	actual, err := siwcMappedModel(fresh.GetModelMapping(), upstream, requested)
+	if err != nil || actual != model {
 		return nil, infraerrors.New(http.StatusConflict, "OPENAI_SIWC_MODEL_CHANGED", "SIWC model configuration changed; restart the test")
 	}
 	return fresh, nil
@@ -106,8 +123,8 @@ func (s *AccountTestService) testOpenAISiwcAccountConnection(c *gin.Context, acc
 	if err := ValidateOpenAISiwcInferenceAccount(account); err != nil {
 		return s.sendSIWCTestError(c, err)
 	}
-	if s.siwcTestTokenProvider() == nil || s.openaiGatewayService == nil {
-		return s.sendSIWCTestError(c, errors.New("SIWC account test authentication and model discovery are unavailable"))
+	if s.siwcTestTokenProvider() == nil {
+		return s.sendSIWCTestError(c, errors.New("SIWC account test authentication is unavailable"))
 	}
 	ctx, releaseProxy, err := beginSIWCProxyRequest(c.Request.Context(), s.proxyResolver, nil, account)
 	if err != nil {

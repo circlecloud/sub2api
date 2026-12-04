@@ -3541,6 +3541,18 @@ func (h *AccountHandler) respondAccountTestAvailableModels(c *gin.Context, accou
 }
 
 func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service.Account) {
+	if account.IsOpenAISiwc() {
+		ctx := c.Request.Context()
+		plan := h.projectSIWCAdminModelPlans(ctx, []*service.Account{account})[account.ID]
+		var items []service.AvailableModelDescriptor
+		if strings.EqualFold(strings.TrimSpace(c.Query("refresh")), "true") {
+			items = service.SIWCModelCandidateDescriptorsForPlan(ctx, h.settingService, plan)
+		} else {
+			items = service.SIWCModelAvailableDescriptorsForPlan(ctx, h.settingService, account, plan)
+		}
+		response.Success(c, availableModelItemsFromDescriptors(items))
+		return
+	}
 	if account.IsBasispointsExcelShadow() {
 		account = service.ProjectAccountsForModelInventory(c.Request.Context(), h.settingService, []*service.Account{account}, h.adminService.GetAccount)[0]
 		response.Success(c, h.buildAvailableModelsForAccount(account))
@@ -3607,7 +3619,7 @@ func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service
 	response.Success(c, h.buildAvailableModelsForAccount(account))
 }
 
-// SyncUpstreamModels handles syncing live supported models from an account's upstream.
+// SyncUpstreamModels refreshes the model candidates used by the account editor.
 // POST /api/v1/admin/accounts/:id/models/sync-upstream
 func (h *AccountHandler) SyncUpstreamModels(c *gin.Context) {
 	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
@@ -3619,6 +3631,22 @@ func (h *AccountHandler) SyncUpstreamModels(c *gin.Context) {
 	account, err := h.adminService.GetAccount(c.Request.Context(), accountID)
 	if err != nil {
 		response.NotFound(c, "Account not found")
+		return
+	}
+
+	if account.IsOpenAISiwc() {
+		ctx := c.Request.Context()
+		plan := h.projectSIWCAdminModelPlans(ctx, []*service.Account{account})[account.ID]
+		items := service.SIWCModelCandidateDescriptorsForPlan(ctx, h.settingService, plan)
+		catalog := service.UpstreamModelCatalog{
+			Models:   make([]string, 0, len(items)),
+			Metadata: make(map[string]service.UpstreamModelMetadata, len(items)),
+		}
+		for _, item := range items {
+			catalog.Models = append(catalog.Models, item.ID)
+			catalog.Metadata[item.ID] = service.UpstreamModelMetadata{ID: item.ID, DisplayName: item.DisplayName}
+		}
+		response.Success(c, catalog)
 		return
 	}
 
