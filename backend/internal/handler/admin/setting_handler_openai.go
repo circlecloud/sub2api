@@ -207,11 +207,11 @@ func applyAdminOpenAIExcelModelSettingsUpdate(target, previous *service.SystemSe
 	if fastModels != nil {
 		target.OpenAIExcelFastBillingModels = append([]string{}, (*fastModels)...)
 	}
-	target.OpenAIExcelFreeModels = append([]string{}, previous.OpenAIExcelFreeModels...)
+	target.OpenAIExcelFreeModels = nil
 	if free != nil {
 		target.OpenAIExcelFreeModels = append([]string{}, (*free)...)
 	}
-	target.OpenAIExcelPaidModels = append([]string{}, previous.OpenAIExcelPaidModels...)
+	target.OpenAIExcelPaidModels = nil
 	if paid != nil {
 		target.OpenAIExcelPaidModels = append([]string{}, (*paid)...)
 	}

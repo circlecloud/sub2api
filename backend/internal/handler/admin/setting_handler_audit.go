@@ -505,10 +505,10 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if before.AntigravityUserAgentVersion != after.AntigravityUserAgentVersion {
 		changed = append(changed, "antigravity_user_agent_version")
 	}
-	if !slices.Equal(before.OpenAIExcelFreeModels, after.OpenAIExcelFreeModels) {
+	if after.OpenAIExcelFreeModels != nil && !slices.Equal(before.OpenAIExcelFreeModels, after.OpenAIExcelFreeModels) {
 		changed = append(changed, service.SettingKeyOpenAIExcelFreeModels)
 	}
-	if !slices.Equal(before.OpenAIExcelPaidModels, after.OpenAIExcelPaidModels) {
+	if after.OpenAIExcelPaidModels != nil && !slices.Equal(before.OpenAIExcelPaidModels, after.OpenAIExcelPaidModels) {
 		changed = append(changed, service.SettingKeyOpenAIExcelPaidModels)
 	}
 	changed = appendAdminOpenAIExcelToolTransportDiff(changed, before, after)
