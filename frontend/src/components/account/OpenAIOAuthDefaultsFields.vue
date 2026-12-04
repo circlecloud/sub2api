@@ -27,8 +27,8 @@
     </div>
 
     <div v-if="showWsMode">
-      <div class="flex items-center justify-between gap-4">
-        <div>
+      <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+        <div class="min-w-0">
           <label class="input-label mb-0">{{ t('admin.accounts.openai.wsMode') }}</label>
           <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
             {{ t('admin.accounts.openai.wsModeDesc') }}
@@ -43,7 +43,7 @@
             {{ t('admin.accounts.openai.wsModeConcurrencyHint') }}
           </p>
         </div>
-        <div class="w-52">
+        <div class="sm:w-52 sm:shrink-0">
           <Select v-model="openaiResponsesWebSocketV2ModeModel" :options="wsModeOptions" />
         </div>
       </div>
