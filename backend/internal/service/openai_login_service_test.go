@@ -1753,6 +1753,40 @@ func TestOpenAILoginToOAuthService_ReauthorizeOAuthFromEmailOTPRejectsNonOpenAIO
 	require.Equal(t, 0, loginClient.startCalls)
 }
 
+func TestOpenAILoginToOAuthService_ReauthorizeOAuthRejectsInvalidTargetsBeforeLogin(t *testing.T) {
+	parentID := int64(1)
+	for _, tc := range []struct {
+		name     string
+		id       int64
+		parentID *int64
+		protocol string
+		quota    string
+	}{
+		{name: "Excel shadow", id: 42, parentID: &parentID, protocol: UpstreamProtocolExcel},
+		{name: "Spark shadow", id: 42, parentID: &parentID, protocol: UpstreamProtocolDefault, quota: QuotaDimensionSpark},
+		{name: "legacy Spark shadow", id: 42, parentID: &parentID, quota: QuotaDimensionSpark},
+		{name: "wrong row from repository", id: 43},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, loginClient, _, authClient, accountRepo, _ := newOpenAILoginToOAuthEmailOTPServiceForTest()
+			defer svc.oauthService.Stop()
+			accountRepo.store.accounts[42] = &Account{
+				ID: tc.id, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+				ParentAccountID: tc.parentID, UpstreamProtocol: tc.protocol, QuotaDimension: tc.quota,
+				Credentials: map[string]any{"email": "user@example.com"},
+			}
+
+			account, err := svc.ReauthorizeOAuthFromEmailOTP(context.Background(), OpenAILoginReauthorizeOAuthInput{AccountID: 42, MailProviderID: 1, MailboxID: 10})
+
+			require.Nil(t, account)
+			require.Equal(t, OpenAILoginToOAuthInvalidAccountReason, infraerrors.Reason(err))
+			require.Zero(t, loginClient.startCalls)
+			require.Zero(t, authClient.calls)
+			require.Zero(t, accountRepo.store.updateCalls)
+		})
+	}
+}
+
 func TestOpenAILoginService_StartValidation(t *testing.T) {
 	svc, client, _, _, _ := newOpenAILoginServiceForTest()
 	ctx := context.Background()
@@ -2414,6 +2448,33 @@ func TestOpenAILoginService_CompleteOTPErrorDoesNotSubmit(t *testing.T) {
 		require.ErrorContains(t, err, "OPENAI_LOGIN_OTP_WAIT_FAILED")
 		require.Equal(t, 0, client.submitCalls)
 	})
+}
+
+func TestOpenAILoginService_ReauthorizeWebRejectsInvalidTargetsBeforeLogin(t *testing.T) {
+	parentID := int64(1)
+	for _, tc := range []struct {
+		name     string
+		id       int64
+		parentID *int64
+	}{
+		{name: "child account", id: 42, parentID: &parentID},
+		{name: "wrong row from repository", id: 43},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, loginClient, _, accountRepo, _ := newOpenAILoginServiceForTest()
+			accountRepo.store.accounts[42] = &Account{
+				ID: tc.id, Platform: PlatformOpenAI, Type: AccountTypeWeb,
+				ParentAccountID: tc.parentID, Credentials: map[string]any{"email": "user@example.com"},
+			}
+
+			account, err := svc.ReauthorizeWithEmailOTP(context.Background(), OpenAILoginReauthorizeInput{AccountID: 42, ClientID: openai.ChatGPTWebOAuthClientID})
+
+			require.Nil(t, account)
+			require.Equal(t, "OPENAI_LOGIN_INVALID_ACCOUNT", infraerrors.Reason(err))
+			require.Zero(t, loginClient.startCalls)
+			require.Zero(t, accountRepo.store.updateCalls)
+		})
+	}
 }
 
 func TestOpenAILoginService_ReauthorizeWithEmailOTPUsesEmailOTPFlow(t *testing.T) {

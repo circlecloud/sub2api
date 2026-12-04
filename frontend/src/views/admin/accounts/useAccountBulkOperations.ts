@@ -1223,7 +1223,8 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
   }
 
   const resolveBulkReauthPath = (account: Account): string | null => {
-    if (account.platform !== 'openai') return null
+    if (account.platform !== 'openai' || isUnboundSIWCAccount(account) ||
+      (account.parent_account_id != null && !canManageSIWCAuthorization(account))) return null
     if (isOpenAIWebAccount(account)) return `/admin/openai/login/accounts/${account.id}/reauthorize/stream`
     if (account.type === 'oauth') return `/admin/openai/login/accounts/${account.id}/reauthorize-oauth/stream`
     return null
@@ -1877,12 +1878,15 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
               oauth_proxy_id: optionsPayload.oauthProxyId
             }, task.credentials!, { loginMethod: optionsPayload.loginMethod ?? 'password_totp', mailboxId: task.mailboxId }) }
           } else {
-            const account = await loadBulkReauthAccount(task.accountId!)
+            const accountId = task.accountId
+            if (accountId === undefined || !Number.isSafeInteger(accountId) || accountId <= 0) throw new Error(t('admin.accounts.oauth.authFailed'))
+            const account = await loadBulkReauthAccount(accountId)
             if (bulkCanceled || scopeDisposed || task.cancelled) {
               finishUnstarted(task, 'skipped', skippedMessage)
               return
             }
-            task.account = account
+            if (account.id !== accountId) throw new Error(t('admin.accounts.oauth.authFailed'))
+            task.account = { ...account }
             task.accountName = account.name
             path = resolveBulkReauthPath(account)
             if (!path || (!getAccountOwnEmail(account) && optionsPayload.loginMethod !== 'password_totp')) {
@@ -1925,6 +1929,7 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
               signal: controller.signal,
               onEvent: (event) => {
                 if (!isCurrent()) return
+                if (!creating && event.type === 'done' && event.ok !== true) throw new Error(t('admin.accounts.oauth.authFailed'))
                 const metadata = event.metadata as { session_id?: string } | undefined
                 if (event.session_id || metadata?.session_id) rememberSession(task.taskKey, event.session_id || metadata!.session_id!)
                 appendBulkReauthFlowLog(task.taskKey, event)
@@ -1946,15 +1951,21 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
               }
             }), aborted])
             if (!isCurrent()) throw new DOMException('Authorization canceled', 'AbortError')
-            if (creating && (!Number.isSafeInteger(result?.account?.id) || result.account.id <= 0)) {
+            const updatedAccount = result?.account
+            if (creating && (!updatedAccount || !Number.isSafeInteger(updatedAccount.id) || updatedAccount.id <= 0)) {
               invalidAccountResult = true
               throw new Error(t('admin.accounts.openaiLogin.batchCreate.invalidResult'))
             }
-            if (isOpenAISiwcAccount(task.account)) {
-              if (!isOpenAISiwcAccount(result?.account) || result.account.id !== task.accountId) throw new Error(t('admin.accounts.oauth.authFailed'))
-              if (!canUseAccountInference(result.account)) {
-                await syncBulkAccountAfterSuccess(() => result.account)
-                throw new Error(t(siwcAuthorizationStatus(result.account) === 'scope_insufficient' ? 'admin.accounts.siwc.scopeInsufficient' : siwcInferenceHintKey(result.account)))
+            if (!creating) {
+              const original = task.account
+              if (!original || !updatedAccount || updatedAccount.id !== task.accountId ||
+                updatedAccount.platform !== original.platform || updatedAccount.type !== original.type ||
+                updatedAccount.upstream_protocol !== (original.upstream_protocol ?? 'default') ||
+                (updatedAccount.parent_account_id ?? null) !== (original.parent_account_id ?? null) ||
+                isUnboundSIWCAccount(updatedAccount)) throw new Error(t('admin.accounts.oauth.authFailed'))
+              if (isOpenAISiwcShadow(original) && !canUseAccountInference(updatedAccount)) {
+                await syncBulkAccountAfterSuccess(() => updatedAccount)
+                throw new Error(t(siwcAuthorizationStatus(updatedAccount) === 'scope_insufficient' ? 'admin.accounts.siwc.scopeInsufficient' : siwcInferenceHintKey(updatedAccount)))
               }
             }
             streamSettled = true
@@ -1965,7 +1976,7 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
             updateBulkReauthFlowState(task.taskKey, { status: 'success', accountId: task.accountId })
             upsertProgressLog(taskLog(task, 'success', t(creating ? 'admin.accounts.openaiLogin.batchCreate.logSuccess' : 'admin.accounts.bulkReauth.logSuccess')))
             releaseBulkLoginCredentials(task)
-            if (result?.account) await syncBulkAccountAfterSuccess(() => result.account)
+            if (updatedAccount) await syncBulkAccountAfterSuccess(() => updatedAccount)
           } catch (error) {
             streamSettled = true
             settleBulkWorkspaceInteractions(task, false)

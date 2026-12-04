@@ -15,6 +15,7 @@ import OpenAILoginFlowLogModal from '@/components/admin/account/OpenAILoginFlowL
 import type { Account } from '@/types'
 import type { OpenAILoginCreateSettings } from '@/composables/useOpenAILogin'
 import type { RunOpenAILoginFlowStreamOptions } from '@/composables/useOpenAILoginFlowStream'
+import { OPENAI_WEB_EXCEL_CLIENT_ID } from '@/composables/useOpenAIOAuth'
 
 const { get, post, del, runLoginStream, bulkHarness } = vi.hoisted(() => ({
   get: vi.fn(), post: vi.fn(), del: vi.fn(), runLoginStream: vi.fn(),
@@ -85,6 +86,7 @@ beforeEach(() => {
   get.mockReset().mockImplementation(async (url: string) => {
     let data: unknown = {}
     if (url === '/admin/accounts') data = { items: [listedAccount], total: 1, page: 1, page_size: 20, pages: 1 }
+    else if (url === `/admin/accounts/${listedAccount.id}`) data = listedAccount
     else if (url.includes('groups') || url.includes('/proxies') || url.includes('tls-fingerprint') || url.includes('/mail-services/providers')) data = []
     return { data, status: 200, headers: {} }
   })
@@ -467,6 +469,41 @@ describe('AccountsView real toolbar integration', () => {
     expect(details.props('show')).toBe(true)
     expect(details.props('item')).toMatchObject({ id: 'bulk-create', status: 'running', processed: 1, total: 2, success: 1, unknown: 0, skipped: 0 })
     expect(bulk.cancelBulkReauth).not.toHaveBeenCalled()
+  })
+
+  it('applies the Web Excel reauthorization result while the account list reloads', async () => {
+    const original = { ...account, platform: 'openai', type: 'web', status: 'error', schedulable: false,
+      error_message: 'Token revoked (401): synthetic old credential',
+      credentials: { email: 'one@example.invalid', client_id: OPENAI_WEB_EXCEL_CLIENT_ID } }
+    listedAccount = original
+    const updated = { ...original, upstream_protocol: 'default', status: 'active', schedulable: true, error_message: '' }
+    let completeAuthorization!: (result: { account: typeof updated }) => void
+    runLoginStream.mockImplementationOnce(() => new Promise(resolve => { completeAuthorization = resolve }))
+    const page = await mountPage()
+    await body().get('tbody input[type="checkbox"]').setValue(true)
+    await click('[data-test="selected-bulk-operations-menu"]')
+    await click('[data-test="bulk-reauth-selected"]')
+    await body().get('[data-test="bulk-reauth-login-method"]').setValue('password_totp')
+    await click('[data-test="bulk-reauth-start"]')
+    expect(runLoginStream).toHaveBeenCalledWith(expect.objectContaining({ path: '/admin/openai/login/accounts/42/reauthorize/stream' }))
+
+    const loadAccountList = get.getMockImplementation()!
+    let finishReload!: () => void
+    const reloadPending = new Promise<void>(resolve => { finishReload = resolve })
+    get.mockImplementation(async (url: string) => {
+      if (url === '/admin/accounts') await reloadPending
+      return loadAccountList(url)
+    })
+    try {
+      completeAuthorization({ account: updated })
+      await flushPromises()
+      expect(page.getComponent({ name: 'DataTable' }).props('data')).toEqual([expect.objectContaining(updated)])
+      expect(post).not.toHaveBeenCalledWith(expect.stringContaining('/recover-state'), expect.anything())
+      listedAccount = updated
+    } finally {
+      finishReload()
+      await flushPromises()
+    }
   })
 
   it('keeps bulk reauthorization running when details close and reopens its current progress', async () => {

@@ -358,10 +358,7 @@ func (s *OpenAILoginToOAuthService) ReauthorizeOAuthFromEmailOTP(ctx context.Con
 	if err != nil {
 		return nil, infraerrors.New(http.StatusBadGateway, OpenAILoginToOAuthUpdateFailedReason, "failed to load openai oauth account").WithCause(err)
 	}
-	if account == nil {
-		return nil, infraerrors.New(http.StatusBadRequest, OpenAILoginToOAuthInvalidAccountReason, "account is not an OpenAI OAuth account")
-	}
-	if account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth {
+	if account == nil || account.ID != input.AccountID || account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth {
 		return nil, infraerrors.New(http.StatusBadRequest, OpenAILoginToOAuthInvalidAccountReason, "account is not an OpenAI OAuth account")
 	}
 	if _, flowErr := NormalizeOpenAIOAuthFlow(account.GetCredential("oauth_flow")); flowErr != nil {
@@ -372,6 +369,9 @@ func (s *OpenAILoginToOAuthService) ReauthorizeOAuthFromEmailOTP(ctx context.Con
 			return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_FLOW_MISMATCH", "authorization flow does not match the account")
 		}
 		return s.authorizeSIWCFromLogin(ctx, input)
+	}
+	if account.IsShadow() {
+		return nil, infraerrors.New(http.StatusBadRequest, OpenAILoginToOAuthInvalidAccountReason, "reauthorization requires an account with its own OAuth credentials")
 	}
 	if input.OAuthFlow != "" && input.OAuthFlow != "codex" {
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_FLOW_MISMATCH", "authorization flow does not match the account")

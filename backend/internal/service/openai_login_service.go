@@ -1001,7 +1001,7 @@ func (s *OpenAILoginService) ReauthorizeWithEmailOTP(ctx context.Context, input 
 	if err != nil {
 		return nil, fmt.Errorf("get account: %w", err)
 	}
-	if account == nil || !IsOpenAIWebAccount(account) {
+	if !IsOpenAIWebAccount(account) || account.ID != input.AccountID || account.IsShadow() {
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_LOGIN_INVALID_ACCOUNT", "account is not an OpenAI Web account")
 	}
 
