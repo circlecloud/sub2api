@@ -15,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/exceldashboard"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
+	adminhandler "github.com/Wei-Shaw/sub2api/internal/handler/admin"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -31,13 +32,13 @@ func (r *excelDashboardRouteUsers) GetByID(ctx context.Context, id int64) (*serv
 	return r.scopedRouteUsers.GetByID(ctx, id)
 }
 
-type excelDashboardRouteSettings struct{ service.SettingRepository }
+type excelDashboardRouteSettings struct{ excelDashboardSettingsRepo }
 
-func (*excelDashboardRouteSettings) GetValue(_ context.Context, key string) (string, error) {
+func (r *excelDashboardRouteSettings) GetValue(ctx context.Context, key string) (string, error) {
 	if key == "admin_compliance_acknowledgement:9" {
 		return `{"version":"` + service.AdminComplianceVersion + `"}`, nil
 	}
-	return "", service.ErrSettingNotFound
+	return r.excelDashboardSettingsRepo.GetValue(ctx, key)
 }
 
 func TestExcelDashboardAdminRoutesEnforceAccess(t *testing.T) {
@@ -51,7 +52,7 @@ func TestExcelDashboardAdminRoutesEnforceAccess(t *testing.T) {
 	const encodedAttachment = "c2FtcGxlIHByaXZhdGUgYXR0YWNobWVudA=="
 	const raw = `{"instructions":"sample private body","input":[{"role":"user","content":[{"type":"input_file","filename":"sample.txt","file_data":"data:text/plain;base64,` + encodedAttachment + `"}]}]}` + "\n"
 	captureRouter := gin.New()
-	captureRouter.POST("/capture", store.Middleware(), func(c *gin.Context) {
+	captureRouter.POST("/capture", store.Middleware(exceldashboard.CaptureText), func(c *gin.Context) {
 		exceldashboard.Start(c.Request.Context(), 42, "excel")
 		exceldashboard.SetClientRequest(c.Request.Context(), []byte(raw), "application/json")
 		c.Status(http.StatusNoContent)
@@ -63,7 +64,8 @@ func TestExcelDashboardAdminRoutesEnforceAccess(t *testing.T) {
 	id := page.Items[0].ID
 
 	cfg := &config.Config{JWT: config.JWTConfig{Secret: "excel-dashboard-test-secret", ExpireHour: 1}}
-	settings := service.NewSettingService(&excelDashboardRouteSettings{}, cfg)
+	repo := &excelDashboardRouteSettings{excelDashboardSettingsRepo{values: make(map[string]string)}}
+	settings := service.NewSettingService(repo, cfg)
 	settings.SetScopedAdminKeyRepository(&scopedRouteKeys{})
 	scopedKey, _, err := settings.CreateScopedAdminKey(ctx, service.ScopedAdminKeyInput{
 		Name: "limited admin key", Enabled: true,
@@ -84,8 +86,36 @@ func TestExcelDashboardAdminRoutesEnforceAccess(t *testing.T) {
 
 	auth := middleware.NewAdminAuthMiddleware(authService, users, settings, nil)
 	router := gin.New()
-	RegisterAdminRoutes(router.Group("/api/v1"), &handler.Handlers{Admin: &handler.AdminHandlers{}}, auth,
+	settingHandler := adminhandler.NewSettingHandler(settings, nil, nil, nil, nil, nil)
+	RegisterAdminRoutes(router.Group("/api/v1"), &handler.Handlers{Admin: &handler.AdminHandlers{Setting: settingHandler}}, auth,
 		middleware.NewAuditLogMiddleware(nil), nil, settings, nil, store)
+
+	const settingsPath = "/api/v1/admin/settings/openai"
+	for _, tt := range []struct {
+		name, header, value string
+		status              int
+	}{
+		{name: "unauthenticated", status: http.StatusUnauthorized},
+		{name: "normal user", header: "Authorization", value: "Bearer " + userJWT, status: http.StatusForbidden},
+		{name: "restricted key", header: "x-api-key", value: scopedKey, status: http.StatusForbidden},
+		{name: "admin", header: "Authorization", value: "Bearer " + adminJWT, status: http.StatusOK},
+	} {
+		t.Run("capture settings/"+tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, settingsPath, strings.NewReader(`{"openai_excel_capture_text_enabled":false}`))
+			req.Header.Set("Content-Type", "application/json")
+			if tt.header != "" {
+				req.Header.Set(tt.header, tt.value)
+			}
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			require.Equal(t, tt.status, w.Code, w.Body.String())
+			if tt.status == http.StatusOK {
+				require.Equal(t, "false", repo.values[service.SettingKeyOpenAIExcelCaptureTextEnabled])
+			} else {
+				require.NotContains(t, repo.values, service.SettingKeyOpenAIExcelCaptureTextEnabled)
+			}
+		})
+	}
 
 	const base = "/api/v1/admin/excel-dashboard"
 	rawPath := base + "/" + id + "/body/" + exceldashboard.ClientRequest
@@ -151,4 +181,46 @@ func TestExcelDashboardAdminRoutesEnforceAccess(t *testing.T) {
 			})
 		}
 	}
+
+	fullKey, _, err := settings.CreateScopedAdminKey(ctx, service.ScopedAdminKeyInput{
+		Name: "full admin key", Enabled: true, Policy: adminaccess.Policy{FullAccess: true}, ConfirmFullAccess: true,
+	}, 9)
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPut, settingsPath, strings.NewReader(`{"openai_excel_capture_image_enabled":false}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-api-key", fullKey)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, "false", repo.values[service.SettingKeyOpenAIExcelCaptureImageEnabled])
+
+	start := make(chan struct{})
+	responses := make(chan *httptest.ResponseRecorder, 2)
+	for _, field := range []string{service.SettingKeyOpenAIExcelCaptureTextEnabled, service.SettingKeyOpenAIExcelCaptureImageEnabled} {
+		go func() {
+			<-start
+			req := httptest.NewRequest(http.MethodPut, settingsPath, strings.NewReader(`{"`+field+`":true}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+adminJWT)
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			responses <- w
+		}()
+	}
+	close(start)
+	for range 2 {
+		w := <-responses
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	}
+	require.Equal(t, "true", repo.values[service.SettingKeyOpenAIExcelCaptureTextEnabled])
+	require.Equal(t, "true", repo.values[service.SettingKeyOpenAIExcelCaptureImageEnabled])
+	text, image := settings.GetOpenAIExcelCaptureSettings(ctx)
+	require.True(t, text)
+	require.True(t, image)
+	t.Cleanup(func() {
+		require.NoError(t, settings.UpdateOpenAISettingsWithAdditionalUpdates(ctx, &service.SystemSettings{}, map[string]string{
+			service.SettingKeyOpenAIExcelCaptureTextEnabled:  "false",
+			service.SettingKeyOpenAIExcelCaptureImageEnabled: "false",
+		}))
+	})
 }

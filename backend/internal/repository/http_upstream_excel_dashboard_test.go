@@ -31,7 +31,7 @@ func TestExcelDashboardReconnectCapturesTransportBodies(t *testing.T) {
 
 	var sent [][]byte
 	router := gin.New()
-	router.POST("/responses", store.Middleware(), func(c *gin.Context) {
+	router.POST("/responses", store.Middleware(exceldashboard.CaptureText), func(c *gin.Context) {
 		ctx := c.Request.Context()
 		original, err := io.ReadAll(c.Request.Body)
 		require.NoError(t, err)

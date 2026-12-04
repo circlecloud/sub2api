@@ -120,6 +120,8 @@ describe('Excel Dashboard live view', () => {
     const wrapper = render()
     await flushPromises()
     expect(fetchStream).toHaveBeenCalledWith(livePath, expect.anything())
+    expect(get.mock.calls.map(([path]) => path)).toEqual([historyPath])
+    expect(wrapper.find('[data-testid="openai-excel-capture-card"]').exists()).toBe(false)
     const panel = wrapper.get(livePanel)
     expect(panel.get('h2').text()).toBe('Live requests')
     expect(wrapper.get('[data-testid="excel-dashboard-history-controls"]').findAll('[aria-pressed]')).toHaveLength(2)

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/exceldashboard"
@@ -33,7 +34,7 @@ func TestExcelDashboardGzipBodyBudgetMatchesBusinessRequest(t *testing.T) {
 			router := gin.New()
 			handlers := []gin.HandlerFunc{RequestBodyLimit(1<<20, httputil.NewBodyMemoryBudget(limit))}
 			if capture {
-				handlers = append(handlers, store.Middleware())
+				handlers = append(handlers, store.Middleware(exceldashboard.CaptureText|exceldashboard.CaptureImage))
 			}
 			handlers = append(handlers, GatewayJSONBodyGuard(1<<20, 1<<20, func(context.Context, int64) bool { return true }), func(c *gin.Context) {
 				exceldashboard.Start(c.Request.Context(), 1, "excel")
@@ -91,9 +92,9 @@ func TestExcelDashboardMetadataUsesValidatedClientBody(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, store.Close()) })
 			router := gin.New()
-			router.POST(tc.route, store.Middleware(), func(c *gin.Context) {
+			router.POST(tc.route, store.Middleware(exceldashboard.CaptureText|exceldashboard.CaptureImage), func(c *gin.Context) {
 				if tc.name == "malformed" {
-					exceldashboard.StartPreRoutingFailure(c.Request.Context())
+					exceldashboard.StartPreRoutingFailure(c.Request.Context(), exceldashboard.CaptureText)
 				}
 			}, GatewayJSONBodyGuard(1<<20, 1<<20, func(context.Context, int64) bool { return true }), func(c *gin.Context) {
 				// The model snapshot must survive activation and later upstream
@@ -115,6 +116,62 @@ func TestExcelDashboardMetadataUsesValidatedClientBody(t *testing.T) {
 				require.Equal(t, tc.model, *item.Model)
 			}
 			require.Equal(t, tc.stream, item.Stream)
+		})
+	}
+}
+
+func TestExcelDashboardIngressFailureRespectsCaptureKind(t *testing.T) {
+	const (
+		malformedImage  = `{"model":"gpt-image-2","prompt":`
+		malformedForced = `{"model":"gpt-6.1-sol","tool_choice":{"type":"image_generation"},"input":`
+		forcedImage     = `{"model":"gpt-6.1-sol","tool_choice":{"type":"image_generation"},"model":"another-text-model"}`
+		textWithImage   = `{"model":"gpt-6.1-sol","input":[{"type":"input_image","image_url":"https://example.test/ref.png"}],"model":"another-text-model"}`
+		optionalImage   = `{"model":"gpt-6.1-sol","tools":[{"type":"image_generation"}],"model":"another-text-model"}`
+	)
+	for _, tc := range []struct {
+		name, path, body string
+		kind             exceldashboard.CaptureKind
+		wantCapture      bool
+	}{
+		{"malformed image endpoint", "/v1/images/generations", malformedImage, exceldashboard.CaptureImage, true},
+		{"disabled image endpoint", "/v1/images/edits/async", malformedImage, exceldashboard.CaptureText, false},
+		{"malformed image model", "/v1/responses", malformedImage, exceldashboard.CaptureImage, true},
+		{"malformed forced tool", "/v1/responses", malformedForced, exceldashboard.CaptureImage, true},
+		{"forced tool", "/v1/responses", forcedImage, exceldashboard.CaptureImage, true},
+		{"disabled forced tool", "/v1/responses", forcedImage, exceldashboard.CaptureText, false},
+		{"text with attachment", "/v1/responses", textWithImage, exceldashboard.CaptureText, true},
+		{"attachment does not activate image capture", "/v1/responses", textWithImage, exceldashboard.CaptureImage, false},
+		{"optional tool", "/v1/responses", optionalImage, exceldashboard.CaptureText, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := exceldashboard.Open(t.TempDir())
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, store.Close()) })
+			lookups := 0
+			router := gin.New()
+			router.POST(tc.path, func(c *gin.Context) {
+				c.Set(string(ContextKeyAPIKey), &service.APIKey{Group: &service.Group{ID: 17, Platform: service.PlatformOpenAI}})
+			}, store.Middleware(tc.kind), GatewayJSONBodyGuard(4096, 4096, func(context.Context, int64) bool {
+				lookups++
+				return true
+			}), RejectConflictingRequestFields(), func(*gin.Context) {
+				t.Fatal("invalid request reached the gateway handler")
+			})
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+			page, err := store.List(t.Context(), false, "", 1, 10)
+			require.NoError(t, err)
+			if tc.wantCapture {
+				require.Equal(t, 1, lookups)
+				require.Equal(t, 1, page.Total)
+				require.Equal(t, "pre_routing_failure", page.Items[0].Attribution)
+			} else {
+				require.Zero(t, lookups)
+				require.Zero(t, page.Total)
+			}
 		})
 	}
 }
@@ -155,7 +212,7 @@ func TestExcelDashboardGatewayIngressBodies(t *testing.T) {
 				if test.authenticate {
 					c.Set(string(ContextKeyAPIKey), &service.APIKey{Group: &service.Group{ID: 17, Platform: service.PlatformOpenAI}})
 				}
-			}, store.Middleware(), GatewayJSONBodyGuard(4096, 4096, candidate), RejectConflictingRequestFields(), func(c *gin.Context) {
+			}, store.Middleware(exceldashboard.CaptureText|exceldashboard.CaptureImage), GatewayJSONBodyGuard(4096, 4096, candidate), RejectConflictingRequestFields(), func(c *gin.Context) {
 				body, err := httputil.ReadRequestBodyWithPrealloc(c.Request)
 				require.NoError(t, err)
 				require.Equal(t, test.adapted, body)

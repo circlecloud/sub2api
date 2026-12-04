@@ -3,6 +3,7 @@ package middleware
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/exceldashboard"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
@@ -14,7 +15,24 @@ import (
 const (
 	excelDashboardCandidateCheckKey = "excel_dashboard_candidate_check"
 	excelDashboardSyntaxKey         = "excel_dashboard_ingress_syntax"
+	excelDashboardIngressKindKey    = "excel_dashboard_ingress_kind"
 )
+
+func excelDashboardIngressKind(c *gin.Context, body []byte) exceldashboard.CaptureKind {
+	route := strings.TrimPrefix(strings.TrimPrefix(c.FullPath(), "/backend-api/codex"), "/v1")
+	switch route {
+	case "/images/generations", "/images/edits", "/images/generations/async", "/images/edits/async":
+		return exceldashboard.CaptureImage
+	case "/responses", "/responses/*subpath", "/chat/completions":
+		if service.IsOpenAIResponsesInputTokensRequestPath(c) || service.IsOpenAIResponsesCompactPath(c) {
+			break
+		}
+		if service.IsExcelDashboardImageIngress(body, route != "/chat/completions") {
+			return exceldashboard.CaptureImage
+		}
+	}
+	return exceldashboard.CaptureText
+}
 
 func excelDashboardSyntaxContext(c *gin.Context) context.Context {
 	ctx := c.Request.Context()
@@ -45,6 +63,12 @@ func RecordExcelDashboardIngressError(c *gin.Context, err error) {
 	if !ok {
 		return
 	}
+	ctx := c.Request.Context()
+	value, _ := c.Get(excelDashboardIngressKindKey)
+	kind, _ := value.(exceldashboard.CaptureKind)
+	if !exceldashboard.Allows(ctx, kind) {
+		return
+	}
 	check := v.(func(context.Context, int64) bool)
 	apiKey, ok := GetAPIKeyFromContext(c)
 	if !ok || apiKey == nil {
@@ -53,7 +77,6 @@ func RecordExcelDashboardIngressError(c *gin.Context, err error) {
 	if platform, forced := GetForcePlatformFromContext(c); forced && platform != service.PlatformOpenAI {
 		return
 	}
-	ctx := c.Request.Context()
 	hasCandidate := func(group *service.Group) bool {
 		return group != nil && (group.Platform == service.PlatformOpenAI || group.Platform == service.PlatformComposite) && check(ctx, group.ID)
 	}
@@ -79,7 +102,7 @@ func RecordExcelDashboardIngressError(c *gin.Context, err error) {
 			diagnostic.Path = conflict.Field
 		}
 		diagnostic.Stage = "ingress.parse"
-		exceldashboard.StartPreRoutingFailure(ctx)
+		exceldashboard.StartPreRoutingFailure(ctx, kind)
 		exceldashboard.RecordError(ctx, diagnostic)
 	}
 }

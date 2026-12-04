@@ -5,13 +5,45 @@ import (
 	"net/http"
 
 	"github.com/Wei-Shaw/sub2api/internal/exceldashboard"
+	"github.com/tidwall/gjson"
 )
 
-// StartExcelDashboardAccount binds the shadow route before its local validation.
+// StartExcelDashboardAccount binds the selected Excel text route before local validation.
 func StartExcelDashboardAccount(ctx context.Context, account *Account) {
-	if account != nil && account.IsBasispointsExcelShadow() {
-		exceldashboard.Start(ctx, account.ID, account.Name)
+	startExcelDashboardAccount(ctx, account, exceldashboard.CaptureText)
+}
+
+// StartExcelDashboardImageAccount binds the selected Excel image execution path.
+func StartExcelDashboardImageAccount(ctx context.Context, account *Account) {
+	startExcelDashboardAccount(ctx, account, exceldashboard.CaptureImage)
+}
+
+// StartExcelDashboardToolAccount uses the same forced-task check as Responses
+// and Chat forwarding. Ordinary multimodal text requests follow the text path.
+func StartExcelDashboardToolAccount(ctx context.Context, account *Account) {
+	if openAIForcedImageToolTaskFromContext(ctx) != nil {
+		StartExcelDashboardImageAccount(ctx, account)
+		return
 	}
+	StartExcelDashboardAccount(ctx, account)
+}
+
+func startExcelDashboardAccount(ctx context.Context, account *Account, kind exceldashboard.CaptureKind) {
+	if account != nil && account.IsBasispointsExcelShadow() {
+		exceldashboard.StartKind(ctx, kind, account.ID, account.Name)
+	}
+}
+
+// IsExcelDashboardImageIngress identifies explicit image requests that fail
+// before a path is selected. A complete model or tool choice may be available
+// even when the rest of the JSON is malformed.
+func IsExcelDashboardImageIngress(body []byte, specialFormatSupported bool) bool {
+	if IsOpenAIImageGenerationModel(gjson.GetBytes(body, "model").Str) {
+		return true
+	}
+	choice := gjson.GetBytes(body, "tool_choice")
+	return (gjson.Valid(choice.Raw) && openAIJSONToolChoiceSelectsExplicitImageGeneration(choice)) ||
+		(specialFormatSupported && IsOpenAIImageSpecialFormatRequest(body))
 }
 
 // HasExcelDashboardCandidate reuses the OpenAI account inventory only when an

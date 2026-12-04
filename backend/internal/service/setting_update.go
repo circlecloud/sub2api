@@ -840,13 +840,15 @@ func (s *SettingService) refreshCachedSettingsWithGatewayInvalidation(settings *
 			}
 		}
 	} else {
-		// The filter is published from the actual write, independently of loaded
-		// SystemSettings snapshots that may predate another administrator's save.
+		// Keep values published from explicit writes when a loaded settings
+		// snapshot may predate another administrator's save.
 		for {
 			loaded := gatewayForwardingCache.Load()
 			cached, _ := loaded.(*cachedGatewayForwardingSettings)
 			if cached != nil {
 				gatewaySettings.openAIExcel.ToolFilter = cached.openAIExcel.ToolFilter.Clone()
+				gatewaySettings.openAIExcel.CaptureTextEnabled = cached.openAIExcel.CaptureTextEnabled
+				gatewaySettings.openAIExcel.CaptureImageEnabled = cached.openAIExcel.CaptureImageEnabled
 			}
 			if gatewayForwardingCache.CompareAndSwap(loaded, gatewaySettings) {
 				break

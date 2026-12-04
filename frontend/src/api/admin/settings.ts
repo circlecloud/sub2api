@@ -1120,6 +1120,8 @@ export interface OpenAIModelRouterBlockSettings {
 }
 
 export interface OpenAISettings {
+  openai_excel_capture_text_enabled: boolean;
+  openai_excel_capture_image_enabled: boolean;
   /** Computed request-side Web image catalog, exposed only by GET. */
   readonly openai_web_image_model_ids?: string[];
   enable_openai_stream_rectifier: boolean;

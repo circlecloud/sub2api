@@ -47,9 +47,27 @@ func TestLegacyIndexMigrationIsNullableIdempotentAndIndexOnly(t *testing.T) {
 		VALUES ('legacy', 'request-legacy', 'POST', '/responses', 1, 'excel', 'excel', 1, 2, 200, 0, 0, 0, '{}')`)
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
+	bodyPath := filepath.Join(root, "bodies", "legacy", bodyName(ClientRequest, 0))
+	require.NoError(t, os.MkdirAll(filepath.Dir(bodyPath), 0o700))
+	const originalBody = "legacy body is opaque to the index migration"
+	require.NoError(t, os.WriteFile(bodyPath, []byte(originalBody), 0o600))
+	originalTime := time.Unix(1, 0)
+	require.NoError(t, os.Chtimes(bodyPath, originalTime, originalTime))
+	originalFile, err := os.Stat(bodyPath)
+	require.NoError(t, err)
 	for i := 0; i < 2; i++ {
 		store, err := Open(dir)
 		require.NoError(t, err)
+		var kind sql.NullInt64
+		require.NoError(t, store.db.QueryRow(`SELECT capture_kind FROM requests WHERE id = 'legacy'`).Scan(&kind))
+		require.False(t, kind.Valid)
+		file, err := os.Stat(bodyPath)
+		require.NoError(t, err)
+		require.True(t, os.SameFile(originalFile, file))
+		require.Equal(t, originalTime, file.ModTime())
+		body, err := os.ReadFile(bodyPath)
+		require.NoError(t, err)
+		require.Equal(t, originalBody, string(body))
 		_, err = store.db.Exec(`UPDATE requests SET evidence = 'invalid evidence' WHERE id = 'legacy'`)
 		require.NoError(t, err)
 		page, err := store.List(t.Context(), false, "", 1, 20)
@@ -73,7 +91,7 @@ func TestLegacyIndexMigrationIsNullableIdempotentAndIndexOnly(t *testing.T) {
 		require.NotContains(t, string(encoded), `"error_summary"`)
 		var columns int
 		require.NoError(t, store.db.QueryRow(`SELECT count(*) FROM pragma_table_info('requests')`).Scan(&columns))
-		require.Equal(t, 24, columns)
+		require.Equal(t, 25, columns)
 		require.NoError(t, store.Close())
 	}
 }

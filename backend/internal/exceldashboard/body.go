@@ -109,6 +109,13 @@ func (b *bodyCapture) finish() Body {
 	return b.meta
 }
 
+func (b *bodyCapture) discard() {
+	if b.file != nil {
+		_ = b.file.Close()
+		b.file = nil
+	}
+}
+
 // readCapture forwards the reader contract unchanged, recording bytes made visible at this boundary.
 type readCapture struct {
 	io.ReadCloser

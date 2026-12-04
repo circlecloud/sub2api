@@ -21,7 +21,7 @@ func TestDetachedSharedArrayRemainsFullyChargedAfterObservationSaved(t *testing.
 			store.bodyMemory = observationBudget
 			router := gin.New()
 			if capture {
-				router.Use(store.Middleware())
+				router.Use(store.Middleware(CaptureText | CaptureImage))
 			}
 			var releaseTask, releaseCapture func()
 			var retainedBody []byte
@@ -75,7 +75,7 @@ func TestObservationBodyMemoryReleaseBoundaries(t *testing.T) {
 				}
 			}
 			router := gin.New()
-			router.Use(store.Middleware())
+			router.Use(store.Middleware(CaptureText | CaptureImage))
 			var releaseTask func()
 			var taskCtx context.Context
 			router.POST("/responses", func(c *gin.Context) {
@@ -142,7 +142,7 @@ func TestDetachAsyncBodyMemoryKeepsTasksWithinTheirExistingBudget(t *testing.T) 
 			store, _ := openTestStore(t)
 			store.bodyMemory = httputil.NewBodyMemoryBudget(tc.observationBudget)
 			router := gin.New()
-			router.Use(store.Middleware())
+			router.Use(store.Middleware(CaptureText | CaptureImage))
 			router.POST("/responses", func(c *gin.Context) {
 				ctx, releaseIngress := httputil.WithRequestBodyMemoryBudget(c.Request.Context(), httputil.NewBodyMemoryBudget(tc.budget))
 				defer releaseIngress()

@@ -35,7 +35,7 @@ func RetainAsync(ctx context.Context) func() {
 		return func() {}
 	}
 	r.mu.Lock()
-	if r.finished || r.async != nil {
+	if r.finished || r.async != nil || r.allowed&CaptureImage == 0 {
 		r.mu.Unlock()
 		return func() {}
 	}

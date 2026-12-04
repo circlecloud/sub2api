@@ -20,6 +20,50 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestExcelDashboardForcedResponsesImageCapture(t *testing.T) {
+	const body = `{"model":"gpt-6.1-sol","input":"draw a cat","tools":[{"type":"image_generation","model":"gpt-image-2"}],"tool_choice":{"type":"image_generation"}}`
+	for _, kind := range []exceldashboard.CaptureKind{exceldashboard.CaptureText, exceldashboard.CaptureImage} {
+		t.Run(fmt.Sprint(kind), func(t *testing.T) {
+			store, err := exceldashboard.Open(t.TempDir())
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, store.Close()) })
+			transport := &excelTestHTTP{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+				require.True(t, IsExcelImagesEndpoint(req.URL.Path), req.URL.Path)
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(excelImageResponseFixture(`{"input_tokens":10,"output_tokens":20}`)))}, nil
+			}}
+			gateway := excelImageServiceFixture(transport)
+			account := excelImageAccountFixture()
+			router := gin.New()
+			router.POST("/v1/responses", store.Middleware(kind), func(c *gin.Context) {
+				exceldashboard.SetClientRequest(c.Request.Context(), []byte(body), "application/json")
+				task, err := BuildOpenAIForcedImageToolTask(OpenAIImageProtocolResponses, []byte(body))
+				require.NoError(t, err)
+				ctx := WithOpenAIForcedImageToolTask(WithOpenAIImageGenerationToolMode(c.Request.Context(), OpenAIImageGenerationToolForced), task)
+				c.Request = c.Request.WithContext(ctx)
+				StartExcelDashboardToolAccount(ctx, account)
+				require.Equal(t, kind == exceldashboard.CaptureImage, exceldashboard.Active(ctx))
+				result, err := gateway.Forward(ctx, c, account, []byte(body))
+				require.NoError(t, err)
+				require.Equal(t, 1, result.ImageCount)
+				require.Equal(t, 10, result.Usage.InputTokens)
+				require.Equal(t, 20, result.Usage.OutputTokens)
+			})
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.Contains(t, w.Body.String(), "image_generation_call")
+			require.Equal(t, 1, transport.calls)
+			page, err := store.List(t.Context(), false, "", 1, 10)
+			require.NoError(t, err)
+			if kind == exceldashboard.CaptureImage {
+				require.Equal(t, 1, page.Total)
+			} else {
+				require.Zero(t, page.Total)
+			}
+		})
+	}
+}
+
 // Pause only after the complete terminal frame reaches the real HTTP writer.
 // The client then closes its request before the gateway can finish settling it.
 type excelDashboardCompletionFlushWriter struct {
@@ -95,7 +139,7 @@ func TestExcelDashboardClientCompletionAfterCancel(t *testing.T) {
 			results := make(chan error, 1)
 			var observedWriter *excelDashboardCompletionFlushWriter
 			router := gin.New()
-			router.POST("/v1/responses", store.Middleware(), func(c *gin.Context) {
+			router.POST("/v1/responses", store.Middleware(exceldashboard.CaptureText), func(c *gin.Context) {
 				ctx := c.Request.Context()
 				exceldashboard.Start(ctx, account.ID, "Excel")
 				observedWriter = &excelDashboardCompletionFlushWriter{ResponseWriter: c.Writer, ctx: ctx}
@@ -232,7 +276,7 @@ func TestExcelDashboardRoundTripRetainsRepairedToolError(t *testing.T) {
 
 	router := gin.New()
 	store.RegisterAdminRoutes(router.Group("/api/v1/admin"))
-	router.POST(requestPath, store.Middleware(), func(c *gin.Context) {
+	router.POST(requestPath, store.Middleware(exceldashboard.CaptureText), func(c *gin.Context) {
 		ctx := c.Request.Context()
 		contentType := c.GetHeader("Content-Type")
 		readCtx := httputil.WithRequestWireBodyObserver(ctx, func(wire []byte) {

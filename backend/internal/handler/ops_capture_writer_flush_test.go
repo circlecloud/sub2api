@@ -89,7 +89,7 @@ func TestOpsCaptureWriterDashboardFlushCompletion(t *testing.T) {
 				if chain.timing {
 					engine.Use(middleware.ServerTiming(true))
 				}
-				engine.Use(OpsErrorLoggerMiddleware(nil), store.Middleware())
+				engine.Use(OpsErrorLoggerMiddleware(nil), store.Middleware(exceldashboard.CaptureText))
 				const terminal = "data: {\"type\":\"response.completed\"}\n\n"
 				var boundCtx context.Context
 				engine.POST("/v1/responses", func(c *gin.Context) {

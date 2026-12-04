@@ -148,7 +148,7 @@ func TestLiveHTTPStreamsWhileExcelUpstreamWaits(t *testing.T) {
 	attemptUpdated := make(chan struct{})
 	otherStarted := make(chan struct{})
 	otherFinish := make(chan struct{})
-	engine.GET("/gateway", store.Middleware(), func(c *gin.Context) {
+	engine.GET("/gateway", store.Middleware(CaptureText), func(c *gin.Context) {
 		ctx := c.Request.Context()
 		stream := true
 		SetRequestMetadata(ctx, "excel-model", &stream)
@@ -182,7 +182,7 @@ func TestLiveHTTPStreamsWhileExcelUpstreamWaits(t *testing.T) {
 		close(attemptUpdated)
 		_, _ = io.Copy(c.Writer, res.Body)
 	})
-	engine.GET("/other", store.Middleware(), func(c *gin.Context) {
+	engine.GET("/other", store.Middleware(CaptureText), func(c *gin.Context) {
 		Start(c.Request.Context(), 32, "Other Excel")
 		c.Header("Content-Type", "text/event-stream")
 		_, _ = c.Writer.WriteString(other)
@@ -327,7 +327,7 @@ func TestLiveListingProjectsIncompleteEarlierAttempt(t *testing.T) {
 			store, _ := openTestStore(t)
 			engine := liveTestRouter(store)
 			var live Summary
-			engine.POST("/gateway", store.Middleware(), func(c *gin.Context) {
+			engine.POST("/gateway", store.Middleware(CaptureText), func(c *gin.Context) {
 				ctx := c.Request.Context()
 				Start(ctx, 1, "Excel")
 				SetClientRequest(ctx, nil, "application/json")
@@ -451,7 +451,7 @@ func TestLiveErrorSummaryMatchesArchive(t *testing.T) {
 			store, dir := openTestStore(t)
 			engine := liveTestRouter(store)
 			var live Summary
-			engine.POST("/gateway", store.Middleware(), func(c *gin.Context) {
+			engine.POST("/gateway", store.Middleware(CaptureText), func(c *gin.Context) {
 				ctx := c.Request.Context()
 				Start(ctx, 1, "Excel")
 				req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://example.invalid", nil)
@@ -564,7 +564,7 @@ func TestLiveHTTPPreviewLimitsAndUnavailableBodies(t *testing.T) {
 			written := make(chan struct{})
 			update := make(chan struct{})
 			finish := make(chan struct{})
-			engine.GET("/gateway", store.Middleware(), func(c *gin.Context) {
+			engine.GET("/gateway", store.Middleware(CaptureText), func(c *gin.Context) {
 				c.Header("Content-Type", test.contentType)
 				if test.encoding != "" {
 					c.Header("Content-Encoding", test.encoding)
@@ -655,7 +655,7 @@ func TestLiveHTTPSlowSubscriberAndStoreShutdown(t *testing.T) {
 	store.RegisterAdminRoutes(engine.Group("/admin"))
 	started := make(chan struct{})
 	finish := make(chan struct{})
-	engine.GET("/gateway", store.Middleware(), func(c *gin.Context) {
+	engine.GET("/gateway", store.Middleware(CaptureText), func(c *gin.Context) {
 		Start(c.Request.Context(), 2, "Excel")
 		close(started)
 		liveTestWait(c.Request.Context(), finish)
@@ -712,7 +712,7 @@ func TestLiveHTTPRemovesUnsavedRecord(t *testing.T) {
 	engine := liveTestRouter(store)
 	started := make(chan struct{})
 	finish := make(chan struct{})
-	engine.GET("/gateway", store.Middleware(), func(c *gin.Context) {
+	engine.GET("/gateway", store.Middleware(CaptureText), func(c *gin.Context) {
 		Start(c.Request.Context(), 2, "Excel")
 		c.String(http.StatusOK, "response")
 		c.Writer.Flush()
@@ -742,9 +742,9 @@ func TestLiveRegistryListingAndSubscriberLimits(t *testing.T) {
 	now := time.Now().UTC()
 	// Reverse activation order: the earliest-started request activates last.
 	for i := liveListLimit; i >= 0; i-- {
-		r := &recording{store: store}
+		r := &recording{store: store, allowed: CaptureText}
 		r.entry.StartedAt = now.Add(time.Duration(i) * time.Second)
-		r.start(attributionExcel, int64(i), "Excel")
+		r.start(CaptureText, attributionExcel, int64(i), "Excel")
 		t.Cleanup(func() { r.finish(http.StatusOK, nil, errors.New("test complete"), true) })
 	}
 	listing := store.live.listing()

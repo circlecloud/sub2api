@@ -23,6 +23,70 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestExcelDashboardCaptureKinds(t *testing.T) {
+	store, root := openTestStore(t)
+	var allowed CaptureKind
+	gateway := gin.New()
+	gateway.POST("/responses/:kind", store.Wrap(func(c *gin.Context) {
+		ctx := c.Request.Context()
+		kind := CaptureText
+		if c.Param("kind") == "image" {
+			kind = CaptureImage
+		}
+		body := []byte(`{"input":"private"}`)
+		SetClientRequest(ctx, body, "application/json")
+		StartKind(ctx, kind, 42, "excel")
+		if c.Param("kind") == "switch-to-image" {
+			StartKind(ctx, CaptureImage, 42, "excel")
+			kind = CaptureImage
+		}
+		wantEnabled := allowed&kind != 0
+		require.Equal(t, wantEnabled, Active(ctx))
+		require.Equal(t, wantEnabled, store.live.listing().Total == 1)
+		if !wantEnabled {
+			if r := attachedRecording(ctx); r != nil {
+				require.Nil(t, r.clientBody)
+				require.Nil(t, r.clientBodyRelease)
+			}
+		}
+		RecordError(ctx, Error{Stage: "test", Err: errors.New("private diagnostic")})
+		c.String(http.StatusOK, "gateway result")
+	}))
+
+	total := 0
+	for _, allowed = range []CaptureKind{0, CaptureText, CaptureImage, CaptureText | CaptureImage} {
+		for _, tc := range []struct {
+			path string
+			kind CaptureKind
+		}{
+			{"text", CaptureText}, {"image", CaptureImage},
+		} {
+			req := httptest.NewRequest(http.MethodPost, "/responses/"+tc.path, nil)
+			req = req.WithContext(WithCaptureKinds(req.Context(), allowed))
+			w := httptest.NewRecorder()
+			gateway.ServeHTTP(w, req)
+			require.Equal(t, http.StatusOK, w.Code)
+			require.Equal(t, "gateway result", w.Body.String())
+			if allowed&tc.kind != 0 {
+				total++
+			}
+			page, err := store.List(t.Context(), false, "", 1, 100)
+			require.NoError(t, err)
+			require.Equal(t, total, page.Total)
+		}
+	}
+
+	allowed = CaptureText
+	req := httptest.NewRequest(http.MethodPost, "/responses/switch-to-image", nil)
+	gateway.ServeHTTP(httptest.NewRecorder(), req.WithContext(WithCaptureKinds(req.Context(), allowed)))
+	page, err := store.List(t.Context(), false, "", 1, 100)
+	require.NoError(t, err)
+	require.Equal(t, total, page.Total)
+	dirs, err := os.ReadDir(filepath.Join(root, "excel-dashboard", "bodies"))
+	require.NoError(t, err)
+	require.Len(t, dirs, total)
+}
+
 func TestStreamingPreservesGatewaysWireBytes(t *testing.T) {
 	store, _ := openTestStore(t)
 	const clientRequest = "{\n  \"model\": \"excel\"\n}\n"
@@ -45,7 +109,7 @@ func TestStreamingPreservesGatewaysWireBytes(t *testing.T) {
 	}))
 	defer upstream.Close()
 	gateway := gin.New()
-	gateway.Use(store.Middleware())
+	gateway.Use(store.Middleware(CaptureText | CaptureImage))
 	gateway.POST("/responses", func(c *gin.Context) {
 		ctx := c.Request.Context()
 		body, _ := io.ReadAll(c.Request.Body)
@@ -155,7 +219,7 @@ func TestBusinessErrorsAreIndependentOfCaptureCompleteness(t *testing.T) {
 				require.NoError(t, os.WriteFile(bodyDir, nil, 0o600))
 			}
 			engine := gin.New()
-			engine.Use(store.Middleware())
+			engine.Use(store.Middleware(CaptureText | CaptureImage))
 			engine.POST("/responses", func(c *gin.Context) {
 				ctx := c.Request.Context()
 				Start(ctx, 1, "excel")
@@ -221,7 +285,7 @@ func TestBusinessErrorsAreIndependentOfCaptureCompleteness(t *testing.T) {
 func TestFailuresSurviveSuccessfulRepair(t *testing.T) {
 	store, _ := openTestStore(t)
 	engine := gin.New()
-	engine.Use(store.Middleware())
+	engine.Use(store.Middleware(CaptureText | CaptureImage))
 	engine.POST("/responses", func(c *gin.Context) {
 		ctx := c.Request.Context()
 		SetClientRequest(ctx, nil, "application/json")
@@ -289,7 +353,7 @@ func TestFailuresSurviveSuccessfulRepair(t *testing.T) {
 func TestUnselectedAndPreRoutingFailures(t *testing.T) {
 	store, _ := openTestStore(t)
 	engine := gin.New()
-	engine.Use(store.Middleware())
+	engine.Use(store.Middleware(CaptureText | CaptureImage))
 	engine.POST("/responses", func(c *gin.Context) {
 		ctx := c.Request.Context()
 		require.True(t, Enabled(ctx))
@@ -300,7 +364,7 @@ func TestUnselectedAndPreRoutingFailures(t *testing.T) {
 			return
 		}
 		SetClientRequestReadFailure(ctx, 123)
-		StartPreRoutingFailure(ctx)
+		StartPreRoutingFailure(ctx, CaptureText)
 		RecordError(ctx, Error{Stage: "ingress", Err: io.ErrUnexpectedEOF})
 		c.Status(http.StatusBadRequest)
 	})
@@ -334,7 +398,7 @@ func (w shortWriter) Write(p []byte) (int, error) {
 func TestShortClientWriteKeepsAcceptedBytes(t *testing.T) {
 	store, _ := openTestStore(t)
 	engine := gin.New()
-	engine.Use(store.Middleware())
+	engine.Use(store.Middleware(CaptureText | CaptureImage))
 	engine.POST("/responses", func(c *gin.Context) {
 		Start(c.Request.Context(), 1, "excel")
 		n, err := c.Writer.Write([]byte("partially written"))
@@ -392,7 +456,7 @@ func TestClientResponseHTTPDisconnectBeforeHandlerReturn(t *testing.T) {
 			}
 			observations := make(chan observed, 1)
 			engine := gin.New()
-			engine.Use(store.Middleware())
+			engine.Use(store.Middleware(CaptureText | CaptureImage))
 			engine.POST("/responses", func(c *gin.Context) {
 				ctx := c.Request.Context()
 				Start(ctx, 1, "excel")
@@ -582,7 +646,7 @@ func TestClientResponseCompletionPreservesFlushFailures(t *testing.T) {
 					c.Next()
 				})
 			}
-			engine.Use(store.Middleware())
+			engine.Use(store.Middleware(CaptureText | CaptureImage))
 			engine.POST("/responses", func(c *gin.Context) {
 				ctx := c.Request.Context()
 				Start(ctx, 1, "excel")
@@ -673,7 +737,7 @@ func TestClientResponseCompletionRequiresSuccessfulTerminalWrites(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			store, _ := openTestStore(t)
 			engine := gin.New()
-			engine.Use(store.Middleware())
+			engine.Use(store.Middleware(CaptureText | CaptureImage))
 			parent, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var boundCtx context.Context
@@ -794,7 +858,7 @@ func (c *terminalWriteObservationContext) Err() error {
 func TestClientResponseCompletionFreezesWriteResultBeforeRecordingLock(t *testing.T) {
 	store, _ := openTestStore(t)
 	engine := gin.New()
-	engine.Use(store.Middleware())
+	engine.Use(store.Middleware(CaptureText | CaptureImage))
 	parent, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	observedCtx := &terminalWriteObservationContext{Context: parent, observed: make(chan struct{}), resume: make(chan struct{})}
@@ -829,7 +893,7 @@ func TestClientResponseCompletionNoopBeforeActivation(t *testing.T) {
 	require.False(t, ClientResponseCompleted(context.Background()))
 	store, _ := openTestStore(t)
 	engine := gin.New()
-	engine.Use(store.Middleware())
+	engine.Use(store.Middleware(CaptureText | CaptureImage))
 	var boundCtx context.Context
 	engine.POST("/responses", func(c *gin.Context) {
 		ctx := c.Request.Context()
@@ -864,7 +928,7 @@ func TestClientResponseCompletionUsesOriginalRequestContext(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				store, _ := openTestStore(t)
 				engine := gin.New()
-				engine.Use(store.Middleware())
+				engine.Use(store.Middleware(CaptureText | CaptureImage))
 				parent, cancelParent := context.WithCancel(t.Context())
 				defer cancelParent()
 				var releaseTask func()
@@ -960,7 +1024,7 @@ func TestBodyStorageFailureDoesNotStopForwarding(t *testing.T) {
 	require.NoError(t, os.Remove(bodyDir))
 	require.NoError(t, os.WriteFile(bodyDir, nil, 0o600))
 	engine := gin.New()
-	engine.Use(store.Middleware())
+	engine.Use(store.Middleware(CaptureText | CaptureImage))
 	engine.POST("/responses", func(c *gin.Context) {
 		Start(c.Request.Context(), 1, "excel")
 		_, err := c.Writer.WriteString("forwarded")
@@ -1032,7 +1096,7 @@ func TestCompletedResponseClosePreservesErrorPrecedence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store, _ := openTestStore(t)
 			engine := gin.New()
-			engine.Use(store.Middleware())
+			engine.Use(store.Middleware(CaptureText | CaptureImage))
 			original, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			engine.POST("/responses", func(c *gin.Context) {
@@ -1117,7 +1181,7 @@ func TestConcurrentResponseReadObservationPrecedesCloseWindow(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store, _ := openTestStore(t)
 			engine := gin.New()
-			engine.Use(store.Middleware())
+			engine.Use(store.Middleware(CaptureText | CaptureImage))
 			engine.POST("/responses", func(c *gin.Context) {
 				ctx := c.Request.Context()
 				Start(ctx, 1, "excel")
@@ -1185,7 +1249,7 @@ func TestConcurrentResponseReadObservationPrecedesCloseWindow(t *testing.T) {
 func TestCompleteHTTPErrorResponseKeepsCaptureStateNormal(t *testing.T) {
 	store, _ := openTestStore(t)
 	engine := gin.New()
-	engine.Use(store.Middleware())
+	engine.Use(store.Middleware(CaptureText | CaptureImage))
 	engine.POST("/responses", func(c *gin.Context) {
 		ctx := c.Request.Context()
 		SetClientRequest(ctx, nil, "application/json")
@@ -1203,7 +1267,7 @@ func TestCompleteHTTPErrorResponseKeepsCaptureStateNormal(t *testing.T) {
 func TestTerminalAndObserverBindingsStayWithinConcurrentRequestsAndAttempts(t *testing.T) {
 	store, _ := openTestStore(t)
 	engine := gin.New()
-	engine.Use(store.Middleware())
+	engine.Use(store.Middleware(CaptureText | CaptureImage))
 	const requests = 8
 	engine.POST("/responses", func(c *gin.Context) {
 		ctx := c.Request.Context()
@@ -1257,7 +1321,7 @@ func TestTerminalAndObserverBindingsStayWithinConcurrentRequestsAndAttempts(t *t
 func TestNestedResponseCloseWindowDoesNotExtendToNewReads(t *testing.T) {
 	store, _ := openTestStore(t)
 	engine := gin.New()
-	engine.Use(store.Middleware())
+	engine.Use(store.Middleware(CaptureText | CaptureImage))
 	engine.POST("/responses", func(c *gin.Context) {
 		ctx := c.Request.Context()
 		Start(ctx, 1, "excel")
@@ -1299,7 +1363,7 @@ func TestBodyStorageFinalizationFailuresAreIndexed(t *testing.T) {
 		t.Run(stage, func(t *testing.T) {
 			store, _ := openTestStore(t)
 			engine := gin.New()
-			engine.Use(store.Middleware())
+			engine.Use(store.Middleware(CaptureText | CaptureImage))
 			engine.POST("/responses", func(c *gin.Context) {
 				ctx := c.Request.Context()
 				Start(ctx, 1, "excel")
@@ -1333,7 +1397,7 @@ func TestSummaryProjectsOneFinalSendAttemptAndCaptureState(t *testing.T) {
 		t.Run(finalKind, func(t *testing.T) {
 			store, _ := openTestStore(t)
 			engine := gin.New()
-			engine.Use(store.Middleware())
+			engine.Use(store.Middleware(CaptureText | CaptureImage))
 			engine.POST("/responses", func(c *gin.Context) {
 				ctx := c.Request.Context()
 				stream := false
@@ -1405,7 +1469,7 @@ func TestSummaryProjectsOneFinalSendAttemptAndCaptureState(t *testing.T) {
 func TestAttemptObserverRunsBeforeSendOutsideRecordingLock(t *testing.T) {
 	store, _ := openTestStore(t)
 	engine := gin.New()
-	engine.Use(store.Middleware())
+	engine.Use(store.Middleware(CaptureText | CaptureImage))
 	engine.POST("/responses", func(c *gin.Context) {
 		ctx := c.Request.Context()
 		Start(ctx, 1, "excel")
@@ -1436,7 +1500,7 @@ func TestAttemptObserverRunsBeforeSendOutsideRecordingLock(t *testing.T) {
 func TestAttemptObserverStartsWithZeroAndPreservesSendContext(t *testing.T) {
 	store, _ := openTestStore(t)
 	engine := gin.New()
-	engine.Use(store.Middleware())
+	engine.Use(store.Middleware(CaptureText | CaptureImage))
 	engine.POST("/responses", func(c *gin.Context) {
 		ctx := c.Request.Context()
 		Start(ctx, 1, "excel")
@@ -1480,7 +1544,7 @@ func TestAttemptObserverStartsWithZeroAndPreservesSendContext(t *testing.T) {
 func TestSSEPreludeOverflowReportsMissingBytes(t *testing.T) {
 	store, _ := openTestStore(t)
 	engine := gin.New()
-	engine.Use(store.Middleware())
+	engine.Use(store.Middleware(CaptureText | CaptureImage))
 	prelude := ": " + strings.Repeat("a", maxSSEPrelude) + "\n\n"
 	const event = "data: done\n\n"
 	engine.POST("/responses", func(c *gin.Context) {

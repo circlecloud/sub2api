@@ -1350,7 +1350,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.openAISecurityAuditError) {
 			return
 		}
-		service.StartExcelDashboardAccount(c.Request.Context(), account)
+		service.StartExcelDashboardToolAccount(c.Request.Context(), account)
 		// 选号后再按目标校验，让安全切组仍可进入明确的 Kiro 兼容路径。
 		if account.Platform != service.PlatformKiro && !account.IsOpenAISiwc() {
 			if !h.validateFunctionCallOutputRequest(c, body, reqLog) {

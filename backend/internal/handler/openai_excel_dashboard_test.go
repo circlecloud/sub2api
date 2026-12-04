@@ -26,7 +26,7 @@ func TestExcelDashboardRecordsSelectedFunctionOutputValidation(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, store.Close()) })
 			router := gin.New()
 			h := &OpenAIGatewayHandler{}
-			router.POST("/v1/responses", store.Middleware(), func(c *gin.Context) {
+			router.POST("/v1/responses", store.Middleware(exceldashboard.CaptureText), func(c *gin.Context) {
 				body, err := io.ReadAll(c.Request.Body)
 				require.NoError(t, err)
 				exceldashboard.SetClientRequest(c.Request.Context(), body, "application/json")

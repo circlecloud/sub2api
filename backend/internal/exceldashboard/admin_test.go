@@ -19,7 +19,7 @@ func TestAdminRoutesStreamOriginalBodyWithAttachmentHeaders(t *testing.T) {
 	payload := "<script>bad()</script>\x00\xff" + strings.Repeat("bytes!", 256*1024)
 	engine := gin.New()
 	gateway := engine.Group("/gateway")
-	gateway.Use(store.Middleware())
+	gateway.Use(store.Middleware(CaptureText))
 	gateway.POST("/responses", func(c *gin.Context) {
 		ctx := c.Request.Context()
 		SetClientRequestWire(ctx, []byte(payload), "text/html", "gzip")

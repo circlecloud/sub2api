@@ -123,6 +123,53 @@ func TestAsyncImageRunsWithoutExcelDashboardObservation(t *testing.T) {
 	}
 }
 
+func TestAsyncImageDashboardRetainsEnabledSubmission(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const path = "/v1/images/generations/async"
+	const body = `{"model":"gpt-image-2","prompt":"draw a cat"}`
+	store, err := exceldashboard.Open(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	tasks := service.NewImageTaskServiceWithUploader(&asyncImageMemoryStore{tasks: make(map[string]*service.ImageTaskRecord)}, nil, time.Hour, time.Minute)
+	begin := make(chan struct{})
+	release := sync.OnceFunc(func() { close(begin) })
+	t.Cleanup(release)
+	h := &AsyncImageHandler{tasks: tasks, execute: func(_ string, c *gin.Context) {
+		<-begin
+		ctx := c.Request.Context()
+		exceldashboard.StartKind(ctx, exceldashboard.CaptureImage, 42, "excel")
+		if !exceldashboard.Active(ctx) {
+			t.Error("detached Excel image did not retain its submission's capture policy")
+		}
+		c.Data(http.StatusOK, "application/json", []byte(`{"data":[{"url":"https://example.test/image.png"}]}`))
+	}}
+	router := asyncImageDashboardTestRouter(h, path, store.Middleware(exceldashboard.CaptureImage))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+	cancel()
+	release()
+
+	require.Eventually(t, func() bool {
+		page, err := store.List(t.Context(), false, "", 1, 10)
+		return err == nil && len(page.Items) == 1
+	}, 3*time.Second, 5*time.Millisecond)
+	page, err := store.List(t.Context(), false, "", 1, 10)
+	require.NoError(t, err)
+	require.Equal(t, path, page.Items[0].Path)
+	require.Equal(t, http.StatusAccepted, page.Items[0].Status)
+	_, captured, err := store.OpenBody(t.Context(), page.Items[0].ID, exceldashboard.ClientRequest, 0)
+	require.NoError(t, err)
+	defer captured.Close()
+	data, err := io.ReadAll(captured)
+	require.NoError(t, err)
+	require.Equal(t, body, string(data))
+}
+
 func TestAsyncImageRejectsStreamingSubmissionWithoutExcelDashboardObservation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const path = "/v1/images/generations/async"
@@ -140,13 +187,14 @@ func TestAsyncImageRejectsStreamingSubmissionWithoutExcelDashboardObservation(t 
 	require.Empty(t, taskStore.tasks)
 }
 
-func asyncImageDashboardTestRouter(h *AsyncImageHandler, path string) *gin.Engine {
+func asyncImageDashboardTestRouter(h *AsyncImageHandler, path string, observation ...gin.HandlerFunc) *gin.Engine {
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
 		group := &service.Group{ID: 3, Platform: service.PlatformOpenAI, AllowImageGeneration: true}
 		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 9, UserID: 7, GroupID: &group.ID, Group: group})
 		c.Next()
 	})
+	router.Use(observation...)
 	router.Use(middleware2.GatewayJSONBodyGuard(1<<20, 1<<20, func(_ context.Context, id int64) bool { return id == 3 }))
 	router.POST(path, h.Submit)
 	return router

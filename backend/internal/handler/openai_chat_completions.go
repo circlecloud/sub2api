@@ -452,7 +452,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
 		reqLog.Debug("openai_chat_completions.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		setOpsSelectedAccount(c, account.ID, account.Platform)
-		service.StartExcelDashboardAccount(c.Request.Context(), account)
+		service.StartExcelDashboardToolAccount(c.Request.Context(), account)
 
 		var imageAdmissionPlan *service.OpenAIImageRoutePlan
 		if imageSizeRouted {

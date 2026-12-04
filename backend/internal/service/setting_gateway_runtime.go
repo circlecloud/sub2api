@@ -771,6 +771,8 @@ func (s *SettingService) getGatewayForwardingSettings(ctx context.Context) cache
 				SettingKeyOpenAIExcelJSONRawFields,
 				SettingKeyOpenAIExcelToolFilter,
 				SettingKeyOpenAIExcelProtocolRepairEnabled,
+				SettingKeyOpenAIExcelCaptureTextEnabled,
+				SettingKeyOpenAIExcelCaptureImageEnabled,
 				SettingKeyOpenAIExcelFastBillingEnabled,
 				SettingKeyOpenAIExcelFastBillingModels,
 				SettingKeyOpenAIExcelFreeModels,

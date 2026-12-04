@@ -157,4 +157,5 @@ type Page struct {
 type record struct {
 	Detail
 	Files map[string]string `json:"files"`
+	kind  CaptureKind
 }

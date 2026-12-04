@@ -1,11 +1,14 @@
 package routes
 
 import (
+	"context"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -16,6 +19,38 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+type excelDashboardSettingsRepo struct {
+	service.SettingRepository
+	mu     sync.RWMutex
+	values map[string]string
+}
+
+func (r *excelDashboardSettingsRepo) GetValue(_ context.Context, key string) (string, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if value, ok := r.values[key]; ok {
+		return value, nil
+	}
+	return "", service.ErrSettingNotFound
+}
+
+func (r *excelDashboardSettingsRepo) GetMultiple(ctx context.Context, _ []string) (map[string]string, error) {
+	return r.GetAll(ctx)
+}
+
+func (r *excelDashboardSettingsRepo) GetAll(_ context.Context) (map[string]string, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return maps.Clone(r.values), nil
+}
+
+func (r *excelDashboardSettingsRepo) SetMultiple(_ context.Context, values map[string]string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	maps.Copy(r.values, values)
+	return nil
+}
 
 func TestExcelDashboardGatewayCandidatesRunAfterAuthAndBeforeBodyValidation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -52,11 +87,30 @@ func TestExcelDashboardGatewayCandidatesRunAfterAuthAndBeforeBodyValidation(t *t
 				t.Errorf("observer client request ID = %q, want gateway response ID", id)
 			}
 			c.Header(observationHeader, "yes")
-			exceldashboard.Start(ctx, 42, "excel-account")
+			kind := exceldashboard.CaptureText
+			if excelDashboardRouteKinds(c) == exceldashboard.CaptureImage {
+				kind = exceldashboard.CaptureImage
+			}
+			exceldashboard.StartKind(ctx, kind, 42, "excel-account")
 			next(c)
 		})
 	}
-	RegisterGatewayRoutes(router, newGatewayRoutesTestHandlers(cfg), auth, nil, nil, nil, nil, nil, cfg, wrapObservation)
+	settings := service.NewSettingService(&excelDashboardSettingsRepo{values: make(map[string]string)}, cfg)
+	update := func(values map[string]string) {
+		t.Helper()
+		require.NoError(t, settings.UpdateOpenAISettingsWithAdditionalUpdates(context.Background(), &service.SystemSettings{}, values))
+	}
+	update(map[string]string{
+		service.SettingKeyOpenAIExcelCaptureTextEnabled:  "true",
+		service.SettingKeyOpenAIExcelCaptureImageEnabled: "true",
+	})
+	t.Cleanup(func() {
+		update(map[string]string{
+			service.SettingKeyOpenAIExcelCaptureTextEnabled:  "false",
+			service.SettingKeyOpenAIExcelCaptureImageEnabled: "false",
+		})
+	})
+	RegisterGatewayRoutes(router, newGatewayRoutesTestHandlers(cfg), auth, nil, nil, nil, settings, nil, cfg, wrapObservation)
 
 	post := func(path, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
@@ -86,20 +140,25 @@ func TestExcelDashboardGatewayCandidatesRunAfterAuthAndBeforeBodyValidation(t *t
 	require.Equal(t, http.StatusBadRequest, withAttachment.Code, withAttachment.Body.String())
 	require.Equal(t, "yes", withAttachment.Header().Get(observationHeader))
 
-	for _, path := range []string{
+	imagePaths := []string{
 		"/images/generations", "/v1/images/generations", "/images/edits", "/v1/images/edits",
 		"/images/generations/async", "/v1/images/generations/async", "/images/edits/async", "/v1/images/edits/async",
-		"/images/preuploads", "/v1/images/preuploads", "/v1/images/batches",
-	} {
+	}
+	for _, path := range imagePaths {
 		t.Run(path, func(t *testing.T) {
 			w := post(path, `{"model":`)
 			require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
-			require.Empty(t, w.Header().Get(observationHeader))
+			require.Equal(t, "yes", w.Header().Get(observationHeader))
 		})
+	}
+	for _, path := range []string{"/images/preuploads", "/v1/images/preuploads", "/v1/images/batches"} {
+		w := post(path, `{"model":`)
+		require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+		require.Empty(t, w.Header().Get(observationHeader))
 	}
 	page, err := dashboard.List(t.Context(), false, requestID, 1, 100)
 	require.NoError(t, err)
-	require.Equal(t, len(textPaths)+1, page.Total)
+	require.Equal(t, len(textPaths)+len(imagePaths)+1, page.Total)
 	bodyDirs, err := os.ReadDir(filepath.Join(dataDir, "excel-dashboard", "bodies"))
 	require.NoError(t, err)
 	require.Len(t, bodyDirs, page.Total)
@@ -116,4 +175,42 @@ func TestExcelDashboardGatewayCandidatesRunAfterAuthAndBeforeBodyValidation(t *t
 	router.ServeHTTP(unrelated, embedding)
 	require.Equal(t, http.StatusBadRequest, unrelated.Code)
 	require.Empty(t, unrelated.Header().Get(observationHeader))
+
+	total := page.Total
+	for _, gates := range []struct {
+		text, image string
+	}{
+		{"true", "false"}, {"false", "true"}, {"false", "false"},
+	} {
+		t.Run("text="+gates.text+"/image="+gates.image, func(t *testing.T) {
+			update(map[string]string{
+				service.SettingKeyOpenAIExcelCaptureTextEnabled:  gates.text,
+				service.SettingKeyOpenAIExcelCaptureImageEnabled: gates.image,
+			})
+			for path, enabled := range map[string]string{
+				"/v1/messages/count_tokens":    gates.text,
+				"/v1/images/generations":       gates.image,
+				"/v1/images/generations/async": gates.image,
+			} {
+				w := post(path, `{"model":`)
+				require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+				if enabled == "true" {
+					require.Equal(t, "yes", w.Header().Get(observationHeader))
+					total++
+				} else {
+					require.Empty(t, w.Header().Get(observationHeader))
+				}
+			}
+			page, err := dashboard.List(t.Context(), false, requestID, 1, 100)
+			require.NoError(t, err)
+			require.Equal(t, total, page.Total)
+			var historyPaths []string
+			for _, item := range page.Items {
+				historyPaths = append(historyPaths, item.Path)
+			}
+			for _, path := range imagePaths {
+				require.Contains(t, historyPaths, path)
+			}
+		})
+	}
 }

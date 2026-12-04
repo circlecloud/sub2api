@@ -132,6 +132,7 @@ func GatewayJSONBodyGuard(maxBodyBytes, textBodyBytes int64, excelCandidate ...f
 		}
 		if observeExcel {
 			c.Request = c.Request.WithContext(ctx)
+			c.Set(excelDashboardIngressKindKey, excelDashboardIngressKind(c, body))
 			if err != nil {
 				recordExcelDashboardBodyReadError(c, err)
 			}

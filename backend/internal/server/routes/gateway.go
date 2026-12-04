@@ -108,7 +108,7 @@ func RegisterGatewayRoutes(
 	rejectConflictingFields := middleware.RejectConflictingRequestFields()
 
 	if len(wrapExcelObservation) > 0 && wrapExcelObservation[0] != nil {
-		jsonBodyGuard = excelDashboardCandidates(wrapExcelObservation[0], jsonBodyGuard)
+		jsonBodyGuard = excelDashboardCandidates(wrapExcelObservation[0], jsonBodyGuard, settingService)
 	}
 
 	isOpenAIResponsesCompatibleGatewayPlatform := func(c *gin.Context) bool {

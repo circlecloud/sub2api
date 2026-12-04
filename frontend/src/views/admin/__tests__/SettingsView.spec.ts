@@ -871,6 +871,8 @@ const baseSettingsResponse = {
 };
 
 const baseOpenAISettingsResponse = {
+  openai_excel_capture_text_enabled: false,
+  openai_excel_capture_image_enabled: false,
   openai_excel_tool_transport: { default: 'raw', models: {} },
   openai_excel_json_raw_fields: defaultExcelJSONRawFields(),
   openai_excel_tool_filter: { mode: 'whitelist', names: [] },
@@ -1617,6 +1619,7 @@ describe("admin SettingsView regression guards", () => {
     await openOpenAISectionTab(wrapper, "excel");
     const section = wrapper.get('[data-testid="openai-section-excel"]');
     const cards = [
+      ['capture', 'captureTitle', ['openai-excel-capture-text', 'openai-excel-capture-image']],
       ['models', 'modelsTitle', ['openai-excel-free-models', 'openai-excel-paid-models']],
       ['tool-transport', 'toolTransportTitle', ['openai-excel-tool-transport-default', 'openai-excel-tool-transport-add']],
       ['tool-filter', 'toolFilterTitle', ['openai-excel-tool-filter-mode', 'openai-excel-tool-filter-names']],
@@ -2608,6 +2611,118 @@ describe("admin SettingsView regression guards", () => {
       expect(updateOpenAISettings.mock.calls[0]?.[0]).not.toHaveProperty(key);
       expect(form).not.toHaveProperty(key);
     }
+    wrapper.unmount();
+  });
+
+  it('saves each Excel capture switch independently, clears both and reads the persisted state', async () => {
+    const textKey = 'openai_excel_capture_text_enabled';
+    const imageKey = 'openai_excel_capture_image_enabled';
+    const stored = { [textKey]: false, [imageKey]: false };
+    updateOpenAISettings.mockImplementation(async payload => {
+      for (const key of [textKey, imageKey] as const) {
+        if (typeof payload[key] === 'boolean') stored[key] = payload[key];
+      }
+      return { ...baseOpenAISettingsResponse, ...stored };
+    });
+
+    const wrapper = mountView();
+    await flushPromises();
+    const panel = wrapper.get<HTMLElement>('[data-testid="openai-section-excel"]');
+    const card = panel.get('[data-testid="openai-excel-capture-card"]');
+    expect(panel.element.style.display).toBe('none');
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    expect(panel.element.style.display).toBe('');
+    const text = card.get<HTMLInputElement>('#openai-excel-capture-text');
+    const image = card.get<HTMLInputElement>('#openai-excel-capture-image');
+    expect(card.get('label[for="openai-excel-capture-text"]').text()).toBe('admin.settings.openaiExcel.captureText');
+    expect(card.get('label[for="openai-excel-capture-image"]').text()).toBe('admin.settings.openaiExcel.captureImage');
+    expect([text.element.checked, image.element.checked]).toEqual([false, false]);
+
+    await text.setValue(true);
+    expect(image.element.checked).toBe(false);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.lastCall?.[0]).toHaveProperty(textKey, true);
+    expect(updateOpenAISettings.mock.lastCall?.[0]).not.toHaveProperty(imageKey);
+
+    await image.setValue(true);
+    expect(text.element.checked).toBe(true);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.lastCall?.[0]).toHaveProperty(imageKey, true);
+    expect(updateOpenAISettings.mock.lastCall?.[0]).not.toHaveProperty(textKey);
+
+    await text.setValue(false);
+    await image.setValue(false);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.lastCall?.[0]).toMatchObject({ [textKey]: false, [imageKey]: false });
+
+    await image.setValue(true);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.lastCall?.[0]).toHaveProperty(imageKey, true);
+    expect(updateOpenAISettings.mock.lastCall?.[0]).not.toHaveProperty(textKey);
+    expect(updateSettings).not.toHaveBeenCalled();
+    wrapper.unmount();
+
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, ...stored });
+    const reopened = mountView();
+    await flushPromises();
+    await openOpenAITab(reopened);
+    await openOpenAISectionTab(reopened, 'excel');
+    expect(reopened.get<HTMLInputElement>('#openai-excel-capture-text').element.checked).toBe(false);
+    expect(reopened.get<HTMLInputElement>('#openai-excel-capture-image').element.checked).toBe(true);
+    reopened.unmount();
+  });
+
+  it('retains failed capture edits for retry and displays the full server response after saving', async () => {
+    updateOpenAISettings.mockRejectedValueOnce({ status: 0, code: 'ECONNABORTED', message: 'Network error' });
+    updateOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_capture_image_enabled: true });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const text = wrapper.get<HTMLInputElement>('#openai-excel-capture-text');
+    const image = wrapper.get<HTMLInputElement>('#openai-excel-capture-image');
+    showError.mockClear();
+
+    await text.setValue(true);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(showError).toHaveBeenCalledTimes(1);
+    expect(showSuccess).not.toHaveBeenCalled();
+    expect([text.element.checked, image.element.checked]).toEqual([true, false]);
+
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(2);
+    expect(updateOpenAISettings.mock.lastCall?.[0]).toHaveProperty('openai_excel_capture_text_enabled', true);
+    expect([text.element.checked, image.element.checked]).toEqual([false, true]);
+    expect(showSuccess).toHaveBeenCalledWith('admin.settings.settingsSaved');
+    wrapper.unmount();
+  });
+
+  it('leaves capture settings unavailable when the OpenAI response omits the feature', async () => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_excel_capture_text_enabled: undefined,
+      openai_excel_capture_image_enabled: undefined,
+    });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const card = wrapper.get('[data-testid="openai-excel-capture-card"]');
+    expect(card.get('[role="status"]').text()).toBe('admin.settings.openaiExcel.captureUnavailable');
+    expect(card.get('#openai-excel-capture-text').element.matches(':disabled')).toBe(true);
+    expect(card.get('#openai-excel-capture-image').element.matches(':disabled')).toBe(true);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+    expect(updateOpenAISettings.mock.lastCall?.[0]).not.toHaveProperty('openai_excel_capture_text_enabled');
+    expect(updateOpenAISettings.mock.lastCall?.[0]).not.toHaveProperty('openai_excel_capture_image_enabled');
     wrapper.unmount();
   });
 

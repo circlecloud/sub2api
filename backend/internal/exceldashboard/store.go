@@ -134,7 +134,7 @@ func (s *Store) initialize() error {
 		{"model", "TEXT"}, {"stream", "INTEGER"}, {"upstream_status", "INTEGER"},
 		{"client_request_size", "INTEGER"}, {"upstream_request_size", "INTEGER"},
 		{"upstream_response_size", "INTEGER"}, {"client_response_size", "INTEGER"},
-		{"capture_state", "TEXT"}, {"diagnostic_stages", "BLOB"}, {"error_summary", "BLOB"},
+		{"capture_state", "TEXT"}, {"diagnostic_stages", "BLOB"}, {"error_summary", "BLOB"}, {"capture_kind", "INTEGER"},
 	} {
 		if !existing[column.name] {
 			if _, err := tx.Exec(`ALTER TABLE requests ADD COLUMN ` + column.name + ` ` + column.kind); err != nil {
@@ -325,13 +325,13 @@ func (s *Store) save(entry record) error {
 	_, err = tx.ExecContext(ctx, `INSERT INTO requests (
 		id, request_id, method, path, account_id, account_name, attribution, started_at, finished_at,
 		status, has_error, error_count, attempt_count, evidence, model, stream, upstream_status,
-		client_request_size, upstream_request_size, upstream_response_size, client_response_size, capture_state, diagnostic_stages, error_summary
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		client_request_size, upstream_request_size, upstream_response_size, client_response_size, capture_state, diagnostic_stages, error_summary, capture_kind
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		entry.ID, entry.RequestID, entry.Method, entry.Path, entry.AccountID, entry.AccountName,
 		entry.Attribution, entry.StartedAt.UnixNano(), entry.FinishedAt.UnixNano(), entry.Status,
 		entry.HasError, entry.ErrorCount, entry.AttemptCount, data, entry.Model, entry.Stream, entry.UpstreamStatus,
 		entry.ClientRequestSize, entry.UpstreamRequestSize, entry.UpstreamResponseSize, entry.ClientResponseSize,
-		entry.CaptureState, stages, summary)
+		entry.CaptureState, stages, summary, entry.kind)
 	if err != nil {
 		return err
 	}
@@ -444,7 +444,9 @@ func (s *Store) List(ctx context.Context, onlyErrors bool, requestID string, pag
 		pageSize = 20
 	}
 	result := Page{Items: []Summary{}, Page: page, PageSize: pageSize}
-	filter := ` WHERE path NOT GLOB '/images/*' AND path NOT GLOB '/v1/images/*'`
+	// Only image captures created under the opt-in setting enter the list. Old
+	// image rows keep their existing visibility and remain on disk.
+	filter := ` WHERE (capture_kind = ? OR (path NOT GLOB '/images/*' AND path NOT GLOB '/v1/images/*'))`
 	limit := allLimit
 	if onlyErrors {
 		filter += ` AND has_error = 1`
@@ -452,7 +454,7 @@ func (s *Store) List(ctx context.Context, onlyErrors bool, requestID string, pag
 	}
 	query := `WITH recent AS (SELECT ` + summaryFields + ` FROM requests` + filter + ` ORDER BY finished_at DESC, id DESC LIMIT ?)`
 	where := ""
-	args := []any{limit}
+	args := []any{CaptureImage, limit}
 	if requestID != "" {
 		where = ` WHERE id = ? OR request_id = ?`
 		args = append(args, requestID, requestID)

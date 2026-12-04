@@ -247,6 +247,7 @@ func BuildOpenAIForcedImageToolTask(downstream OpenAIImageProtocol, body []byte)
 // forwardExcelForcedImageTool serves a forced image tool on an Excel account
 // as an Excel image task, written back in the caller's ingress format.
 func (s *OpenAIGatewayService) forwardExcelForcedImageTool(ctx context.Context, c *gin.Context, account *Account, task *OpenAIImageTask) (*OpenAIForwardResult, error) {
+	StartExcelDashboardImageAccount(ctx, account)
 	plan, err := planExcelImageRoute(task, account)
 	if err != nil {
 		return nil, err
@@ -779,7 +780,7 @@ func (s *OpenAIGatewayService) forwardExcelImages(ctx context.Context, c *gin.Co
 	if s == nil || s.httpUpstream == nil || c == nil || ctx == nil {
 		return nil, fmt.Errorf("Excel image transport is not configured")
 	}
-	StartExcelDashboardAccount(ctx, account)
+	StartExcelDashboardImageAccount(ctx, account)
 	defer func() { recordExcelDashboardError(ctx, "images.forward", imageErr) }()
 	excelSettings := excelRequestSettings(ctx, s.settingService, account)
 	if excelSettings.ConfigUnavailable {

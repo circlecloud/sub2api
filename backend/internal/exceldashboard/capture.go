@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,7 +28,21 @@ const (
 	attemptKey
 	pendingToolKey
 	attemptObserverKey
+	captureKindsKey
 )
+
+// CaptureKind identifies a gateway execution path. A mask can allow either path.
+type CaptureKind uint8
+
+const (
+	CaptureText CaptureKind = 1 << iota
+	CaptureImage
+)
+
+// WithCaptureKinds attaches the settings snapshot intersected with the route's possible paths.
+func WithCaptureKinds(ctx context.Context, kinds CaptureKind) context.Context {
+	return context.WithValue(ctx, captureKindsKey, kinds)
+}
 
 const maxSSEPrelude = 64 << 10
 
@@ -34,6 +50,8 @@ type recording struct {
 	mu             sync.Mutex
 	store          *Store
 	entry          record
+	allowed        CaptureKind
+	suppressed     atomic.Bool
 	active         bool
 	finished       bool
 	async          *asyncCapture
@@ -69,19 +87,28 @@ type recording struct {
 	preludeEncoding string
 }
 
-// Middleware makes eligible gateway requests available for capture. Body storage starts only after activation.
-func (s *Store) Middleware() gin.HandlerFunc {
-	return s.Wrap(func(c *gin.Context) { c.Next() })
+// Middleware wraps a route with a fixed capture policy.
+func (s *Store) Middleware(kinds CaptureKind) gin.HandlerFunc {
+	observe := s.Wrap(func(c *gin.Context) { c.Next() })
+	return func(c *gin.Context) {
+		c.Request = c.Request.WithContext(WithCaptureKinds(c.Request.Context(), kinds))
+		observe(c)
+	}
 }
 
 // Wrap adds capture around next and the handlers it runs through c.Next.
 func (s *Store) Wrap(next gin.HandlerFunc) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if s == nil || c.Request == nil || Enabled(c.Request.Context()) {
+		if s == nil || c.Request == nil || attachedRecording(c.Request.Context()) != nil {
 			next(c)
 			return
 		}
 		ctx := c.Request.Context()
+		allowed, _ := ctx.Value(captureKindsKey).(CaptureKind)
+		if allowed == 0 {
+			next(c)
+			return
+		}
 		requestID, _ := ctx.Value(ctxkey.RequestID).(string)
 		if requestID == "" {
 			requestID = c.Writer.Header().Get("X-Request-ID")
@@ -90,7 +117,7 @@ func (s *Store) Wrap(next gin.HandlerFunc) gin.HandlerFunc {
 			requestID, _ = ctx.Value(ctxkey.ClientRequestID).(string)
 		}
 		r := &recording{
-			store: s, requestContext: ctx, clientBodyType: c.GetHeader("Content-Type"), clientBodyEncoding: c.GetHeader("Content-Encoding"),
+			store: s, allowed: allowed, requestContext: ctx, clientBodyType: c.GetHeader("Content-Type"), clientBodyEncoding: c.GetHeader("Content-Encoding"),
 		}
 		r.entry.Summary = Summary{RequestID: requestID, StartedAt: time.Now().UTC(), Method: c.Request.Method, Path: c.Request.URL.Path}
 		c.Request = c.Request.WithContext(context.WithValue(ctx, recordingKey, r))
@@ -104,7 +131,7 @@ func (s *Store) Wrap(next gin.HandlerFunc) gin.HandlerFunc {
 	}
 }
 
-func fromContext(ctx context.Context) *recording {
+func attachedRecording(ctx context.Context) *recording {
 	if ctx == nil {
 		return nil
 	}
@@ -112,8 +139,22 @@ func fromContext(ctx context.Context) *recording {
 	return r
 }
 
+func fromContext(ctx context.Context) *recording {
+	r := attachedRecording(ctx)
+	if r != nil && r.suppressed.Load() {
+		return nil
+	}
+	return r
+}
+
 // Enabled reports whether middleware has attached an eligible recording to ctx.
 func Enabled(ctx context.Context) bool { return fromContext(ctx) != nil }
+
+// Allows reports whether this request's capture snapshot allows the given path.
+func Allows(ctx context.Context, kind CaptureKind) bool {
+	r := fromContext(ctx)
+	return r != nil && r.allowed&kind != 0
+}
 
 // Active reports whether the request has been selected for capture.
 func Active(ctx context.Context) bool {
@@ -250,27 +291,48 @@ func SetClientRequestReadFailure(ctx context.Context, bytesRead int64) {
 	r.clientBytesRead = max(r.clientBytesRead, bytesRead)
 }
 
-// Start attributes a request to the selected Excel account and activates recording.
+// Start attributes a text request to the selected Excel account and activates recording.
 func Start(ctx context.Context, accountID int64, accountName string) {
+	StartKind(ctx, CaptureText, accountID, accountName)
+}
+
+// StartKind activates recording for the selected Excel execution path.
+func StartKind(ctx context.Context, kind CaptureKind, accountID int64, accountName string) {
 	if r := fromContext(ctx); r != nil {
-		r.start(attributionExcel, accountID, accountName)
+		r.start(kind, attributionExcel, accountID, accountName)
 	}
 }
 
 // StartPreRoutingFailure activates recording of a candidate request that failed before account selection.
-func StartPreRoutingFailure(ctx context.Context) {
+func StartPreRoutingFailure(ctx context.Context, kind CaptureKind) {
 	if r := fromContext(ctx); r != nil {
-		r.start(attributionPreRouting, 0, "")
+		r.start(kind, attributionPreRouting, 0, "")
 	}
 }
 
-func (r *recording) start(attribution string, accountID int64, accountName string) {
+func (r *recording) start(kind CaptureKind, attribution string, accountID int64, accountName string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.active || r.finished || !r.store.beginCapture() {
+	if r.finished || r.suppressed.Load() {
+		return
+	}
+	if r.allowed&kind == 0 {
+		// A mixed ingress reached a disabled path. Release pending evidence and,
+		// if a previous account attempt was captured, discard the mixed record.
+		r.suppressed.Store(true)
+		r.finished = true
+		r.releaseClientBody()
+		r.prelude = nil
+		if r.active {
+			r.discard()
+		}
+		return
+	}
+	if r.active || !r.store.beginCapture() {
 		return
 	}
 	r.active = true
+	r.entry.kind = kind
 	r.entry.ID = uuid.NewString()
 	if r.entry.RequestID == "" {
 		r.entry.RequestID = r.entry.ID
@@ -302,6 +364,26 @@ func (r *recording) start(attribution string, accountID int64, accountName strin
 	r.startLive(retainedPrelude)
 }
 
+// discard closes an active capture after a failover enters a disabled path.
+// The recording lock is held and further observation has already been stopped.
+func (r *recording) discard() {
+	r.store.live.finish(r.live, false)
+	r.clientRequest.discard()
+	r.clientResponse.discard()
+	for _, attempt := range r.attempts {
+		attempt.request.discard()
+		attempt.response.discard()
+	}
+	if err := os.RemoveAll(filepath.Join(r.store.root, "bodies", r.entry.ID)); err != nil {
+		slog.Warn("discard Excel dashboard recording", "request_id", r.entry.RequestID, "error", err)
+	}
+	r.live = nil
+	r.entry = record{}
+	r.attempts = nil
+	r.active = false
+	r.store.active.Done()
+}
+
 func (r *recording) releaseClientBody() {
 	r.clientBody = nil
 	if r.clientBodyRelease != nil {
@@ -325,6 +407,10 @@ func (r *recording) saveClientRequest() {
 
 func (r *recording) finish(status int, header http.Header, contextErr error, returned bool) {
 	r.mu.Lock()
+	if r.finished {
+		r.mu.Unlock()
+		return
+	}
 	if r.async != nil {
 		r.async.client = &clientCompletion{status: status, header: header.Clone(), contextErr: contextErr, returned: returned}
 		r.mu.Unlock()
@@ -486,6 +572,9 @@ func (w *responseCapture) beginWrite() clientWriteObservation {
 }
 
 func (w *responseCapture) Write(p []byte) (int, error) {
+	if w.recording.suppressed.Load() {
+		return w.ResponseWriter.Write(p)
+	}
 	observation := w.beginWrite()
 	n, err := w.ResponseWriter.Write(p)
 	// Freeze cancellation at the actual write result, before the recording lock
@@ -496,6 +585,9 @@ func (w *responseCapture) Write(p []byte) (int, error) {
 }
 
 func (w *responseCapture) WriteString(p string) (int, error) {
+	if w.recording.suppressed.Load() {
+		return w.ResponseWriter.WriteString(p)
+	}
 	observation := w.beginWrite()
 	n, err := w.ResponseWriter.WriteString(p)
 	observation.afterErr = w.recording.requestContext.Err()
@@ -518,13 +610,13 @@ func (w *responseCapture) FlushError() error {
 // evidence; the public FlushError keeps their original successful behavior.
 func (w *responseCapture) FlushObserved() error {
 	err := httputil.FlushResponseWriter(w.ResponseWriter)
-	if err == nil {
+	if err == nil || w.recording.suppressed.Load() {
 		return nil
 	}
 	r := w.recording
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.finished {
+	if r.finished || r.suppressed.Load() {
 		return err
 	}
 	if err == httputil.ErrFlushUnobserved {
@@ -547,7 +639,7 @@ func (w *responseCapture) observe(data []byte, text string, n int, err error, ob
 	r := w.recording
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.finished {
+	if r.finished || r.suppressed.Load() {
 		return
 	}
 	length := len(data) + len(text)

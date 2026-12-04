@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +17,61 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSettingHandler_ExcelDashboardCaptureSettings(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const path = "/api/v1/admin/settings/openai"
+	repo := newSettingHandlerRepoStub(map[string]string{})
+	newRouter := func(settings *service.SettingService) *gin.Engine {
+		h := NewSettingHandler(settings, nil, nil, nil, nil, nil)
+		router := gin.New()
+		router.GET(path, h.GetOpenAISettings)
+		router.PUT(path, h.UpdateOpenAISettings)
+		return router
+	}
+	settings := service.NewSettingService(repo, &config.Config{})
+	router := newRouter(settings)
+	request := func(method, body string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		require.Equal(t, status, w.Code, w.Body.String())
+		return w
+	}
+	assertGates := func(w *httptest.ResponseRecorder, text, image bool) {
+		t.Helper()
+		var result struct {
+			Data struct {
+				Text  *bool `json:"openai_excel_capture_text_enabled"`
+				Image *bool `json:"openai_excel_capture_image_enabled"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
+		require.Equal(t, &text, result.Data.Text)
+		require.Equal(t, &image, result.Data.Image)
+	}
+
+	assertGates(request(http.MethodGet, "", http.StatusOK), false, false)
+	assertGates(request(http.MethodPut, `{"openai_excel_capture_text_enabled":true}`, http.StatusOK), true, false)
+	assertGates(request(http.MethodPut, `{"openai_excel_capture_image_enabled":true}`, http.StatusOK), true, true)
+	assertGates(request(http.MethodPut, `{}`, http.StatusOK), true, true)
+	assertGates(request(http.MethodPut, `{"openai_excel_capture_text_enabled":false}`, http.StatusOK), false, true)
+	request(http.MethodPut, `{"openai_excel_capture_image_enabled":"false"}`, http.StatusBadRequest)
+	repo.setMultipleErr = errors.New("settings write failed")
+	request(http.MethodPut, `{"openai_excel_capture_image_enabled":false}`, http.StatusInternalServerError)
+	repo.setMultipleErr = nil
+	text, image := settings.GetOpenAIExcelCaptureSettings(t.Context())
+	require.False(t, text)
+	require.True(t, image)
+	require.Equal(t, "false", repo.values[service.SettingKeyOpenAIExcelCaptureTextEnabled])
+	require.Equal(t, "true", repo.values[service.SettingKeyOpenAIExcelCaptureImageEnabled])
+
+	router = newRouter(service.NewSettingService(repo, &config.Config{}))
+	assertGates(request(http.MethodGet, "", http.StatusOK), false, true)
+	assertGates(request(http.MethodPut, `{"openai_excel_capture_image_enabled":false}`, http.StatusOK), false, false)
+}
 
 func TestSettingHandler_ExcelToolTransportRoundTrip(t *testing.T) {
 	gin.SetMode(gin.TestMode)

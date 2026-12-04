@@ -361,6 +361,33 @@
         {{ t('admin.excelDashboard.title') }}
       </router-link>
 
+      <section class="card" aria-labelledby="openai-excel-capture-title" data-testid="openai-excel-capture-card">
+        <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 id="openai-excel-capture-title" class="text-lg font-semibold text-gray-900 dark:text-white">
+            {{ t('admin.settings.openaiExcel.captureTitle') }}
+          </h2>
+        </div>
+        <div class="space-y-3 px-6 py-4">
+          <p v-if="!excelCaptureAvailable" role="status" class="text-sm text-amber-700 dark:text-amber-400">
+            {{ t('admin.settings.openaiExcel.captureUnavailable') }}
+          </p>
+          <fieldset :disabled="!excelCaptureAvailable || saving" class="flex flex-wrap gap-x-8 gap-y-3 disabled:opacity-60">
+            <div class="flex items-center gap-3">
+              <label for="openai-excel-capture-text" class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                {{ t('admin.settings.openaiExcel.captureText') }}
+              </label>
+              <Toggle id="openai-excel-capture-text" v-model="excelCaptureTextEnabled" data-testid="openai-excel-capture-text" />
+            </div>
+            <div class="flex items-center gap-3">
+              <label for="openai-excel-capture-image" class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                {{ t('admin.settings.openaiExcel.captureImage') }}
+              </label>
+              <Toggle id="openai-excel-capture-image" v-model="excelCaptureImageEnabled" data-testid="openai-excel-capture-image" />
+            </div>
+          </fieldset>
+        </div>
+      </section>
+
       <div class="card" data-testid="openai-excel-models-card">
         <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
           <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
@@ -1501,6 +1528,7 @@ const props = defineProps<{
   form: Omit<SystemSettings, 'openai_oauth_scheduling_rate_multiplier'>
   responsesDeveloperPrefixModelOptions: string[]
   activeGroups: AdminGroup[]
+  excelCaptureAvailable?: boolean
   excelTempRules: TempUnschedRuleForm[]
   excelTempRulesLoaded: boolean
   excelToolTransportRows: ExcelToolTransportRow[]
@@ -1510,6 +1538,8 @@ const props = defineProps<{
   excelToolFilterLoaded: boolean
   excelToolFilterNamesDraft: string
 }>()
+const excelCaptureTextEnabled = defineModel<boolean>('excelCaptureTextEnabled', { default: false })
+const excelCaptureImageEnabled = defineModel<boolean>('excelCaptureImageEnabled', { default: false })
 const emit = defineEmits<{
   'update:excelTempRules': [TempUnschedRuleForm[]]
   'update:excelToolTransportRows': [ExcelToolTransportRow[]]

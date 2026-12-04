@@ -25,7 +25,7 @@ func excelDashboardTestDetail(t *testing.T, handle func(*gin.Context)) (exceldas
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 	router := gin.New()
-	router.POST("/v1/responses", store.Middleware(), func(c *gin.Context) {
+	router.POST("/v1/responses", store.Middleware(exceldashboard.CaptureText), func(c *gin.Context) {
 		exceldashboard.Start(c.Request.Context(), 1, "Excel")
 		handle(c)
 	})
@@ -463,7 +463,7 @@ func TestExcelDashboardClientCompletionCounterexamples(t *testing.T) {
 			}
 			wantCompleted := mode == "complete" || mode == "safe_cancel" || mode == "prior_diagnostic" || mode == "mixed_join" || mode == "deadline_join"
 			router := gin.New()
-			router.POST("/v1/responses", store.Middleware(), func(c *gin.Context) {
+			router.POST("/v1/responses", store.Middleware(exceldashboard.CaptureText), func(c *gin.Context) {
 				recordCtx := c.Request.Context()
 				exceldashboard.Start(recordCtx, 1, "Excel")
 				if mode == "prior_cancel" {
@@ -552,7 +552,7 @@ func TestExcelDashboardFlushFailurePreservesBusinessResult(t *testing.T) {
 			require.NoError(t, forwardErr, "flush observation preserves the existing business return")
 		}
 		if enabled {
-			router.POST("/v1/responses", store.Middleware(), handle)
+			router.POST("/v1/responses", store.Middleware(exceldashboard.CaptureText), handle)
 		} else {
 			router.POST("/v1/responses", handle)
 		}

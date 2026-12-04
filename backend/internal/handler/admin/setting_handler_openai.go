@@ -24,6 +24,8 @@ type UpdateOpenAISettingsRequest struct {
 	OpenAIExcelTempUnschedulableRules    *service.OpenAIExcelTempUnschedulableRulesInput `json:"openai_excel_temp_unschedulable_rules"`
 
 	OpenAIExcelProtocolRepairEnabled            *bool                                         `json:"openai_excel_protocol_repair_enabled"`
+	OpenAIExcelCaptureTextEnabled               *bool                                         `json:"openai_excel_capture_text_enabled"`
+	OpenAIExcelCaptureImageEnabled              *bool                                         `json:"openai_excel_capture_image_enabled"`
 	OpenAIExcelFastBillingEnabled               *bool                                         `json:"openai_excel_fast_billing_enabled"`
 	OpenAIExcelFastBillingModels                *[]string                                     `json:"openai_excel_fast_billing_models"`
 	OpenAIExcelFreeModels                       *[]string                                     `json:"openai_excel_free_models"`
@@ -341,6 +343,8 @@ func buildOpenAISettingsDTO(settings *service.SystemSettings) dto.OpenAISettings
 	response.OpenAIExcelJSONRawFields = adminOpenAIExcelJSONRawFieldsConfig(settings)
 	response.OpenAIExcelToolFilter = adminOpenAIExcelToolFilterConfig(settings)
 	response.OpenAIExcelProtocolRepairEnabled = resolveBoolSetting(settings.OpenAIExcelProtocolRepairEnabled, false)
+	response.OpenAIExcelCaptureTextEnabled = settings.OpenAIExcelCaptureTextEnabled
+	response.OpenAIExcelCaptureImageEnabled = settings.OpenAIExcelCaptureImageEnabled
 	response.OpenAIExcelFastBillingEnabled = settings.OpenAIExcelFastBillingEnabled
 	response.OpenAIExcelFastBillingModels = append([]string{}, settings.OpenAIExcelFastBillingModels...)
 	response.OpenAIExcelContextCompactThreshold = settings.OpenAIExcelContextCompactThreshold
@@ -648,7 +652,13 @@ func (h *SettingHandler) UpdateOpenAISettings(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	additionalUpdates := make(map[string]string, 5)
+	additionalUpdates := make(map[string]string, 7)
+	if req.OpenAIExcelCaptureTextEnabled != nil {
+		additionalUpdates[service.SettingKeyOpenAIExcelCaptureTextEnabled] = strconv.FormatBool(*req.OpenAIExcelCaptureTextEnabled)
+	}
+	if req.OpenAIExcelCaptureImageEnabled != nil {
+		additionalUpdates[service.SettingKeyOpenAIExcelCaptureImageEnabled] = strconv.FormatBool(*req.OpenAIExcelCaptureImageEnabled)
+	}
 	if req.OpenAIResponsesDeveloperPrefixModels != nil {
 		encoded, err := json.Marshal(service.NormalizeOpenAIResponsesDeveloperPrefixModels(*req.OpenAIResponsesDeveloperPrefixModels))
 		if err != nil {
@@ -831,6 +841,8 @@ func (h *SettingHandler) UpdateOpenAISettings(c *gin.Context) {
 	updatedSettings.OpenAIExcelToolFilter = &toolFilter
 	updatedSettings.OpenAIExcelToolFilterSet = false
 	updatedSettings.OpenAIExcelProtocolRepairEnabled = &protocolRepairEnabled
+	updatedSettings.OpenAIExcelCaptureTextEnabled = excel.CaptureTextEnabled
+	updatedSettings.OpenAIExcelCaptureImageEnabled = excel.CaptureImageEnabled
 	updatedSettings.OpenAIExcelFastBillingEnabled = excel.FastBillingEnabled
 	updatedSettings.OpenAIExcelFastBillingModels = excel.FastBillingModels
 	updatedSettings.OpenAIExcelFreeModels = excel.FreeModels
@@ -1040,6 +1052,12 @@ func appendAdminOpenAIDiff(changed []string, before *service.SystemSettings, aft
 	changed = appendAdminOpenAIExcelToolTransportDiff(changed, before, after)
 	changed = appendAdminOpenAIExcelJSONRawFieldsDiff(changed, before, after)
 	changed = appendAdminOpenAIExcelToolFilterDiff(changed, before, after)
+	if before.OpenAIExcelCaptureTextEnabled != after.OpenAIExcelCaptureTextEnabled {
+		changed = append(changed, service.SettingKeyOpenAIExcelCaptureTextEnabled)
+	}
+	if before.OpenAIExcelCaptureImageEnabled != after.OpenAIExcelCaptureImageEnabled {
+		changed = append(changed, service.SettingKeyOpenAIExcelCaptureImageEnabled)
+	}
 	if resolveBoolSetting(before.OpenAIExcelProtocolRepairEnabled, false) != resolveBoolSetting(after.OpenAIExcelProtocolRepairEnabled, false) {
 		changed = append(changed, service.SettingKeyOpenAIExcelProtocolRepairEnabled)
 	}

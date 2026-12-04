@@ -890,6 +890,11 @@ export default {
         syncFailed: '同步 OpenAI 模型列表失败'
       },
       openaiExcel: {
+        captureTitle: '调试采集',
+        captureText: '采集文本请求',
+        captureImage: '采集图片请求',
+        captureUnavailable: '当前无法读取调试采集设置。',
+        captureSaveUnconfirmed: '未能确认调试采集设置已保存，请重试。',
         fastBillingGlobal: '全局',
         toolFilterTitle: '额外工具过滤',
         toolFilterMode: '过滤模式',

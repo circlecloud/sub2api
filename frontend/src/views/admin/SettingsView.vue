@@ -6520,6 +6520,9 @@
             ref="settingsOpenAIExtensionRef"
             :form="form"
             :responses-developer-prefix-model-options="openAIResponsesDeveloperPrefixModelOptions"
+            v-model:excel-capture-text-enabled="openaiExcelCaptureTextEnabled"
+            v-model:excel-capture-image-enabled="openaiExcelCaptureImageEnabled"
+            :excel-capture-available="openaiExcelCaptureSaved !== null"
             v-model:excel-temp-rules="openaiExcelTempRules"
             :excel-temp-rules-loaded="openaiExcelTempRulesLoaded"
             v-model:excel-tool-transport-rows="openaiExcelToolTransportRows"
@@ -9694,6 +9697,20 @@ const openaiExcelJSONRawFieldsDirty = computed(() => {
   } catch { return true; }
 });
 
+const openaiExcelCaptureSaved = ref<{ textEnabled: boolean; imageEnabled: boolean } | null>(null);
+const openaiExcelCaptureTextEnabled = ref(false);
+const openaiExcelCaptureImageEnabled = ref(false);
+
+function applyOpenAIExcelCaptureSettings(settings: Partial<OpenAISettings>): boolean {
+  const textEnabled = settings.openai_excel_capture_text_enabled;
+  const imageEnabled = settings.openai_excel_capture_image_enabled;
+  if (typeof textEnabled !== "boolean" || typeof imageEnabled !== "boolean") return false;
+  openaiExcelCaptureSaved.value = { textEnabled, imageEnabled };
+  openaiExcelCaptureTextEnabled.value = textEnabled;
+  openaiExcelCaptureImageEnabled.value = imageEnabled;
+  return true;
+}
+
 const openaiExcelToolFilterSaved = ref<OpenAIExcelToolFilter | null>(null);
 const openaiExcelToolFilterNamesDraft = ref("");
 const openaiExcelToolFilterLoaded = computed(() => openaiExcelToolFilterSaved.value !== null);
@@ -10796,6 +10813,8 @@ function createDefaultOpenAISettings(): OpenAISettings {
     enable_openai_stream_rectifier_adaptive: false,
     openai_stream_rectifier_adaptive:
       createDefaultOpenAIStreamRectifierAdaptiveSettings(),
+    openai_excel_capture_text_enabled: false,
+    openai_excel_capture_image_enabled: false,
     openai_excel_protocol_repair_enabled: false,
     openai_excel_tool_transport: { default: "raw", models: {} },
     openai_excel_json_raw_fields: defaultExcelJSONRawFields(),
@@ -12240,6 +12259,9 @@ const claudeSyncedVersionLabel = computed(() => {
 async function loadSettings() {
   loading.value = true;
   loadFailed.value = false;
+  openaiExcelCaptureSaved.value = null;
+  openaiExcelCaptureTextEnabled.value = false;
+  openaiExcelCaptureImageEnabled.value = false;
   openaiExcelToolTransportSaved.value = null;
   openaiExcelJSONRawFieldsSaved.value = null;
   openaiExcelToolFilterSaved.value = null;
@@ -12330,6 +12352,7 @@ async function loadSettings() {
 
     if (openAISettingsResult.status === "fulfilled") {
       applyReturnedSettings(openAISettingsResult.value);
+      applyOpenAIExcelCaptureSettings(openAISettingsResult.value);
     } else {
       const defaults = createDefaultOpenAISettings();
       applyReturnedSettings({
@@ -12789,6 +12812,7 @@ function buildOpenAISettingsPayload(): UpdateOpenAISettingsRequest {
     t("admin.settings.openaiRectifier.firstTokenTimeouts"),
     form.enable_openai_stream_first_token_rectifier,
   );
+  const savedExcelCapture = openaiExcelCaptureSaved.value;
 
   return {
     enable_openai_stream_rectifier: form.enable_openai_stream_rectifier,
@@ -12804,6 +12828,10 @@ function buildOpenAISettingsPayload(): UpdateOpenAISettingsRequest {
       form.enable_openai_stream_rectifier_adaptive,
     openai_stream_rectifier_adaptive:
       form.openai_stream_rectifier_adaptive,
+    openai_excel_capture_text_enabled: savedExcelCapture && savedExcelCapture.textEnabled !== openaiExcelCaptureTextEnabled.value
+      ? openaiExcelCaptureTextEnabled.value : undefined,
+    openai_excel_capture_image_enabled: savedExcelCapture && savedExcelCapture.imageEnabled !== openaiExcelCaptureImageEnabled.value
+      ? openaiExcelCaptureImageEnabled.value : undefined,
     openai_excel_protocol_repair_enabled: form.openai_excel_protocol_repair_enabled,
     ...(openaiExcelToolTransportLoaded.value && openaiExcelToolTransportDirty.value ? {
       openai_excel_tool_transport: {
@@ -12940,6 +12968,10 @@ async function saveOpenAISettings() {
     openai_chat_image_object_storage: undefined,
     openai_intelligence_detection: undefined,
   }, preserveExcelToolTransportDraft, preserveExcelJSONRawFieldsDraft, preserveExcelToolFilterDraft);
+  if (!applyOpenAIExcelCaptureSettings(updated) &&
+    (payload.openai_excel_capture_text_enabled !== undefined || payload.openai_excel_capture_image_enabled !== undefined)) {
+    throw new Error(t("admin.settings.openaiExcel.captureSaveUnconfirmed"));
+  }
   appStore.showSuccess(t("admin.settings.settingsSaved"));
 }
 

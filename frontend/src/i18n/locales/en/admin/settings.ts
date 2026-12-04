@@ -897,6 +897,11 @@ export default {
         syncFailed: 'Failed to sync OpenAI model list'
       },
       openaiExcel: {
+        captureTitle: 'Debug capture',
+        captureText: 'Capture text requests',
+        captureImage: 'Capture image requests',
+        captureUnavailable: 'Debug capture settings are unavailable.',
+        captureSaveUnconfirmed: 'Could not confirm that the debug capture settings were saved. Try again.',
         fastBillingGlobal: 'Global',
         toolFilterTitle: 'Extra tool filter',
         toolFilterMode: 'Filter mode',

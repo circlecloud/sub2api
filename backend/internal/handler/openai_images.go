@@ -370,7 +370,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
 		reqLog.Debug("openai.images.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		setOpsSelectedAccount(c, account.ID, account.Platform)
-		service.StartExcelDashboardAccount(c.Request.Context(), account)
+		service.StartExcelDashboardImageAccount(c.Request.Context(), account)
 
 		lastRoutePlanErr = nil
 		reqLog.Debug("openai.images.route_planned",
