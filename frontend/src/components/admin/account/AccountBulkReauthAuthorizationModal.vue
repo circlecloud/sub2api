@@ -57,6 +57,7 @@ import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import OpenAILoginFlowPanel from '@/components/admin/account/OpenAILoginFlowPanel.vue'
 import type { OpenAILoginCredentials } from '@/composables/useOpenAILogin'
+import { codexOAuthProgressKey } from '@/utils/openaiLoginFlowProgress'
 import { resolveOpenAIWorkspaceSelection } from '@/utils/openaiWorkspace'
 import type { AccountBulkLoginTaskKey, AccountBulkReauthFlowState } from '@/views/admin/accounts/useAccountBulkOperations'
 
@@ -94,7 +95,9 @@ const statusLabel = computed(() => {
 
 const currentMessage = computed(() => {
   if (!props.state) return ''
-  const message = props.state.status === 'needs_action'
+  const latestEvent = props.state.logs[props.state.logs.length - 1]
+  const progressKey = props.state.status === 'running' && latestEvent ? codexOAuthProgressKey(latestEvent) : undefined
+  const message = progressKey ? t(progressKey) : props.state.status === 'needs_action'
     ? t('admin.accounts.bulkReauth.needsActionHint')
     : props.state.status === 'unknown'
       ? t('admin.accounts.openaiLogin.batchCreate.unknownHint')

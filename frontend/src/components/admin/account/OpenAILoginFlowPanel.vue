@@ -152,6 +152,7 @@ import OpenAILoginCredentialFields from '@/components/account/OpenAILoginCredent
 import type { OpenAILoginChallenge, OpenAILoginCredentials } from '@/composables/useOpenAILogin'
 import { useClipboard } from '@/composables/useClipboard'
 import type { OpenAILoginFlowLogEvent, OpenAIWorkspaceOption } from '@/composables/useOpenAILoginFlowStream'
+import { codexOAuthProgressKey } from '@/utils/openaiLoginFlowProgress'
 
 type FlowStatus = 'idle' | 'running' | 'success' | 'failed' | 'canceled'
 
@@ -243,6 +244,8 @@ function hasDetails(log: OpenAILoginFlowLogEvent) {
 }
 
 function displayLogMessage(log: OpenAILoginFlowLogEvent) {
+  const progressKey = codexOAuthProgressKey(log)
+  if (progressKey) return t(progressKey)
   const method = typeof log.method === 'string' ? log.method.trim().toUpperCase() : ''
   const path = typeof log.url === 'string' ? extractURLPath(log.url) : ''
   if (method && path) {

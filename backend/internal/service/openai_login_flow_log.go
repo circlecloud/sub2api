@@ -196,6 +196,27 @@ func emitOpenAILoginServiceFlowPhase(ctx context.Context, flow, phase, message s
 	EmitOpenAILoginFlowEvent(ctx, OpenAILoginFlowLogEvent{Type: "phase", Phase: phase, Message: message, Metadata: md})
 }
 
+type openAICodexOAuthProgressContextKey struct{}
+
+// The automatic Codex authorization paths opt in after selecting the protocol.
+func withOpenAICodexOAuthProgress(ctx context.Context) context.Context {
+	if logger, _ := ctx.Value(openAILoginFlowLoggerContextKey{}).(OpenAILoginFlowLogger); logger == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, openAICodexOAuthProgressContextKey{}, true)
+}
+
+func emitOpenAICodexOAuthPhase(ctx context.Context, phase, message string) {
+	if enabled, _ := ctx.Value(openAICodexOAuthProgressContextKey{}).(bool); enabled {
+		EmitOpenAILoginFlowEvent(ctx, OpenAILoginFlowLogEvent{
+			Type:     "phase",
+			Phase:    phase,
+			Message:  message,
+			Metadata: map[string]string{"oauth_flow": "codex"},
+		})
+	}
+}
+
 func emitOpenAILoginServiceFlowError(ctx context.Context, flow, phase string, err error) {
 	if err == nil {
 		return

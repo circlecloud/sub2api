@@ -81,6 +81,7 @@ import {
   type OpenAIWorkspaceOption
 } from '@/composables/useOpenAILoginFlowStream'
 import type { Account } from '@/types'
+import { codexOAuthProgressKey } from '@/utils/openaiLoginFlowProgress'
 
 type Mode = 'create-login' | 'create-oauth' | 'convert-to-oauth' | 'reauthorize' | 'reauthorize-oauth'
 type FlowStatus = 'idle' | 'running' | 'success' | 'failed' | 'canceled'
@@ -247,6 +248,13 @@ function appendEvent(event: OpenAILoginFlowLogEvent) {
   if (sessionId) activeSessionIds.add(sessionId)
   if (shouldHideOTPInputForEvent(event)) {
     hideOTPInput()
+  }
+  const progressKey = codexOAuthProgressKey(event)
+  if (progressKey) {
+    currentMessage.value = t(progressKey)
+    pendingPhaseEvent.value = null
+    logs.value.unshift(event)
+    return
   }
   if (event.message) currentMessage.value = event.message
 

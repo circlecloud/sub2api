@@ -63,6 +63,19 @@ const mountModal = (state = makeState()) => mount(AccountBulkReauthAuthorization
 })
 
 describe('AccountBulkReauthAuthorizationModal', () => {
+  it('shows the latest Codex phase in the running authorization detail', async () => {
+    const state = makeState({ status: 'running', logs: [] })
+    const wrapper = mountModal(state)
+    await wrapper.setProps({ state: {
+      ...state,
+      logs: [{ type: 'phase', phase: 'set_privacy', metadata: { oauth_flow: 'codex' } }]
+    } })
+    const label = 'admin.accounts.openaiLogin.flowLog.codexProgress.set_privacy'
+    expect(wrapper.getComponent(OpenAILoginFlowPanel).props('currentMessage')).toBe(`Example Team · ${label}`)
+    expect(wrapper.get('[data-testid="openai-login-flow-log-item"]').text()).toContain(label)
+    wrapper.unmount()
+  })
+
   it('offers an unchecked batch choice beside confirmation only for classified create workspaces', async () => {
     const state = makeState({
       mode: 'create', taskKey: 'create:batch:1',

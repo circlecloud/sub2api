@@ -19,6 +19,7 @@ import {
   type OpenAIWorkspaceOption
 } from '@/composables/useOpenAILoginFlowStream'
 import { extractApiErrorMessage } from '@/utils/apiError'
+import { codexOAuthProgressKey } from '@/utils/openaiLoginFlowProgress'
 import { isOpenAIWebAccount } from '@/utils/openaiWebAccount'
 import { isOpenAISiwcAccount, siwcAuthorizationStatus, siwcInferenceHintKey, canUseAccountInference } from '@/utils/openaiSiwc'
 import { matchOpenAIWorkspaceSelection, resolveOpenAIWorkspaceSelection, type OpenAIWorkspaceSelection } from '@/utils/openaiWorkspace'
@@ -578,6 +579,8 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
       safeEvent.message = sanitizeBulkLoginErrorMessage(task, safeEvent.message, t('admin.accounts.openaiLogin.flowLog.error'), safeEvent.reason)
     }
     updateBulkReauthFlowState(taskKey, { logs: [...state.logs, safeEvent] })
+    const progressKey = codexOAuthProgressKey(safeEvent)
+    const currentStep = typeof safeEvent.phase === 'string' ? safeEvent.phase : safeEvent.type
     upsertProgressLog({
       taskKey,
       accountId: state.accountId,
@@ -587,7 +590,7 @@ export function useAccountBulkOperations(options: UseAccountBulkOperationsOption
       message: t(task.mode === 'create' ? 'admin.accounts.openaiLogin.batchCreate.running' : 'admin.accounts.bulkReauth.running'),
       detailAvailable: true,
       actionAvailable: state.needsActionReason ? true : undefined,
-      currentStep: typeof safeEvent.phase === 'string' ? safeEvent.phase : safeEvent.type,
+      currentStep: progressKey ? t(progressKey) : currentStep,
       requestUrl: typeof safeEvent.url === 'string' ? formatRequestUrlForDisplay(safeEvent.url) : undefined
     })
   }

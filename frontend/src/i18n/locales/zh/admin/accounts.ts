@@ -794,6 +794,17 @@ export default {
           copySuccess: '日志已复制',
           noLogs: '暂无日志，点击开始后实时显示流程日志。',
           currentPhase: '当前阶段',
+          codexProgress: {
+            exchange_code: '正在兑换授权码',
+            verify_identity: '正在核验授权身份',
+            check_account: '正在补查账号信息',
+            check_subscription: '正在补查订阅到期时间',
+            set_privacy: '正在设置账号隐私',
+            delete_cache: '正在清理旧令牌缓存',
+            persist_account: '正在保存账号',
+            sync_cache: '正在同步令牌缓存',
+            success: 'Codex 授权已完成'
+          },
           logs: '流程日志',
           status: '状态',
           logCount: '日志 {count} 条',

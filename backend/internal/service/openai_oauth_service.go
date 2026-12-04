@@ -319,11 +319,13 @@ func (s *OpenAIOAuthService) exchangeCodeWithProxyOverride(ctx context.Context, 
 	}
 
 	// Exchange code for token
+	emitOpenAICodexOAuthPhase(ctx, "exchange_code", "Exchanging authorization code")
 	tokenResp, err := s.oauthClient.ExchangeCode(ctx, input.Code, session.CodeVerifier, redirectURI, proxyURL, clientID)
 	if err != nil {
 		return nil, err
 	}
 
+	emitOpenAICodexOAuthPhase(ctx, "verify_identity", "Verifying authorization identity")
 	// Parse ID token to get user info
 	var userInfo *openai.UserInfo
 	if tokenResp.IDToken != "" {
@@ -498,6 +500,7 @@ func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *Ope
 	forcePersonalSubscriptionLookup := false
 	fillPlatformAccountID := tokenInfo.ClientID == openai.WebOAuthClientID && strings.TrimSpace(tokenInfo.ChatGPTAccountID) == ""
 	var accountInfo *ChatGPTAccountInfo
+	emitOpenAICodexOAuthPhase(ctx, "check_account", "Checking account details")
 	if fillPlatformAccountID {
 		accountInfo = fetchChatGPTDefaultAccountInfo(ctx, s.privacyClientFactory, tokenInfo.AccessToken, proxyURL)
 	} else {
@@ -538,12 +541,16 @@ func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *Ope
 			// an unrelated account when default-account selection was inconclusive.
 			accountID = tokenInfo.ChatGPTAccountID
 		}
+		if strings.TrimSpace(accountID) != "" {
+			emitOpenAICodexOAuthPhase(ctx, "check_subscription", "Checking subscription expiration")
+		}
 		if expiresAt := fetchChatGPTSubscriptionExpiresAt(ctx, s.privacyClientFactory, tokenInfo.AccessToken, proxyURL, accountID); expiresAt != "" {
 			tokenInfo.SubscriptionExpiresAt = expiresAt
 		}
 	}
 
 	// 尝试设置隐私（关闭训练数据共享），best-effort
+	emitOpenAICodexOAuthPhase(ctx, "set_privacy", "Setting account privacy")
 	tokenInfo.PrivacyMode = disableOpenAITraining(ctx, s.privacyClientFactory, tokenInfo.AccessToken, proxyURL)
 }
 

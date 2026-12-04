@@ -264,6 +264,7 @@ func (s *OpenAILoginToOAuthService) CreateOAuthFromEmailOTP(ctx context.Context,
 	if s == nil || s.accountRepo == nil {
 		return nil, infraerrors.New(http.StatusInternalServerError, OpenAILoginToOAuthUpdateFailedReason, "openai login to oauth service is not configured")
 	}
+	ctx = withOpenAICodexOAuthProgress(ctx)
 	flowProxyID := input.ProxyID
 	if input.OAuthProxyID != nil {
 		flowProxyID = input.OAuthProxyID
@@ -320,6 +321,7 @@ func (s *OpenAILoginToOAuthService) CreateOAuthFromEmailOTP(ctx context.Context,
 			return nil, err
 		}
 	} else {
+		emitOpenAICodexOAuthPhase(ctx, "persist_account", "Saving account")
 		if err := s.accountRepo.Create(ctx, account); err != nil {
 			return nil, fmt.Errorf("create openai oauth account: %w", err)
 		}
@@ -331,7 +333,7 @@ func (s *OpenAILoginToOAuthService) CreateOAuthFromEmailOTP(ctx context.Context,
 			account.GroupIDs = append([]int64(nil), input.GroupIDs...)
 		}
 	}
-	emitOpenAILoginServiceFlowPhase(ctx, "oauth_create", "success", "saved openai oauth account from email otp", map[string]string{"account_id": strconv.FormatInt(account.ID, 10)})
+	emitOpenAICodexOAuthPhase(ctx, "success", "Codex authorization complete")
 	return account, nil
 }
 
@@ -378,7 +380,7 @@ func (s *OpenAILoginToOAuthService) ReauthorizeOAuthFromEmailOTP(ctx context.Con
 		return nil, openAILoginManualRequired()
 	}
 
-	ctx = WithOpenAILoginAccount(ctx, account.ID)
+	ctx = withOpenAICodexOAuthProgress(WithOpenAILoginAccount(ctx, account.ID))
 	loginCredentials, err := prepareOpenAILoginCredentials(ctx, s.accountRepo, account, input.LoginMethod, input.Email, input.Password, input.TOTPSecret, input.TOTPMode)
 	if err != nil {
 		return nil, err
@@ -437,10 +439,12 @@ func (s *OpenAILoginToOAuthService) ReauthorizeOAuthFromEmailOTP(ctx context.Con
 		return nil, infraerrors.New(http.StatusInternalServerError, OpenAILoginToOAuthUpdateFailedReason, "atomic OAuth authorization storage is unavailable")
 	}
 	if s.tokenCache != nil {
+		emitOpenAICodexOAuthPhase(ctx, "delete_cache", "Clearing stale token cache")
 		if err := s.tokenCache.DeleteAccessToken(ctx, OpenAITokenCacheKey(original)); err != nil {
 			return nil, infraerrors.New(http.StatusBadGateway, OpenAILoginToOAuthUpdateFailedReason, "failed to delete stale openai token cache before oauth reauthorization").WithCause(err)
 		}
 	}
+	emitOpenAICodexOAuthPhase(ctx, "persist_account", "Saving account")
 	if err := writer.FinalizeOpenAIOAuthReauthorization(ctx, original, account, result.email, extra); err != nil {
 		if infraerrors.IsConflict(err) {
 			return nil, err
@@ -448,12 +452,12 @@ func (s *OpenAILoginToOAuthService) ReauthorizeOAuthFromEmailOTP(ctx context.Con
 		return nil, infraerrors.New(http.StatusBadGateway, OpenAILoginToOAuthUpdateFailedReason, "failed to update openai oauth account credentials").WithCause(err)
 	}
 	if s.tokenCache != nil {
-		emitOpenAILoginServiceFlowPhase(ctx, "oauth_reauthorize", "delete_cache", "delete stale openai token cache", nil)
+		emitOpenAICodexOAuthPhase(ctx, "sync_cache", "Synchronizing token cache")
 		if err := s.tokenCache.DeleteAccessToken(ctx, OpenAITokenCacheKey(account)); err != nil {
 			slog.Warn("openai_oauth_reauthorization_token_cache_delete_after_update_failed", "account_id", account.ID, "error", err)
 		}
 	}
-	emitOpenAILoginServiceFlowPhase(ctx, "oauth_reauthorize", "success", "reauthorized openai oauth account from email otp", map[string]string{"account_id": strconv.FormatInt(account.ID, 10)})
+	emitOpenAICodexOAuthPhase(ctx, "success", "Codex authorization complete")
 	return account, nil
 }
 
@@ -559,7 +563,6 @@ func (s *OpenAILoginToOAuthService) loginAndExchangeOAuthFromEmailOTP(ctx contex
 	if resultState == "" {
 		resultState = state
 	}
-	emitOpenAILoginServiceFlowPhase(ctx, flow, "exchange_code", "exchange openai oauth authorization code", nil)
 	tokenInfo, err := s.oauthService.ExchangeCodeWithSession(ctx, authURL.SessionID, authorizeResult.Code, resultState, proxyURL)
 	if err != nil {
 		return nil, infraerrors.New(http.StatusBadGateway, OpenAILoginToOAuthTokenExchangeFailedReason, "failed to exchange openai oauth authorization code").WithCause(err)

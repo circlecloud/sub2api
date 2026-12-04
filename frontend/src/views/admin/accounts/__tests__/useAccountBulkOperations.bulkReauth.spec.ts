@@ -272,6 +272,35 @@ describe('useAccountBulkOperations bulk create', () => {
     showErrorMock.mockReset()
   })
 
+  it.each([true, false])('updates Codex batch detail before the account stream settles (success=%s)', async (success) => {
+    const harness = mountHarness([])
+    const account = makeAccount({ id: 501, type: 'oauth' })
+    let stream!: RunOpenAILoginFlowStreamOptions
+    let finish!: () => void
+    runOpenAILoginFlowStreamMock.mockImplementation((options: RunOpenAILoginFlowStreamOptions) => {
+      stream = options
+      return new Promise((resolve, reject) => {
+        finish = () => success ? resolve({ account }) : reject(streamFailure('OPENAI_LOGIN_TO_OAUTH_UPDATE_FAILED'))
+      })
+    })
+    expect(harness.bulk.startBulkCreate(makeCreateSettings({ mode: 'create-oauth' }), [makeCredentialRow()], 1)).toBe(true)
+    const phase = (value: string) => stream.onEvent?.({ type: 'phase', phase: value, metadata: { oauth_flow: 'codex' } })
+    phase('exchange_code')
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({
+      status: 'running', processed: 0, success: 0,
+      logs: [{ currentStep: 'admin.accounts.openaiLogin.flowLog.codexProgress.exchange_code' }]
+    })
+    phase('persist_account')
+    expect(harness.bulk.progressItems.value[0].logs?.[0].currentStep).toBe('admin.accounts.openaiLogin.flowLog.codexProgress.persist_account')
+    expect(harness.bulk.bulkReauthFlowStates.value[0].logs.map(event => event.phase)).toEqual(['exchange_code', 'persist_account'])
+    if (success) phase('success')
+    finish()
+    await flushPromises()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ processed: 1, success: success ? 1 : 0 })
+    expect(harness.bulk.bulkReauthFlowStates.value[0].logs.some(event => event.phase === 'success')).toBe(success)
+    harness.wrapper.unmount()
+  })
+
   it.each(['create-login', 'create-oauth'] as const)('starts inline %s and accepts an existing account ID without opening options', async (mode) => {
     const existingAccount = makeAccount({ id: 500, type: mode === 'create-oauth' ? 'oauth' : 'web' })
     const harness = mountHarness([existingAccount], [])

@@ -568,6 +568,17 @@ export default {
           copySuccess: 'Logs copied',
           noLogs: 'No logs yet. Click start to stream flow logs.',
           currentPhase: 'Current phase',
+          codexProgress: {
+            exchange_code: 'Exchanging authorization code',
+            verify_identity: 'Verifying authorization identity',
+            check_account: 'Checking account details',
+            check_subscription: 'Checking subscription expiration',
+            set_privacy: 'Setting account privacy',
+            delete_cache: 'Clearing stale token cache',
+            persist_account: 'Saving account',
+            sync_cache: 'Synchronizing token cache',
+            success: 'Codex authorization complete'
+          },
           logs: 'Flow logs',
           status: 'Status',
           logCount: '{count} logs',

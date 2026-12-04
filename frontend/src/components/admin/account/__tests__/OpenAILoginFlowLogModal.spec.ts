@@ -256,6 +256,55 @@ describe('OpenAILoginFlowLogModal', () => {
     wrapper.unmount()
   })
 
+  it.each([true, false])('shows Codex phases immediately while the stream is still pending (success=%s)', async (success) => {
+    let callbacks!: RunOpenAILoginFlowStreamOptions
+    let finish!: () => void
+    runStreamMock.mockImplementation(options => {
+      callbacks = options
+      return new Promise((resolve, reject) => {
+        finish = () => success ? resolve({ account: { id: 42 } }) : reject(new Error('Fixture failure'))
+      })
+    })
+    const wrapper = mountModal({ mode: 'reauthorize-oauth', accountId: 42, managed: true })
+    await flushPromises()
+    const phase = (value: string) => callbacks.onEvent?.({ type: 'phase', phase: value, metadata: { oauth_flow: 'codex' } })
+    phase('exchange_code')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="openai-login-flow-log-item"]').text()).toContain('codexProgress.exchange_code')
+    phase('verify_identity')
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="openai-login-flow-log-item"]').map(item => item.text())).toEqual([
+      expect.stringContaining('codexProgress.verify_identity'),
+      expect.stringContaining('codexProgress.exchange_code')
+    ])
+    expect(wrapper.emitted('settled')).toBeUndefined()
+    if (success) phase('success')
+    finish()
+    await flushPromises()
+    expect(wrapper.emitted('settled')?.[0]?.[0]).toBe(success ? 'success' : 'failed')
+    expect(wrapper.text().includes('codexProgress.success')).toBe(success)
+    wrapper.unmount()
+  })
+
+  it('keeps Excel phase logs attached to the next HTTP request', async () => {
+    let callbacks!: RunOpenAILoginFlowStreamOptions
+    runStreamMock.mockImplementation(options => {
+      callbacks = options
+      return new Promise(() => {})
+    })
+    const wrapper = mountModal({ mode: 'convert-to-oauth', accountId: 42, payload: { client_id: OPENAI_WEB_EXCEL_CLIENT_ID } })
+    await flushPromises()
+    callbacks.onEvent?.({ type: 'phase', phase: 'exchange_code', message: 'exchange openai oauth authorization code' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="openai-login-flow-log-item"]').exists()).toBe(false)
+    callbacks.onEvent?.({ type: 'request', phase: 'http', method: 'POST', url: 'https://fixture.invalid/token' })
+    await flushPromises()
+    const log = wrapper.get('[data-testid="openai-login-flow-log-item"]').text()
+    expect(log).toContain('exchange_code')
+    expect(log).not.toContain('codexProgress')
+    wrapper.unmount()
+  })
+
   it('does not render standalone phase logs and merges the phase into the next request', async () => {
     runStreamMock.mockImplementation(async ({ onEvent }) => {
       onEvent({ type: 'phase', at: '2026-05-04T00:00:00Z', level: 'info', phase: 'otp', message: 'waiting code' })

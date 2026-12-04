@@ -41,14 +41,17 @@ func persistOpenAILoginRetryAccount(ctx context.Context, repo AccountRepository,
 	account.OverloadUntil = nil
 	// Update preserves persisted temporary scheduling blocks.
 	if tokenCache != nil {
+		emitOpenAICodexOAuthPhase(ctx, "delete_cache", "Clearing stale token cache")
 		if err := tokenCache.DeleteAccessToken(ctx, OpenAITokenCacheKey(account)); err != nil {
 			return nil, fmt.Errorf("delete stale openai token cache before login update: %w", err)
 		}
 	}
+	emitOpenAICodexOAuthPhase(ctx, "persist_account", "Saving account")
 	if err := repo.Update(ctx, account); err != nil {
 		return nil, fmt.Errorf("update openai login account: %w", err)
 	}
 	if tokenCache != nil {
+		emitOpenAICodexOAuthPhase(ctx, "sync_cache", "Synchronizing token cache")
 		if err := tokenCache.DeleteAccessToken(ctx, OpenAITokenCacheKey(account)); err != nil {
 			slog.Warn("openai_login_token_cache_delete_after_update_failed", "account_id", account.ID, "error", err)
 		}
