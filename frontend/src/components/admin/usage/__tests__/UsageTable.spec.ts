@@ -306,6 +306,38 @@ describe('admin UsageTable request type, token cells and tooltip', () => {
     wrapper.unmount()
   })
 
+  it('shows the payer group badge only when the group IDs cannot confirm a match', () => {
+    const group = { id: 2, name: 'Shared group', platform: 'openai', subscription_type: 'standard' }
+    const row = {
+      ...baseImageRow,
+      billing_type: 1,
+      group_id: group.id,
+      group,
+      subscription_id: 2,
+      subscription_group_name: group.name,
+      subscription: { id: 2, group_id: group.id },
+    }
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [
+          { ...row, request_id: 'same-group', subscription_group_name: 'Original name' },
+          { ...row, request_id: 'same-associated-group', group_id: null, subscription: { ...row.subscription, group_id: 0, group } },
+          { ...row, request_id: 'same-name', subscription: { ...row.subscription, group_id: 3 }, api_key: { group_id: 3 } },
+          { ...row, request_id: 'missing-request-group-id', group_id: null, group: { ...group, id: 0 }, api_key: { group_id: group.id } },
+          { ...row, request_id: 'missing-payer-group-id', subscription: { id: row.subscription_id } },
+        ],
+        columns: [{ key: 'billing_source', label: 'Source' }, { key: 'group', label: 'Group' }],
+      },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    const cells = wrapper.findAll('[data-testid="usage-billing-source-cell"]')
+    expect(cells.map(cell => Array.from(cell.element.children).map(tag => tag.textContent?.trim()))).toEqual([
+      ['Subscription'], ['Subscription'], ['Subscription', group.name], ['Subscription', group.name], ['Subscription', group.name],
+    ])
+    expect(wrapper.get('[data-request-id="same-group"]').findComponent(GroupBadge).props('name')).toBe(group.name)
+    wrapper.unmount()
+  })
+
   it('reuses the source slot in mobile cards and keeps long source names accessible', async () => {
     vi.spyOn(window, 'matchMedia').mockReturnValue({
       matches: false, media: '(min-width: 768px)', onchange: null,
