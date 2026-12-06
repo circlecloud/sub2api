@@ -3562,6 +3562,11 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 		}
 	}
 	if !usageParsed {
+		if !bodyHasSSEFraming(body) {
+			if wrappedErr, handled := s.handleNonStreamingWrappedErrorPassthrough(ctx, resp, c, account, body); handled {
+				return nil, wrappedErr
+			}
+		}
 		// 兜底：尝试从 SSE 文本中解析 usage
 		usage = s.parseSSEUsageFromBody(string(body))
 	}
@@ -3615,6 +3620,15 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 		}
 		if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, true, terminalType, terminalPayload, msg, mappedModel); failoverErr != nil {
 			return nil, failoverErr
+		}
+		if hit, _, _ := detectOpenAICyberPolicy(terminalPayload); hit {
+			var reqCtx context.Context
+			if c != nil && c.Request != nil {
+				reqCtx = c.Request.Context()
+			}
+			if wrappedErr, handled := s.handleNonStreamingWrappedErrorPassthrough(reqCtx, resp, c, account, terminalPayload); handled {
+				return nil, wrappedErr
+			}
 		}
 		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
 	}

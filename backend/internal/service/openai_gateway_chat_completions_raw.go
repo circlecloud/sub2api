@@ -880,8 +880,19 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	observer.ObserveOpenAI(respBody, strings.TrimSpace(gjson.GetBytes(respBody, "type").String()))
 
 	var usage OpenAIUsage
+	usageOK := false
 	if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(respBody); ok {
 		usage = parsedUsage
+		usageOK = true
+	}
+	if !usageOK {
+		var reqCtx context.Context
+		if c != nil && c.Request != nil {
+			reqCtx = c.Request.Context()
+		}
+		if wrappedErr, handled := s.handleNonStreamingWrappedErrorChatCompletions(reqCtx, resp, c, account, respBody, billingModel, upstreamModel); handled {
+			return nil, wrappedErr
+		}
 	}
 	responseModel := strings.TrimSpace(gjson.GetBytes(respBody, "model").String())
 	if requiresBillableGrokChatUsage(account, billingModel, upstreamModel, responseModel) && !hasBillableGrokChatUsage(usage) {

@@ -2272,6 +2272,9 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		if bodyLooksLikeSSE {
 			return s.handleSSEToJSON(resp, c, account, body, originalModel, mappedModel, attempt)
 		}
+		if wrappedErr, handled := s.handleNonStreamingWrappedError(ctx, resp, c, account, body, mappedModel); handled {
+			return nil, wrappedErr
+		}
 		return nil, fmt.Errorf("parse response: invalid json response")
 	}
 	usage := &usageValue
@@ -2390,6 +2393,15 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		}
 		if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, false, terminalType, terminalPayload, msg, mappedModel); failoverErr != nil {
 			return nil, failoverErr
+		}
+		if hit, _, _ := detectOpenAICyberPolicy(terminalPayload); hit {
+			var reqCtx context.Context
+			if c != nil && c.Request != nil {
+				reqCtx = c.Request.Context()
+			}
+			if wrappedErr, handled := s.handleNonStreamingWrappedError(reqCtx, resp, c, account, terminalPayload, mappedModel); handled {
+				return nil, wrappedErr
+			}
 		}
 		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
 	}
