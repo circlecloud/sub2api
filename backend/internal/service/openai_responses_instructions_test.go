@@ -106,6 +106,9 @@ func TestMigrateOpenAIResponsesInstructionsInputAndFallback(t *testing.T) {
 		{"create frame", `{"type":"response.create","instructions":"rule","input":[]}`, "gpt-6.2", `[{"role":"developer","content":"rule"}]`},
 		{"update frame", `{"type":"session.update","model":"gpt-6.2","instructions":"rule","input":[]}`, "", ""},
 		{"invalid type", `{"type":null,"model":"gpt-6.2","instructions":"rule","input":[]}`, "", ""},
+		{"escaped create frame", `{"t\u0079pe":"response.cre\u0061te","mo\u0064el":"gpt-6.2","instructions":"rule","input":[]}`, "", `[{"role":"developer","content":"rule"}]`},
+		{"first duplicate type", `{"t\u0079pe":"session.update","type":"response.create","model":"gpt-6.2","instructions":"rule","input":[]}`, "", ""},
+		{"first duplicate model", `{"mo\u0064el":"gpt-6.2","model":"gpt-6.1","instructions":"rule","input":[]}`, "", `[{"role":"developer","content":"rule"}]`},
 		{"root array", `[]`, "gpt-6.2", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -125,9 +128,11 @@ func TestMigrateOpenAIResponsesInstructionsInputAndFallback(t *testing.T) {
 		})
 	}
 	for _, body := range []string{`{"model":"gpt-6.2","instructions":"rule","input":[}`, `{"model":`} {
-		got, err := migrateOpenAIResponsesInstructions([]byte(body), "gpt-6.2", []string{"gpt-6.2"})
-		require.Error(t, err)
-		require.Nil(t, got)
+		for _, models := range [][]string{nil, {"gpt-6.2"}} {
+			got, err := migrateOpenAIResponsesInstructions([]byte(body), "gpt-6.2", models)
+			require.EqualError(t, err, "migrate responses instructions: invalid JSON")
+			require.Nil(t, got)
+		}
 	}
 }
 

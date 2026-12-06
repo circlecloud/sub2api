@@ -48,6 +48,11 @@ func TestDeriveOpenAIContentSessionSeed_ResponsesLeadingPrefix(t *testing.T) {
 		}
 	}
 
+	t.Run("typed text can also be part of the leading prefix", func(t *testing.T) {
+		body := []byte(`{"input":[{"role":"system","content":"System A","type":"input_text","text":"First question"},{"role":"developer","content":"Developer B"},{"role":"user","content":"Later question"},{"role":"system","content":"Dynamic reminder"}]}`)
+		require.Equal(t, `compat_cs_|system="System A"|first_user=First question|system="Developer B"`, deriveOpenAIContentSessionSeed(body))
+	})
+
 	t.Run("stable fields still distinguish sessions", func(t *testing.T) {
 		body := makeBody(append(prefix, `{"role":"user","content":"First question"}`)...)
 		seed := deriveOpenAIContentSessionSeed(body)

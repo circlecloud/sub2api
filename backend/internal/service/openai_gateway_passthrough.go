@@ -2938,6 +2938,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	zeroCostSSECapture := newOpenAIZeroCostSSECaptureForModel(originalModel)
 	var firstTokenMs *int
 	var streamFirstEventMs *int
+	visibleOutputRecorded := false
 	responseID := ""
 	ttftMode := s.openAITTFTMode(ctx)
 	firstByteTracker := responseFirstByteTracker(resp, startTime)
@@ -3105,8 +3106,8 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		lineStartsClientOutput := false
 		forceFlushFailedEvent := false
 		if data, ok := extractOpenAISSEDataLine(line); ok {
+			originalLine := line
 			dataBytes := []byte(data)
-			originalDataBytes := append([]byte(nil), dataBytes...)
 			trimmedData := strings.TrimSpace(data)
 			rawEventType := effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
 			observer.ObserveOpenAI(dataBytes, rawEventType)
@@ -3140,13 +3141,20 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 					line = "data: " + string(restoredData)
 				}
 			}
-			eventType := effectiveOpenAISSEEventType(dataBytes, rawEventType)
+			eventType := rawEventType
+			if line != originalLine {
+				eventType = effectiveOpenAISSEEventType(dataBytes, rawEventType)
+			}
 			createdAtTracker.Observe(dataBytes, eventType)
 			if codexFailureTerminal && sawBareError && !sawResponseFailed && eventType != "response.failed" {
 				suppressCurrentEvent = true
 			}
-			if payloadEventType := strings.TrimSpace(gjson.Get(trimmedData, "type").String()); payloadEventType != "" {
-				eventType = payloadEventType
+			// Retain the trimmed lookup when the input differs. It can affect
+			// gjson's interpretation of a malformed type value.
+			if len(trimmedData) != len(dataBytes) {
+				if payloadEventType := strings.TrimSpace(gjson.Get(trimmedData, "type").String()); payloadEventType != "" {
+					eventType = payloadEventType
+				}
 			}
 			streamErrorKind := openAIStreamUpstreamErrorKind(trimmedData, eventType)
 			syntheticStreamError := eventType == "" && (streamErrorKind == "stream_error" || streamErrorKind == "error")
@@ -3277,7 +3285,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 						c,
 						account,
 						initialResponseHeaders,
-						originalDataBytes,
+						[]byte(data),
 						failedMessage,
 						imageIntent,
 						mappedModel,
@@ -3328,14 +3336,26 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				openAIResponsesCompletedEventIsEmpty(dataBytes, usage) {
 				return resultWithUsage(), newOpenAIResponsesEmptyCompletedFailoverError(c, account, upstreamRequestID), true
 			}
-			if firstTokenMs == nil && openAIStreamDataStartsTTFT(trimmedData, eventType, forceFlushFailedEvent, ttftMode) {
-				firstTokenMs, streamFirstEventMs = firstByteTracker.RecordOutputAt(time.Now())
-				SetOpsLatencyMs(c, OpsTimeToFirstTokenMsKey, int64(*firstTokenMs))
+			startsVisibleOutput := false
+			if firstTokenMs == nil {
+				startsTTFTOutput := false
+				if ttftMode == OpenAITTFTModeVisible {
+					startsVisibleOutput = openAIStreamDataStartsVisibleOutput(trimmedData, eventType)
+					startsTTFTOutput = startsVisibleOutput
+				} else {
+					startsTTFTOutput = openAIStreamDataStartsTTFT(trimmedData, eventType, forceFlushFailedEvent, ttftMode)
+				}
+				if startsTTFTOutput {
+					firstTokenMs, streamFirstEventMs = firstByteTracker.RecordOutputAt(time.Now())
+					SetOpsLatencyMs(c, OpsTimeToFirstTokenMsKey, int64(*firstTokenMs))
+				}
 			}
-			if streamFirstEventMs != nil && openAIStreamDataStartsVisibleOutput(trimmedData, eventType) {
+			if !visibleOutputRecorded && streamFirstEventMs != nil &&
+				(startsVisibleOutput || openAIStreamDataStartsVisibleOutput(trimmedData, eventType)) {
 				streamMs := *streamFirstEventMs
 				SetOpsLatencyMs(c, OpsStreamFirstEventLatencyMsKey, int64(streamMs))
 				stopFirstEventGate()
+				visibleOutputRecorded = true
 				// Output control interval differs from E-B; do not sample it.
 			}
 			s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)

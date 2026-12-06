@@ -1,9 +1,15 @@
 package service
 
 import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -38,6 +44,41 @@ func TestOpenAIStreamEventIsTerminalWithTypeMatchesExistingSemantics(t *testing.
 
 			require.Equal(t, tt.want, got)
 			require.Equal(t, openAIStreamEventIsTerminal(tt.data), got)
+		})
+	}
+}
+
+func TestOpenAIResponsesStreamPreservesEventTypeAfterModelRewrite(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const upstream = `data: {"type":"response.in_progress","usage":{"input_tokens":17,"output_tokens":5}}` + "\n\n" +
+		"event: response.in_progress\n" + `data: {"type":"response.output_text.delta","delta":"hello"}` + "\n\n" +
+		"event: response.completed\n" + `data: {"response":{"id":"resp_test","model":"mapped-model","usage":{"input_tokens":2,"output_tokens":0}}}` + "\n\n"
+	for _, name := range []string{"native", "passthrough"} {
+		t.Run(name, func(t *testing.T) {
+			setOpenAITTFTModeForStreamTest(t, OpenAITTFTModeVisible)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(upstream))}
+			svc := &OpenAIGatewayService{}
+			account := &Account{ID: 1, Platform: PlatformOpenAI}
+			var usage *OpenAIUsage
+			if name == "native" {
+				result, err := svc.handleStreamingResponse(context.Background(), resp, c, account, time.Now(), "client-model", "mapped-model")
+				require.NoError(t, err)
+				require.NotNil(t, result.firstTokenMs)
+				usage = result.usage
+			} else {
+				result, err := svc.handleStreamingResponsePassthrough(context.Background(), resp, c, account, time.Now(), "client-model", "mapped-model")
+				require.NoError(t, err)
+				require.NotNil(t, result.firstTokenMs)
+				usage = result.usage
+			}
+			require.Equal(t, 2, usage.InputTokens)
+			require.Zero(t, usage.OutputTokens)
+			require.Contains(t, rec.Body.String(), `"model":"client-model"`)
+			_, hasVisibleTiming := c.Get(OpsStreamFirstEventLatencyMsKey)
+			require.True(t, hasVisibleTiming)
 		})
 	}
 }

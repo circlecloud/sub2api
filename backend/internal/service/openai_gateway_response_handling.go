@@ -237,6 +237,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 	imageCounter := newOpenAIImageOutputCounter()
 	zeroCostSSECapture := newOpenAIZeroCostSSECaptureForModel(originalModel)
 	var streamFirstEventMs *int
+	visibleOutputRecorded := false
 	responseID := ""
 	var firstOutputScanGuard atomic.Bool
 	firstOutputScanGuard.Store(stageFirstOutput || guardFirstOutput)
@@ -344,6 +345,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 		SetOpsLatencyMs(c, OpsTimeToFirstTokenMsKey, int64(*firstTokenMs))
 	}
 	recordVisibleOutputTiming := func() {
+		if visibleOutputRecorded {
+			return
+		}
 		if firstTokenMs == nil {
 			recordTTFTOutputTiming()
 		}
@@ -353,6 +357,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 		streamMs := *streamFirstEventMs
 		SetOpsLatencyMs(c, OpsStreamFirstEventLatencyMsKey, int64(streamMs))
 		stopFirstEventGate()
+		visibleOutputRecorded = true
 		// Output control interval differs from E-B; do not sample it.
 	}
 	// Track downstream writes separately from upstream reads: pre-output failover
@@ -964,8 +969,15 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 				line = s.replaceModelInSSELine(line, mappedModel, originalModel)
 			}
 			startsClientOutput := forceFlushFailedEvent || openAIStreamDataStartsClientOutput(data, eventType)
-			startsVisibleOutput := openAIStreamDataStartsVisibleOutput(data, eventType)
-			startsTTFTOutput := openAIStreamDataStartsTTFT(data, eventType, forceFlushFailedEvent, ttftMode)
+			startsVisibleOutput := !visibleOutputRecorded && openAIStreamDataStartsVisibleOutput(data, eventType)
+			startsTTFTOutput := false
+			if firstTokenMs == nil {
+				if ttftMode == OpenAITTFTModeVisible {
+					startsTTFTOutput = startsVisibleOutput
+				} else {
+					startsTTFTOutput = openAIStreamDataStartsTTFT(data, eventType, forceFlushFailedEvent, ttftMode)
+				}
+			}
 			if stageFirstOutput {
 				eventStartsClientOutput = eventStartsClientOutput || startsClientOutput
 				eventStartsVisibleOutput = eventStartsVisibleOutput || startsVisibleOutput
@@ -1034,8 +1046,6 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 				recordVisibleOutputTiming()
 			}
 			s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
-
-			s.parseSSEUsageBytes(dataBytes, usage)
 			return
 		}
 
@@ -1788,7 +1798,7 @@ func extractOpenAIUsageSnapshotFromJSONBytes(body []byte) (OpenAIUsage, bool, bo
 	}
 	// 标准 usage 路径优先，兼容 response/data 包装路径作为 fallback；每条路径的
 	// image_gen tool usage 与对应响应一起解析，避免 detail-only 事件污染聚合用量。
-	root := gjson.ParseBytes(body)
+	root := parseRawJSONView(body)
 	candidates := []struct {
 		containerPath  string
 		usagePath      string

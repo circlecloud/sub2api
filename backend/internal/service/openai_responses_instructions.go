@@ -18,11 +18,11 @@ func migrateOpenAIResponsesInstructions(body []byte, fallbackModel string, model
 	if !json.Valid(body) {
 		return nil, fmt.Errorf("migrate responses instructions: invalid JSON")
 	}
-	root := gjson.ParseBytes(body)
-	if !root.IsObject() {
+	if len(models) == 0 {
 		return body, nil
 	}
-	if eventType := root.Get("type"); eventType.Exists() && (eventType.Type != gjson.String || eventType.Str != "response.create") {
+	root := parseRawJSONView(body)
+	if !root.IsObject() {
 		return body, nil
 	}
 	model := fallbackModel
@@ -33,6 +33,9 @@ func migrateOpenAIResponsesInstructions(body []byte, fallbackModel string, model
 		model = value.Str
 	}
 	if !openAIResponsesInstructionsUseDeveloperPrefix(model, models) {
+		return body, nil
+	}
+	if eventType := root.Get("type"); eventType.Exists() && (eventType.Type != gjson.String || eventType.Str != "response.create") {
 		return body, nil
 	}
 	instructions := root.Get("instructions")

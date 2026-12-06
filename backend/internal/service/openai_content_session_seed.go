@@ -113,8 +113,6 @@ scanRoot:
 		_, _ = b.WriteString(instr)
 	}
 
-	firstUserCaptured := false
-
 	msgs := fields[messagesField]
 	if msgs.Exists() && msgs.IsArray() {
 		systemPrefixOpen := true
@@ -129,14 +127,11 @@ scanRoot:
 					}
 				}
 			case "user":
-				systemPrefixOpen = false
-				if !firstUserCaptured {
-					_, _ = b.WriteString("|first_user=")
-					if c := msg.Get("content"); c.Exists() {
-						_, _ = b.WriteString(normalizeCompatSeedJSON(json.RawMessage(c.Raw)))
-					}
-					firstUserCaptured = true
+				_, _ = b.WriteString("|first_user=")
+				if c := msg.Get("content"); c.Exists() {
+					_, _ = b.WriteString(normalizeCompatSeedJSON(json.RawMessage(c.Raw)))
 				}
+				return false
 			default:
 				systemPrefixOpen = false
 			}
@@ -148,6 +143,7 @@ scanRoot:
 			_, _ = b.WriteString(inp.String())
 		} else if inp.IsArray() {
 			systemPrefixOpen := true
+			firstUserCaptured := false
 			inp.ForEach(func(_, item gjson.Result) bool {
 				role := item.Get("role").String()
 				switch role {
@@ -179,7 +175,8 @@ scanRoot:
 					}
 					firstUserCaptured = true
 				}
-				return true
+				// An input_text item can also have a system or developer role.
+				return systemPrefixOpen || !firstUserCaptured
 			})
 		}
 	}
